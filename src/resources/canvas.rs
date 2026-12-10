@@ -170,7 +170,7 @@ fn canvas_page(conn: &Connection, q: CanvasQuery) -> Result<Value> {
         .filter_map(|(link, visible)| visible.then_some(link))
         .collect();
     Ok(
-        json!({"directory_id":dir,"entries":entries,"branches":branches,"placements":placements,"links":links,
+        json!({"directory_id":dir,"commit_cursor":crate::store::commit_cursor(conn)?,"entries":entries,"branches":branches,"placements":placements,"links":links,
         "next":{"after_entry":next_entry,"after_branch":next_branch,"after_placement":next_placement,"after_link":next_link}}),
     )
 }

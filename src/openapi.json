@@ -68,6 +68,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         },
         "parameters": [
@@ -197,6 +200,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         },
         "description": "Forks share an immutable prefix. The source directory, extensions and model selection are inherited unless supplied. An explicit head selects a complete message prefix.",
@@ -210,7 +216,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/branches/{bid}": {
       "parameters": [
@@ -222,6 +236,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -292,6 +312,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -583,6 +606,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -675,6 +704,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         },
         "parameters": [
@@ -742,6 +774,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -812,6 +850,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         },
         "description": "Includes all heads. Context size and media details cover the most recent bounded sample, while total_messages is the full materialized position count."
@@ -827,6 +868,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -910,6 +957,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -1080,6 +1130,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -1172,6 +1228,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         },
         "description": "after, before and tail select mutually exclusive page modes. ids cannot be combined with a cursor, tail or q. all_branches broadens free-text search to locally available branches. Search is limited to 4,096 rows and 16 MiB per request.",
@@ -1279,6 +1338,12 @@
             "type": "string",
             "pattern": "^brn_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
           }
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "put": {
@@ -1557,6 +1622,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -1715,6 +1786,12 @@
             "$ref": "#/components/schemas/CodemodeTaskId"
           },
           "description": "Codemode task identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -1970,6 +2047,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "post": {
@@ -2211,9 +2294,20 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster": {
       "get": {
@@ -2238,10 +2332,24 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         },
         "description": "返回当前节点处于 standalone 单机态还是 cluster 集群态、本机后量子身份与有效 ACL、已知对等节点（含在线状态、权限档位与吊销标记）及全部 Admin 副章列表。 握手会拒绝线版本不同的节点。每个对端的 sync.watermarks 按当前可见域返回本机已提交的连续水位和代次。"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/admin/prepare": {
       "post": {
@@ -2297,7 +2405,15 @@
             "$ref": "#/components/responses/Error409"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/grants": {
       "post": {
@@ -2350,7 +2466,15 @@
             "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/identity": {
       "get": {
@@ -2376,9 +2500,23 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/init": {
       "post": {
@@ -2434,29 +2572,107 @@
             "$ref": "#/components/responses/Error409"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/compact-epoch": {
       "post": {
         "operationId": "compact_cluster_epoch",
-        "tags": ["集群"],
+        "tags": [
+          "集群"
+        ],
         "summary": "Seal an acknowledged epoch and truncate covered operations",
         "description": "Requires the direct local administrator. Clustered operation also requires the Admin signing key and acknowledgements from every active governance writer at the same watermarks. An offline writer blocks the cut. Compaction retains live and pinned history and retires eligible orphan history. Physical blobs follow the ordinary grace period.",
-        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {"admin_passphrase": {"type": "string", "writeOnly": true}}}}}},
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "admin_passphrase": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "writeOnly": true
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
-          "401": {"$ref": "#/components/responses/Error401"},
-          "413": {"$ref": "#/components/responses/Error413"},
-          "415": {"$ref": "#/components/responses/Error415"},
-          "422": {"$ref": "#/components/responses/Error422"},
-          "429": {"description": "Concurrent operation or byte budget exhausted."},
-          "500": {"$ref": "#/components/responses/Error500"},
-          "503": {"$ref": "#/components/responses/Error503"},
-          "200": {"description": "Committed epoch", "content": {"application/json": {"schema": {"type": "object", "required": ["epoch"], "properties": {"epoch": {"type": "integer", "minimum": 1}}}}}},
-          "400": {"description": "Invalid request or snapshot exceeds the configured budget"},
-          "403": {"description": "Missing local administrator or valid cluster signing authority"},
-          "409": {"description": "Unacknowledged writer, unapplied operation or concurrent change during capture"}
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "description": "Concurrent operation or byte budget exhausted."
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "200": {
+            "description": "Committed epoch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "epoch"
+                  ],
+                  "properties": {
+                    "epoch": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or snapshot exceeds the configured budget"
+          },
+          "403": {
+            "description": "Missing local administrator or valid cluster signing authority"
+          },
+          "409": {
+            "description": "Unacknowledged writer, unapplied operation or concurrent change during capture"
+          }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/join": {
       "post": {
@@ -2529,7 +2745,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/leave": {
       "post": {
@@ -2555,9 +2779,23 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/nodes/{node_id}": {
       "delete": {
@@ -2617,7 +2855,15 @@
             "$ref": "#/components/responses/Error404"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/nodes/{node_id}/acl": {
       "patch": {
@@ -2687,7 +2933,15 @@
             "$ref": "#/components/responses/Error409"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/root/grant-admin": {
       "post": {
@@ -2740,7 +2994,15 @@
             "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/root/override-node": {
       "post": {
@@ -2796,7 +3058,15 @@
             "$ref": "#/components/responses/Error404"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/root/revoke-admin": {
       "post": {
@@ -2852,7 +3122,15 @@
             "$ref": "#/components/responses/Error404"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/self": {
       "patch": {
@@ -2899,9 +3177,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/sync": {
       "post": {
@@ -3011,7 +3300,15 @@
           }
         },
         "description": "逐个在线对端同步治理记录及授权域内的操作。应用连续的操作后推进水位。对端基线、水位或依赖尚未追平时返回 409。请求带 branch_id 时会检查分支媒体是否就绪。"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/cluster/tickets": {
       "post": {
@@ -3067,7 +3364,15 @@
             "$ref": "#/components/responses/Error409"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/events": {
       "get": {
@@ -3078,11 +3383,25 @@
         "summary": "Subscribe to workspace events",
         "responses": {
           "200": {
-            "description": "SSE stream beginning with ready and an empty object. resync requests a fresh local snapshot after a subscriber falls behind.",
+            "description": "SSE frames with JSON data and periodic comment keepalives.",
             "content": {
               "text/event-stream": {
                 "schema": {
                   "type": "string"
+                },
+                "x-event-data": {
+                  "ready": {
+                    "$ref": "#/components/schemas/WorkspaceSubscriptionCursor"
+                  },
+                  "resync": {
+                    "$ref": "#/components/schemas/WorkspaceSubscriptionCursor"
+                  },
+                  "workspace.changed": {
+                    "$ref": "#/components/schemas/WorkspaceChanged"
+                  },
+                  "command.committed": {
+                    "$ref": "#/components/schemas/FileCommandCommitted"
+                  }
                 }
               }
             },
@@ -3120,9 +3439,24 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
+        },
+        "description": "Listen once per workspace. ready includes the subscribed local cursor. Fetch the active queries on ready or resync. workspace.changed contains only the affected resource and collection keys. Direct directory membership and affected entry heads invalidate the listing and canvas, with both parents on moves. Layout-only edits invalidate the canvas. Comments and snapshots identify their owning entry, and snapshots also identify the original path. Local writes, background tools and inbound replicated writes use the same committed keys. A slow consumer or an oversized batch receives resync. A command.committed frame acknowledges one successful client command. Either that frame or its HTTP response can arrive first. Match on command_id and entry_id and ignore older commit_cursor values. Cursors are node-local. This stream offers current-query resynchronization on reconnect."
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
-      }
+      ]
     },
     "/ext/{ext_id}/api": {
       "get": {
@@ -3146,9 +3480,28 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
-        }
+        },
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported."
       },
       "post": {
         "tags": [
@@ -3171,7 +3524,35 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "*/*": {}
           }
         }
       },
@@ -3196,7 +3577,35 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "*/*": {}
           }
         }
       },
@@ -3221,7 +3630,35 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "*/*": {}
           }
         }
       },
@@ -3246,10 +3683,178 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "*/*": {}
           }
         }
-      }
+      },
+      "head": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "HEAD through the extension route",
+        "operationId": "ext_api_root_head",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response headers with an empty response body."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported."
+      },
+      "options": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "OPTIONS through the extension route",
+        "operationId": "ext_api_root_options",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "扩展自定义响应"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported."
+      },
+      "trace": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "TRACE through the extension route",
+        "operationId": "ext_api_root_trace",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "扩展自定义响应"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported."
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/ext/{ext_id}/api/{path}": {
       "get": {
@@ -3257,7 +3862,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（GET）",
-        "description": "转发到已授信且声明 http.routes 权限的扩展 routes.js（剥离 Authorization/Cookie；支持 JSON、二进制与 SSE 响应；可经 /nodes/{node_id}/api/ext/... 单跳远程调用）。",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
         "operationId": "ext_api_get",
         "parameters": [
           {
@@ -3284,7 +3889,25 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
       },
@@ -3293,7 +3916,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（POST）",
-        "description": "转发到已授信且声明 http.routes 权限的扩展 routes.js（剥离 Authorization/Cookie；支持 JSON、二进制与 SSE 响应；可经 /nodes/{node_id}/api/ext/... 单跳远程调用）。",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
         "operationId": "ext_api_post",
         "parameters": [
           {
@@ -3320,7 +3943,34 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "*/*": {}
           }
         }
       },
@@ -3329,7 +3979,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（PUT）",
-        "description": "转发到已授信且声明 http.routes 权限的扩展 routes.js（剥离 Authorization/Cookie；支持 JSON、二进制与 SSE 响应；可经 /nodes/{node_id}/api/ext/... 单跳远程调用）。",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
         "operationId": "ext_api_put",
         "parameters": [
           {
@@ -3356,7 +4006,34 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "*/*": {}
           }
         }
       },
@@ -3365,7 +4042,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（PATCH）",
-        "description": "转发到已授信且声明 http.routes 权限的扩展 routes.js（剥离 Authorization/Cookie；支持 JSON、二进制与 SSE 响应；可经 /nodes/{node_id}/api/ext/... 单跳远程调用）。",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
         "operationId": "ext_api_patch",
         "parameters": [
           {
@@ -3392,7 +4069,34 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "*/*": {}
           }
         }
       },
@@ -3401,7 +4105,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（DELETE）",
-        "description": "转发到已授信且声明 http.routes 权限的扩展 routes.js（剥离 Authorization/Cookie；支持 JSON、二进制与 SSE 响应；可经 /nodes/{node_id}/api/ext/... 单跳远程调用）。",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
         "operationId": "ext_api_delete",
         "parameters": [
           {
@@ -3428,10 +4132,207 @@
             "description": "扩展自定义响应"
           },
           "403": {
-            "description": "扩展未授信或无 http.routes 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "*/*": {}
           }
         }
-      }
+      },
+      "head": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "HEAD through the extension route",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "operationId": "ext_api_head",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "description": "扩展 ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "description": "扩展内部路由路径",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response headers with an empty response body."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      },
+      "options": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "OPTIONS through the extension route",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "operationId": "ext_api_options",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "description": "扩展 ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "description": "扩展内部路由路径",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "扩展自定义响应"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      },
+      "trace": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "TRACE through the extension route",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "operationId": "ext_api_trace",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "description": "扩展 ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "description": "扩展内部路由路径",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "扩展自定义响应"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "default": {
+            "description": "Extension-defined response status, media type, headers and body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/ext/{ext_id}/ui": {
       "get": {
@@ -3448,17 +4349,78 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "静态前端入口页"
+            "description": "Static UI bytes or an embedded SDK module.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            },
+            "content": {
+              "*/*": {}
+            }
           },
           "403": {
-            "description": "扩展未授信或无 ui.panel 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "304": {
+            "description": "The supplied ETag matched the current asset.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
+        },
+        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map."
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
-      }
+      ]
     },
     "/ext/{ext_id}/ui/": {
       "get": {
@@ -3475,17 +4437,78 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "静态前端入口页"
+            "description": "Static UI bytes or an embedded SDK module.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            },
+            "content": {
+              "*/*": {}
+            }
           },
           "403": {
-            "description": "扩展未授信或无 ui.panel 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "304": {
+            "description": "The supplied ETag matched the current asset.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
+        },
+        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map."
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
-      }
+      ]
     },
     "/ext/{ext_id}/ui/{path}": {
       "get": {
@@ -3493,7 +4516,7 @@
           "扩展"
         ],
         "summary": "获取全栈扩展静态前端资源",
-        "description": "提供已授信且声明 ui.panel 权限的扩展静态资源（强 ETag、HTML 自动注入离线 Preact 11 / htm / mygo-sdk 相对路径 importmap，兼容单跳远程反代）。",
+        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map.",
         "operationId": "ext_ui_asset",
         "parameters": [
           {
@@ -3513,17 +4536,77 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "静态资源内容"
+            "description": "Static UI bytes or an embedded SDK module.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            },
+            "content": {
+              "*/*": {}
+            }
           },
           "403": {
-            "description": "扩展未授信或无 ui.panel 权限"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "304": {
+            "description": "The supplied ETag matched the current asset.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/extensions": {
       "get": {
@@ -3531,10 +4614,12 @@
           "扩展"
         ],
         "summary": "列出全部扩展（含内置与集群同步）",
-        "description": "返回内置扩展、本机扩展与集群共享扩展清单，附带 BLAKE3 content_hash、双轨信任状态（builtin / trusted_local / trusted_gov / pending_approval / hash_changed / revoked）、实际生效权限及 UI 挂载点。",
+        "description": "Visible local, built-in and shared packages with their effective permissions, trust status and UI mount points.",
         "operationId": "list_extensions",
         "responses": {
-          "403": {"$ref": "#/components/responses/Error403"},
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
           "200": {
             "description": "扩展列表",
             "content": {
@@ -3542,11 +4627,20 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "type": "object"
+                    "$ref": "#/components/schemas/ExtensionSummary"
                   }
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
       },
@@ -3563,65 +4657,107 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "manifest"
-                ],
                 "properties": {
                   "manifest": {
-                    "type": "object"
+                    "$ref": "#/components/schemas/ExtensionManifest"
                   },
                   "files": {
-                    "type": "object"
+                    "$ref": "#/components/schemas/ExtensionFileMap"
                   },
                   "scope": {
-                    "type": "string",
                     "enum": [
                       "local",
                       "cluster"
-                    ],
-                    "default": "local"
+                    ]
                   },
-                  "enabled_default": {
-                    "type": [
-                      "boolean",
-                      "null"
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "auto_attach": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
                     ]
                   },
                   "pin_node_id": {
-                    "type": [
-                      "string",
-                      "null"
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
                     ]
                   },
-                  "config": {
-                    "type": [
-                      "object",
-                      "null"
-                    ]
-                  }
-                }
+                  "config": {}
+                },
+                "required": [
+                  "manifest"
+                ],
+                "additionalProperties": false
               }
             }
           }
         },
         "responses": {
-          "403": {"$ref": "#/components/responses/Error403"},
-          "409": {"$ref": "#/components/responses/Error409"},
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
           "201": {
             "description": "已安装",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExtensionSummary"
                 }
               }
             }
           },
           "400": {
             "description": "清单或文件不合法"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/extensions/{id}": {
       "get": {
@@ -3637,24 +4773,36 @@
             "description": "扩展 ID",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
             }
           }
         ],
         "responses": {
-          "403": {"$ref": "#/components/responses/Error403"},
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
           "200": {
             "description": "扩展详情",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExtensionDetail"
                 }
               }
             }
           },
           "404": {
             "description": "不存在"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
       },
@@ -3671,7 +4819,8 @@
             "description": "扩展 ID",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
             }
           }
         ],
@@ -3682,31 +4831,89 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "enabled_default": {
-                    "type": "boolean"
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "auto_attach": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "pin_node_id": {
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "config": {
-                    "type": "object"
+                    "anyOf": [
+                      {
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
-                }
+                },
+                "additionalProperties": false
               }
             }
           }
         },
         "responses": {
-          "403": {"$ref": "#/components/responses/Error403"},
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
           "200": {
             "description": "更新后的扩展摘要",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExtensionSummary"
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
       },
@@ -3724,7 +4931,8 @@
             "description": "扩展 ID",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
             }
           },
           {
@@ -3741,9 +4949,35 @@
         "responses": {
           "204": {
             "description": "已卸载"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/extensions/{id}/disable": {
       "parameters": [
@@ -3752,8 +4986,15 @@
           "in": "path",
           "required": true,
           "schema": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
           }
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "post": {
@@ -3762,10 +5003,31 @@
         ],
         "summary": "Disable an extension and stop its managed services",
         "requestBody": {
+          "required": false,
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "revoke_cluster": {
+                    "type": "boolean"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "admin_passphrase": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "writeOnly": true
+                  }
+                },
+                "additionalProperties": false
               }
             }
           }
@@ -3776,7 +5038,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExtensionSummary"
                 }
               }
             }
@@ -3810,6 +5072,24 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         },
         "operationId": "disable_extension"
@@ -3822,8 +5102,15 @@
           "in": "path",
           "required": true,
           "schema": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
           }
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "post": {
@@ -3838,12 +5125,55 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "dependentRequired": {"content_hash": ["permissions"], "permissions": ["content_hash"]},
                 "properties": {
-                  "content_hash": {"type": "string"},
-                  "permissions": {"type": "array", "items": {"type": "string"}},
-                  "mode": {"enum": ["local", "cluster"]},
-                  "admin_passphrase": {"type": "string", "writeOnly": true}
+                  "mode": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "local",
+                          "cluster"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "content_hash": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/VfsContentHash"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "permissions": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 64
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "admin_passphrase": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "writeOnly": true
+                  }
                 }
               }
             }
@@ -3852,14 +5182,20 @@
         "responses": {
           "403": {
             "description": "Caller lacks approval authority or selected a different package scope.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorBody"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           },
           "200": {
             "description": "Enabled extension",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExtensionSummary"
                 }
               }
             }
@@ -3893,6 +5229,21 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         },
         "operationId": "enable_extension"
@@ -3912,7 +5263,8 @@
             "description": "扩展 ID",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
             }
           }
         ],
@@ -3920,24 +5272,7 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": {
-                "type": "object",
-                "required": [
-                  "event"
-                ],
-                "properties": {
-                  "event": {
-                    "type": "string"
-                  },
-                  "payload": {},
-                  "branch_id": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                }
-              }
+              "schema": {}
             }
           }
         },
@@ -3946,14 +5281,48 @@
             "description": "事件已处理",
             "content": {
               "application/json": {
-                "schema": {
-                  "type": "object"
-                }
+                "schema": {}
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
+        },
+        "description": "Deliver the JSON value to the trusted hooks.lifecycle handler on_event and return its JSON result. A valid optional branch_id supplies branch context."
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
-      }
+      ]
     },
     "/extensions/{id}/files": {
       "parameters": [
@@ -3962,8 +5331,15 @@
           "in": "path",
           "required": true,
           "schema": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
           }
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -3972,7 +5348,9 @@
         ],
         "summary": "Read extension manifest and all source files stored in SQLite",
         "responses": {
-          "403": {"$ref": "#/components/responses/Error403"},
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
           "200": {
             "description": "Extension files",
             "content": {
@@ -4012,6 +5390,12 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         },
         "operationId": "get_extension_files"
@@ -4033,13 +5417,15 @@
           }
         },
         "responses": {
-          "403": {"$ref": "#/components/responses/Error403"},
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
           "200": {
             "description": "Updated extension summary",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExtensionSummary"
                 }
               }
             }
@@ -4073,6 +5459,24 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         },
         "operationId": "put_extension_files"
@@ -4092,7 +5496,8 @@
             "description": "扩展 ID",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
             }
           }
         ],
@@ -4102,14 +5507,15 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "pin_node_id"
-                ],
                 "properties": {
                   "pin_node_id": {
                     "type": "string"
                   }
-                }
+                },
+                "required": [
+                  "pin_node_id"
+                ],
+                "additionalProperties": false
               }
             }
           }
@@ -4120,13 +5526,48 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExtensionSummary"
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/extensions/{id}/reset": {
       "parameters": [
@@ -4135,8 +5576,15 @@
           "in": "path",
           "required": true,
           "schema": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
           }
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "post": {
@@ -4150,7 +5598,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExtensionSummary"
                 }
               }
             }
@@ -4184,9 +5632,22 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         },
-        "operationId": "reset_extension"
+        "operationId": "reset_extension",
+        "description": "Restore the embedded built-in package, stop its managed services and reset its extension worker."
       }
     },
     "/extensions/{id}/reset-builtin": {
@@ -4195,7 +5656,7 @@
           "扩展"
         ],
         "summary": "一键还原被 Fork 魔改的内置扩展",
-        "description": "移除本机/集群同名覆写，恢复二进制内嵌的官方内置扩展版本（禁止沙箱调用，返回 403）。",
+        "description": "Restore the embedded built-in package, stop its managed services and reset its extension worker.",
         "operationId": "reset_builtin_extension",
         "parameters": [
           {
@@ -4204,7 +5665,8 @@
             "description": "内置扩展 ID",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
             }
           }
         ],
@@ -4214,16 +5676,42 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ExtensionSummary"
                 }
               }
             }
           },
           "403": {
-            "description": "禁止沙箱调用"
+            "$ref": "#/components/responses/Error403"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/extensions/{id}/services": {
       "get": {
@@ -4239,7 +5727,8 @@
             "description": "扩展 ID",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
             }
           }
         ],
@@ -4249,13 +5738,36 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ExtensionServiceStatus"
+                  }
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/extensions/{id}/services/{name}/start": {
       "post": {
@@ -4272,7 +5784,8 @@
             "description": "扩展 ID",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
             }
           },
           {
@@ -4291,13 +5804,148 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "started": {
+                          "const": true
+                        },
+                        "ext_id": {
+                          "type": "string",
+                          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "pid": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "local_node_id": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "started",
+                        "ext_id",
+                        "name",
+                        "pid",
+                        "local_node_id"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "started": {
+                          "const": false
+                        },
+                        "skipped_reason": {
+                          "const": "pinned_to_other_node"
+                        },
+                        "pin_node_id": {
+                          "type": "string"
+                        },
+                        "local_node_id": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "started",
+                        "skipped_reason",
+                        "pin_node_id",
+                        "local_node_id"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
                 }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "program": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "args": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "cwd": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "program"
+                ]
               }
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/extensions/{id}/services/{name}/stop": {
       "post": {
@@ -4313,7 +5961,8 @@
             "description": "扩展 ID",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
             }
           },
           {
@@ -4332,13 +5981,42 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "properties": {
+                    "stopped": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "stopped"
+                  ],
+                  "additionalProperties": false
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/mcp/servers": {
       "get": {
@@ -4349,6 +6027,7 @@
         "operationId": "list_servers",
         "responses": {
           "200": {
+            "description": "列出 MCP 服务配置。只显示是否设置了请求头。",
             "content": {
               "application/json": {
                 "schema": {
@@ -4365,6 +6044,12 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -4386,6 +6071,7 @@
         },
         "responses": {
           "201": {
+            "description": "创建 Streamable HTTP 或 stdio 服务。默认启用，超时 60 秒。",
             "content": {
               "application/json": {
                 "schema": {
@@ -4414,9 +6100,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/mcp/servers/{id}": {
       "get": {
@@ -4437,6 +6134,7 @@
         ],
         "responses": {
           "200": {
+            "description": "读取 MCP 服务配置。",
             "content": {
               "application/json": {
                 "schema": {
@@ -4453,6 +6151,12 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -4487,6 +6191,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Error409_2"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -4518,6 +6228,7 @@
         },
         "responses": {
           "200": {
+            "description": "更新服务。已发出的调用可收尾，后续调用使用新配置。",
             "content": {
               "application/json": {
                 "schema": {
@@ -4549,10 +6260,21 @@
           },
           "409": {
             "$ref": "#/components/responses/Error409_2"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         },
         "description": "更新服务。已发出的调用可收尾，后续调用使用新配置。将 shared 从 true 改为 false 时，会分离为新的本地服务 ID 并从集群移除旧共享条目。需要复制的 OAuth 授权正在刷新或等待委派结果时返回 409，可在刷新确认后重试。"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/mcp/servers/{id}/oauth": {
       "get": {
@@ -4573,6 +6295,7 @@
         ],
         "responses": {
           "200": {
+            "description": "查询 OAuth 登录状态。凭据不会出现在响应中。",
             "content": {
               "application/json": {
                 "schema": {
@@ -4589,6 +6312,12 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -4640,9 +6369,23 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/mcp/servers/{id}/oauth/callback": {
       "post": {
@@ -4728,9 +6471,20 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/mcp/servers/{id}/oauth/login": {
       "post": {
@@ -4751,6 +6505,7 @@
         ],
         "responses": {
           "200": {
+            "description": "获取授权地址。在浏览器中完成登录，默认使用 10 分钟有效的本地回调。",
             "content": {
               "application/json": {
                 "schema": {
@@ -4773,9 +6528,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/mcp/servers/{id}/test": {
       "post": {
@@ -4836,7 +6602,15 @@
             "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/models": {
       "get": {
@@ -4880,6 +6654,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -4937,9 +6714,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/models/{id}": {
       "get": {
@@ -4981,6 +6769,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -5020,6 +6811,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Error409_2"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -5085,9 +6879,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/models/{id}/restore": {
       "post": {
@@ -5126,9 +6931,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/nodes/{node_id}/api/{path}": {
       "get": {
@@ -5136,7 +6952,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（GET）",
-        "description": "经外层鉴权路由及双方 mygo_api 权限，单跳转发 HTTP 或 SSE 到目标节点。代理保留对 /cluster/root/*、/nodes/* 和 /_runtime 的访问限制。媒体操作的主体由目标节点从已认证连接确定为 peer:<来源节点 ID>。临时上传绑定创建主体，读取修订或消息部位需要双方的 sessions_read。",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_get",
         "parameters": [
           {
@@ -5152,7 +6968,7 @@
             "name": "path",
             "in": "path",
             "required": true,
-            "description": "转发至目标节点内部路由的相对路径（禁止 /nodes/*、/_runtime 与 /cluster/root/*）。",
+            "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
             "schema": {
               "type": "string"
             },
@@ -5206,6 +7022,9 @@
           },
           "default": {
             "description": "返回目标路由的业务状态、响应体及允许转发的响应头。目标节点的 401 在代理出口映射为 502。"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
       },
@@ -5214,7 +7033,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（POST）",
-        "description": "经外层鉴权路由及双方 mygo_api 权限，单跳转发 HTTP 或 SSE 到目标节点。代理保留对 /cluster/root/*、/nodes/* 和 /_runtime 的访问限制。媒体操作的主体由目标节点从已认证连接确定为 peer:<来源节点 ID>。临时上传绑定创建主体，读取修订或消息部位需要双方的 sessions_read。",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_post",
         "parameters": [
           {
@@ -5230,7 +7049,7 @@
             "name": "path",
             "in": "path",
             "required": true,
-            "description": "转发至目标节点内部路由的相对路径（禁止 /nodes/*、/_runtime 与 /cluster/root/*）。",
+            "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
             "schema": {
               "type": "string"
             },
@@ -5292,6 +7111,9 @@
           },
           "default": {
             "description": "返回目标路由的业务状态、响应体及允许转发的响应头。目标节点的 401 在代理出口映射为 502。"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         },
         "requestBody": {
@@ -5357,7 +7179,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（PUT）",
-        "description": "经外层鉴权路由及双方 mygo_api 权限，单跳转发 HTTP 或 SSE 到目标节点。代理保留对 /cluster/root/*、/nodes/* 和 /_runtime 的访问限制。媒体操作的主体由目标节点从已认证连接确定为 peer:<来源节点 ID>。临时上传绑定创建主体，读取修订或消息部位需要双方的 sessions_read。",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_put",
         "parameters": [
           {
@@ -5373,7 +7195,7 @@
             "name": "path",
             "in": "path",
             "required": true,
-            "description": "转发至目标节点内部路由的相对路径（禁止 /nodes/*、/_runtime 与 /cluster/root/*）。",
+            "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
             "schema": {
               "type": "string"
             }
@@ -5413,6 +7235,9 @@
           },
           "default": {
             "description": "返回目标路由的业务状态、响应体及允许转发的响应头。目标节点的 401 在代理出口映射为 502。"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
       },
@@ -5421,7 +7246,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（PATCH）",
-        "description": "经外层鉴权路由及双方 mygo_api 权限，单跳转发 HTTP 或 SSE 到目标节点。代理保留对 /cluster/root/*、/nodes/* 和 /_runtime 的访问限制。媒体操作的主体由目标节点从已认证连接确定为 peer:<来源节点 ID>。临时上传绑定创建主体，读取修订或消息部位需要双方的 sessions_read。",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_patch",
         "parameters": [
           {
@@ -5437,7 +7262,7 @@
             "name": "path",
             "in": "path",
             "required": true,
-            "description": "转发至目标节点内部路由的相对路径（禁止 /nodes/*、/_runtime 与 /cluster/root/*）。",
+            "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
             "schema": {
               "type": "string"
             }
@@ -5477,6 +7302,9 @@
           },
           "default": {
             "description": "返回目标路由的业务状态、响应体及允许转发的响应头。目标节点的 401 在代理出口映射为 502。"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
       },
@@ -5485,7 +7313,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（DELETE）",
-        "description": "经外层鉴权路由及双方 mygo_api 权限，单跳转发 HTTP 或 SSE 到目标节点。代理保留对 /cluster/root/*、/nodes/* 和 /_runtime 的访问限制。媒体操作的主体由目标节点从已认证连接确定为 peer:<来源节点 ID>。临时上传绑定创建主体，读取修订或消息部位需要双方的 sessions_read。",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_delete",
         "parameters": [
           {
@@ -5501,7 +7329,7 @@
             "name": "path",
             "in": "path",
             "required": true,
-            "description": "转发至目标节点内部路由的相对路径（禁止 /nodes/*、/_runtime 与 /cluster/root/*）。",
+            "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
             "schema": {
               "type": "string"
             },
@@ -5547,9 +7375,263 @@
           },
           "default": {
             "description": "返回目标路由的业务状态、响应体及允许转发的响应头。目标节点的 401 在代理出口映射为 502。"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "head": {
+        "tags": [
+          "集群"
+        ],
+        "summary": "HEAD through the node HTTP proxy",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "operationId": "proxy_node_api_head",
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "description": "目标集群节点 ID（nod_...）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
+            "schema": {
+              "type": "string"
+            },
+            "examples": {
+              "messagePart": {
+                "summary": "读取目标节点上消息的第一个内容部位",
+                "value": "messages/msg_01hz3q5g0ee9mv4vx2fp95c69s/parts/0/raw"
+              },
+              "revisionFile": {
+                "summary": "读取工作区文件，可用 rev 查询参数固定修订",
+                "value": "entries/ent_01hz3q5g0ee9mv4vx2fp95c69s/raw"
+              },
+              "upload": {
+                "summary": "读取同一来源节点在目标端创建的临时上传",
+                "value": "uploads/upl_01hz3q5g0ee9mv4vx2fp95c69s/raw"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response headers with an empty response body."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "502": {
+            "description": "目标节点返回异常响应。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Error504"
+          },
+          "default": {
+            "description": "返回目标路由的业务状态、响应体及允许转发的响应头。目标节点的 401 在代理出口映射为 502。"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      },
+      "options": {
+        "tags": [
+          "集群"
+        ],
+        "summary": "OPTIONS through the node HTTP proxy",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "operationId": "proxy_node_api_options",
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "description": "目标集群节点 ID（nod_...）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
+            "schema": {
+              "type": "string"
+            },
+            "examples": {
+              "messagePart": {
+                "summary": "读取目标节点上消息的第一个内容部位",
+                "value": "messages/msg_01hz3q5g0ee9mv4vx2fp95c69s/parts/0/raw"
+              },
+              "revisionFile": {
+                "summary": "读取工作区文件，可用 rev 查询参数固定修订",
+                "value": "entries/ent_01hz3q5g0ee9mv4vx2fp95c69s/raw"
+              },
+              "upload": {
+                "summary": "读取同一来源节点在目标端创建的临时上传",
+                "value": "uploads/upl_01hz3q5g0ee9mv4vx2fp95c69s/raw"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "目标节点返回的原始 HTTP/SSE 响应。"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "502": {
+            "description": "目标节点返回异常响应。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Error504"
+          },
+          "default": {
+            "description": "返回目标路由的业务状态、响应体及允许转发的响应头。目标节点的 401 在代理出口映射为 502。"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      },
+      "trace": {
+        "tags": [
+          "集群"
+        ],
+        "summary": "TRACE through the node HTTP proxy",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "operationId": "proxy_node_api_trace",
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "description": "目标集群节点 ID（nod_...）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
+            "schema": {
+              "type": "string"
+            },
+            "examples": {
+              "messagePart": {
+                "summary": "读取目标节点上消息的第一个内容部位",
+                "value": "messages/msg_01hz3q5g0ee9mv4vx2fp95c69s/parts/0/raw"
+              },
+              "revisionFile": {
+                "summary": "读取工作区文件，可用 rev 查询参数固定修订",
+                "value": "entries/ent_01hz3q5g0ee9mv4vx2fp95c69s/raw"
+              },
+              "upload": {
+                "summary": "读取同一来源节点在目标端创建的临时上传",
+                "value": "uploads/upl_01hz3q5g0ee9mv4vx2fp95c69s/raw"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "目标节点返回的原始 HTTP/SSE 响应。"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "502": {
+            "description": "目标节点返回异常响应。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Error504"
+          },
+          "default": {
+            "description": "返回目标路由的业务状态、响应体及允许转发的响应头。目标节点的 401 在代理出口映射为 502。"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/providers": {
       "get": {
@@ -5593,6 +7675,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -5648,9 +7733,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/providers/{id}": {
       "get": {
@@ -5692,6 +7788,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -5731,6 +7830,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Error409_2"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -5796,9 +7898,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/providers/{id}/remote-models": {
       "get": {
@@ -5861,9 +7974,20 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/providers/{id}/restore": {
       "post": {
@@ -5902,9 +8026,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/runtime": {
       "get": {
@@ -5950,9 +8085,23 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/settings/release": {
       "get": {
@@ -5978,6 +8127,12 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -6026,9 +8181,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/system/changelog": {
       "get": {
@@ -6051,9 +8217,26 @@
           },
           "401": {
             "$ref": "#/components/responses/Error401"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/system/info": {
       "get": {
@@ -6079,9 +8262,23 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/system/permissions": {
       "get": {
@@ -6117,9 +8314,23 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/system/permissions/open-settings": {
       "post": {
@@ -6161,9 +8372,20 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/system/permissions/request": {
       "post": {
@@ -6212,9 +8434,20 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/system/permissions/setup-signing": {
       "post": {
@@ -6256,9 +8489,20 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/system/restart": {
       "post": {
@@ -6297,9 +8541,23 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/system/update": {
       "post": {
@@ -6341,9 +8599,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/system/updates": {
       "get": {
@@ -6403,9 +8672,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/vfs": {
       "get": {
@@ -6414,7 +8694,7 @@
         ],
         "operationId": "listVfsEntries",
         "summary": "List VFS entries",
-        "description": "A supplied glob takes precedence over path and recursive. A missing directory gives an empty list. Traversal is limited to 4096 entries and 8 MiB of listing metadata.",
+        "description": "A glob takes precedence over path and recursive. Missing paths yield an empty listing. A missing stable directory_id returns 404. Tree traversal is bounded to 4096 entries and 8 MiB of listing metadata. Directory-index pages use their own fixed limit and continuation cursor.",
         "parameters": [
           {
             "name": "path",
@@ -6446,6 +8726,34 @@
               "maxLength": 256,
               "x-maxUtf8Bytes": 256
             }
+          },
+          {
+            "name": "directory_id",
+            "in": "query",
+            "required": false,
+            "description": "Select a live physical directory by stable ID, independently of its path. Omit path and glob.",
+            "schema": {
+              "$ref": "#/components/schemas/VfsEntryId"
+            }
+          },
+          {
+            "name": "directory_index",
+            "in": "query",
+            "required": false,
+            "description": "List live physical directories across the workspace by ascending entry ID, up to 128 per page. Omit path, directory_id, recursive=true and glob.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "Exclusive entry ID for the next directory_index page. Only accepted with directory_index=true.",
+            "schema": {
+              "$ref": "#/components/schemas/VfsEntryId"
+            }
           }
         ],
         "responses": {
@@ -6454,7 +8762,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VfsEntryList"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/VfsEntryList"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VfsDirectoryIndexPage"
+                    }
+                  ]
                 }
               }
             }
@@ -6522,9 +8837,20 @@
                 }
               }
             }
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/vfs/file": {
       "get": {
@@ -6660,14 +8986,14 @@
         ],
         "operationId": "writeVfsFile",
         "summary": "Create a file or commit a revision",
-        "description": "The destination is resolved inside the commit transaction. A write is limited to 50 MiB of decoded content and 68 MiB of request body. Missing intermediate directories are created.",
+        "description": "A path creates a file and its missing intermediate directories. An entry_id targets the same live file across moves and renames. The JSON input is limited to 68 MiB and decoded content to 50 MiB. On a new command the server checks the complete parent set and atomically commits the revision and its local receipt. Concurrent commands from the same base have one winner. A losing command receives 409 with entry_id and current heads. Retry an uncertain save on the same daemon, under the same principal, with the same command_id, target, parents, MIME selection and bytes. A matching retry returns the original acknowledgment, including after restart, without appending a revision or emitting a second event. Reusing the ID for a different command returns 409. For an intentional edit after a conflict, submit a new ID with the reviewed base or all current heads.",
         "responses": {
           "200": {
-            "description": "The entry and its new revision.",
+            "description": "Committed file and acknowledgment. command_id is null for a write without a client ID.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VfsEntryInfo"
+                  "$ref": "#/components/schemas/VfsCommandReceipt"
                 }
               }
             }
@@ -6712,7 +9038,7 @@
             }
           },
           "409": {
-            "description": "Base revisions differ from the current heads or an existing entry obstructs the destination.",
+            "description": "The base differs from the current heads, an entry obstructs the destination, or the command ID already committed different input.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6765,6 +9091,9 @@
                 }
               }
             }
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
           }
         },
         "requestBody": {
@@ -6776,7 +9105,7 @@
               }
             }
           },
-          "description": "JSON body. Supply content or content_base64 and the expected revision when editing an existing file."
+          "description": "JSON command. Include command_id to make retries idempotent and receive command.committed on GET /events."
         }
       },
       "delete": {
@@ -6894,7 +9223,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/vfs/mkdir": {
       "post": {
@@ -7026,7 +9363,15 @@
           },
           "description": "JSON request body."
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/vfs/copy": {
       "post": {
@@ -7179,7 +9524,15 @@
           },
           "description": "JSON request body."
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/vfs/move": {
       "post": {
@@ -7332,7 +9685,15 @@
           },
           "description": "JSON request body."
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/skills": {
       "get": {
@@ -7558,7 +9919,15 @@
           },
           "description": "JSON request body."
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/skills/{name}": {
       "get": {
@@ -7753,7 +10122,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/skills/{name}/files": {
       "put": {
@@ -7916,7 +10293,15 @@
           },
           "description": "JSON request body."
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/canvas/links": {
       "post": {
@@ -8053,7 +10438,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/branches/{bid}/context-preview": {
       "get": {
@@ -8146,7 +10539,15 @@
             "$ref": "#/components/responses/Error503"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/nodes/{target}/fs/raw": {
       "get": {
@@ -8189,7 +10590,15 @@
           }
         },
         "operationId": "read_node_fs_raw"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/vfs/import-nodefs": {
       "post": {
@@ -8351,7 +10760,15 @@
           },
           "description": "JSON request body."
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/runs": {
       "get": {
@@ -8461,9 +10878,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/runs/summary": {
       "get": {
@@ -8534,9 +10962,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/runs/{id}": {
       "get": {
@@ -8579,9 +11018,20 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/branches/{bid}/plans": {
       "post": {
@@ -8711,7 +11161,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/plans/{pid}": {
       "get": {
@@ -8802,7 +11260,15 @@
             "$ref": "#/components/responses/Error503"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/runs/{rid}/plan": {
       "get": {
@@ -8893,7 +11359,15 @@
             "$ref": "#/components/responses/Error503"
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/uploads": {
       "post": {
@@ -9051,7 +11525,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/uploads/{id}/raw": {
       "get": {
@@ -9201,7 +11683,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/uploads/{id}/save": {
       "post": {
@@ -9360,7 +11850,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/messages/{id}/parts/{idx}/raw": {
       "get": {
@@ -9531,7 +12029,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/messages/{id}/parts/{idx}/save": {
       "post": {
@@ -9701,7 +12207,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/canvas": {
       "get": {
@@ -9869,7 +12383,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/placements": {
       "post": {
@@ -10010,7 +12532,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/placements/{id}": {
       "patch": {
@@ -10242,7 +12772,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/canvas/links/{id}": {
       "patch": {
@@ -10472,7 +13010,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/entries/{id}/comments": {
       "get": {
@@ -10773,7 +13319,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/comments/{id}": {
       "patch": {
@@ -11003,7 +13557,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/entries/ext": {
       "post": {
@@ -11143,7 +13705,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/entries/{id}/ext": {
       "get": {
@@ -11447,7 +14017,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/entries/{id}/actions/{action}": {
       "post": {
@@ -11622,7 +14200,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/entries/{id}": {
       "get": {
@@ -11648,7 +14234,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VfsEntryInfo"
+                  "$ref": "#/components/schemas/VfsEntryQuery"
                 }
               }
             }
@@ -11733,7 +14319,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/entries/{id}/merge": {
       "post": {
@@ -11756,7 +14350,15 @@
           "409": {"description": "Heads changed, ancestry or bytes incomplete, or edits overlap. An overlap returns base_revision, heads, left and right alongside error."},
           "429": {"description": "VFS writer capacity exhausted"}
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/entries/{id}/raw": {
       "get": {
@@ -11927,7 +14529,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/snapshots": {
       "get": {
@@ -11948,6 +14558,15 @@
               "default": "/"
             },
             "allowEmptyValue": true
+          },
+          {
+            "name": "entry_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter by the immutable root entry ID, including a retired entry. Mutually exclusive with path.",
+            "schema": {
+              "$ref": "#/components/schemas/VfsEntryId"
+            }
           }
         ],
         "responses": {
@@ -12166,7 +14785,15 @@
           },
           "description": "JSON request body."
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/snapshots/{id}": {
       "get": {
@@ -12288,7 +14915,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/snapshots/{id}/file": {
       "get": {
@@ -12439,7 +15074,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/snapshots/{id}/restore": {
       "post": {
@@ -12582,7 +15225,15 @@
           },
           "description": "An empty body uses the default destination. A supplied body is parsed as JSON."
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/snapshots/{id}/fork": {
       "post": {
@@ -12745,7 +15396,15 @@
           },
           "description": "JSON request body."
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/messages": {
       "post": {
@@ -12904,7 +15563,15 @@
             }
           }
         }
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ]
     },
     "/messages/{id}": {
       "parameters": [
@@ -12916,6 +15583,12 @@
             "$ref": "#/components/schemas/MessageId"
           },
           "description": "Immutable message identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -12986,6 +15659,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       }
@@ -13000,6 +15676,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -13080,6 +15762,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         },
         "parameters": [
@@ -13327,6 +16012,12 @@
             "$ref": "#/components/schemas/InboxId"
           },
           "description": "Inbox input identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -13397,6 +16088,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         }
       },
@@ -13526,6 +16220,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "post": {
@@ -13701,6 +16401,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "post": {
@@ -13876,6 +16582,12 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "put": {
@@ -13969,6 +16681,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
           }
         },
         "description": "Mute or re-enable updates for an existing or previously observed entry, or the /skills catalog. Historical observations stay intact.",
@@ -15617,12 +18332,11 @@
           "catalog_rows_updated": {
             "type": "integer",
             "minimum": 0,
-            "description": "跨对端累计的目录页行数。只对发生本地变更的已提交页面计数，页面中的全部行均计入。"
+            "description": "Catalog and secrets operations applied over the authorized peers in this pull."
           },
           "graph_updated": {
             "type": "boolean",
-            "const": false,
-            "description": "本次拉取是否应用了工作区操作。"
+            "description": "At least one workspace operation was applied during this pull."
           }
         }
       },
@@ -16030,17 +18744,25 @@
       },
       "ExtensionFilesPutRequest": {
         "type": "object",
+        "properties": {
+          "manifest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExtensionManifest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "files": {
+            "$ref": "#/components/schemas/ExtensionFileMap"
+          }
+        },
         "required": [
           "files"
         ],
-        "properties": {
-          "manifest": {
-            "type": "object"
-          },
-          "files": {
-            "type": "object"
-          }
-        }
+        "additionalProperties": false
       },
       "ExtensionFilesResponse": {
         "type": "object",
@@ -16064,15 +18786,31 @@
             "type": "boolean"
           },
           "manifest": {
-            "type": "object"
+            "$ref": "#/components/schemas/ExtensionManifest"
           },
           "manifest_json": {
             "type": "string"
           },
           "files": {
-            "type": "object"
+            "$ref": "#/components/schemas/ExtensionFileMap"
+          },
+          "auto_attach": {
+            "type": "boolean"
           }
-        }
+        },
+        "required": [
+          "ext_id",
+          "scope",
+          "content_hash",
+          "enabled",
+          "is_builtin",
+          "has_builtin",
+          "manifest",
+          "manifest_json",
+          "files",
+          "auto_attach"
+        ],
+        "additionalProperties": false
       },
       "ExternalEventIngestRequest": {
         "type": "object",
@@ -17641,14 +20379,14 @@
         "type": "object",
         "required": [
           "active_branches",
-          "active_tasks"
+          "codemode_tasks"
         ],
         "properties": {
-          "active_tasks": {
+          "active_branches": {
             "type": "integer",
             "minimum": 0
           },
-          "active_branches": {
+          "codemode_tasks": {
             "type": "integer",
             "minimum": 0
           }
@@ -21826,6 +24564,9 @@
               "after_link"
             ],
             "additionalProperties": false
+          },
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
           }
         },
         "required": [
@@ -21834,7 +24575,8 @@
           "branches",
           "placements",
           "links",
-          "next"
+          "next",
+          "commit_cursor"
         ],
         "additionalProperties": false
       },
@@ -22176,11 +24918,15 @@
                 "type": "null"
               }
             ]
+          },
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
           }
         },
         "required": [
           "comments",
-          "next"
+          "next",
+          "commit_cursor"
         ],
         "additionalProperties": false
       },
@@ -22598,10 +25344,29 @@
               "$ref": "#/components/schemas/VfsEntryInfo"
             },
             "maxItems": 4096
+          },
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
+          },
+          "directory_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResourceDirectoryKey"
+              },
+              {
+                "const": "/_recovered"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stable directory key, the virtual recovery path, or null for a glob or a missing directory."
           }
         },
         "required": [
-          "entries"
+          "entries",
+          "commit_cursor",
+          "directory_id"
         ],
         "additionalProperties": false
       },
@@ -22609,7 +25374,14 @@
         "type": "object",
         "properties": {
           "path": {
-            "$ref": "#/components/schemas/VfsInputPath"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsInputPath"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "content": {
             "type": [
@@ -22679,11 +25451,28 @@
                 "type": "null"
               }
             ]
+          },
+          "entry_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsEntryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "command_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileCommandId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
-        "required": [
-          "path"
-        ],
         "additionalProperties": false,
         "oneOf": [
           {
@@ -22727,7 +25516,29 @@
             }
           }
         },
-        "description": "Create with no parents. An update consumes the current head, or all current heads for a merge. Supply exactly one non-null content field."
+        "description": "Supply UTF-8 text or standard base64 bytes. Send entry_id to edit a specific file, and path to create a file. Existing files require base_revision or every current head in parent_ids. A path accompanying entry_id is a non-authoritative hint.",
+        "anyOf": [
+          {
+            "required": [
+              "path"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "required": [
+              "entry_id"
+            ],
+            "properties": {
+              "entry_id": {
+                "$ref": "#/components/schemas/VfsEntryId"
+              }
+            }
+          }
+        ]
       },
       "VfsPathRequest": {
         "type": "object",
@@ -23040,10 +25851,14 @@
               "$ref": "#/components/schemas/VfsSnapshotSummary"
             },
             "maxItems": 200
+          },
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
           }
         },
         "required": [
-          "snapshots"
+          "snapshots",
+          "commit_cursor"
         ],
         "additionalProperties": false
       },
@@ -26204,6 +29019,1251 @@
         "pattern": "^upl_[0-7][0123456789abcdefghjkmnpqrstvwxyz]{25}$",
         "minLength": 30,
         "maxLength": 30
+      },
+      "WorkspaceCommitCursor": {
+        "type": "integer",
+        "format": "int64",
+        "minimum": 0,
+        "description": "Monotonic SQLite commit position on the serving daemon. Multiple query keys can change at this position. Gaps can be unrelated writes. Compare cursors only on the same daemon and database."
+      },
+      "FileCommandId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[!-~]+$",
+        "description": "Client-generated, unique for a logical file command under this principal on the target daemon."
+      },
+      "FileCommandCommitted": {
+        "type": "object",
+        "properties": {
+          "entry_id": {
+            "$ref": "#/components/schemas/VfsEntryId"
+          },
+          "command_id": {
+            "$ref": "#/components/schemas/FileCommandId"
+          },
+          "new_revision": {
+            "$ref": "#/components/schemas/VfsRevisionId"
+          },
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
+          },
+          "directory_id": {
+            "$ref": "#/components/schemas/ResourceDirectoryKey"
+          }
+        },
+        "required": [
+          "entry_id",
+          "command_id",
+          "new_revision",
+          "commit_cursor",
+          "directory_id"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceChanged": {
+        "type": "object",
+        "properties": {
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
+          },
+          "entry_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VfsEntryId"
+            },
+            "uniqueItems": true
+          },
+          "directory_ids": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ResourceDirectoryKey"
+                },
+                {
+                  "const": "/_recovered"
+                }
+              ]
+            },
+            "uniqueItems": true
+          },
+          "canvas_directory_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResourceDirectoryKey"
+            },
+            "uniqueItems": true
+          },
+          "comment_entry_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VfsEntryId"
+            },
+            "uniqueItems": true
+          },
+          "snapshot_entry_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResourceDirectoryKey"
+            },
+            "uniqueItems": true
+          },
+          "snapshot_paths": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VfsAbsolutePath"
+            },
+            "uniqueItems": true
+          },
+          "branch_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BranchId"
+            },
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "commit_cursor",
+          "entry_ids",
+          "directory_ids",
+          "canvas_directory_ids",
+          "comment_entry_ids",
+          "snapshot_entry_ids",
+          "snapshot_paths",
+          "branch_ids"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceSubscriptionCursor": {
+        "type": "object",
+        "properties": {
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
+          }
+        },
+        "required": [
+          "commit_cursor"
+        ],
+        "additionalProperties": false
+      },
+      "VfsCommandReceipt": {
+        "type": "object",
+        "properties": {
+          "entry_id": {
+            "$ref": "#/components/schemas/VfsEntryId"
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsEntryId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stored parent identity. Null means a child of the root or a virtual directory."
+          },
+          "path": {
+            "$ref": "#/components/schemas/VfsAbsolutePath"
+          },
+          "parent_dir": {
+            "$ref": "#/components/schemas/VfsAbsolutePath"
+          },
+          "name": {
+            "type": "string"
+          },
+          "entry_type": {
+            "const": "file"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "revision_id": {
+            "$ref": "#/components/schemas/VfsRevisionId"
+          },
+          "heads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VfsRevisionId"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "content_hash": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsContentHash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "byte_len": {
+            "type": "integer",
+            "minimum": 0,
+            "format": "int64"
+          },
+          "local_present": {
+            "const": true
+          },
+          "place_ts": {
+            "type": "string",
+            "description": "Placement HLC. Virtual directories have an empty timestamp."
+          },
+          "meta_json": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix epoch milliseconds."
+          },
+          "directory_id": {
+            "$ref": "#/components/schemas/ResourceDirectoryKey"
+          },
+          "command_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileCommandId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "new_revision": {
+            "$ref": "#/components/schemas/VfsRevisionId"
+          },
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
+          }
+        },
+        "required": [
+          "entry_id",
+          "parent_id",
+          "path",
+          "parent_dir",
+          "name",
+          "entry_type",
+          "mime_type",
+          "revision_id",
+          "heads",
+          "content_hash",
+          "byte_len",
+          "local_present",
+          "place_ts",
+          "meta_json",
+          "updated_at",
+          "directory_id",
+          "command_id",
+          "new_revision",
+          "commit_cursor"
+        ],
+        "additionalProperties": false,
+        "description": "Committed view at commit_cursor. An identical retry returns this original view even if the live file has moved, has changed again or has been deleted."
+      },
+      "VfsEntryQuery": {
+        "type": "object",
+        "properties": {
+          "entry_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsEntryId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stable identity, or null for a virtual directory."
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsEntryId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stored parent identity. Null means a child of the root or a virtual directory."
+          },
+          "path": {
+            "$ref": "#/components/schemas/VfsAbsolutePath"
+          },
+          "parent_dir": {
+            "$ref": "#/components/schemas/VfsAbsolutePath"
+          },
+          "name": {
+            "type": "string"
+          },
+          "entry_type": {
+            "$ref": "#/components/schemas/VfsKind"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "revision_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsRevisionId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The unambiguous current head, when available."
+          },
+          "heads": {
+            "$ref": "#/components/schemas/VfsHeads"
+          },
+          "content_hash": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsContentHash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "byte_len": {
+            "type": "integer",
+            "minimum": 0,
+            "format": "int64"
+          },
+          "local_present": {
+            "type": "boolean"
+          },
+          "place_ts": {
+            "type": "string",
+            "description": "Placement HLC. Virtual directories have an empty timestamp."
+          },
+          "meta_json": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix epoch milliseconds."
+          },
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
+          }
+        },
+        "required": [
+          "entry_id",
+          "parent_id",
+          "path",
+          "parent_dir",
+          "name",
+          "entry_type",
+          "mime_type",
+          "revision_id",
+          "heads",
+          "content_hash",
+          "byte_len",
+          "local_present",
+          "place_ts",
+          "meta_json",
+          "updated_at",
+          "commit_cursor"
+        ],
+        "additionalProperties": false
+      },
+      "VfsDirectoryIndexPage": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VfsEntryInfo"
+            },
+            "maxItems": 128
+          },
+          "directory_id": {
+            "type": "null"
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsEntryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "commit_cursor": {
+            "$ref": "#/components/schemas/WorkspaceCommitCursor"
+          }
+        },
+        "required": [
+          "entries",
+          "directory_id",
+          "next",
+          "commit_cursor"
+        ],
+        "additionalProperties": false
+      },
+      "ExtensionFileMap": {
+        "type": "object",
+        "maxProperties": 256,
+        "additionalProperties": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "base64": {
+                  "type": "string",
+                  "contentEncoding": "base64"
+                }
+              },
+              "required": [
+                "base64"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "description": "UTF-8 text or base64 bytes keyed by a relative package path. Each file is limited to 2 MiB. The whole package is limited to 8 MiB."
+      },
+      "ExtensionEntryPoints": {
+        "type": "object",
+        "properties": {
+          "tools": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hooks": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "routes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ui": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "nodes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ExtensionManifest": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "auto_attach": {
+            "type": "boolean"
+          },
+          "static_system_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entry": {
+            "$ref": "#/components/schemas/ExtensionEntryPoints"
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64
+          },
+          "config_schema": {},
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "default_pin_node": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "crons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "interval_secs": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "ui_mounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "slot": {
+                  "enum": [
+                    "sidebar",
+                    "branch_action",
+                    "item_card"
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "slot",
+                "label",
+                "path"
+              ]
+            }
+          },
+          "node_kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_-]{1,48}$"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "color": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "card_ui": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "default_w": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "default_h": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "schema": {}
+              },
+              "required": [
+                "kind",
+                "label"
+              ]
+            }
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "description": "Package manifest. Omitted fields receive the daemon defaults."
+      },
+      "ExtensionSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "auto_attach": {
+            "type": "boolean"
+          },
+          "entry": {
+            "$ref": "#/components/schemas/ExtensionEntryPoints"
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "default_pin_node": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "crons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "interval_secs": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "ui_mounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "slot": {
+                  "enum": [
+                    "sidebar",
+                    "branch_action",
+                    "item_card"
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "slot",
+                "label",
+                "path"
+              ]
+            }
+          },
+          "node_kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_-]{1,48}$"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "color": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "card_ui": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "default_w": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "default_h": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "schema": {}
+              },
+              "required": [
+                "kind",
+                "label"
+              ]
+            }
+          },
+          "scope": {
+            "enum": [
+              "local",
+              "cluster"
+            ]
+          },
+          "content_hash": {
+            "$ref": "#/components/schemas/VfsContentHash"
+          },
+          "pin_node_id": {
+            "type": "string"
+          },
+          "config": {},
+          "is_builtin": {
+            "type": "boolean"
+          },
+          "has_builtin": {
+            "type": "boolean"
+          },
+          "trust_status": {
+            "enum": [
+              "builtin",
+              "trusted_gov",
+              "trusted_local",
+              "pending_approval",
+              "hash_mismatch",
+              "revoked"
+            ]
+          },
+          "requested_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64
+          },
+          "effective_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "name",
+          "description",
+          "enabled",
+          "auto_attach",
+          "entry",
+          "services",
+          "crons",
+          "ui_mounts",
+          "node_kinds",
+          "scope",
+          "content_hash",
+          "pin_node_id",
+          "config",
+          "is_builtin",
+          "has_builtin",
+          "trust_status",
+          "requested_permissions",
+          "effective_permissions",
+          "files"
+        ],
+        "additionalProperties": false
+      },
+      "ExtensionDetail": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "auto_attach": {
+            "type": "boolean"
+          },
+          "entry": {
+            "$ref": "#/components/schemas/ExtensionEntryPoints"
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "default_pin_node": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "crons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "interval_secs": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "ui_mounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "slot": {
+                  "enum": [
+                    "sidebar",
+                    "branch_action",
+                    "item_card"
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "slot",
+                "label",
+                "path"
+              ]
+            }
+          },
+          "node_kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_-]{1,48}$"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "color": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "card_ui": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "default_w": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "default_h": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "schema": {}
+              },
+              "required": [
+                "kind",
+                "label"
+              ]
+            }
+          },
+          "scope": {
+            "enum": [
+              "local",
+              "cluster"
+            ]
+          },
+          "content_hash": {
+            "$ref": "#/components/schemas/VfsContentHash"
+          },
+          "pin_node_id": {
+            "type": "string"
+          },
+          "config": {},
+          "is_builtin": {
+            "type": "boolean"
+          },
+          "has_builtin": {
+            "type": "boolean"
+          },
+          "trust_status": {
+            "enum": [
+              "builtin",
+              "trusted_gov",
+              "trusted_local",
+              "pending_approval",
+              "hash_mismatch",
+              "revoked"
+            ]
+          },
+          "requested_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64
+          },
+          "effective_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/ExtensionManifest"
+          },
+          "file_contents": {
+            "$ref": "#/components/schemas/ExtensionFileMap"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "name",
+          "description",
+          "enabled",
+          "auto_attach",
+          "entry",
+          "services",
+          "crons",
+          "ui_mounts",
+          "node_kinds",
+          "scope",
+          "content_hash",
+          "pin_node_id",
+          "config",
+          "is_builtin",
+          "has_builtin",
+          "trust_status",
+          "requested_permissions",
+          "effective_permissions",
+          "files",
+          "manifest",
+          "file_contents"
+        ],
+        "additionalProperties": false
+      },
+      "ExtensionServiceStatus": {
+        "type": "object",
+        "properties": {
+          "ext_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "program": {
+            "type": "string"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "pid": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "type": "integer"
+          },
+          "events_emitted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ext_id",
+          "name",
+          "program",
+          "running",
+          "pid",
+          "started_at",
+          "events_emitted",
+          "last_error"
+        ],
+        "additionalProperties": false
       }
     },
     "securitySchemes": {
@@ -26376,6 +30436,37 @@
               "$ref": "#/components/schemas/ErrorBody"
             }
           }
+        }
+      },
+      "Error429": {
+        "description": "The bounded operation is at capacity.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      }
+    },
+    "parameters": {
+      "ExtensionIdHeader": {
+        "name": "X-MyGo-Extension-Id",
+        "in": "header",
+        "description": "Current package ID for a host-proxied iframe call. Supply both extension headers together.",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        }
+      },
+      "ExtensionHashHeader": {
+        "name": "X-MyGo-Extension-Hash",
+        "in": "header",
+        "description": "Exact hash of the approved package loaded by the host.",
+        "required": false,
+        "schema": {
+          "$ref": "#/components/schemas/VfsContentHash"
         }
       }
     }

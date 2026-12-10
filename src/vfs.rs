@@ -13,6 +13,7 @@ use crate::{
 use blobs::{PreparedBlob, ResolvedBlobRef};
 use projection::{Location, Node, child, children, is_dir, locate};
 
+mod command;
 mod merge;
 mod mount;
 mod projection;
@@ -20,6 +21,7 @@ mod routes;
 mod skills;
 mod snapshot;
 
+pub(crate) use command::FILE_COMMAND_RECEIPTS;
 pub use mount::{MountBaseline, export_mount, sync_back_mount};
 pub use projection::{check_destination, resolve_entry_id};
 pub use routes::routes;
@@ -515,6 +517,30 @@ pub async fn ensure_and_read_file(
         .await?;
     e.local_present = true;
     Ok((e, bytes))
+}
+
+fn directory_page(
+    conn: &Connection,
+    after: Option<EntryId>,
+) -> Result<(Vec<VfsEntryInfo>, Option<EntryId>)> {
+    const PAGE: usize = 128;
+    let mut stmt = conn.prepare_cached("SELECT id FROM entries INDEXED BY entries_by_kind WHERE kind='dir' AND deleted=0 AND id>coalesce(?1,'') ORDER BY id LIMIT ?2")?;
+    let mut ids = stmt
+        .query_map(params![after, PAGE as i64 + 1], |row| {
+            row.get::<_, EntryId>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = if ids.len() > PAGE {
+        ids.pop();
+        ids.last().copied()
+    } else {
+        None
+    };
+    let entries = ids
+        .into_iter()
+        .map(|id| stat_by_id(conn, id)?.ok_or_else(|| Error::not_found("directory not found")))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((entries, next))
 }
 
 pub fn list(conn: &Connection, raw: &str, recursive: bool) -> Result<Vec<VfsEntryInfo>> {

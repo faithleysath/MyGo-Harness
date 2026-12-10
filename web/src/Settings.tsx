@@ -216,7 +216,7 @@ export function Settings({
               localePref={localePref}
               onSetThemePref={onSetThemePref}
               onSetLocalePref={onSetLocalePref}
-              onToast={onToast}
+              onOpenStorage={() => setTab("system")}
               onSignOut={onSignOut}
             />
           )}

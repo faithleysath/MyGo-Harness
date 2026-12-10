@@ -1,778 +1,367 @@
-import type { Node as PMNode } from "prosemirror-model";
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { apiFetch, copyText, errorMessage } from "./api.ts";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { copyText, errorMessage } from "./api.ts";
+import { DocumentSaver, documentScope, getDocumentSaver } from "./documentSaver.ts";
+import { anchorSelection, editorText, indexUtf8, lineChanges, locateAnchor, mergeLineChanges, type TextAnchor } from "./documentText.ts";
 import { formatRelTimeLoc, useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import {
-  childrenToPmDoc,
-  markdownToPmDoc,
-  pmDocToMarkdown,
-  pmDocToSubBlocks,
-  type SubBlockPayload,
-} from "./pm/codec.ts";
-import { NotionEditor, type NotionEditorHandle } from "./pm/NotionEditor.tsx";
-import type { BlockCommentAnchor, BlockCommentView, BlockDetailResp, BlockView } from "./types.ts";
+import { Markdown } from "./markdown.tsx";
 import { Spinner, useImeGuard } from "./ui.tsx";
 
 export interface DocPageViewProps {
   docId: string;
-  refreshNonce: number;
   onBackToCanvas: () => void;
-  onReferenceBlock: (block: BlockView) => void;
-  onRefreshGraph: () => void;
+  onReferenceBlock: (entry: { id: string; title: string; kind: "file" }) => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
 }
 
-export function DocPageView({
-  docId,
-  refreshNonce,
-  onBackToCanvas,
-  onReferenceBlock,
-  onRefreshGraph,
-  onToast,
-}: DocPageViewProps) {
-  const { locale, t } = useI18n();
+type Mode = "source" | "split" | "preview";
+interface SelectionAnchor { revision_id: string; anchor: TextAnchor }
+interface EntryComment {
+  id: string; entry_id: string; revision_id: string; anchor: Partial<TextAnchor>;
+  body: string; reply: string; author: string; status: string; created_at: number; resolved_by_message_id?: string | null;
+}
+
+function useRevision(doc: DocumentSaver, revision: string) {
+  const known = revision === doc.baseRevision ? doc.baseText : null;
+  const [result, setResult] = useState<{ revision: string; text?: string; error?: string } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!revision || known !== null) return;
+    const controller = new AbortController();
+    setResult(null);
+    doc.readRevision(revision, controller.signal).then(text => {
+      if (!controller.signal.aborted) setResult({ revision, text });
+    }).catch(error => {
+      if (!controller.signal.aborted) setResult({ revision, error: errorMessage(error) });
+    });
+    return () => controller.abort();
+  }, [doc, revision, known, attempt]);
+  return { text: known ?? (result?.revision === revision ? result.text : undefined),
+    error: (result?.revision === revision && result.error) || "", retry: () => setAttempt(n => n + 1) };
+}
+
+function DiffLines({ diff, label, zh }: { diff: ReturnType<typeof lineChanges>; label: string; zh: boolean }) {
+  let remaining = 100;
+  const rows: string[] = [];
+  const show = (sign: string, line: string) => {
+    // Make CR and a missing final newline visible in otherwise identical lines.
+    const body = line.endsWith("\r\n") ? line.slice(0, -2) + " ␍" : line.endsWith("\r") ? line.slice(0, -1) + " ␍" : line.endsWith("\n") ? line.slice(0, -1) : line + " ⏎∅";
+    rows.push(sign + " " + (body.length > 600 ? body.slice(0, 600) + "…" : body));
+    remaining--;
+  };
+  for (const edit of diff.edits) {
+    if (!remaining) break;
+    rows.push(`@@ ${edit.start + 1} · −${edit.end - edit.start} / +${edit.lines.length} @@`);
+    for (let i = edit.start; i < edit.end && remaining; i++) show("−", diff.base[i]);
+    for (let j = 0; j < edit.lines.length && remaining; j++) show("+", edit.lines[j]);
+  }
+  return <details open class="wb-comment-card">
+    <summary>{label}</summary>
+    <pre class="mono xs" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:28vh;overflow:auto">{rows.join("\n") || (zh ? "内容相同" : "Identical text")}</pre>
+    {diff.coarse && <small class="muted">{zh ? "较大的改动以整段显示。" : "Large changes are shown as a single replacement."}</small>}
+    {!remaining && <small class="muted">{zh ? "显示前 100 行差异" : "Showing the first 100 changed lines"}</small>}
+  </details>;
+}
+
+function RevisionReview({ doc, zh, heads }: { doc: DocumentSaver; zh: boolean; heads: string[] }) {
+  const [selected, setSelected] = useState(heads.find(id => id !== doc.baseRevision) ?? heads[0]);
+  const originalDraft = useRef(doc.text);
+  const baseId = doc.overlap?.base_revision ?? doc.baseRevision;
+  const base = useRevision(doc, baseId);
+  const remote = useRevision(doc, selected);
+  const mine = useMemo(() => base.text === undefined ? null : lineChanges(base.text, doc.text), [base.text, doc.text]);
+  const theirs = useMemo(() => base.text === undefined || remote.text === undefined ? null : lineChanges(base.text, remote.text), [base.text, remote.text]);
+  const merged = useMemo(() => mine && theirs ? mergeLineChanges(mine.base, mine.edits, theirs.edits) : null, [mine, theirs]);
+  const direct = useMemo(() => base.error && remote.text !== undefined ? lineChanges(doc.text, remote.text) : null, [base.error, doc.text, remote.text]);
+  const locked = doc.saving || doc.merging || doc.awaitingReceipt || doc.loading;
+  return <div class="col gap-2" style="margin-block:8px">
+    <div class="xs muted" style="overflow-wrap:anywhere">{zh ? "比较基版" : "Comparison base"} <code>{baseId}</code></div>
+    <label class="small">{zh ? "服务器版本" : "Server revision"}{" "}
+      <select value={selected} onChange={e => setSelected(e.currentTarget.value)}>
+        {heads.map((id, i) => <option key={id} value={id}>{heads.length > 1 ? `${i + 1} · ` : ""}{id}</option>)}
+      </select>
+    </label>
+    {doc.overlap && <div class="small" role="status">{zh ? "服务器报告重叠的基版行范围" : "Overlapping base line ranges reported by the server"}{" "}
+      <code>[{doc.overlap.left.start}, {doc.overlap.left.end})</code> / <code>[{doc.overlap.right.start}, {doc.overlap.right.end})</code></div>}
+    {(base.error || remote.error) && <div class="err-box" role="alert">{base.error || remote.error}{" "}
+      <button type="button" class="doc-bar-btn" onClick={() => { base.retry(); remote.retry(); }}>{zh ? "重试读取" : "Retry read"}</button></div>}
+    {(base.text === undefined || remote.text === undefined) && !(base.error || remote.error) && <Spinner />}
+    {mine && <DiffLines diff={mine} label={zh ? "基版 → 编辑器草稿" : "Base → editor draft"} zh={zh} />}
+    {theirs && <DiffLines diff={theirs} label={zh ? "基版 → 服务器版本" : "Base → server revision"} zh={zh} />}
+    {direct && <DiffLines diff={direct} label={zh ? "编辑器草稿 → 服务器版本" : "Editor draft → server revision"} zh={zh} />}
+    {remote.text !== undefined && <details class="wb-comment-card">
+      <summary>{zh ? "查看此版本完整源码" : "Full source of this revision"}</summary>
+      <pre class="mono xs" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:35vh;overflow:auto">{remote.text}</pre>
+    </details>}
+    <div class="row gap-1" style="flex-wrap:wrap">
+      {heads.length === 1 && merged !== null && merged !== doc.text && <button type="button" class="doc-bar-btn" disabled={locked}
+        onClick={() => doc.edit(merged)}>{zh ? "把三方合并结果放入编辑器" : "Use three-way merge in editor"}</button>}
+      {remote.text !== undefined && remote.text !== doc.text && <button type="button" class="doc-bar-btn" disabled={locked}
+        onClick={() => doc.edit(remote.text!)}>{zh ? "把此服务器版本放入编辑器" : "Use server text in editor"}</button>}
+      {doc.text !== originalDraft.current && <button type="button" class="doc-bar-btn" disabled={locked}
+        onClick={() => doc.edit(originalDraft.current)}>{zh ? "还原我的草稿" : "Restore my draft"}</button>}
+    </div>
+    <div class="row gap-2" style="flex-wrap:wrap">
+      <span class="small">{zh ? "可继续编辑下方源码，再确认最终内容。" : "Edit the source below, then confirm the result."}</span>
+      <button type="button" class="btn-primary btn-sm" disabled={locked || remote.text === undefined || !!doc.readError}
+        onClick={() => {
+          if (heads.length === 1 && doc.text === remote.text) doc.adoptHead(selected, remote.text);
+          else void doc.save(heads);
+        }}>{heads.length > 1 ? (zh ? `用编辑器内容解决全部 ${heads.length} 个版本头` : `Resolve all ${heads.length} heads with editor text`)
+          : (zh ? "确认使用编辑器内容" : "Resolve with editor text")}</button>
+    </div>
+  </div>;
+}
+
+function ConflictPanel({ doc, zh, showSource }: { doc: DocumentSaver; zh: boolean; showSource: () => void }) {
+  const [open, setOpen] = useState(false);
+  const heads = doc.entry!.heads;
+  return <section class="wb-comment-card" aria-label={zh ? "版本冲突" : "Revision conflict"}>
+    <div class="row gap-2" style="flex-wrap:wrap">
+      <strong class="small">{heads.length > 1 ? (zh ? `此文档有 ${heads.length} 个版本头` : `${heads.length} document heads`)
+        : (zh ? "草稿的基版已过期" : "Draft is based on an older revision")}</strong>
+      <button type="button" class="doc-bar-btn" aria-expanded={open} onClick={() => { if (!open) showSource(); setOpen(!open); }}>
+        {open ? (zh ? "收起差异" : "Hide differences") : (zh ? "比较并解决" : "Compare and resolve")}</button>
+      {heads.length === 2 && <button type="button" class="doc-bar-btn" disabled={doc.merging || doc.saving || doc.awaitingReceipt}
+        onClick={() => { setOpen(true); showSource(); void doc.mergeServerHeads([...heads]); }}>
+        {doc.merging ? <Spinner size={12} /> : null}{zh ? "三方合并服务器双头" : "Merge server heads"}</button>}
+    </div>
+    {open && <RevisionReview key={`${doc.baseRevision}/${heads.join(",")}`} doc={doc} heads={heads} zh={zh} />}
+  </section>;
+}
+
+interface CommentsProps {
+  doc: DocumentSaver;
+  selection: SelectionAnchor | null;
+  clearSelection: () => void;
+  jump: (range: [number, number]) => void;
+  close: () => void;
+}
+
+function Comments({ doc, selection, clearSelection, jump, close }: CommentsProps) {
+  const { locale } = useI18n();
   const zh = locale === "zh";
   const ime = useImeGuard();
-
-  const editorRef = useRef<NotionEditorHandle | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState("");
-  const [block, setBlock] = useState<BlockView | null>(null);
-  const [initialPmDoc, setInitialPmDoc] = useState<PMNode | null>(null);
-  const [docInstanceKey, setDocInstanceKey] = useState("");
-  const [title, setTitle] = useState("");
-  const [mdDraft, setMdDraft] = useState("");
-  const [editorTab, setEditorTab] = useState<"blocks" | "markdown">("blocks");
-  const [saveState, setSaveState] = useState<"idle" | "dirty" | "saving" | "saved">("idle");
-
-  // Comments side drawer
-  const [commentsOpen, setCommentsOpen] = useState(false);
-  const [comments, setComments] = useState<BlockCommentView[]>([]);
-  const [commentDraft, setCommentDraft] = useState("");
-  const [pendingAnchor, setPendingAnchor] = useState<BlockCommentAnchor | null>(null);
-  const [postingComment, setPostingComment] = useState(false);
-  const [replyingId, setReplyingId] = useState<string | null>(null);
-  const [replyDraft, setReplyDraft] = useState("");
-  const [savingReply, setSavingReply] = useState(false);
-  const commentInputRef = useRef<HTMLTextAreaElement>(null);
-
-  // Sync & race-free autosave refs (never cause self-echo cursor jump or keystroke re-renders)
-  const saveTimerRef = useRef<number | null>(null);
-  const editSeqRef = useRef(0);
-  const savedSeqRef = useRef(0);
-  const savingRef = useRef(false);
-  const lastSyncedHashRef = useRef("");
-  const latestRef = useRef<{
-    docId: string;
-    zh: boolean;
-    title: string;
-    editorTab: "blocks" | "markdown";
-    mdDraft: string;
-    subBlocks: SubBlockPayload[] | null;
-  }>({
-    docId,
-    zh,
-    title: "",
-    editorTab: "blocks",
-    mdDraft: "",
-    subBlocks: null,
-  });
-  latestRef.current.docId = docId;
-  latestRef.current.zh = zh;
-  latestRef.current.editorTab = editorTab;
-
-  const buildSaveBody = () => {
-    const cur = latestRef.current;
-    const safeTitle = cur.title.trim() || (cur.zh ? "未命名文档" : "Untitled Doc");
-    if (cur.editorTab === "markdown") {
-      return { title: safeTitle, markdown: cur.mdDraft };
-    }
-    const subBlocks = editorRef.current
-      ? editorRef.current.getSubBlocks()
-      : cur.subBlocks ?? [];
-    return { title: safeTitle, children: subBlocks };
-  };
-
-  const scheduleSaveRef = useRef<() => void>(() => {});
-
-  const flushSave = useCallback(async () => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    if (savingRef.current) return;
-    if (editSeqRef.current <= savedSeqRef.current) return;
-
-    const seqAtStart = editSeqRef.current;
-    const targetDocId = latestRef.current.docId;
-    const body = buildSaveBody();
-
-    savingRef.current = true;
-    setSaveState("saving");
-    try {
-      const updated = await apiFetch<BlockView>(`/blocks/${encodeURIComponent(targetDocId)}`, {
-        method: "PATCH",
-        body,
-      });
-      // Ignore result if docId switched mid-flight
-      if (latestRef.current.docId !== targetDocId) return;
-      lastSyncedHashRef.current = updated.content_hash;
-      setBlock(updated);
-      savedSeqRef.current = seqAtStart;
-
-      if (editSeqRef.current === seqAtStart) {
-        setSaveState("saved");
-      } else {
-        // More edits arrived while PATCH was in flight -> schedule another save right away
-        setSaveState("dirty");
-        scheduleSaveRef.current();
-      }
-      onRefreshGraph();
-    } catch (e) {
-      if (latestRef.current.docId === targetDocId) {
-        setSaveState("dirty");
-        onToast(errorMessage(e), "danger");
-      }
-    } finally {
-      savingRef.current = false;
-      if (editSeqRef.current > savedSeqRef.current && latestRef.current.docId === targetDocId) {
-        scheduleSaveRef.current();
-      }
-    }
-  }, [onRefreshGraph, onToast]);
-
-  const scheduleSave = useCallback(() => {
-    editSeqRef.current += 1;
-    setSaveState((prev) => (prev === "dirty" ? prev : "dirty"));
-    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => {
-      saveTimerRef.current = null;
-      void flushSave();
-    }, 850);
-  }, [flushSave]);
-  scheduleSaveRef.current = scheduleSave;
-
-  // Initial load when docId changes
-  useEffect(() => {
-    let alive = true;
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    editSeqRef.current = 0;
-    savedSeqRef.current = 0;
-    savingRef.current = false;
-    lastSyncedHashRef.current = "";
-
-    setEditorTab("blocks");
-    setSaveState("idle");
+  const [comments, setComments] = useState<EntryComment[]>([]);
+  const [next, setNext] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [reply, setReply] = useState("");
+  const [replyTo, setReplyTo] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const active = useRef(true);
+  const query = useRef<AbortController | null>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const load = useCallback(async (after = "") => {
+    query.current?.abort();
+    const request = new AbortController();
+    query.current = request;
     setLoading(true);
-    setErr("");
-    setPendingAnchor(null);
-    setCommentDraft("");
-    setReplyingId(null);
-    setReplyDraft("");
-
-    apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(docId)}`)
-      .then((res) => {
-        if (!alive) return;
-        const pmDoc = childrenToPmDoc(res.children || [], res.markdown || "");
-        const md = res.markdown || pmDocToMarkdown(pmDoc);
-        lastSyncedHashRef.current = res.block.content_hash;
-        latestRef.current.title = res.block.title || "";
-        latestRef.current.mdDraft = md;
-        latestRef.current.subBlocks = pmDocToSubBlocks(pmDoc);
-        setBlock(res.block);
-        setTitle(res.block.title || "");
-        setInitialPmDoc(pmDoc);
-        setMdDraft(md);
-        setComments(res.comments || []);
-        setDocInstanceKey(`${docId}:${Date.now()}`);
-      })
-      .catch((e) => {
-        if (alive) setErr(errorMessage(e));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-
-    return () => {
-      alive = false;
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      // Fire-and-forget flush if user navigates away with unsaved edits
-      if (editSeqRef.current > savedSeqRef.current) {
-        const body = buildSaveBody();
-        void apiFetch(`/blocks/${encodeURIComponent(docId)}`, {
-          method: "PATCH",
-          body,
-        }).catch(() => {});
-      }
-    };
-  }, [docId]);
-
-  // External sync (e.g., AI updated this doc, or another peer synced it) — NEVER echoes our own save!
-  // Always refresh comments even when the doc body has unsaved local edits.
+    try {
+      const page = await doc.request<{ comments: EntryComment[]; next: string | null }>(
+        `${doc.entryPath}/comments${after ? `?after=${encodeURIComponent(after)}` : ""}`, { signal: request.signal });
+      if (request.signal.aborted) return;
+      setComments(prev => after ? [...prev, ...page.comments] : page.comments);
+      setNext(page.next);
+      setError("");
+    } catch (e) { if (!request.signal.aborted) setError(errorMessage(e)); }
+    finally { if (!request.signal.aborted) setLoading(false); }
+  }, [doc]);
   useEffect(() => {
-    if (refreshNonce <= 0) return;
-
-    let alive = true;
-    apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(docId)}`)
-      .then((res) => {
-        if (!alive) return;
-        setComments(res.comments || []);
-        if (savingRef.current || editSeqRef.current > savedSeqRef.current) return;
-        // Self-echo guard: if hash matches what we already have, DO NOT touch ProseMirror or cursor!
-        if (res.block.content_hash === lastSyncedHashRef.current) return;
-
-        lastSyncedHashRef.current = res.block.content_hash;
-        const pmDoc = childrenToPmDoc(res.children || [], res.markdown || "");
-        const md = res.markdown || pmDocToMarkdown(pmDoc);
-        latestRef.current.title = res.block.title || "";
-        latestRef.current.mdDraft = md;
-        latestRef.current.subBlocks = pmDocToSubBlocks(pmDoc);
-        setBlock(res.block);
-        setTitle(res.block.title || "");
-        setMdDraft(md);
-        setInitialPmDoc(pmDoc);
-        editorRef.current?.setChildren(res.children || [], res.markdown || "");
-      })
-      .catch(() => {});
-
-    return () => {
-      alive = false;
+    active.current = true;
+    void load();
+    const workspace = (e: Event) => {
+      const d = (e as CustomEvent).detail;
+      if (d?.name === "ready" || d?.name === "resync" || (d?.name === "workspace.changed" && d.data?.comment_entry_ids?.includes(doc.id))) void load();
     };
-  }, [docId, refreshNonce]);
-
-  // Cmd/Ctrl+S instant save
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-        e.preventDefault();
-        void flushSave();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [flushSave]);
-
-  const handleSwitchTab = (next: "blocks" | "markdown") => {
-    if (next === editorTab) return;
-    if (next === "markdown") {
-      const liveMd = editorRef.current
-        ? editorRef.current.getMarkdown()
-        : latestRef.current.mdDraft;
-      latestRef.current.mdDraft = liveMd;
-      setMdDraft(liveMd);
-      setEditorTab("markdown");
-    } else {
-      const nextDoc = markdownToPmDoc(latestRef.current.mdDraft);
-      latestRef.current.subBlocks = pmDocToSubBlocks(nextDoc);
-      setInitialPmDoc(nextDoc);
-      setDocInstanceKey(`${docId}:tab:${Date.now()}`);
-      setEditorTab("blocks");
-    }
-  };
-
-  const handlePostComment = async () => {
-    if (!commentDraft.trim() || postingComment) return;
-    setPostingComment(true);
+    window.addEventListener("mygo:workspace", workspace);
+    return () => { active.current = false; query.current?.abort(); window.removeEventListener("mygo:workspace", workspace); };
+  }, [doc, load]);
+  useEffect(() => { if (selection) input.current?.focus(); }, [selection]);
+  const mutate = async (path: string, method: string, body?: unknown, done?: () => void) => {
+    if (lock.current) return;
+    lock.current = true; setBusy(true); setError("");
     try {
-      const created = await apiFetch<BlockCommentView>(
-        `/blocks/${encodeURIComponent(docId)}/comments`,
-        {
-          method: "POST",
-          body: {
-            body: commentDraft.trim(),
-            author: "user",
-            ...(pendingAnchor ? { anchor: pendingAnchor } : {}),
-          },
-        }
-      );
-      setComments((prev) => [...prev, created]);
-      setCommentDraft("");
-      setPendingAnchor(null);
-      onRefreshGraph();
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setPostingComment(false);
-    }
+      await doc.request(path, { method, body });
+      if (!active.current) return;
+      done?.();
+      await load();
+    } catch (e) { if (active.current) setError(errorMessage(e)); }
+    finally { lock.current = false; if (active.current) setBusy(false); }
   };
-
-  const handleSaveReply = async (cid: string) => {
-    if (!replyDraft.trim() || savingReply) return;
-    setSavingReply(true);
-    try {
-      const updated = await apiFetch<BlockCommentView>(
-        `/blocks/comments/${encodeURIComponent(cid)}`,
-        { method: "PATCH", body: { reply: replyDraft.trim() } }
-      );
-      setComments((prev) => prev.map((x) => (x.id === cid ? updated : x)));
-      setReplyingId(null);
-      setReplyDraft("");
-      onRefreshGraph();
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setSavingReply(false);
-    }
+  const canPost = !!draft.trim() && !busy && (!!selection || doc.savedSource);
+  const post = () => {
+    if (!canPost) return;
+    void mutate(`${doc.entryPath}/comments`, "POST", { revision_id: selection?.revision_id ?? doc.baseRevision,
+      anchor: selection?.anchor, author: "user", body: draft.trim() }, () => { setDraft(""); clearSelection(); });
   };
-
-  const handleToggleCommentStatus = async (c: BlockCommentView) => {
-    const nextStatus = c.status === "open" ? "resolved" : "open";
-    try {
-      const updated = await apiFetch<BlockCommentView>(
-        `/blocks/comments/${encodeURIComponent(c.id)}`,
-        { method: "PATCH", body: { status: nextStatus } }
-      );
-      setComments((prev) => prev.map((x) => (x.id === c.id ? updated : x)));
-      onRefreshGraph();
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    }
+  const saveReply = () => {
+    if (!reply.trim() || !replyTo) return;
+    void mutate(`/comments/${encodeURIComponent(replyTo)}`, "PATCH", { reply: reply.trim() }, () => setReplyTo(""));
   };
-
-  const handleDeleteComment = async (cid: string) => {
-    try {
-      await apiFetch(`/blocks/comments/${encodeURIComponent(cid)}`, { method: "DELETE" });
-      setComments((prev) => prev.filter((x) => x.id !== cid));
-      onRefreshGraph();
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    }
-  };
-
-  const openCommentsCount = comments.filter((c) => c.status === "open").length;
-
-  return (
-    <div class="doc-page-shell">
-      <div class="doc-page-toolbar">
-        <div class="row gap-2 truncate" style="min-width:0">
-          <button
-            type="button"
-            class="doc-bar-btn"
-            onClick={async () => {
-              if (editSeqRef.current > savedSeqRef.current) await flushSave();
-              onBackToCanvas();
-            }}
-          >
-            <Icon n="arrowLeft" s={13} />
-            <span>{zh ? "返回画布" : "Back"}</span>
-          </button>
-          <span class="doc-bar-sep" aria-hidden="true" />
-          <span class="doc-bar-title truncate">
-            {title || (zh ? "未命名文档" : "Untitled Doc")}
-          </span>
-          <span class={`doc-save-pill is-${saveState}`}>
-            {saveState === "saving" ? (
-              <>
-                <Spinner size={10} />
-                <span>{zh ? "保存中…" : "Saving…"}</span>
-              </>
-            ) : saveState === "dirty" ? (
-              <button
-                type="button"
-                class="doc-save-trigger"
-                title={zh ? "立即保存 (⌘S)" : "Save now (⌘S)"}
-                onClick={() => void flushSave()}
-              >
-                <span class="doc-save-dot" aria-hidden="true" />
-                <span>{zh ? "待保存" : "Unsaved"}</span>
-              </button>
-            ) : saveState === "saved" ? (
-              <span>{zh ? "已保存" : "Saved"}</span>
-            ) : null}
-          </span>
-        </div>
-
-        <div class="row gap-1" style="flex-shrink:0">
-          <div class="doc-mode-seg" role="tablist" aria-label={zh ? "编辑视图" : "Editor view"}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={editorTab === "blocks"}
-              class={`doc-mode-btn ${editorTab === "blocks" ? "is-active" : ""}`}
-              onClick={() => handleSwitchTab("blocks")}
-            >
-              {zh ? "文档" : "Rich"}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={editorTab === "markdown"}
-              class={`doc-mode-btn ${editorTab === "markdown" ? "is-active" : ""}`}
-              onClick={() => handleSwitchTab("markdown")}
-            >
-              Markdown
-            </button>
+  const anchorRanges = useMemo(() => {
+    const offsets = comments.some(c => typeof c.anchor.quote === "string") ? indexUtf8(doc.text) : null;
+    return comments.map(c => offsets && typeof c.anchor.quote === "string" ? locateAnchor(doc.text, c.anchor as TextAnchor,
+      offsets, c.revision_id === doc.baseRevision && doc.savedSource) : null);
+  }, [comments, doc.text, doc.baseRevision, doc.savedSource]);
+  return <aside class="doc-wb-comments" aria-label={zh ? "文档批注" : "Document comments"}>
+    <div class="doc-wb-comments-head"><strong>{zh ? "批注" : "Comments"}</strong>
+      <button type="button" class="doc-bar-btn is-icon" aria-label={zh ? "关闭批注" : "Close comments"} onClick={close}><Icon n="x" s={14} /></button></div>
+    <div class="doc-wb-comments-list">
+      {!comments.length && <span class="small muted">{loading ? <Spinner size={12} /> : (zh ? "暂无批注" : "No comments yet")}</span>}
+      {comments.map((c, index) => {
+        const range = anchorRanges[index];
+        const original = c.revision_id === doc.baseRevision && doc.savedSource;
+        const url = `/comments/${encodeURIComponent(c.id)}`;
+        return <article key={c.id} class={`wb-comment-card ${c.status === "resolved" ? "is-resolved" : ""}`}>
+          <div class="wb-comment-top"><strong class="xs">{c.author}</strong><span class="xs muted">{formatRelTimeLoc(c.created_at, locale)}</span></div>
+          {typeof c.anchor.quote === "string" ? <>
+            {range ? <button type="button" class="doc-comment-anchor is-clickable xs" onClick={() => jump(range)}>
+              <Icon n="quote" s={12} /><span class="truncate">{c.anchor.quote || (zh ? "定位光标" : "Locate caret")}</span></button>
+              : <span class="xs">{zh ? "待重定位" : "Needs relocation"}</span>}
+            {range && !original && <span class="xs muted">{zh ? "已在当前文本中定位" : "Located in current text"}</span>}
+            <details class="xs muted"><summary>{zh ? "原版本引文" : "Original quotation"}</summary>
+              <code style="overflow-wrap:anywhere">{c.revision_id} [{c.anchor.byte_start}, {c.anchor.byte_end})</code>
+              <div style="white-space:pre-wrap;overflow-wrap:anywhere">{c.anchor.prefix}<mark>{c.anchor.quote}</mark>{c.anchor.suffix}</div>
+            </details>
+          </> : <div class="xs muted" title={c.revision_id}>{zh ? "整篇文档" : "Whole document"} · {c.revision_id.slice(-8)}</div>}
+          <div class="wb-comment-body">{c.body}</div>
+          {c.reply && <div class="wb-comment-reply">{c.reply}</div>}
+          {c.resolved_by_message_id && <small class="muted">{zh ? "解决消息" : "Resolved by"} <code>{c.resolved_by_message_id}</code></small>}
+          {replyTo === c.id && <div class="doc-comment-reply-box"><input class="canvas-inline-input" autoFocus value={reply}
+            aria-label={zh ? "回复内容" : "Reply text"} onInput={e => setReply(e.currentTarget.value)}
+            onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onKeyDown={e => {
+              if (ime.isImeEnter(e)) return;
+              if (e.key === "Enter") { e.preventDefault(); saveReply(); }
+              if (e.key === "Escape") setReplyTo("");
+            }} />
+            <div class="row gap-1"><button type="button" class="doc-bar-btn" onClick={() => setReplyTo("")}>{zh ? "取消" : "Cancel"}</button>
+              <button type="button" class="btn-primary btn-xs" disabled={busy || !reply.trim()} onClick={saveReply}>{zh ? "保存回复" : "Save reply"}</button></div>
+          </div>}
+          <div class="row gap-1" style="flex-wrap:wrap">
+            <button type="button" class="doc-bar-btn is-compact" onClick={() => { setReply(c.reply); setReplyTo(c.id); }}>{zh ? "回复" : "Reply"}</button>
+            <button type="button" class="doc-bar-btn is-compact" disabled={busy} onClick={() => void mutate(url, "PATCH", { status: c.status === "open" ? "resolved" : "open" })}>
+              {c.status === "open" ? (zh ? "标为已解决" : "Resolve") : (zh ? "重新打开" : "Reopen")}</button>
+            <button type="button" class="doc-bar-btn is-icon is-compact" disabled={busy} aria-label={zh ? "删除批注" : "Delete comment"}
+              onClick={() => void mutate(url, "DELETE")}><Icon n="trash" s={12} /></button>
           </div>
+        </article>;
+      })}
+      {next && <button type="button" class="doc-bar-btn" disabled={loading} onClick={() => void load(next)}>{zh ? "更多批注" : "More comments"}</button>}
+    </div>
+    <div class="doc-wb-comments-compose">
+      {error && <div class="err-box xs" role="alert">{error} <button type="button" class="doc-bar-btn" onClick={() => void load()}>{zh ? "重新读取" : "Reload"}</button></div>}
+      {selection && <div class="doc-comment-anchor-draft xs"><span class="truncate">{selection.anchor.quote}</span>
+        <button type="button" class="doc-bar-btn is-icon" aria-label={zh ? "移除选区" : "Remove selection"} onClick={clearSelection}><Icon n="x" s={12} /></button></div>}
+      <textarea ref={input} rows={3} value={draft} aria-label={zh ? "批注正文" : "Comment text"} placeholder={zh ? "写批注…" : "Write a comment…"}
+        onInput={e => setDraft(e.currentTarget.value)} onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd}
+        onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !ime.isImeEnter(e)) { e.preventDefault(); post(); } }} />
+      {!selection && !doc.savedSource && <small class="muted">{zh ? "保存草稿后可锚定批注。" : "Save your draft to anchor a comment."}</small>}
+      <button type="button" class="btn-primary btn-sm" disabled={!canPost} onClick={post}>{zh ? "发布批注" : "Post comment"}</button>
+    </div>
+  </aside>;
+}
 
-          {block && (
-            <>
-              <button
-                type="button"
-                class="doc-bar-btn is-icon"
-                title={zh ? `复制引用 (${block.id})` : `Copy block:// URI (${block.id})`}
-                aria-label={zh ? "复制 block:// 引用" : "Copy block:// URI"}
-                onClick={() => {
-                  void copyText(`block://${block.id}`).then((ok) => {
-                    if (ok) onToast(zh ? "已复制 block:// 引用" : "Copied block:// URI", "ok");
-                  });
-                }}
-              >
-                <Icon n="link" s={13} />
-              </button>
-              <button
-                type="button"
-                class="doc-bar-btn"
-                title={zh ? "把这篇文档作为指针引用到当前对话" : "Reference this doc in chat"}
-                onClick={async () => {
-                  if (editSeqRef.current > savedSeqRef.current) await flushSave();
-                  onReferenceBlock(block);
-                }}
-              >
-                <Icon n="chat" s={13} />
-                <span class="hide-mobile">{zh ? "引用到对话" : "Ask AI"}</span>
-              </button>
-            </>
-          )}
+export function DocPageView(props: DocPageViewProps) {
+  const scope = documentScope();
+  return <DocumentPage key={`${scope}/${props.docId}`} {...props} doc={getDocumentSaver(props.docId, scope)} />;
+}
 
-          <button
-            type="button"
-            class={`doc-bar-btn ${commentsOpen ? "is-active" : ""}`}
-            onClick={() => setCommentsOpen((v) => !v)}
-          >
-            <Icon n="message" s={13} />
-            <span class="hide-mobile">{zh ? "批注" : "Comments"}</span>
-            {openCommentsCount > 0 && <span class="doc-bar-badge mono">{openCommentsCount}</span>}
-          </button>
-        </div>
+function DocumentPage({ doc, onBackToCanvas, onReferenceBlock, onToast }: DocPageViewProps & { doc: DocumentSaver }) {
+  const { locale } = useI18n();
+  const zh = locale === "zh";
+  const ime = useImeGuard();
+  const [, render] = useState(0);
+  const [mode, setMode] = useState<Mode>("source");
+  const [comments, setComments] = useState(false);
+  const [selected, setSelected] = useState(false);
+  const [selection, setSelection] = useState<SelectionAnchor | null>(null);
+  const source = useRef<HTMLTextAreaElement>(null);
+  const jumpFrame = useRef(0);
+  useLayoutEffect(() => doc.subscribe(() => render(n => n + 1)), [doc]);
+  useEffect(() => () => cancelAnimationFrame(jumpFrame.current), []);
+  useEffect(() => {
+    const save = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && !ime.isImeEnter(e)) {
+        e.preventDefault();
+        if (!doc.conflict || doc.awaitingReceipt) void doc.save();
+      }
+    };
+    window.addEventListener("keydown", save);
+    return () => window.removeEventListener("keydown", save);
+  }, [doc]);
+  const text = useMemo(() => editorText(doc.text), [doc.text]);
+  const showSource = () => { if (mode === "preview") setMode("split"); };
+  const jump = (range: [number, number]) => {
+    showSource();
+    cancelAnimationFrame(jumpFrame.current);
+    jumpFrame.current = requestAnimationFrame(() => {
+      const editor = source.current;
+      if (!editor) return;
+      editor.focus();
+      editor.setSelectionRange(...range);
+    });
+  };
+  const addSelection = () => {
+    const editor = source.current;
+    if (!editor || !doc.savedSource) return;
+    const anchor = anchorSelection(doc.text, editor.selectionStart, editor.selectionEnd);
+    if (!anchor) { onToast(zh ? "请选择不超过 4096 个 UTF-8 字节的正文。" : "Select up to 4096 UTF-8 bytes of text.", "danger"); return; }
+    setSelection({ revision_id: doc.baseRevision, anchor });
+    setComments(true);
+  };
+  const entry = doc.entry;
+  const available = !!doc.baseRevision;
+  const retryable = doc.awaitingReceipt || (!!doc.saveError && !doc.conflict && !doc.readError && doc.dirty);
+  const modeLabels = { source: zh ? "源码" : "Source", split: zh ? "分屏" : "Split", preview: zh ? "预览" : "Preview" };
+  return <div class="doc-page-shell">
+    <div class="doc-page-toolbar" style="height:auto;min-height:42px;flex-wrap:wrap;padding-block:4px">
+      <div class="row gap-2 truncate" style="min-width:0">
+        <button type="button" class="doc-bar-btn" onClick={onBackToCanvas}><Icon n="arrowLeft" s={13} /><span>{zh ? "返回" : "Back"}</span></button>
+        <span class="doc-bar-title truncate" title={entry?.path}>{entry?.name ?? doc.id}</span>
+        <span class="doc-save-pill" role="status">{doc.saving ? <><Spinner size={10} />{zh ? "保存中" : "Saving"}</> :
+          doc.dirty && !doc.conflict && !retryable ? <button type="button" class="doc-save-trigger" disabled={!entry || !!doc.readError} onClick={() => void doc.save()}><span class="doc-save-dot" />{zh ? "待保存" : "Unsaved"}</button> :
+          !doc.dirty && !doc.conflict && doc.ackSeq > 0 ? (zh ? "已保存" : "Saved") : null}</span>
       </div>
-
-      <div class="doc-wb-layout">
-        <div
-          class="doc-wb-stage no-scrollbar"
-          onMouseDown={(e) => {
-            // Clicking empty whitespace below or outside the editor focuses the end of the document
-            if (editorTab !== "blocks" || loading || err) return;
-            const target = e.target as HTMLElement | null;
-            if (!target) return;
-            if (target.closest(".doc-wb-title-input, .pm-editor-shell, .doc-wb-meta-quiet, button, input, textarea")) {
-              return;
-            }
-            e.preventDefault();
-            editorRef.current?.focusEnd();
-          }}
-        >
-          {loading ? (
-            <div class="doc-wb-center muted small" style="padding-top:64px">
-              <Spinner size={14} /> {t("Loading…")}
-            </div>
-          ) : err ? (
-            <div class="doc-wb-center">
-              <div class="err-box">{err}</div>
-            </div>
-          ) : (
-            <div class="doc-wb-page">
-              <div class="doc-wb-title-wrap">
-                <input
-                  type="text"
-                  class="doc-wb-title-input"
-                  value={title}
-                  placeholder={zh ? "无标题" : "Untitled"}
-                  onCompositionStart={ime.onCompositionStart}
-                  onCompositionEnd={ime.onCompositionEnd}
-                  onInput={(e) => {
-                    const next = e.currentTarget.value;
-                    latestRef.current.title = next;
-                    setTitle(next);
-                    scheduleSave();
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !ime.isImeEnter(e)) {
-                      e.preventDefault();
-                      editorRef.current?.focus();
-                    }
-                  }}
-                />
-                {block && block.updated_at > 0 && (
-                  <div class="doc-wb-meta-quiet">
-                    <span>
-                      {zh ? "更新于 " : "Edited "}
-                      {formatRelTimeLoc(block.updated_at, locale)}
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              {editorTab === "blocks" ? (
-                <NotionEditor
-                  key={docInstanceKey}
-                  mode="doc"
-                  initialDoc={initialPmDoc ?? undefined}
-                  showGutter
-                  placeholder={
-                    zh
-                      ? "直接开始撰写，输入 / 插入标题、待办、代码、图片与文件…"
-                      : "Start writing, or type '/' for blocks & embeds…"
-                  }
-                  editorRef={editorRef}
-                  onChange={(pmDoc) => {
-                    latestRef.current.subBlocks = pmDocToSubBlocks(pmDoc);
-                    scheduleSave();
-                  }}
-                  onCommentAnchor={(anchor) => {
-                    setPendingAnchor(anchor);
-                    setCommentsOpen(true);
-                    requestAnimationFrame(() => commentInputRef.current?.focus());
-                  }}
-                  onToast={onToast}
-                />
-              ) : (
-                <textarea
-                  class="doc-wb-md-editor mono"
-                  value={mdDraft}
-                  spellcheck={false}
-                  placeholder={zh ? "编辑 Markdown 源码…" : "Edit Markdown source…"}
-                  onInput={(e) => {
-                    const next = e.currentTarget.value;
-                    latestRef.current.mdDraft = next;
-                    setMdDraft(next);
-                    scheduleSave();
-                  }}
-                />
-              )}
-            </div>
-          )}
+      <div class="row gap-1" style="flex-wrap:wrap">
+        <div class="doc-mode-seg" role="group" aria-label={zh ? "编辑视图" : "Editor view"}>
+          {(["source", "split", "preview"] as const).map(tab => <button key={tab} type="button" aria-pressed={tab === mode}
+            class={`doc-mode-btn ${tab === mode ? "is-active" : ""}`} onClick={() => setMode(tab)}>{modeLabels[tab]}</button>)}
         </div>
-
-        {commentsOpen && (
-          <aside class="doc-wb-comments no-scrollbar" aria-label={zh ? "文档批注" : "Comments"}>
-            <div class="doc-wb-comments-head">
-              <strong>{zh ? "文档批注" : "Comments"}</strong>
-              <span class="xs muted mono">{comments.length}</span>
-            </div>
-            <div class="doc-wb-comments-list">
-              {comments.length === 0 ? (
-                <div class="xs muted" style="padding:12px 0;line-height:1.6">
-                  {zh
-                    ? "暂无批注。未解决的批注会在 AI 引用本文档时一并注入上下文。"
-                    : "No comments yet. Open comments are included when AI reads this doc."}
-                </div>
-              ) : (
-                comments.map((c) => {
-                  const anchorQuote = typeof c.anchor?.quote === "string" ? c.anchor.quote.trim() : "";
-                  const anchorBlkIdx = typeof c.anchor?.block_index === "number" ? c.anchor.block_index : null;
-                  const anchorLabel = anchorQuote
-                    ? `“${anchorQuote.length > 64 ? `${anchorQuote.slice(0, 64)}…` : anchorQuote}”`
-                    : anchorBlkIdx != null
-                      ? zh ? `第 ${anchorBlkIdx + 1} 块` : `Block #${anchorBlkIdx + 1}`
-                      : typeof c.anchor?.selector === "string" && c.anchor.selector
-                        ? c.anchor.selector
-                        : "";
-                  const isReplying = replyingId === c.id;
-                  return (
-                    <div
-                      key={c.id}
-                      class={`wb-comment-card ${c.status === "resolved" ? "is-resolved" : ""}`}
-                    >
-                      <div class="wb-comment-top">
-                        <span class="xs" style="font-weight:500">
-                          {c.author === "agent" ? t("AI") : c.author === "user" ? (zh ? "你" : "You") : c.author}
-                        </span>
-                        <span class="xs muted">{formatRelTimeLoc(c.created_at, locale)}</span>
-                      </div>
-                      {anchorLabel && (
-                        <button
-                          type="button"
-                          class="doc-comment-anchor xs is-clickable"
-                          title={zh ? `定位到锚点：${anchorQuote || anchorLabel}` : `Jump to anchor: ${anchorQuote || anchorLabel}`}
-                          onClick={() => {
-                            const anchorObj = c.anchor as Record<string, unknown> | undefined;
-                            const subBlockId =
-                              typeof anchorObj?.sub_block_id === "string"
-                                ? anchorObj.sub_block_id
-                                : typeof anchorObj?.block_id === "string"
-                                  ? anchorObj.block_id
-                                  : undefined;
-                            const doJump = () => {
-                              editorRef.current?.scrollToAnchor({
-                                subBlockId,
-                                blockIndex: anchorBlkIdx ?? undefined,
-                                quote: anchorQuote || undefined,
-                              });
-                            };
-                            if (editorTab !== "blocks") {
-                              handleSwitchTab("blocks");
-                              window.setTimeout(doJump, 60);
-                            } else {
-                              doJump();
-                            }
-                          }}
-                        >
-                          <Icon n="quote" s={10} />
-                          <span class="truncate">{anchorLabel}</span>
-                        </button>
-                      )}
-                      <div class="wb-comment-body">{c.body}</div>
-                      {c.reply && (
-                        <div class="wb-comment-reply">
-                          <span class="xs" style="font-weight:600;color:var(--accent)">
-                            {zh ? "回复" : "Reply"}:
-                          </span>{" "}
-                          <span>{c.reply}</span>
-                        </div>
-                      )}
-                      {c.resolved_by_commit_id && (
-                        <div class="xs muted mono" style="margin-top:4px">
-                          ✓ {zh ? "由提交解决" : "Resolved by"} {c.resolved_by_commit_id}
-                        </div>
-                      )}
-                      {isReplying && (
-                        <div class="doc-comment-reply-box">
-                          <input
-                            type="text"
-                            class="canvas-inline-input"
-                            autoFocus
-                            value={replyDraft}
-                            placeholder={zh ? "输入回复内容…" : "Write a reply…"}
-                            onInput={(e) => setReplyDraft(e.currentTarget.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" && !ime.isImeEnter(e)) {
-                                e.preventDefault();
-                                void handleSaveReply(c.id);
-                              } else if (e.key === "Escape") {
-                                setReplyingId(null);
-                                setReplyDraft("");
-                              }
-                            }}
-                          />
-                          <div class="row gap-1" style="justify-content:flex-end">
-                            <button
-                              type="button"
-                              class="doc-bar-btn is-compact"
-                              onClick={() => {
-                                setReplyingId(null);
-                                setReplyDraft("");
-                              }}
-                            >
-                              {zh ? "取消" : "Cancel"}
-                            </button>
-                            <button
-                              type="button"
-                              class="btn-primary btn-xs"
-                              disabled={savingReply || !replyDraft.trim()}
-                              onClick={() => void handleSaveReply(c.id)}
-                            >
-                              {zh ? "保存回复" : "Save"}
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                      <div class="row gap-1" style="margin-top:6px">
-                        <button
-                          type="button"
-                          class="doc-bar-btn is-compact"
-                          onClick={() => {
-                            if (isReplying) {
-                              setReplyingId(null);
-                              setReplyDraft("");
-                            } else {
-                              setReplyingId(c.id);
-                              setReplyDraft(c.reply || "");
-                            }
-                          }}
-                        >
-                          <Icon n="message" s={11} />
-                          <span>{c.reply ? (zh ? "改回复" : "Edit reply") : (zh ? "回复" : "Reply")}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="doc-bar-btn is-compact"
-                          onClick={() => void handleToggleCommentStatus(c)}
-                        >
-                          <Icon n="check" s={11} />
-                          <span>
-                            {c.status === "open"
-                              ? zh
-                                ? "已解决"
-                                : "Resolve"
-                              : zh
-                                ? "重开"
-                                : "Reopen"}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          class="doc-bar-btn is-icon is-compact"
-                          title={t("Delete")}
-                          onClick={() => void handleDeleteComment(c.id)}
-                        >
-                          <Icon n="trash" s={11} />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-            <div class="doc-wb-comments-compose">
-              {pendingAnchor && (
-                <div class="doc-comment-anchor-draft xs">
-                  <Icon n="quote" s={11} />
-                  <span class="truncate">
-                    {typeof pendingAnchor.quote === "string" && pendingAnchor.quote
-                      ? `“${pendingAnchor.quote}”`
-                      : typeof pendingAnchor.block_index === "number"
-                        ? zh ? `锚定到第 ${pendingAnchor.block_index + 1} 块` : `Anchored to block #${pendingAnchor.block_index + 1}`
-                        : zh ? "已锚定" : "Anchored"}
-                  </span>
-                  <button
-                    type="button"
-                    class="btn-icon btn-xs"
-                    aria-label={zh ? "清除锚点" : "Clear anchor"}
-                    onClick={() => setPendingAnchor(null)}
-                  >
-                    <Icon n="x" s={11} />
-                  </button>
-                </div>
-              )}
-              <textarea
-                ref={commentInputRef}
-                rows={2}
-                class="canvas-inline-textarea"
-                value={commentDraft}
-                placeholder={
-                  pendingAnchor
-                    ? zh ? "针对该锚点添加批注（Enter 提交）…" : "Comment on this anchor…"
-                    : zh ? "添加批注（选中文本可锚定批注，Enter 提交）…" : "Add a comment (select text to anchor)…"
-                }
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={ime.onCompositionEnd}
-                onInput={(e) => setCommentDraft(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !ime.isImeEnter(e)) {
-                    e.preventDefault();
-                    void handlePostComment();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                class="btn-primary btn-xs"
-                disabled={postingComment || !commentDraft.trim()}
-                onClick={() => void handlePostComment()}
-              >
-                {zh ? "发表批注" : "Comment"}
-              </button>
-            </div>
-          </aside>
-        )}
+        <button type="button" class="doc-bar-btn is-icon" aria-label={zh ? "复制文档引用" : "Copy document reference"} title={`entry://${doc.id}`}
+          onClick={() => void copyText(`entry://${doc.id}`).then(ok => { if (ok) onToast(zh ? "已复制文档引用" : "Document reference copied", "ok"); })}><Icon n="link" s={14} /></button>
+        {entry && <button type="button" class="doc-bar-btn" disabled={doc.dirty || doc.conflict} title={zh ? "在对话中引用已保存的文档" : "Reference saved document in chat"}
+          onClick={() => onReferenceBlock({ id: doc.id, title: entry.name, kind: "file" })}><Icon n="chat" s={14} /><span class="hide-mobile">{zh ? "引用到对话" : "Ask AI"}</span></button>}
+        <button type="button" class={`doc-bar-btn ${comments ? "is-active" : ""}`} aria-expanded={comments} aria-label={zh ? "文档批注" : "Document comments"}
+          onClick={() => setComments(!comments)}><Icon n="message" s={14} /><span class="hide-mobile">{zh ? "批注" : "Comments"}</span></button>
       </div>
     </div>
-  );
+    <div class="doc-wb-layout">
+      <main class="doc-wb-stage" style="padding:clamp(12px,3vw,40px);cursor:auto">
+        <div class="doc-wb-page" style={mode === "split" ? "max-width:none" : undefined}>
+          {doc.loading && !available && <div class="doc-wb-center"><Spinner />{zh ? "读取文档…" : "Loading document…"}</div>}
+          {doc.readError && <div class="err-box" role="alert">{doc.readError} <button type="button" class="doc-bar-btn" onClick={() => void doc.refresh()}>{zh ? "重新读取" : "Retry read"}</button></div>}
+          {(doc.saveError || retryable) && <div class="err-box" role="alert">{doc.saveError || (zh ? "上次保存的结果尚未确认。" : "The previous save has no confirmed receipt.")}{" "}
+            {retryable && <button type="button" class="doc-bar-btn" disabled={doc.saving} onClick={() => void doc.save()}>{zh ? "重试保存" : "Retry save"}</button>}</div>}
+          {doc.storageFailed && <div class="err-box small" role="alert">{zh ? "浏览器暂存空间不可用。请在关闭此标签页前保存或复制草稿。" : "Browser draft storage is unavailable. Save or copy this draft before closing the tab."}</div>}
+          {doc.conflict && <ConflictPanel doc={doc} zh={zh} showSource={showSource} />}
+          {available && <div style={mode === "split" ? "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));align-items:start;gap:18px" : undefined}>
+            {mode !== "preview" && <section style="min-width:0" aria-label={modeLabels.source}>
+              <textarea class="doc-wb-md-editor mono" ref={source} spellcheck={false} value={text} aria-label={zh ? "Markdown 源码" : "Markdown source"}
+                onSelect={e => setSelected(e.currentTarget.selectionStart !== e.currentTarget.selectionEnd)}
+                onInput={e => doc.input(e.currentTarget.value, e.currentTarget.selectionEnd)}
+                onCompositionStart={() => { ime.onCompositionStart(); doc.startComposition(); }}
+                onCompositionEnd={e => { ime.onCompositionEnd(e); doc.input(e.currentTarget.value, e.currentTarget.selectionEnd); doc.finishComposition(); }} />
+              {selected && <button type="button" class="doc-bar-btn" disabled={!doc.savedSource} onClick={addSelection}>
+                <Icon n="quote" s={12} />{zh ? "批注选区" : "Comment on selection"}</button>}
+            </section>}
+            {mode !== "source" && <section aria-label={modeLabels.preview} style="min-width:0;overflow-wrap:anywhere"><Markdown text={text} /></section>}
+          </div>}
+        </div>
+      </main>
+      {comments && <Comments doc={doc} selection={selection} clearSelection={() => setSelection(null)} jump={jump} close={() => setComments(false)} />}
+    </div>
+  </div>;
 }

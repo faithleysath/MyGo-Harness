@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { TargetedKeyboardEvent } from "preact";
 import { apiFetch, errorMessage } from "../api.ts";
-import { SAFE_MODE, safeModeUrl } from "../ExtHost.tsx";
+import { invalidateExtensionFrames, SAFE_MODE, safeModeUrl } from "../ExtHost.tsx";
 import { useI18n } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
 import type { ClusterStatus, ExtensionFilesResp, ExtensionSummary } from "../types.ts";
@@ -34,6 +34,14 @@ const BUILTIN_COPY: Record<string, { zh: { name: string; desc: string }; en: { n
 };
 
 const MANIFEST_TAB = "manifest.json";
+
+interface ApprovalReview {
+  id: string;
+  scope: "local" | "cluster";
+  hash: string;
+  permissions: string[];
+  selected: string[];
+}
 
 interface FileEntry {
   kind: "text";
@@ -69,6 +77,7 @@ function ExtensionCodeEditor({
   const [files, setFiles] = useState<Record<string, EditorFileEntry>>({});
   const [origFiles, setOrigFiles] = useState<Record<string, EditorFileEntry>>({});
   const [activeFile, setActiveFile] = useState<string>(MANIFEST_TAB);
+  const composing = useRef(false);
   const [addingFile, setAddingFile] = useState(false);
   const [newFilePath, setNewFilePath] = useState("");
   const [confirmDelFile, setConfirmDelFile] = useState<string | null>(null);
@@ -161,10 +170,11 @@ function ExtensionCodeEditor({
 
     setSaving(true);
     try {
-      await apiFetch<ExtensionSummary>(`/extensions/${encodeURIComponent(ext.id)}/files`, {
+      const updated = await apiFetch<ExtensionSummary>(`/extensions/${encodeURIComponent(ext.id)}/files`, {
         method: "PUT",
         body: { manifest: parsedManifest, files: outFiles },
       });
+      if (updated.content_hash !== ext.content_hash) invalidateExtensionFrames(ext.id);
       await onSaved();
       onToast?.(
         ext.scope === "cluster"
@@ -181,6 +191,7 @@ function ExtensionCodeEditor({
   };
 
   const handleEditorKeyDown = (e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
+    if (composing.current || e.isComposing || e.keyCode === 229) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
       if (isDirty) void handleSave();
@@ -277,8 +288,10 @@ function ExtensionCodeEditor({
                 placeholder="tools.js"
                 value={newFilePath}
                 autoFocus
+                onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
                 onInput={(e) => setNewFilePath(e.currentTarget.value)}
                 onKeyDown={(e) => {
+                  if (composing.current || e.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
                     handleAddFile();
@@ -378,6 +391,7 @@ function ExtensionCodeEditor({
           wrap="off"
           value={activeText}
           aria-label={activeFile}
+          onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
           onInput={(e) => updateActiveText(e.currentTarget.value)}
           onKeyDown={handleEditorKeyDown}
         />
@@ -411,7 +425,10 @@ export function ExtensionsTab({
   const { locale, t } = useI18n();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDelId, setConfirmDelId] = useState<string | null>(null);
-  const [clusterEnableId, setClusterEnableId] = useState<string | null>(null);
+  const [review, setReview] = useState<ApprovalReview | null>(null);
+  const composing = useRef(false);
+  const startComposition = () => { composing.current = true; };
+  const endComposition = () => { composing.current = false; };
   const [adminPass, setAdminPass] = useState("");
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [codeOpenIds, setCodeOpenIds] = useState<Record<string, boolean>>({});
@@ -420,6 +437,13 @@ export function ExtensionsTab({
   const [newExtName, setNewExtName] = useState("");
   const [newExtDesc, setNewExtDesc] = useState("");
   const [createErr, setCreateErr] = useState("");
+
+  useEffect(() => {
+    if (review && !extensions.some(ext => ext.id === review.id && ext.content_hash === review.hash && ext.scope === review.scope && !ext.enabled)) {
+      setReview(null);
+      setAdminPass("");
+    }
+  }, [extensions, review]);
 
   const isClusterAdmin = Boolean(clusterStatus?.self.is_active_admin);
   const nodeOptions: MenuSelectOption[] = clusterStatus
@@ -463,36 +487,32 @@ export function ExtensionsTab({
             method: "POST",
             body: {},
           });
+          invalidateExtensionFrames(ext.id);
         },
         t("Extension disabled")
       );
       return;
     }
 
-    if (ext.scope === "cluster" && ext.trust_status !== "trusted_gov") {
-      if (!isClusterAdmin) {
-        onToast?.(t("Cluster-scoped extensions require an active cluster admin to enable."), "danger");
-        return;
-      }
-      setClusterEnableId(ext.id);
-      setAdminPass("");
+    if (["builtin", "trusted_local", "trusted_gov"].includes(ext.trust_status)) {
+      void runAction(ext.id, async () => {
+        await apiFetch("/extensions/" + encodeURIComponent(ext.id) + "/enable", { method: "POST", body: {} });
+      }, t("Extension enabled"));
       return;
     }
-
-    void runAction(
-      ext.id,
-      async () => {
-        await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/enable`, {
-          method: "POST",
-          body: { mode: "local", content_hash: ext.content_hash },
-        });
-      },
-      t("Extension enabled")
-    );
+    if (ext.trust_status === "hash_mismatch") { onToast?.(t("Hash changed"), "danger"); return; }
+    if (ext.scope === "cluster" && !isClusterAdmin) {
+      onToast?.(t("Cluster-scoped extensions require an active cluster admin to enable."), "danger");
+      return;
+    }
+    if (ext.scope !== "local" && ext.scope !== "cluster") return;
+    setReview({ id: ext.id, hash: ext.content_hash, scope: ext.scope, permissions: [...ext.requested_permissions], selected: [...ext.requested_permissions] });
+    setAdminPass("");
   };
 
   const handleCreateExtension = async (e: Event) => {
     e.preventDefault();
+    if (composing.current) return;
     const id = newExtId.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{1,62}$/.test(id)) {
       setCreateErr(t("ID must be 2–63 lowercase letters, digits, hyphens, or underscores."));
@@ -567,6 +587,7 @@ export function ExtensionsTab({
               await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/reset`, {
                 method: "POST",
               });
+              invalidateExtensionFrames(ext.id);
             },
             t("Extension reset to built-in")
           ),
@@ -651,6 +672,7 @@ export function ExtensionsTab({
                       await apiFetch(`/extensions/${encodeURIComponent(ext.id)}?purge_db=true`, {
                         method: "DELETE",
                       });
+                      invalidateExtensionFrames(ext.id);
                     },
                     t("Extension deleted")
                   );
@@ -663,51 +685,40 @@ export function ExtensionsTab({
           </div>
         </div>
 
-        {clusterEnableId === ext.id && (
-          <form
-            class="ext-admin-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (busy || !adminPass) return;
-              void runAction(
-                ext.id,
-                async () => {
-                  await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/enable`, {
-                    method: "POST",
-                    body: {
-                      mode: "cluster",
-                      content_hash: ext.content_hash,
-                      admin_passphrase: adminPass,
-                    },
-                  });
-                  setClusterEnableId(null);
-                  setAdminPass("");
-                },
-                t("Extension enabled")
-              );
-            }}
-          >
-            <input
-              type="password"
-              class="small"
-              autoComplete="current-password"
-              placeholder={t("Enter local admin password")}
-              value={adminPass}
-              onInput={(e) => setAdminPass(e.currentTarget.value)}
-            />
-            <button type="submit" class="btn-primary btn-xs" disabled={busy || !adminPass}>
-              {t("Enable")}
-            </button>
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              onClick={() => {
-                setClusterEnableId(null);
-                setAdminPass("");
-              }}
-            >
-              {t("Cancel")}
-            </button>
+        {review?.id === ext.id && review.hash === ext.content_hash && review.scope === ext.scope && (
+          <form class="form-box" onSubmit={(e) => {
+            e.preventDefault();
+            if (busy || composing.current || (review.scope === "cluster" && (!isClusterAdmin || !adminPass))) return;
+            const body = {
+              mode: review.scope, content_hash: review.hash, permissions: review.selected,
+              ...(review.scope === "cluster" ? { admin_passphrase: adminPass } : {}),
+            };
+            setAdminPass("");
+            void runAction(review.id, async () => {
+              await apiFetch("/extensions/" + encodeURIComponent(review.id) + "/enable", { method: "POST", body });
+              setReview(null);
+            }, t("Extension approved"));
+          }}>
+            <strong>{t("Requested permissions")}</strong>
+            <div class="mono xs muted" style={{ overflowWrap: "anywhere" }}>BLAKE3 {review.hash}</div>
+            {review.permissions.length ? review.permissions.map(permission => (
+              <label key={permission} class="row gap-1 mono small">
+                <input type="checkbox" checked={review.selected.includes(permission)} disabled={busy} onChange={e => {
+                  const checked = e.currentTarget.checked;
+                  setReview(cur => cur && { ...cur, selected: checked ? [...cur.selected, permission] : cur.selected.filter(p => p !== permission) });
+                }} /> {permission}
+              </label>
+            )) : <span class="muted small">{locale === "zh" ? "此版本未请求权限" : "This version requests no permissions"}</span>}
+            {review.scope === "cluster" && <input type="password" class="small" autoComplete="current-password"
+              aria-label={t("Enter local admin password")} placeholder={t("Enter local admin password")} value={adminPass}
+              onCompositionStart={startComposition} onCompositionEnd={endComposition}
+              onInput={e => setAdminPass(e.currentTarget.value)} />}
+            <div class="row gap-1">
+              <button type="submit" class="btn-primary btn-xs" disabled={busy || (review.scope === "cluster" && (!isClusterAdmin || !adminPass))}>
+                {review.scope === "cluster" ? t("Approve cluster") : t("Approve locally")}
+              </button>
+              <button type="button" class="btn-ghost btn-xs" disabled={busy} onClick={() => { setReview(null); setAdminPass(""); }}>{t("Cancel")}</button>
+            </div>
           </form>
         )}
 
@@ -865,6 +876,7 @@ export function ExtensionsTab({
                   class="mono"
                   placeholder="my-extension"
                   value={newExtId}
+                  onCompositionStart={startComposition} onCompositionEnd={endComposition}
                   onInput={(e) => setNewExtId(e.currentTarget.value)}
                 />
               </label>
@@ -874,6 +886,7 @@ export function ExtensionsTab({
                   type="text"
                   placeholder={t("Optional")}
                   value={newExtName}
+                  onCompositionStart={startComposition} onCompositionEnd={endComposition}
                   onInput={(e) => setNewExtName(e.currentTarget.value)}
                 />
               </label>
@@ -884,6 +897,7 @@ export function ExtensionsTab({
                 type="text"
                 placeholder={t("What does this extension do?")}
                 value={newExtDesc}
+                onCompositionStart={startComposition} onCompositionEnd={endComposition}
                 onInput={(e) => setNewExtDesc(e.currentTarget.value)}
               />
             </label>

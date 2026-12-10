@@ -440,6 +440,14 @@ impl SyncEngine {
     ) -> Result<bool> {
         let value: Value =
             serde_json::from_str(&op.payload).map_err(|_| Error::bad("invalid operation JSON"))?;
+        let config_event = match op.kind.as_str() {
+            "ext.upsert" => Some(("extension.updated", value["id"].clone())),
+            "ext.file" | "ext.kv" => Some(("extension.updated", value["ext_id"].clone())),
+            "provider.upsert" | "model.upsert" | "mcp.upsert" => {
+                Some(("catalog.updated", value["id"].clone()))
+            }
+            _ => None,
+        };
         let change = if op.kind == "baseline.import" {
             let hash =
                 blobs::hex_decode_32(value["snapshot_blob_hash"].as_str().unwrap_or_default())?;
@@ -473,14 +481,14 @@ impl SyncEngine {
             let mcp_change = if let Change::Config(config) = &change && let config_records::ConfigRecord::Mcp(m) = config.as_ref() {
                 Some(crate::cluster::ledger::McpChange {id: m.id, cancel_login: true, evict_pool: true})
             } else { None };
-            let applied = s.transaction_silent(|tx| {
+            let (applied, fresh) = s.transaction_silent(|tx| {
                 let at = scope.watermark(tx, epoch, &writer)?;
-                if at >= op.seq {return Ok(true);}
-                if at.checked_add(1) != Some(op.seq) {return Ok(false);}
+                if at >= op.seq {return Ok((true, false));}
+                if at.checked_add(1) != Some(op.seq) {return Ok((false, false));}
                 if tx.prepare_cached("SELECT 1 FROM epoch_barriers WHERE scope=?")?.exists([scope.name()])? {
                     return Err(Error::conflict("epoch barrier pending"));
                 }
-                if !change.apply(tx, &writer, &ceiling)? {return Ok(false);}
+                if !change.apply(tx, &writer, &ceiling)? {return Ok((false, false));}
                 tx.execute("INSERT INTO ops(scope,epoch,writer_id,seq,op_id,op_type,payload_json,created_at)
                             VALUES(?,?,?,?,?,?,?,?)",
                     params![scope.name(),epoch,writer,op.seq,op.id,op.kind,op.payload,crate::utc::now_ms()])?;
@@ -488,19 +496,13 @@ impl SyncEngine {
                 tx.execute("INSERT INTO sync_watermarks(scope,epoch,writer_id,applied_seq) VALUES(?,?,?,?)
                             ON CONFLICT(scope,epoch,writer_id) DO UPDATE SET applied_seq=excluded.applied_seq",cursor)?;
                 tx.execute("DELETE FROM op_staging WHERE scope=? AND epoch=? AND writer_id=? AND seq=?",cursor)?;
-                Ok(true)
+                Ok((true, true))
             })?;
-            if applied {
+            if fresh {
                 if let Some(c) = mcp_change {s.mcp.apply_sync_change(c);s.publish_global("mcp.updated", json!({"id":c.id}));}
-                let event = match op.kind.as_str() {
-                    "entry.upsert" | "entry.revision" | "snapshot.create" => "vfs.updated",
-                    "comment.upsert" => "comment.updated",
-                    "placement.upsert" | "link.upsert" => "canvas.changed",
-                    "ext.upsert" | "ext.file" | "ext.kv" => "extension.updated",
-                    "provider.upsert" | "model.upsert" | "mcp.upsert" => "catalog.updated",
-                    _ => "graph.changed",
-                };
-                s.publish_global(event, json!({"op":"sync"}));
+                if let Some((name, id)) = config_event {
+                    s.publish_global(name, json!({"op":"sync","id":id}));
+                }
             }
             Ok(applied)
         }).await

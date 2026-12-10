@@ -201,14 +201,15 @@ export function ClusterPeerRow({
   const noData =
     !peer.acl.data.catalog_read && !peer.acl.data.secrets_read && !peer.acl.data.sessions_read;
   const canAdminManage = isSelfAdmin && !peer.is_admin;
-  const hasDetail = Boolean(conn || peer.net || peer.sync?.last_sync_at || peer.sync?.last_sync_error);
+  const watermarks = Object.entries(peer.sync?.watermarks || {});
+  const hasDetail = Boolean(conn || peer.net || peer.sync);
   const isHostPeer = Boolean(PROXIED_NODE_ID && hostClusterStatus?.self.node_id === peer.node_id);
   const canOpenWebui = !PROXIED_NODE_ID
-    ? peer.online && !peer.expired && Boolean(peer.can_proxy_api)
+    ? peer.online && !peer.expired && !peer.revoked && Boolean(peer.can_proxy_api)
     : !isHostPeer &&
       Boolean(
         hostClusterStatus?.peers.some(
-          (hp) => hp.node_id === peer.node_id && hp.online && !hp.expired && hp.can_proxy_api
+          (hp) => hp.node_id === peer.node_id && hp.online && !hp.expired && !hp.revoked && hp.can_proxy_api
         )
       );
 
@@ -364,6 +365,15 @@ export function ClusterPeerRow({
                 </Kv>
               )}
             </div>
+            {peer.sync && <div class="obs-section" style="margin-top:8px">
+              <div class="muted xs">{locale === "zh" ? "已应用的同步水位" : "Applied sync watermarks"}</div>
+              {watermarks.length ? <table class="obs-table mono xs">
+                <thead><tr><th scope="col">{locale === "zh" ? "数据域" : "Scope"}</th><th scope="col">{locale === "zh" ? "代次" : "Epoch"}</th><th scope="col">{locale === "zh" ? "已应用序号" : "Applied sequence"}</th></tr></thead>
+                <tbody>{watermarks.map(([scope, mark]) => <tr key={scope}>
+                  <th scope="row">{scope}</th><td>{mark.epoch}</td><td>{mark.applied_seq}</td>
+                </tr>)}</tbody>
+              </table> : <div class="muted xs">{locale === "zh" ? "尚无已应用的水位" : "No applied watermarks yet"}</div>}
+            </div>}
             {conn && conn.paths.length > 0 && (
               <div class="obs-section" style="margin-top:8px">
                 <div class="muted xs">{t("Paths")} ({conn.paths.length})</div>

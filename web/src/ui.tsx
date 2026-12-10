@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { acquireMediaUrl, copyText } from "./api.ts";
+import { copyText } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type { IconName } from "./Icons.tsx";
@@ -881,56 +881,18 @@ export function CopyBtn({ text, label }: { text: string; label?: string }) {
 }
 
 export function Lightbox({
-  attachmentId,
   directSrc,
   onClose,
 }: {
-  attachmentId?: string | null;
   directSrc?: { url: string; alt?: string } | null;
   onClose: () => void;
 }) {
   const { t } = useI18n();
-  const [url, setUrl] = useState<string | null>(null);
-  const [altId, setAltId] = useState<string>("");
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    if (directSrc) {
-      setUrl(directSrc.url);
-      setAltId(directSrc.alt || "Image");
-      return;
-    }
-    if (!attachmentId) {
-      setUrl(null);
-      return;
-    }
-    let alive = true;
-    let release: (() => void) | null = null;
-    setAltId(attachmentId);
-    acquireMediaUrl(attachmentId)
-      .then((handle) => {
-        if (!alive) {
-          handle.release();
-          return;
-        }
-        release = handle.release;
-        setUrl(handle.url);
-      })
-      .catch(() => {
-        if (alive) onCloseRef.current();
-      });
-    return () => {
-      alive = false;
-      release?.();
-    };
-  }, [attachmentId, directSrc]);
-
-  const isOpen = Boolean((attachmentId || directSrc) && url);
+  const url = directSrc?.url;
 
   return (
     <ModalDialog
-      open={isOpen}
+      open={Boolean(url)}
       onClose={onClose}
       ariaLabel={t("Close preview")}
       className="lightbox-dialog"
@@ -939,7 +901,7 @@ export function Lightbox({
         <button type="button" class="lightbox-close" aria-label={t("Close preview")} onClick={onClose}>
           <Icon n="x" s={18} />
         </button>
-        {url && <img src={url} alt={altId} onClick={(e) => e.stopPropagation()} />}
+        {url && <img src={url} alt={directSrc?.alt || ""} onClick={(e) => e.stopPropagation()} />}
       </div>
     </ModalDialog>
   );

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   apiFetch,
   errorMessage,
@@ -36,6 +36,7 @@ export interface UsageViewProps {
   branchFilter: string;
   onChangeBranchFilter: (branchId: string) => void;
   onOpenBranch?: (branchId: string) => void;
+  onInspectRun: (branchId: string, runId: string) => void;
 }
 
 export function UsageView({
@@ -45,6 +46,7 @@ export function UsageView({
   branchFilter,
   onChangeBranchFilter,
   onOpenBranch,
+  onInspectRun,
 }: UsageViewProps) {
   const { locale, t } = useI18n();
   const [summary, setSummary] = useState<CallsSummary | null>(null);
@@ -54,6 +56,7 @@ export function UsageView({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [err, setErr] = useState("");
+  const request = useRef<AbortController | null>(null);
 
   const modelsById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
   const branchesById = useMemo(() => new Map(branches.map((b) => [b.id, b])), [branches]);
@@ -64,6 +67,9 @@ export function UsageView({
     bidOverride?: string,
     rangeOverride?: TimeRange
   ) => {
+    request.current?.abort();
+    const ctrl = new AbortController();
+    request.current = ctrl;
     setErr("");
     if (append) setLoadingMore(true);
     else setLoading(true);
@@ -82,21 +88,25 @@ export function UsageView({
     if (after) params.set("after", after);
     try {
       const [sum, list] = await Promise.all([
-        apiFetch<CallsSummary>(`/calls/summary${sumQ}`),
-        apiFetch<LlmCallInfo[]>(`/calls?${params.toString()}`),
+        apiFetch<CallsSummary>(`/runs/summary${sumQ}`, { signal: ctrl.signal }),
+        apiFetch<LlmCallInfo[]>(`/runs?${params.toString()}`, { signal: ctrl.signal }),
       ]);
+      if (ctrl.signal.aborted) return;
       setSummary(sum);
       setCalls((prev) => (append ? [...prev, ...list] : list));
     } catch (e) {
-      setErr(errorMessage(e));
+      if (!ctrl.signal.aborted) setErr(errorMessage(e));
     } finally {
-      setLoading(false);
-      setLoadingMore(false);
+      if (!ctrl.signal.aborted) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   };
 
   useEffect(() => {
     void load("", false, branchFilter, range);
+    return () => request.current?.abort();
   }, [branchFilter, range]);
 
   const totalInput = totalInputTokens(summary);
@@ -307,7 +317,7 @@ export function UsageView({
                       <div class="call-head-main">
                         <div class="row gap-1" style="flex-wrap:wrap">
                           <span class="mono">{model ? model.model_key : c.model_id}</span>
-                          <span class={`pill pill-${c.status}`}>{statusText(c.status, locale)}</span>
+                          <span class={`pill pill-${c.outcome}`}>{statusText(c.outcome, locale)} · #{c.attempt_no}</span>
                           {c.reasoning_effort && <span class="pill">{c.reasoning_effort}</span>}
                           {c.cache_ttl && <span class="pill">TTL {c.cache_ttl}</span>}
                           {(c.retry_count ?? 0) > 0 && (
@@ -339,7 +349,12 @@ export function UsageView({
                         </div>
                       </div>
                     </button>
-                    {expanded && <CallTelemetryDetail call={c} nodeNameById={nodeNameById} showRawJson />}
+                    {expanded && <>
+                      {c.branch_id && <button class="btn-ghost btn-xs" onClick={() => onInspectRun(c.branch_id!, c.id)}>
+                        <Icon n="eye" s={13} />{locale === "zh" ? "查看本次实际输入" : "Inspect sent input"}
+                      </button>}
+                      <CallTelemetryDetail call={c} nodeNameById={nodeNameById} showRawJson />
+                    </>}
                   </div>
                 );
               })

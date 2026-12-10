@@ -1,13 +1,15 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, downloadAuthPath, errorMessage, formatBytesCompact } from "./api.ts";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { apiFetch, downloadAuthPath, entryRawPath, errorMessage, formatBytesCompact } from "./api.ts";
 import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { formatRelTimeLoc, useI18n } from "./i18n.ts";
-import { Icon, type IconName } from "./Icons.tsx";
+import { Icon } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
-import type { BlockDetailResp, BlockView, BranchInfo, ComposerNodeRef } from "./types.ts";
+import type { BranchInfo, ComposerNodeRef, VfsEntryInfo, VfsReadResp } from "./types.ts";
 import { ContextMenu, EmptyState, SkeletonLines, shouldAllowNativeContextMenu } from "./ui.tsx";
 import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
+import { useDirectoryEntries } from "./useDirectoryEntries.ts";
+import { classifyVfsEntry } from "./vfsUtils.ts";
 
 export const RIGHT_DRAWER_DEFAULT_WIDTH = 420;
 export const RIGHT_DRAWER_MIN_WIDTH = 320;
@@ -17,64 +19,174 @@ export function clampRightDrawerWidth(w: number): number {
   return Math.max(RIGHT_DRAWER_MIN_WIDTH, Math.min(RIGHT_DRAWER_MAX_WIDTH, Math.round(w)));
 }
 
-function nodeIcon(kind: string): IconName {
-  if (kind === "artifact") return "layout";
-  if (kind === "doc") return "fileText";
-  if (kind === "file") return "paperclip";
-  if (kind === "canvas") return "network";
-  if (kind.includes("pr")) return "gitPr";
-  if (kind.includes("issue")) return "circleDot";
-  return "box";
-}
-
 export interface RightDrawerProps {
   mode: "canvas_companion" | "chat_companion";
   width: number;
   theme: "light" | "dark";
   activeBranch: BranchInfo | null;
-  refreshNonce: number;
+  directoryPath: string;
   onChangeWidth: (w: number) => void;
   onClose: () => void;
   onOpenCanvas: () => void;
   onOpenChat: () => void;
   onCreateBranch: () => void;
   onReferenceNode?: (node: ComposerNodeRef) => void;
-  onOpenWorkbench?: (nodeId: string) => void;
-  onOpenDoc?: (docId: string) => void;
-  onLocateNode?: (nodeId: string) => void;
-  onDeleteNode?: (node: BlockView) => void;
+  onOpenDoc: (entryId: string) => void;
+  onOpenVfsPath: (path: string) => void;
+  onLocateNode?: (entryId: string) => void;
+  onDeleteNode?: (entry: VfsEntryInfo) => void;
   chatContent?: ComponentChildren;
 }
 
-export function RightDrawer({
-  mode,
-  width,
-  theme,
-  activeBranch,
-  refreshNonce,
-  onChangeWidth,
-  onClose,
-  onOpenCanvas,
-  onOpenChat,
-  onCreateBranch,
-  onReferenceNode,
-  onOpenWorkbench,
-  onOpenDoc,
-  onLocateNode,
-  onDeleteNode,
-  chatContent,
-}: RightDrawerProps) {
+function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
+  entry: VfsEntryInfo;
+  theme: "light" | "dark";
+  onOpenVfsPath: (path: string) => void;
+}) {
   const { locale, t } = useI18n();
-  const [resizing, setResizing] = useState(false);
-  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
-  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
+  const info = classifyVfsEntry(entry);
+  const [textPreview, setTextPreview] = useState<VfsReadResp | null>(null);
+  const [extension, setExtension] = useState<{ title: string; props: unknown } | null>(null);
+  const [error, setError] = useState("");
+  const directory = entry.entry_type === "dir";
+  const listing = useDirectoryEntries(directory ? entry.path : null);
+  const multiHead = entry.heads.length > 1;
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setError("");
+    const path = encodeURIComponent(entry.path);
+    const read = async () => {
+      if (entry.entry_type === "ext" && entry.entry_id && entry.revision_id) {
+        const node = await apiFetch<{ title: string; props: unknown }>(
+          `/entries/${encodeURIComponent(entry.entry_id)}/ext?rev=${encodeURIComponent(entry.revision_id)}`, { signal: ctrl.signal }
+        );
+        if (!ctrl.signal.aborted) setExtension(node);
+      } else if (entry.entry_type === "file" && info.isTextPreferred && !multiHead) {
+        const result = await apiFetch<VfsReadResp>(`/vfs/file?path=${path}&max_bytes=65536`, { signal: ctrl.signal });
+        if (ctrl.signal.aborted) return;
+        if (result.entry.entry_id !== entry.entry_id || result.entry.revision_id !== entry.revision_id) {
+          setError(locale === "zh" ? "文件已变更。请在文件中查看当前版本。" : "The file changed. Open it in Files to see its current revision.");
+        } else setTextPreview(result);
+      }
+    };
+    void read().catch((e) => { if (!ctrl.signal.aborted) setError(errorMessage(e)); });
+    return () => ctrl.abort();
+  }, [entry.entry_type, entry.entry_id, entry.path, entry.revision_id, info.isTextPreferred, multiHead, locale]);
 
-  const [nodes, setNodes] = useState<BlockView[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [err, setErr] = useState("");
-  const [filter, setFilter] = useState<"all" | "artifact" | "doc" | "file">("all");
+  if (error || listing.error) return <div class="err-inline small" role="status">{error || listing.error}</div>;
+  if (multiHead) return <p class="muted small">{locale === "zh" ? `有 ${entry.heads.length} 个版本头。打开文件可查看冲突。` : `This file has ${entry.heads.length} revision heads. Open it to review the conflict.`}</p>;
+  if (directory) {
+    if (listing.loading) return <SkeletonLines rows={3} compact />;
+    const children = listing.entries;
+    const metaEntry = entry.meta_json?.entry_file;
+    const entryFile = typeof metaEntry === "string" && metaEntry ||
+      children.find((child) => child.entry_type === "file" && child.name.toLowerCase() === "index.html")?.name ||
+      children.find((child) => child.entry_type === "file" && child.name === "deck.json")?.name;
+    const kind = entryFile && /\.svg$/i.test(entryFile) ? "svg"
+      : entryFile && /(?:^|\/)deck\.json$/i.test(entryFile) ? "slides"
+      : entryFile && /\.(md|markdown)$/i.test(entryFile) ? "markdown" : "html";
+    return <>
+      {entryFile && <div class="drawer-artifact-frame"><ArtifactPreview vfsDir={entry.path} artifactType={kind} entryFile={entryFile} revKey={listing.cursor} theme={theme} /></div>}
+      <div class="drawer-note-body">
+        {!children.length && <p class="muted small">{locale === "zh" ? "空目录" : "Empty folder"}</p>}
+        {children.slice(0, 50).map((child) => (
+          <button type="button" class="drawer-node-main" key={child.entry_id || child.path} onClick={() => onOpenVfsPath(child.path)}>
+            <Icon n={classifyVfsEntry(child).icon} s={14} /><span class="truncate">{child.name}</span>
+          </button>
+        ))}
+        {children.length > 50 && <button type="button" class="btn-ghost btn-xs" onClick={() => onOpenVfsPath(entry.path)}>{t("Open in Files")} ({children.length})</button>}
+      </div>
+    </>;
+  }
+  if (entry.entry_type === "ext") {
+    return extension ? <div class="drawer-note-body"><strong>{extension.title}</strong><pre class="code-box">{JSON.stringify(extension.props, null, 2)}</pre></div> : <SkeletonLines rows={3} compact />;
+  }
+  const download = entry.entry_id && entry.revision_id ? entryRawPath(entry.entry_id, entry.revision_id) : null;
+  if (info.isTextPreferred && !textPreview) return <SkeletonLines rows={3} compact />;
+  return <div class="drawer-note-body">
+    {typeof textPreview?.content === "string" ? <>
+      {info.category === "markdown" ? <Markdown text={textPreview.content} /> : <pre class="code-box">{textPreview.content}</pre>}
+      {textPreview.truncated && <p class="muted xs">{locale === "zh" ? "仅显示文件开头" : "Showing the beginning of this file"}</p>}
+    </> : <p class="muted small">{locale === "zh" ? info.labelZh : info.labelEn} · {formatBytesCompact(entry.byte_len)}</p>}
+    {download && <button type="button" class="btn-ghost btn-xs" onClick={() => {
+      void downloadAuthPath(download, entry.name)
+        .catch((e) => setError(errorMessage(e)));
+    }}><Icon n="download" s={12} />{t("Download")}</button>}
+  </div>;
+}
+
+function WorkspaceCompanion({ directoryPath, theme, activeBranch, onOpenDoc, onOpenVfsPath,
+  onReferenceNode, onLocateNode, onDeleteNode, onOpenCanvas, onClose }: RightDrawerProps) {
+  const { locale, t } = useI18n();
+  const { entries, loading, error } = useDirectoryEntries(directoryPath);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<BlockDetailResp | null>(null);
+  const [limit, setLimit] = useState(100);
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  useEffect(() => setMenu(null), [entries]);
+  const identity = (entry: VfsEntryInfo) => entry.entry_id || entry.path;
+  const selected = selectedId ? entries.find((entry) => identity(entry) === selectedId) : null;
+  const openEntry = (entry: VfsEntryInfo) => {
+    if (entry.entry_type === "file" && entry.entry_id && classifyVfsEntry(entry).category === "markdown") onOpenDoc(entry.entry_id);
+    else onOpenVfsPath(entry.path);
+  };
+  const reference = (entry: VfsEntryInfo) => {
+    if (entry.entry_id) onReferenceNode?.({ id: entry.entry_id, title: entry.name, kind: entry.entry_type });
+  };
+  const menuFor = (entry: VfsEntryInfo): ContextMenuItem[] => {
+    const id = entry.entry_id;
+    const items: ContextMenuItem[] = [
+      { key: "preview", label: t("Preview"), icon: "eye", onSelect: () => setSelectedId(identity(entry)) },
+      { key: "files", label: t("Open in Files"), icon: "folderOpen", onSelect: () => onOpenVfsPath(entry.path) },
+    ];
+    if (id && activeBranch && onReferenceNode) items.push({ key: "ref", label: t("Reference in chat"), icon: "atSign", onSelect: () => reference(entry) });
+    if (id && onLocateNode) items.push({ key: "locate", label: t("Locate on Canvas"), icon: "crosshair", onSelect: () => onLocateNode(id) });
+    if (id && onDeleteNode) items.push({ key: "delete", label: t("Delete"), icon: "trash", danger: true, onSelect: () => onDeleteNode(entry) });
+    return items;
+  };
+  return <div class="right-drawer-inner">
+    <div class="right-drawer-head">
+      <div class="row gap-1 truncate" style="flex:1;min-width:0">
+        {selected && <button type="button" class="btn-icon btn-xs" aria-label={t("Back to list")} onClick={() => setSelectedId(null)}><Icon n="chevron" s={14} cls="icon-flip-left" /></button>}
+        <Icon n={selected ? classifyVfsEntry(selected).icon : "folderOpen"} s={14} />
+        <span class="right-drawer-title truncate" title={selected?.path || directoryPath}>{selected?.name || directoryPath}</span>
+      </div>
+      {selected?.entry_type === "file" && classifyVfsEntry(selected).category === "markdown" && <button type="button" class="btn-primary btn-xs" onClick={() => openEntry(selected)}>{t("Edit")}</button>}
+      <button type="button" class="btn-icon btn-xs" title={t("Open in Files")} aria-label={t("Open in Files")} onClick={() => onOpenVfsPath(selected?.path || directoryPath)}><Icon n="folderOpen" s={14} /></button>
+      {!selected && <button type="button" class="btn-icon btn-xs" title={t("Open Canvas")} aria-label={t("Open Canvas")} onClick={onOpenCanvas}><Icon n="network" s={14} /></button>}
+      <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}><Icon n="x" s={14} /></button>
+    </div>
+    {selected ? <div class="right-drawer-preview no-scrollbar">
+      <DrawerEntryPreview key={JSON.stringify([selected.entry_id, selected.path, selected.heads])} entry={selected} theme={theme} onOpenVfsPath={onOpenVfsPath} />
+    </div> : <div class="right-drawer-list no-scrollbar">
+      {error && <div class="err-inline small" role="status">{error}</div>}
+      {loading && !entries.length && <SkeletonLines rows={4} compact />}
+      {!loading && !error && !entries.length && <EmptyState compact icon="folder" title={locale === "zh" ? "空目录" : "Empty folder"} />}
+      {entries.slice(0, limit).map((entry) => <div key={entry.entry_id || entry.path} class="drawer-node-row" onContextMenu={(e) => {
+        if (shouldAllowNativeContextMenu(e)) return;
+        e.preventDefault();
+        setMenu({ x: e.clientX, y: e.clientY, ariaLabel: entry.name, items: menuFor(entry) });
+      }}>
+        <button type="button" class="drawer-node-main" onClick={() => setSelectedId(identity(entry))}>
+          <span class="drawer-node-ic"><Icon n={classifyVfsEntry(entry).icon} s={14} /></span>
+          <span class="drawer-node-meta"><span class="drawer-node-title truncate">{entry.name}</span><span class="drawer-node-sub">{formatRelTimeLoc(entry.updated_at, locale)}</span></span>
+        </button>
+        {onReferenceNode && activeBranch && entry.entry_id && <button type="button" class="btn-icon btn-xs drawer-node-ref" title={t("Reference in chat")} aria-label={t("Reference in chat")} onClick={() => reference(entry)}><Icon n="atSign" s={13} /></button>}
+        <button type="button" class="btn-icon btn-xs" aria-label={t("More actions")} aria-haspopup="menu" onClick={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          setMenu({ x: rect.left, y: rect.bottom, ariaLabel: entry.name, items: menuFor(entry) });
+        }}><Icon n="more" s={14} /></button>
+      </div>)}
+      {entries.length > limit && <button type="button" class="btn-ghost btn-sm" onClick={() => setLimit((count) => count + 100)}>{locale === "zh" ? "显示更多" : "Show more"}</button>}
+    </div>}
+    <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+  </div>;
+}
+
+export function RightDrawer(props: RightDrawerProps) {
+  const { mode, activeBranch, width, chatContent, onChangeWidth, onClose, onOpenChat, onCreateBranch } = props;
+  const { t } = useI18n();
+  const [resizing, setResizing] = useState(false);
+  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
 
   useEffect(() => {
     if (!resizing) return;
@@ -93,65 +205,6 @@ export function RightDrawer({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [resizing, onChangeWidth]);
-
-  useEffect(() => {
-    if (mode !== "canvas_companion") return;
-    let alive = true;
-    setLoading(true);
-    setErr("");
-    apiFetch<{ blocks?: BlockView[] }>("/blocks?recursive=true")
-      .then((res) => {
-        if (!alive) return;
-        const list = (Array.isArray(res?.blocks) ? res.blocks : []).filter(
-          (b) => b.kind === "doc" || b.kind === "artifact" || b.kind === "file" || b.kind.startsWith("ext:")
-        );
-        const sorted = [...list].sort(
-          (a, b) => (b.updated_at || 0) - (a.updated_at || 0)
-        );
-        setNodes(sorted);
-        if (selectedId && !sorted.some((n) => n.id === selectedId)) {
-          setSelectedId(null);
-          setDetail(null);
-        }
-      })
-      .catch((e) => {
-        if (alive) setErr(errorMessage(e));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [mode, refreshNonce]);
-
-  useEffect(() => {
-    if (mode !== "canvas_companion" || !selectedId) {
-      setDetail(null);
-      return;
-    }
-    let alive = true;
-    apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(selectedId)}`)
-      .then((resp) => {
-        if (alive) setDetail(resp);
-      })
-      .catch(() => {
-        if (alive) setDetail(null);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [mode, selectedId, refreshNonce]);
-
-  const filteredNodes = useMemo(() => {
-    if (filter === "all") return nodes;
-    return nodes.filter((n) => n.kind === filter);
-  }, [nodes, filter]);
-
-  const selectedNode = useMemo(
-    () => (selectedId ? nodes.find((n) => n.id === selectedId) || detail?.block || null : null),
-    [selectedId, nodes, detail]
-  );
 
   const onResizeStart = (e: PointerEvent) => {
     if (e.button !== 0) return;
@@ -193,7 +246,7 @@ export function RightDrawer({
     <aside
       class={`right-drawer ${resizing ? "is-resizing" : ""}`}
       style={`--drawer-w:${width}px`}
-      aria-label={mode === "chat_companion" ? t("Chat Companion") : t("Canvas & Artifacts")}
+      aria-label={mode === "chat_companion" ? t("Chat Companion") : t("Workspace Files")}
     >
       <div
         class={`right-drawer-resizer desktop-only ${resizing ? "is-active" : ""}`}
@@ -262,297 +315,8 @@ export function RightDrawer({
           )}
         </div>
       ) : (
-        <div class="right-drawer-inner">
-          <div class="right-drawer-head">
-            {selectedNode ? (
-              <div class="row gap-1 truncate" style="min-width:0;flex:1">
-                <button
-                  type="button"
-                  class="btn-icon btn-xs"
-                  title={t("Back to list")}
-                  aria-label={t("Back to list")}
-                  onClick={() => setSelectedId(null)}
-                >
-                  <Icon n="chevron" s={14} cls="icon-flip-left" />
-                </button>
-                <Icon n={nodeIcon(selectedNode.kind)} s={14} />
-                <span class="right-drawer-title truncate">{selectedNode.title || selectedNode.kind}</span>
-              </div>
-            ) : (
-              <div class="row gap-1 truncate" style="min-width:0;flex:1">
-                <Icon n="layout" s={14} />
-                <span class="right-drawer-title truncate">{t("Canvas & Artifacts")}</span>
-              </div>
-            )}
-            <div class="row gap-1">
-              {selectedNode && onReferenceNode && activeBranch && (
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  title={t("Reference in chat")}
-                  onClick={() =>
-                    onReferenceNode({
-                      id: selectedNode.id,
-                      title: selectedNode.title || selectedNode.kind,
-                      kind: selectedNode.kind,
-                    })
-                  }
-                >
-                  <Icon n="atSign" s={12} />
-                  <span>{t("Reference in chat")}</span>
-                </button>
-              )}
-              {selectedNode && selectedNode.kind === "doc" && onOpenDoc && (
-                <button
-                  type="button"
-                  class="btn-primary btn-xs"
-                  title={locale === "zh" ? "全页编辑文档" : "Open Doc Editor"}
-                  onClick={() => onOpenDoc(selectedNode.id)}
-                >
-                  <Icon n="expand" s={12} />
-                  <span>{locale === "zh" ? "编辑" : "Edit"}</span>
-                </button>
-              )}
-              {selectedNode && selectedNode.kind === "artifact" && onOpenWorkbench && (
-                <button
-                  type="button"
-                  class="btn-icon btn-xs"
-                  title={t("Open Workbench")}
-                  aria-label={t("Open Workbench")}
-                  onClick={() => onOpenWorkbench(selectedNode.id)}
-                >
-                  <Icon n="expand" s={13} />
-                </button>
-              )}
-              {!selectedNode && (
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  title={t("Open in Canvas")}
-                  onClick={onOpenCanvas}
-                >
-                  <Icon n="network" s={12} />
-                  <span>{t("Canvas")}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                class="btn-icon btn-xs"
-                title={t("Close")}
-                aria-label={t("Close")}
-                onClick={onClose}
-              >
-                <Icon n="x" s={14} />
-              </button>
-            </div>
-          </div>
-
-          {!selectedNode ? (
-            <>
-              <div class="right-drawer-filters">
-                {(["all", "doc", "artifact", "file"] as const).map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    class={`right-filter-pill ${filter === f ? "active" : ""}`}
-                    onClick={() => setFilter(f)}
-                  >
-                    {f === "all"
-                      ? t("All")
-                      : f === "artifact"
-                        ? t("Artifacts")
-                        : f === "doc"
-                          ? locale === "zh"
-                            ? "文档"
-                            : "Docs"
-                          : locale === "zh"
-                            ? "文件"
-                            : "Files"}
-                  </button>
-                ))}
-              </div>
-              <div class="right-drawer-list no-scrollbar">
-                {err && <div class="err-inline small">{err}</div>}
-                {loading && nodes.length === 0 && (
-                  <div style="padding:8px">
-                    <SkeletonLines rows={4} compact />
-                  </div>
-                )}
-                {!loading && filteredNodes.length === 0 && (
-                  <EmptyState
-                    compact
-                    icon="layout"
-                    title={t("No canvas items yet")}
-                    description={t("Create a note or artifact on the canvas, or pin any reply here.")}
-                    actions={
-                      <button type="button" class="btn-ghost btn-sm" onClick={onOpenCanvas}>
-                        <Icon n="network" s={13} />
-                        <span>{t("Open Canvas")}</span>
-                      </button>
-                    }
-                  />
-                )}
-                {filteredNodes.map((n) => (
-                  <div
-                    key={n.id}
-                    class="drawer-node-row"
-                    onContextMenu={(e) => {
-                      if (shouldAllowNativeContextMenu(e)) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const menuItems: ContextMenuItem[] = [
-                        {
-                          key: "preview",
-                          label: t("Preview"),
-                          icon: "eye",
-                          onSelect: () => setSelectedId(n.id),
-                        },
-                      ];
-                      if (n.kind === "artifact" && onOpenWorkbench) {
-                        menuItems.push({
-                          key: "wb",
-                          label: t("Open Workbench"),
-                          icon: "expand",
-                          onSelect: () => onOpenWorkbench(n.id),
-                        });
-                      }
-                      if (onReferenceNode && activeBranch) {
-                        menuItems.push({
-                          key: "ref",
-                          label: t("Reference in chat"),
-                          icon: "atSign",
-                          onSelect: () =>
-                            onReferenceNode({
-                              id: n.id,
-                              title: n.title || n.kind,
-                              kind: n.kind,
-                            }),
-                        });
-                      }
-                      if (onLocateNode) {
-                        menuItems.push({
-                          key: "locate",
-                          label: t("Locate on Canvas"),
-                          icon: "crosshair",
-                          onSelect: () => onLocateNode(n.id),
-                        });
-                      }
-                      if (onDeleteNode) {
-                        menuItems.push({ type: "separator", key: "sep-del" });
-                        menuItems.push({
-                          key: "del",
-                          label: t("Delete"),
-                          icon: "trash",
-                          danger: true,
-                          onSelect: () => onDeleteNode(n),
-                        });
-                      }
-                      setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: n.title || n.kind, items: menuItems });
-                    }}
-                  >
-                    <button
-                      type="button"
-                      class="drawer-node-main"
-                      onClick={() => setSelectedId(n.id)}
-                    >
-                      <span class={`drawer-node-ic kind-${n.kind}`}>
-                        <Icon n={nodeIcon(n.kind)} s={14} />
-                      </span>
-                      <span class="drawer-node-meta">
-                        <span class="drawer-node-title truncate">{n.title || n.kind}</span>
-                        <span class="drawer-node-sub">
-                          <span>{formatRelTimeLoc(n.updated_at || n.created_at, locale)}</span>
-                          {n.open_comment_count > 0 && (
-                            <span class="drawer-comment-count">
-                              <Icon n="message" s={11} />
-                              {n.open_comment_count}
-                            </span>
-                          )}
-                        </span>
-                      </span>
-                    </button>
-                    {onReferenceNode && activeBranch && (
-                      <button
-                        type="button"
-                        class="btn-icon btn-xs drawer-node-ref"
-                        title={t("Reference in chat")}
-                        aria-label={t("Reference in chat")}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onReferenceNode({
-                            id: n.id,
-                            title: n.title || n.kind,
-                            kind: n.kind,
-                          });
-                        }}
-                      >
-                        <Icon n="atSign" s={13} />
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </>
-          ) : (
-            <div class="right-drawer-preview no-scrollbar">
-              {selectedNode.kind === "artifact" && (selectedNode.vfs_path || typeof selectedNode.props?.vfs_dir === "string") ? (
-                <div class="drawer-artifact-frame">
-                  <ArtifactPreview
-                    vfsDir={selectedNode.vfs_path || String(selectedNode.props?.vfs_dir || `/artifacts/${selectedNode.id}`)}
-                    artifactType={String(selectedNode.props?.artifact_type || "html")}
-                    entryFile={
-                      typeof selectedNode.props?.entry === "string" ? selectedNode.props.entry : undefined
-                    }
-                    revKey={`${selectedNode.content_hash}-${refreshNonce}`}
-                    comments={detail?.comments}
-                    theme={theme}
-                  />
-                </div>
-              ) : selectedNode.kind === "doc" ? (
-                <div class="drawer-note-body">
-                  {(detail?.markdown || (typeof selectedNode.props?.markdown === "string" ? selectedNode.props.markdown : "")).trim() ? (
-                    <Markdown
-                      text={
-                        detail?.markdown ||
-                        (typeof selectedNode.props?.markdown === "string" ? selectedNode.props.markdown : "")
-                      }
-                    />
-                  ) : (
-                    <div class="muted small">{t("No preview available")}</div>
-                  )}
-                </div>
-              ) : selectedNode.kind === "file" ? (
-                <div class="drawer-note-body">
-                  <Markdown text={`![${selectedNode.title || "file"}](block://${selectedNode.id})`} />
-                  <div class="row gap-2" style="margin-top:10px">
-                    <button
-                      type="button"
-                      class="btn-ghost btn-xs"
-                      onClick={() =>
-                        void downloadAuthPath(
-                          `/blocks/${encodeURIComponent(selectedNode.id)}/file`,
-                          String(selectedNode.props?.filename || selectedNode.title || "file")
-                        )
-                      }
-                    >
-                      <Icon n="download" s={12} />
-                      <span>{t("Download")}</span>
-                    </button>
-                    {typeof selectedNode.props?.byte_len === "number" && (
-                      <span class="xs muted mono">{formatBytesCompact(selectedNode.props.byte_len)}</span>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <div class="drawer-note-body">
-                  <pre class="code-box">{JSON.stringify(selectedNode.props || {}, null, 2)}</pre>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        <WorkspaceCompanion key={props.directoryPath} {...props} />
       )}
-      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </aside>
   );
 }

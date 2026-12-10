@@ -161,10 +161,10 @@
 <body>
   <div id="root"></div>
   <script type="module">
-    import { h, render, useEffect, useState } from "mygo/preact";
+    import { h, render, useEffect, useRef, useState } from "mygo/preact";
     import { createMyGoExtSdk } from "mygo/sdk";
 
-    const sdk = createMyGoExtSdk({ extId: "github-nodes" });
+    const sdk = createMyGoExtSdk();
 
     const STR = {
       zh: {
@@ -203,7 +203,8 @@
 
     function App() {
       const [node, setNode] = useState(sdk.node || null);
-      const [nodeId, setNodeId] = useState(sdk.nodeId || null);
+      const nodeId = node?.id;
+      const composing = useRef(false);
       const [locale, setLocale] = useState(sdk.locale === "zh" ? "zh" : "en");
       const [refInput, setRefInput] = useState("");
       const [editingRef, setEditingRef] = useState(false);
@@ -211,9 +212,8 @@
       const [err, setErr] = useState("");
 
       useEffect(() => {
-        const unsubNode = sdk.subscribeNode((n, nid) => {
+        const unsubNode = sdk.subscribeNode(n => {
           setNode(n || null);
-          setNodeId(nid || null);
           const d = n?.props || {};
           const curRef = d.ref || (d.owner && d.repo && d.number ? `${d.owner}/${d.repo}#${d.number}` : "");
           if (curRef) setRefInput(curRef);
@@ -251,7 +251,7 @@
 
       const handleSetRef = async (e) => {
         e.preventDefault();
-        if (!nodeId || !node?.revision_id || !refInput.trim() || busy) return;
+        if (!nodeId || !node?.revision_id || !refInput.trim() || busy || composing.current) return;
         setBusy(true);
         setErr("");
         try {
@@ -297,9 +297,11 @@
               class: "ref-input",
               placeholder: "owner/repo#42",
               value: refInput,
+              onCompositionStart: () => { composing.current = true; },
+              onCompositionEnd: () => { composing.current = false; },
               onInput: (e) => setRefInput(e.currentTarget.value),
             }),
-            h("button", { type: "submit", class: "primary", disabled: busy || !refInput.trim() }, busy ? "…" : L.sync),
+            h("button", { type: "submit", class: "primary", disabled: busy || !node?.revision_id || !refInput.trim() }, busy ? "…" : L.sync),
             hasTarget ? h("button", { type: "button", onClick: () => setEditingRef(false) }, "×") : null,
           ]),
           err ? h("div", { class: "err" }, err) : null,
@@ -332,7 +334,7 @@
                 typeof data.changed_files === "number" ? h("span", null, `${data.changed_files} ${L.files}`) : null,
               ])
             : null,
-          data.html_url
+          typeof data.html_url === "string" && /^https?:\/\//i.test(data.html_url)
             ? h("a", { class: "gh-link", href: data.html_url, target: "_blank", rel: "noopener noreferrer" }, L.openLink)
             : null,
         ]),

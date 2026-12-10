@@ -1,9 +1,9 @@
-import { fetchVfsBlobUrl } from "./api.ts";
+import { ApiError, entryRawPath, getToken, resolveApiPath } from "./api.ts";
 import type { Locale } from "./i18n.ts";
 import type { IconName } from "./Icons.tsx";
 import type { VfsEntryInfo } from "./types.ts";
 
-export const MAX_VFS_FILE_BYTES = 16 * 1024 * 1024;
+export const MAX_VFS_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_INLINE_TEXT_BYTES = 2 * 1024 * 1024;
 export const MAX_THUMB_BYTES = 6 * 1024 * 1024;
 
@@ -71,7 +71,7 @@ const DATA_EXTS: Record<string, { lang: string; label: string }> = {
   ini: { lang: "toml", label: "INI" },
 };
 
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "ico", "bmp", "avif"]);
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "ico", "bmp", "avif"]);
 const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "ogv"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "flac", "aac"]);
 const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar"]);
@@ -111,6 +111,10 @@ export function classifyVfsEntry(entry: Pick<VfsEntryInfo, "name" | "entry_type"
       isImage: false,
       isTextPreferred: true,
     };
+  }
+
+  if (ext === "svg" || ext === "xml" || ["image/svg+xml", "application/xml", "text/xml", "application/xhtml+xml"].includes(mime)) {
+    return { category: "code", icon: "fileCode", lang: "xml", labelEn: "XML source", labelZh: "XML 源码", isMedia: false, isImage: false, isTextPreferred: true };
   }
 
   if (ext === "html" || ext === "htm" || mime === "text/html") {
@@ -168,7 +172,7 @@ export function classifyVfsEntry(entry: Pick<VfsEntryInfo, "name" | "entry_type"
     };
   }
 
-  if (ext === "pdf" || mime === "application/pdf") {
+  if (mime === "application/pdf") {
     return {
       category: "pdf",
       icon: "fileText",
@@ -463,92 +467,24 @@ export async function extractDroppedPayload(dt: DataTransfer): Promise<DroppedPa
   return out;
 }
 
-// =============================================================================
-// Bounded LRU Thumbnail ObjectURL Cache (for Grid View Images)
-// =============================================================================
-
-interface ThumbEntry {
-  url: string;
-  refs: number;
-  evicted: boolean;
-}
-
-const thumbCache = new Map<string, ThumbEntry>();
-const evictedThumbs = new Map<string, ThumbEntry>();
-const thumbInFlight = new Map<string, Promise<ThumbEntry>>();
-const MAX_THUMB_CACHE = 40;
-
-function evictThumbsIfNeeded(): void {
-  while (thumbCache.size > MAX_THUMB_CACHE) {
-    const firstKey = thumbCache.keys().next().value;
-    if (firstKey === undefined) break;
-    const entry = thumbCache.get(firstKey);
-    thumbCache.delete(firstKey);
-    if (!entry) continue;
-    entry.evicted = true;
-    if (entry.refs <= 0) {
-      URL.revokeObjectURL(entry.url);
-    } else {
-      evictedThumbs.set(firstKey, entry);
-    }
+export async function fetchEntryMedia(entry: VfsEntryInfo, signal: AbortSignal): Promise<Blob> {
+  if (!entry.entry_id || !entry.revision_id) throw new Error("Select a single revision");
+  const token = getToken();
+  const response = await fetch(resolveApiPath(entryRawPath(entry.entry_id, entry.revision_id)), {
+    signal,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status);
+  const mime = (response.headers.get("Content-Type") || "").trim().toLowerCase();
+  const media = classifyVfsEntry(entry).category;
+  if (media === "pdf") {
+    if (mime !== "application/pdf") throw new Error("The server did not return application/pdf");
+    return response.blob(); // SafePdfPreview verifies the signature and creates an isolated PDF.
   }
-}
-
-function retainThumb(key: string, entry: ThumbEntry): { url: string; release: () => void } {
-  entry.refs += 1;
-  let released = false;
-  return {
-    url: entry.url,
-    release: () => {
-      if (released) return;
-      released = true;
-      entry.refs -= 1;
-      if (entry.refs <= 0 && entry.evicted) {
-        if (evictedThumbs.get(key) === entry) evictedThumbs.delete(key);
-        URL.revokeObjectURL(entry.url);
-      }
-    },
-  };
-}
-
-export async function acquireVfsThumbUrl(
-  path: string,
-  versionKey: string | number
-): Promise<{ url: string; release: () => void }> {
-  const key = `${path}@${versionKey}`;
-  const cached = thumbCache.get(key);
-  if (cached) {
-    thumbCache.delete(key);
-    thumbCache.set(key, cached);
-    return retainThumb(key, cached);
+  if (!["image", "video", "audio"].includes(media) || !mime.startsWith(media + "/") || mime.includes("xml")) {
+    throw new Error("This media type cannot be previewed");
   }
-  const liveEvicted = evictedThumbs.get(key);
-  if (liveEvicted) {
-    evictedThumbs.delete(key);
-    liveEvicted.evicted = false;
-    thumbCache.set(key, liveEvicted);
-    evictThumbsIfNeeded();
-    return retainThumb(key, liveEvicted);
-  }
-  let pending = thumbInFlight.get(key);
-  if (!pending) {
-    pending = (async () => {
-      const url = await fetchVfsBlobUrl(path);
-      const entry: ThumbEntry = { url, refs: 0, evicted: false };
-      thumbCache.set(key, entry);
-      evictThumbsIfNeeded();
-      return entry;
-    })();
-    thumbInFlight.set(key, pending);
-    void pending.finally(() => {
-      if (thumbInFlight.get(key) === pending) thumbInFlight.delete(key);
-    });
-  }
-  const entry = await pending;
-  if (entry.evicted && !evictedThumbs.has(key)) {
-    return acquireVfsThumbUrl(path, versionKey);
-  }
-  return retainThumb(key, entry);
+  return response.blob();
 }
 
 export function isTsvFile(name?: string | null, mime?: string | null): boolean {
@@ -584,80 +520,74 @@ export function tabularFormatMeta(
 export interface ParsedCsv {
   headers: string[];
   rows: string[][];
+  truncated: boolean;
 }
 
-export function parseCsv(text: string, delimiter: "," | "\t" = ","): ParsedCsv {
-  const rawRows: string[][] = [];
+// Both table previews and their intermediate arrays stay bounded, including very wide records.
+export function parseCsv(text: string, delimiter: "," | "\t" = ",", maxRows = 200): ParsedCsv {
+  const maxColumns = 64;
+  const maxCells = 2048;
+  const records: string[][] = [];
+  const maxChars = 128 * 1024;
+  const src = text.slice(0, maxChars).replace(/^\uFEFF/, "");
   let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
-  const src = text.replace(/^\uFEFF/, "");
-  for (let i = 0; i < src.length; i++) {
-    const ch = src[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (src[i + 1] === '"') {
-          cell += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        cell += ch;
-      }
-    } else if (ch === '"' && cell.length === 0) {
-      inQuotes = true;
-    } else if (ch === delimiter) {
-      row.push(cell);
-      cell = "";
-    } else if (ch === "\r") {
-      if (src[i + 1] === "\n") i += 1;
-      row.push(cell);
-      rawRows.push(row);
-      row = [];
-      cell = "";
-    } else if (ch === "\n") {
-      row.push(cell);
-      rawRows.push(row);
-      row = [];
-      cell = "";
-    } else {
-      cell += ch;
-    }
-  }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell);
-    rawRows.push(row);
-  }
-  // Drop trailing blank lines
-  while (rawRows.length > 1 && rawRows[rawRows.length - 1].every((c) => c === "")) {
-    rawRows.pop();
-  }
-  if (rawRows.length === 0) return { headers: ["Column 1"], rows: [[""]] };
-  const headers = rawRows[0];
-  const colCount = Math.max(1, headers.length);
-  const rows = rawRows.slice(1).map((r) => {
-    const copy = r.slice(0, colCount);
-    while (copy.length < colCount) copy.push("");
-    return copy;
-  });
-  return { headers, rows };
-}
-
-function escapeDelimitedCell(val: string, delimiter: "," | "\t"): string {
-  const s = String(val ?? "");
+  let width = 0;
+  let truncated = text.length > maxChars;
+  const addCell = (value: string) => {
+    if (row.length < maxColumns) row.push(value);
+    else truncated = true;
+  };
+  const finishRow = () => {
+    records.push(row);
+    width = Math.max(width, row.length);
+    row = [];
+  };
+  const atLimit = () => records.length >= Math.min(maxRows + 1, Math.floor(maxCells / Math.max(1, width)));
+  let i = 0;
   if (delimiter === "\t") {
-    if (/[\t"\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-    return s;
+    // TSV has literal quotes. A quoted model number is ordinary field data.
+    let start = 0;
+    for (; i < src.length; i++) {
+      const ch = src[i];
+      if (ch !== "\t" && ch !== "\r" && ch !== "\n") continue;
+      addCell(src.slice(start, i));
+      if (ch !== "\t") {
+        if (ch === "\r" && src[i + 1] === "\n") i++;
+        finishRow();
+        if (atLimit()) { i++; break; }
+      }
+      start = i + 1;
+    }
+    if (!atLimit() && (start < src.length || row.length)) {
+      addCell(src.slice(start));
+      finishRow();
+    }
+  } else {
+    let cell = "";
+    let quoted = false;
+    for (; i < src.length; i++) {
+      const ch = src[i];
+      if (quoted) {
+        if (ch !== '"') cell += ch;
+        else if (src[i + 1] === '"') { cell += '"'; i++; }
+        else quoted = false;
+      } else if (ch === '"' && !cell.length) quoted = true;
+      else if (ch === "," || ch === "\n" || ch === "\r") {
+        addCell(cell);
+        cell = "";
+        if (ch !== ",") {
+          if (ch === "\r" && src[i + 1] === "\n") i++;
+          finishRow();
+          if (atLimit()) { i++; break; }
+        }
+      } else cell += ch;
+    }
+    if (cell.length || row.length) { addCell(cell); finishRow(); }
   }
-  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-  return s;
-}
-
-export function serializeCsv(headers: string[], rows: string[][], delimiter: "," | "\t" = ","): string {
-  const lines = [headers.map((h) => escapeDelimitedCell(h, delimiter)).join(delimiter)];
-  for (const r of rows) {
-    lines.push(headers.map((_, idx) => escapeDelimitedCell(r[idx] ?? "", delimiter)).join(delimiter));
-  }
-  return lines.join("\n") + "\n";
+  if (i < src.length) truncated = true;
+  while (records.length > 1 && records[records.length - 1].length === 1 && !records[records.length - 1][0]) records.pop();
+  const headers = records.shift() || ["Column 1"];
+  while (headers.length < width) headers.push("Column " + (headers.length + 1));
+  const count = Math.max(0, Math.min(records.length, maxRows, Math.floor(maxCells / headers.length) - 1));
+  return { headers, rows: records.slice(0, count), truncated: truncated || count < records.length };
 }

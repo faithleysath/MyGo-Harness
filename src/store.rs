@@ -2,11 +2,13 @@ mod history;
 mod inbox;
 mod sentinel;
 mod tools;
+mod workspace;
 
 pub use history::*;
 pub use inbox::*;
 pub use sentinel::keep_wal_mark;
 pub use tools::*;
+pub(crate) use workspace::commit_cursor;
 
 use std::{
     borrow::Cow,
@@ -309,6 +311,7 @@ pub struct Store {
     pub branch_run_gen: HashMap<BranchId, u64>,
     pub branch_reset_gen: HashMap<BranchId, u64>,
     pub streams: Hub,
+    workspace_watch: workspace::Watch,
     pub sync_tx: Arc<ClusterSignal>,
     pub closing: bool,
 }
@@ -361,6 +364,7 @@ impl Db {
         } else {
             crate::id::seed_from_db(&tx)?;
         }
+        tx.execute_batch(crate::vfs::FILE_COMMAND_RECEIPTS)?;
         crate::cluster::identity::ensure_local_node(&tx)?;
         let mut hlc = HlcClock::default();
         hlc.seed_from_db(&tx)?;
@@ -451,12 +455,19 @@ impl Db {
                     branch_run_gen: HashMap::new(),
                     branch_reset_gen: HashMap::new(),
                     streams,
+                    workspace_watch: Default::default(),
                     sync_tx,
                     closing: false,
                 };
                 let mut next = None;
                 let mut batch = Vec::new();
                 while let Some(command) = next.take().or_else(|| receiver.blocking_recv()) {
+                    if store.workspace_watch.active()
+                        && !store.streams.has_global_subscribers()
+                        && let Err(err) = store.workspace_watch.stop(&store.conn)
+                    {
+                        tracing::warn!(%err, "failed to release workspace query watch");
+                    }
                     match command {
                         Command::Call(call) => {
                             store.staged.clear();
@@ -690,7 +701,9 @@ impl Store {
         result
             .and_then(|value| {
                 advance_commit_seq(&tx, before)?;
+                let changes = self.workspace_watch.collect(&tx)?;
                 tx.commit()?;
+                changes.publish(&self.streams);
                 Ok((value, staged))
             })
             .inspect_err(|_| {
@@ -854,7 +867,9 @@ impl Store {
                     savepoint.finish()?;
                 }
             }
+            let changes = self.workspace_watch.collect(&tx)?;
             tx.commit()?;
+            changes.publish(&self.streams);
             Ok(())
         })();
         if let Err(error) = &committed {

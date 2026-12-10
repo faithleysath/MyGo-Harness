@@ -757,7 +757,7 @@ struct InstallExtReq {
     files: BTreeMap<String, Value>,
     #[serde(default = "default_local_scope")]
     scope: String,
-    #[serde(default, alias = "enabled_default")]
+    #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
     auto_attach: Option<bool>,
@@ -841,7 +841,7 @@ async fn http_install(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchExtReq {
-    #[serde(default, alias = "enabled_default")]
+    #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
     auto_attach: Option<bool>,

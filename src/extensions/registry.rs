@@ -105,7 +105,7 @@ pub struct ExtensionManifest {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default, alias = "enabled_default")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub auto_attach: bool,

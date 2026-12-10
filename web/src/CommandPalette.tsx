@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch } from "./api.ts";
+import { apiFetch, errorMessage } from "./api.ts";
 import { formatRelTimeLoc, useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
-import type { BranchInfo, GraphSearchResp, GraphSearchResult } from "./types.ts";
-import { EmptyState, ModalDialog, SkeletonLines } from "./ui.tsx";
+import type { BranchInfo, SkillSummary } from "./types.ts";
+import { EmptyState, ModalDialog, SkeletonLines, useImeGuard } from "./ui.tsx";
+import { useDirectoryEntries } from "./useDirectoryEntries.ts";
+import { listenWorkspace } from "./useVfsListing.ts";
+import { classifyVfsEntry } from "./vfsUtils.ts";
 
 export interface CommandPaletteAction {
   id: string;
@@ -21,15 +24,15 @@ export interface CommandPaletteProps {
   activeBranchId: string | null;
   actions: CommandPaletteAction[];
   onSelectBranch: (branchId: string) => void;
-  onLocateNode: (nodeId: string) => void;
-  onLocateCommit: (cardId: string, commitId?: string | null, canvasId?: string | null) => void;
+  onOpenDoc: (entryId: string) => void;
+  onOpenVfsPath: (path: string) => void;
   onOpenSkill: (skillName: string) => void;
   onClose: () => void;
 }
 
 interface PaletteEntry {
   key: string;
-  group: "actions" | "branches" | "canvas" | "skills";
+  group: "actions" | "branches" | "files" | "skills";
   icon: IconName;
   label: string;
   sub?: string;
@@ -45,8 +48,8 @@ export function CommandPalette({
   activeBranchId,
   actions,
   onSelectBranch,
-  onLocateNode,
-  onLocateCommit,
+  onOpenDoc,
+  onOpenVfsPath,
   onOpenSkill,
   onClose,
 }: CommandPaletteProps) {
@@ -54,39 +57,38 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
-  const [remoteResults, setRemoteResults] = useState<GraphSearchResult[]>([]);
-  const [loading, setLoading] = useState(false);
+  const ime = useImeGuard();
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [skillError, setSkillError] = useState("");
+  const term = query.trim();
+  const searching = Boolean(term);
+  const lastSlash = term.lastIndexOf("/");
+  const searchDir = term.startsWith("/") && lastSlash > 0 ? term.slice(0, lastSlash) : "/";
+  const { entries: files, error: fileError, loading } = useDirectoryEntries(open ? searchDir : null, searching, searching ? 100 : 0);
   const [selIdx, setSelIdx] = useState(0);
 
   useEffect(() => {
     if (!open) return;
     setQuery("");
     setSelIdx(0);
-    requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const ctrl = new AbortController();
-    const q = query.trim();
-    setLoading(true);
-    const timer = setTimeout(() => {
-      const qs = new URLSearchParams({ q, limit: "30" });
-      apiFetch<GraphSearchResp>(`/graph/search?${qs.toString()}`, { signal: ctrl.signal })
-        .then((res) => {
-          if (ctrl.signal.aborted) return;
-          setRemoteResults(res.results || []);
-          setLoading(false);
-        })
-        .catch(() => {
-          if (!ctrl.signal.aborted) setLoading(false);
-        });
-    }, q ? 80 : 0);
-    return () => {
-      clearTimeout(timer);
-      ctrl.abort();
+    const frame = requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+    let request: AbortController | null = null;
+    const loadSkills = () => {
+      request?.abort();
+      const ctrl = new AbortController();
+      request = ctrl;
+      setSkillError("");
+      apiFetch<{ skills: SkillSummary[] }>("/skills", { signal: ctrl.signal })
+        .then((res) => { if (!ctrl.signal.aborted) setSkills(res.skills); })
+        .catch((e) => { if (!ctrl.signal.aborted) setSkillError(errorMessage(e)); });
     };
-  }, [open, query]);
+    setSkills([]);
+    loadSkills();
+    const stop = listenWorkspace((name) => {
+      if (name === "skills.updated" || name === "resync") loadSkills();
+    });
+    return () => { cancelAnimationFrame(frame); stop(); request?.abort(); };
+  }, [open]);
 
   const entries = useMemo<PaletteEntry[]>(() => {
     const q = query.trim().toLowerCase();
@@ -137,78 +139,39 @@ export function CommandPalette({
       });
     }
 
-    // 3. Remote Skills
-    const skills = remoteResults.filter((r) => r.type === "skill").slice(0, q ? 8 : 4);
-    for (const sk of skills) {
+    const skillQuery = q.replace(/^\//, "");
+    for (const sk of skills.filter((sk) =>
+      `${sk.name} ${sk.description}`.toLowerCase().includes(skillQuery)
+    ).slice(0, q ? 8 : 4)) {
       out.push({
-        key: `sk:${sk.id}`,
+        key: `sk:${sk.name}`,
         group: "skills",
         icon: "bookOpen",
-        label: `/${sk.label}`,
-        sub: sk.sub,
-        onSelect: () => {
-          onClose();
-          onOpenSkill(sk.id);
-        },
+        label: `/${sk.name}`,
+        sub: sk.description,
+        onSelect: () => { onClose(); onOpenSkill(sk.name); },
       });
     }
 
-    // 4. Remote Workspace Blocks & Commits
-    const canvasItems = remoteResults
-      .filter((r) => r.type === "block" || r.type === "commit")
-      .slice(0, q ? 12 : 6);
-
-    const kindBadge = (k?: string) =>
-      k === "doc"
-        ? locale === "zh"
-          ? "文档"
-          : "Doc"
-        : k === "artifact"
-          ? t("Artifact")
-          : k === "file"
-            ? locale === "zh"
-              ? "文件"
-              : "File"
-            : k === "canvas"
-              ? locale === "zh"
-                ? "画布"
-                : "Canvas"
-              : k === "turn"
-                ? t("Turn")
-                : k === "checkpoint"
-                  ? t("Checkpoint")
-                  : k || t("Node");
-
-    const kindIcon = (r: GraphSearchResult): IconName => {
-      if (r.type === "commit") return "gitBranch";
-      if (r.kind === "artifact") return "spark";
-      if (r.kind === "doc") return "fileText";
-      if (r.kind === "file") return "paperclip";
-      if (r.kind === "canvas") return "network";
-      return "box";
-    };
-
-    for (const item of canvasItems) {
+    for (const file of files.filter((file) => file.entry_type !== "ext" && file.path.toLowerCase().includes(q)).slice(0, q ? 16 : 6)) {
+      const info = classifyVfsEntry(file);
       out.push({
-        key: `${item.type}:${item.id}`,
-        group: "canvas",
-        icon: kindIcon(item),
-        label: item.label,
-        sub: item.sub,
-        badge: kindBadge(item.kind),
+        key: `entry:${file.entry_id || file.path}`,
+        group: "files",
+        icon: info.icon,
+        label: file.name,
+        sub: file.path,
+        badge: locale === "zh" ? info.labelZh : info.labelEn,
         onSelect: () => {
           onClose();
-          if (item.type === "block") {
-            onLocateNode(item.block_id || item.id);
-          } else {
-            onLocateCommit(item.card_id || item.id, item.commit_id, item.canvas_id);
-          }
+          if (info.category === "markdown" && file.entry_id) onOpenDoc(file.entry_id);
+          else onOpenVfsPath(file.path);
         },
       });
     }
 
     return out;
-  }, [query, actions, branches, activeBranchId, remoteResults, locale, t, onClose, onSelectBranch, onLocateNode, onLocateCommit, onOpenSkill]);
+  }, [query, actions, branches, activeBranchId, skills, files, locale, t, onClose, onSelectBranch, onOpenDoc, onOpenVfsPath, onOpenSkill]);
 
   useEffect(() => {
     setSelIdx(0);
@@ -224,7 +187,7 @@ export function CommandPalette({
     if (g === "actions") return t("Quick actions");
     if (g === "branches") return t("Conversations");
     if (g === "skills") return t("Global Skills");
-    return t("Canvas & Commits");
+    return t("Workspace Files");
   };
 
   let lastGroup: PaletteEntry["group"] | null = null;
@@ -243,10 +206,22 @@ export function CommandPalette({
           type="text"
           class="cmd-input"
           value={query}
-          placeholder={t("Search conversations, canvas nodes, skills, or commands…")}
+          placeholder={locale === "zh" ? "搜索文件、技能、对话或命令…" : "Search files, skills, conversations or commands…"}
           aria-label={t("Command Palette")}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={open}
+          aria-controls="command-results"
+          aria-activedescendant={entries[selIdx] ? `command-result-${selIdx}` : undefined}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
           onInput={(e) => setQuery(e.currentTarget.value)}
           onKeyDown={(e) => {
+            if (ime.isImeEnter(e)) {
+              e.stopPropagation();
+              if (e.key === "Escape") e.preventDefault();
+              return;
+            }
             if (e.key === "ArrowDown") {
               e.preventDefault();
               setSelIdx((i) => (entries.length ? (i + 1) % entries.length : 0));
@@ -275,7 +250,9 @@ export function CommandPalette({
         <kbd class="kbd-chip">Esc</kbd>
       </div>
 
-      <div ref={listRef} class="cmd-list no-scrollbar" role="listbox" aria-label={t("Command Palette")}>
+      {skillError && <div class="err-inline small" role="status">{t("Global Skills")} · {skillError}</div>}
+      {fileError && <div class="err-inline small" role="status">{t("Workspace Files")} · {fileError}</div>}
+      <div id="command-results" ref={listRef} class="cmd-list no-scrollbar" role="listbox" aria-label={t("Command Palette")}>
         {loading && entries.length === 0 ? (
           <div style="padding:12px 16px">
             <SkeletonLines rows={4} compact />
@@ -304,6 +281,7 @@ export function CommandPalette({
                 {showHeader && <div class="cmd-group-label">{groupTitle(entry.group)}</div>}
                 <button
                   type="button"
+                  id={`command-result-${idx}`}
                   role="option"
                   aria-selected={isSel}
                   data-pal-active={isSel ? "true" : undefined}

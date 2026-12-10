@@ -1,4 +1,4 @@
-import type { BranchDiagnostics, ContextPreviewResp, RuntimeSnapshot, SseStatus, VfsEntryInfo } from "./types.ts";
+import type { BranchDiagnostics, RuntimeSnapshot, SseStatus, VfsEntryInfo } from "./types.ts";
 
 const TOKEN_KEY = "mygo_token";
 let hashToken: string | undefined;
@@ -25,11 +25,13 @@ export function scopedStorageKey(base: string): string {
 }
 
 export class ApiError extends Error {
-  status: number;
+  readonly status: number;
+  readonly data?: unknown;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, data?: unknown) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -90,12 +92,13 @@ export interface ApiFetchOptions {
   token?: string;
   signal?: AbortSignal;
   scope?: "view" | "host";
+  redirect?: RequestRedirect;
 }
 
 export async function apiFetchWithHeaders<T = unknown>(
   path: string,
   opts: ApiFetchOptions = {}
-): Promise<{ data: T; headers: Headers }> {
+): Promise<{ data: T; headers: Headers; status: number }> {
   const headers = new Headers(opts.headers || {});
   const token = opts.token !== undefined ? opts.token : getToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
@@ -122,6 +125,7 @@ export async function apiFetchWithHeaders<T = unknown>(
     headers,
     body,
     signal: opts.signal,
+    redirect: opts.redirect,
   });
 
   if (res.status === 401 && opts.token === undefined) {
@@ -145,9 +149,9 @@ export async function apiFetchWithHeaders<T = unknown>(
       (typeof obj?.error === "string" && obj.error) ||
       (typeof data === "string" && data) ||
       `HTTP ${res.status}`;
-    throw new ApiError(msg, res.status);
+    throw new ApiError(msg, res.status, data);
   }
-  return { data: data as T, headers: res.headers };
+  return { data: data as T, headers: res.headers, status: res.status };
 }
 
 export async function apiFetch<T = unknown>(path: string, opts: ApiFetchOptions = {}): Promise<T> {
@@ -297,21 +301,6 @@ function retainMediaEntry(
   };
 }
 
-export function invalidateMediaUrl(id: string, url?: string): void {
-  const cached = mediaCache.get(id);
-  if (cached && (!url || cached.url === url)) {
-    mediaCache.delete(id);
-    cached.evicted = true;
-    if (cached.refs <= 0) URL.revokeObjectURL(cached.url);
-    else evictedMedia.set(id, cached);
-  }
-  const evicted = evictedMedia.get(id);
-  if (evicted && (!url || evicted.url === url) && evicted.refs <= 0) {
-    evictedMedia.delete(id);
-    URL.revokeObjectURL(evicted.url);
-  }
-}
-
 export async function acquireAuthObjectUrl(
   cacheKey: string,
   apiPath: string
@@ -368,9 +357,10 @@ export async function acquireAuthObjectUrl(
       return entry;
     })();
     mediaInFlight.set(cacheKey, pending);
-    void pending.finally(() => {
+    const clear = () => {
       if (mediaInFlight.get(cacheKey) === pending) mediaInFlight.delete(cacheKey);
-    });
+    };
+    void pending.then(clear, clear);
   }
   const entry = await pending;
   if (entry.evicted && !evictedMedia.has(cacheKey)) {
@@ -379,28 +369,40 @@ export async function acquireAuthObjectUrl(
   return retainMediaEntry(cacheKey, entry);
 }
 
-export async function acquireMediaUrl(id: string): Promise<{ url: string; mimeType: string; release: () => void }> {
-  return acquireAuthObjectUrl(`att:${id}`, `/attachments/${encodeURIComponent(id)}`);
+export function acquireUploadUrl(id: string) {
+  const path = `/uploads/${encodeURIComponent(id)}/raw`;
+  return acquireAuthObjectUrl(path, path);
 }
 
-export async function acquireBlobUrl(hash: string): Promise<{ url: string; mimeType: string; release: () => void }> {
-  const clean = hash.replace(/^blake3_/, "");
-  return acquireAuthObjectUrl(`blob:${clean}`, `/blobs/${encodeURIComponent(clean)}`);
+export function acquireMessagePartUrl(messageId: string, index: number) {
+  const path = `/messages/${encodeURIComponent(messageId)}/parts/${index}/raw`;
+  return acquireAuthObjectUrl(path, path);
 }
 
-export async function acquireVfsUrl(vfsPath: string): Promise<{ url: string; mimeType: string; release: () => void }> {
-  const encoded = encodeVfsRawPath(vfsPath);
-  return acquireAuthObjectUrl(`vfs:${vfsPath}`, `/vfs/raw/${encoded}`);
+export function entryRawPath(id: string, revision?: string | null): string {
+  const path = `/entries/${encodeURIComponent(id)}/raw`;
+  return revision ? `${path}?rev=${encodeURIComponent(revision)}` : path;
 }
 
-export async function acquireBlockFileUrl(
-  blockId: string,
-  cacheTag = ""
-): Promise<{ url: string; mimeType: string; release: () => void }> {
-  return acquireAuthObjectUrl(
-    `blkfile:${blockId}:${cacheTag}`,
-    `/blocks/${encodeURIComponent(blockId)}/file`
-  );
+export async function acquireEntryUrl(id: string, revision?: string | null) {
+  const rev = revision || (await apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(id)}`)).revision_id;
+  if (!rev) throw new ApiError("Select a single file revision", 409);
+  const path = entryRawPath(id, rev);
+  return acquireAuthObjectUrl(path, path);
+}
+
+export async function resolveVfsFile(path: string, signal?: AbortSignal) {
+  const parent = path.slice(0, path.lastIndexOf("/")) || "/";
+  const { entries } = await apiFetch<{ entries: VfsEntryInfo[] }>(`/vfs?path=${encodeURIComponent(parent)}`, { signal });
+  const file = entries.find((entry) => entry.path === path && entry.entry_type === "file");
+  if (!file?.entry_id) throw new ApiError("File not found", 404);
+  if (!file.revision_id) throw new ApiError("Select a single file revision", 409);
+  return { id: file.entry_id, revision: file.revision_id };
+}
+
+export async function acquireVfsUrl(path: string) {
+  const { id, revision } = await resolveVfsFile(path);
+  return acquireEntryUrl(id, revision);
 }
 
 export async function acquireNodeFsUrl(
@@ -427,47 +429,6 @@ export async function importNodeFsToVfs(
       ...(vfsPath ? { vfs_path: vfsPath } : {}),
     },
   });
-}
-
-/** Save a live non-VFS `file` block into `/files/<filename>` (zero-copy via backend blob_hash). */
-export async function saveBlockToVfs(blockId: string, filename: string): Promise<string> {
-  const stripped = (filename || blockId).trim().replace(/^\/?files\//, "");
-  const safe = stripped.replace(/[/\\]+/g, "_").trim() || `${blockId}.bin`;
-  const target = `/files/${safe}`;
-  await apiFetch(`/blocks/${encodeURIComponent(blockId)}`, {
-    method: "PATCH",
-    body: { vfs_path: target },
-  });
-  return target;
-}
-
-/** Save an embedded `blob://` hash into VFS `/files/<filename>` (or restore to an explicit VFS path). */
-export async function saveBlobToVfs(
-  hash: string,
-  filename: string,
-  targetVfsPath?: string
-): Promise<string> {
-  const clean = hash.replace(/^blake3_/, "").trim();
-  const safe = (filename || `blob_${clean.slice(0, 8)}.bin`).replace(/[/\\]+/g, "_").trim();
-  const dest = targetVfsPath || `/files/${safe}`;
-  const { url, mimeType, release } = await acquireBlobUrl(clean);
-  try {
-    const resp = await fetch(url);
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    let bin = "";
-    const CHUNK = 0x8000;
-    for (let i = 0; i < buf.length; i += CHUNK) {
-      bin += String.fromCharCode(...buf.subarray(i, i + CHUNK));
-    }
-    const b64 = btoa(bin);
-    await apiFetch(`/vfs/file`, {
-      method: "PUT",
-      body: { path: dest, content_base64: b64, mime_type: mimeType || "application/octet-stream" },
-    });
-    return dest;
-  } finally {
-    release();
-  }
 }
 
 export async function downloadAuthPath(apiPath: string, fileName: string): Promise<void> {
@@ -577,10 +538,6 @@ export function getBranchDiagnostics(bid: string, signal?: AbortSignal): Promise
   return apiFetch<BranchDiagnostics>(`/branches/${encodeURIComponent(bid)}/diagnostics`, { signal });
 }
 
-export function getContextPreview(bid: string, signal?: AbortSignal): Promise<ContextPreviewResp> {
-  return apiFetch<ContextPreviewResp>(`/branches/${encodeURIComponent(bid)}/context-preview`, { signal });
-}
-
 export function formatAbsTime(ms: number | null | undefined): string {
   if (!ms) return "";
   try {
@@ -599,45 +556,7 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function encodeVfsRawPath(vfsPath: string): string {
-  return vfsPath
-    .replace(/^\/+/, "")
-    .split("/")
-    .filter(Boolean)
-    .map(encodeURIComponent)
-    .join("/");
-}
-
-export async function fetchVfsBlob(vfsPath: string, signal?: AbortSignal): Promise<Blob> {
-  const encoded = encodeVfsRawPath(vfsPath);
-  const headers = new Headers();
-  const token = getToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(resolveApiPath(`/vfs/raw/${encoded}`, "view"), { headers, signal });
-  if (res.status === 401) {
-    setToken("");
-    onUnauthorized();
-  }
-  if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
-  return res.blob();
-}
-
-export async function fetchVfsBlobUrl(vfsPath: string, signal?: AbortSignal): Promise<string> {
-  const blob = await fetchVfsBlob(vfsPath, signal);
-  return URL.createObjectURL(blob);
-}
-
 export async function downloadVfsFile(vfsPath: string, fileName?: string): Promise<void> {
-  const url = await fetchVfsBlobUrl(vfsPath);
-  try {
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fileName || vfsPath.split("/").filter(Boolean).pop() || "download";
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
+  const { id, revision } = await resolveVfsFile(vfsPath);
+  await downloadAuthPath(entryRawPath(id, revision), fileName || vfsPath.split("/").pop() || "download");
 }

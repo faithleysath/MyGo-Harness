@@ -386,7 +386,7 @@ function SettingRow({
 }
 
 function RuntimePanel() {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [rt, setRt] = useState<RuntimeSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
@@ -488,14 +488,13 @@ function RuntimePanel() {
                     label={`Pages / ${t("freelist")}`}
                     value={`${rt.storage.page_count}×${rt.storage.page_size}B (${rt.storage.freelist_count})`}
                   />
-                  <Kv
-                    label="Rows"
-                    value={`B:${rt.storage.rows.branches} G:${rt.storage.rows.commits} I:${rt.storage.rows.items} C:${rt.storage.rows.llm_calls} A:${rt.storage.rows.attachments}`}
-                  />
-                  <Kv
-                    label="Attachments"
-                    value={`${formatBytesCompact(rt.storage.attachment_bytes)}${rt.storage.missing_attachments > 0 ? ` (${rt.storage.missing_attachments} missing)` : ""}`}
-                  />
+                  <Kv label={locale === "zh" ? "分支 / 消息 / 收件箱" : "Branches / messages / inbox"}
+                    value={`${rt.storage.rows.branches} / ${rt.storage.rows.messages} / ${rt.storage.rows.inbox}`} />
+                  <Kv label={locale === "zh" ? "输入计划 / 运行" : "Input plans / runs"}
+                    value={`${rt.storage.rows.input_plans} / ${rt.storage.rows.runs}`} />
+                  <Kv label={locale === "zh" ? "本地对象 / 缺失对象" : "Local blobs / missing blobs"}
+                    value={`${rt.storage.rows.blobs} / ${rt.storage.missing_blobs}`} />
+                  <Kv label={locale === "zh" ? "对象存储用量" : "Blob storage"} value={formatBytesCompact(rt.storage.blob_bytes)} />
                   <Kv
                     label={t("Writer batching")}
                     value={`${rt.storage.writer.write_batches_total} ${t("batches")}, ${t("avg")} ${rt.storage.writer.avg_batch_size}, ${rt.storage.writer.last_commit_ms}/${rt.storage.writer.max_commit_ms}ms, ${t("queue")} ${rt.storage.writer.queue_depth}`}

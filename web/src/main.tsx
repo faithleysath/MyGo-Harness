@@ -7,14 +7,12 @@ import {
   consumeHashToken,
   copyText,
   errorMessage,
-  getContextPreview,
   nodeWebuiUrl,
   scopedStorageKey,
   setToken,
 } from "./api.ts";
 import {
   EMPTY_ITEMS,
-  bumpGraphRefresh,
   createBranch as storeCreateBranch,
   createCanvas as storeCreateCanvas,
   deleteBranch,
@@ -49,7 +47,6 @@ import {
   withdrawActiveMsg,
 } from "./appStore.ts";
 import type { CreateBranchOpts } from "./appStore.ts";
-import { ArtifactWorkbench } from "./ArtifactWorkbench.tsx";
 import { CanvasView } from "./Canvas.tsx";
 import { ChangelogModal } from "./ChangelogModal.tsx";
 import { CommandPalette } from "./CommandPalette.tsx";
@@ -80,15 +77,12 @@ import type { SidebarExtMount } from "./Sidebar.tsx";
 import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
 import type {
-  BlockDetailResp,
-  BlockView,
+  VfsEntryInfo,
   BranchExtensionEntry,
   BranchInfo,
   CanvasTreeItem,
   ClusterStatus,
   ComposerNodeRef,
-  ContextItem,
-  ContextPreviewResp,
   ExtensionSummary,
   SseStatus,
   ThemePref,
@@ -517,7 +511,7 @@ function TopBar({
   onPatchBranch: (
     bid: string,
     patch: Partial<
-      Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id" | "extensions">
+      Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_message_id" | "extensions">
     >
   ) => void;
   onLocateBranch: (bid: string) => void;
@@ -582,7 +576,7 @@ function TopBar({
         onClick: () => onForkBranch(branch.id),
       },
     ];
-    if (branch.head_commit_id) {
+    if (branch.head_message_id) {
       items.push({
         label: t("Compact"),
         icon: "layers",
@@ -882,18 +876,23 @@ function App() {
   const [libraryDirty, setLibraryDirty] = useState(false);
   const [usageBranchFilter, setUsageBranchFilter] = useState("");
 
-  const [activeExtMount, setActiveExtMount] = useState<SidebarExtMount | null>(null);
-  const [actionModalMount, setActionModalMount] = useState<SidebarExtMount | null>(null);
+  const [selectedExtMount, setActiveExtMount] = useState<SidebarExtMount | null>(null);
+  const [selectedAction, setActionModalMount] = useState<SidebarExtMount | null>(null);
+  const currentMount = (mount: SidebarExtMount | null) => mount && store.extensions.some((ext) =>
+    ext.id === mount.extId && ext.enabled && ext.content_hash === mount.contentHash &&
+    ext.effective_permissions.includes("ui.panel") && ext.ui_mounts.some((item) => item.path === mount.path)
+  ) ? mount : null;
+  const activeExtMount = currentMount(selectedExtMount);
+  const actionModalMount = currentMount(selectedAction);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readSidebarWidth);
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(readRightDrawerOpen);
   const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readRightDrawerWidth);
-  const [drawerWorkbenchNodeId, setDrawerWorkbenchNodeId] = useState<string | null>(null);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
-  const [contextXRayOpen, setContextXRayOpen] = useState(false);
-  const [contextPreview, setContextPreview] = useState<ContextPreviewResp | null>(null);
+  const [xray, setXRay] = useState<{ branchId: string; runId?: string } | null>(null);
+  const openLiveXRay = () => { if (store.activeId) setXRay({ branchId: store.activeId }); };
   const [highlightItem, setHighlightItem] = useState<{ id: string; nonce: number } | null>(null);
   const [embedLightbox, setEmbedLightbox] = useState<{ url: string; alt?: string } | null>(null);
   const [canvasFocusTarget, setCanvasFocusTarget] = useState<{
@@ -965,6 +964,33 @@ function App() {
 
   useEffect(() => {
     initAuth();
+    // Delegate composition tracking so nested search boxes and modal forms share the same shortcut guard.
+    const composing = new WeakSet<EventTarget>();
+    const ended = new WeakMap<EventTarget, number>();
+    const start = (e: CompositionEvent) => { if (e.target) composing.add(e.target); };
+    const end = (e: CompositionEvent) => {
+      if (!e.target) return;
+      composing.delete(e.target);
+      ended.set(e.target, e.timeStamp);
+    };
+    const guard = (e: KeyboardEvent) => {
+      if (!e.target) return;
+      if (e.isComposing || e.keyCode === 229 || composing.has(e.target)) {
+        e.stopImmediatePropagation();
+      } else if (e.key === "Enter" && e.timeStamp - (ended.get(e.target) ?? -Infinity) < 60) {
+        ended.delete(e.target);
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener("compositionstart", start, true);
+    window.addEventListener("compositionend", end, true);
+    window.addEventListener("keydown", guard, true);
+    return () => {
+      window.removeEventListener("compositionstart", start, true);
+      window.removeEventListener("compositionend", end, true);
+      window.removeEventListener("keydown", guard, true);
+    };
   }, []);
 
   useEffect(() => {
@@ -1138,55 +1164,29 @@ function App() {
     [handleCreateBranch, t]
   );
 
-  const handleForkFromItem = useCallback(
-    (itemId: string) => {
-      const bid = store.activeId;
-      if (!bid) return;
-      void apiFetch<ContextItem[] | { items?: ContextItem[] }>(
-        `/branches/${encodeURIComponent(bid)}/context`
-      )
-        .then((res) => {
-          const list = Array.isArray(res) ? res : res?.items || [];
-          const match = list.find((it) => it.item_id === itemId && it.commit_id);
-          if (!match?.commit_id) {
-            showToast(t("Unable to locate commit for this turn"), "danger");
-            return;
-          }
-          return handleCreateBranch({
-            from_branch_id: bid,
-            head_commit_id: match.commit_id,
-          }).then((br) => {
-            if (br) showToast(t("Forked from this turn"), "ok");
-          });
-        })
-        .catch((e) => showToast(errorMessage(e), "danger"));
-    },
-    [store.activeId, handleCreateBranch, t]
-  );
+  const handleForkFromItem = useCallback((messageId: string) => {
+    if (store.activeId) void handleCreateBranch({ from_branch_id: store.activeId, head_message_id: messageId });
+  }, [store.activeId, handleCreateBranch]);
 
   const handlePinToCanvas = useCallback(
     (msgText: string) => {
       const title = extractPinTitle(msgText, locale === "zh" ? "文档" : "Doc");
-      void apiFetch("/blocks", {
-        method: "POST",
-        body: {
-          kind: "doc",
-          title,
-          ...(store.activeCanvasId ? { parent_id: store.activeCanvasId } : {}),
-          markdown: msgText,
-        },
+      const directory = store.canvases.find((c) => c.id === store.activeCanvasId);
+      const name = title.replace(/[/\\\x00-\x1f]/g, "_");
+      void apiFetch("/vfs/file", {
+        method: "PUT",
+        body: { path: `${directory?.path || ""}/${name}.md`, content: msgText, mime_type: "text/markdown" },
       })
         .then(() => {
-          bumpGraphRefresh();
           showToast(t("Pinned to Canvas"), "ok");
         })
         .catch((e) => showToast(errorMessage(e), "danger"));
     },
-    [store.activeCanvasId, locale, t]
+    [store.activeCanvasId, store.canvases, locale, t]
   );
 
   const handleSelectCanvas = useCallback(
-    (canvasId: string, openCanvasView = true) => {
+    (canvasId: string | null, openCanvasView = true) => {
       storeSelectCanvas(canvasId);
       if (openCanvasView) {
         navigateRoute("canvas");
@@ -1197,8 +1197,9 @@ function App() {
 
   const handleCreateCanvas = useCallback(
     (parentId?: string | null) => {
-      const defaultTitle = locale === "zh" ? "新建画布" : "New Canvas";
-      void storeCreateCanvas(defaultTitle, parentId).then((created) => {
+      const title = window.prompt(locale === "zh" ? "新目录名称" : "New directory name")?.trim();
+      if (!title) return;
+      void storeCreateCanvas(title, parentId).then((created) => {
         if (created) {
           navigateRoute("canvas");
           showToast(locale === "zh" ? "已创建画布" : "Canvas created", "ok");
@@ -1215,8 +1216,8 @@ function App() {
         title: `${locale === "zh" ? "删除画布" : "Delete canvas"} "${label}"?`,
         description:
           locale === "zh"
-            ? "这会删除该画布及其包含的文档和子块。此操作不可撤销。"
-            : "This permanently deletes this canvas and its nested blocks.",
+            ? "这会永久删除该目录及其下的文件和子目录。"
+            : "This permanently deletes the directory and all its files and subdirectories.",
         confirmLabel: t("Delete permanently"),
         danger: true,
         onConfirm: async () => {
@@ -1232,48 +1233,35 @@ function App() {
     (canvasId: string) => {
       guardNavigation(() => {
         storeSelectCanvas(canvasId);
-        void handleCreateBranch({ canvas_id: canvasId });
+        void handleCreateBranch({ directory_id: canvasId });
       });
     },
     [guardNavigation, handleCreateBranch]
   );
 
-  const handleOpenBlockFromMarkdown = useCallback(
-    (blockId: string) => {
-      void apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(blockId)}`)
-        .then((res) => {
-          const blk = res.block;
-          if (blk.kind === "artifact") {
-            setDrawerWorkbenchNodeId(blk.id);
-          } else if (blk.kind === "doc") {
-            if (blk.parent_id && store.canvases.some((c) => c.id === blk.parent_id)) {
-              storeSelectCanvas(blk.parent_id);
-            }
-            setActiveDocId(blk.id);
-            navigateRoute("doc");
-          } else if (blk.kind === "canvas") {
-            handleSelectCanvas(blk.id, true);
-          } else {
-            if (blk.parent_id && store.canvases.some((c) => c.id === blk.parent_id)) {
-              storeSelectCanvas(blk.parent_id);
-            }
-            navigateRoute("canvas", () => {
-              setCanvasFocusTarget({ id: blk.id, kind: "node", nonce: Date.now() });
-            });
-          }
-        })
-        .catch((e) => showToast(errorMessage(e), "danger"));
-    },
-    [store.canvases, handleSelectCanvas, navigateRoute]
-  );
+  const handleOpenEntry = useCallback((id: string) => {
+    void apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(id)}`).then((entry) => {
+      if (entry.entry_type === "dir") return handleSelectCanvas(id);
+      if (/\.md$/i.test(entry.name)) {
+        navigateRoute("doc", () => { storeSelectCanvas(entry.parent_id); setActiveDocId(id); });
+      } else {
+        navigateRoute("library", () => { setLibraryTab("vfs"); setLibraryVfsJumpPath(entry.path); });
+      }
+    }).catch((e) => showToast(errorMessage(e), "danger"));
+  }, [handleSelectCanvas, navigateRoute, setLibraryTab]);
+
+  const openDoc = useCallback((id: string) => navigateRoute("doc", () => setActiveDocId(id)), [navigateRoute]);
+  const openVfsPath = useCallback((path: string) => {
+    navigateRoute("library", () => { setLibraryTab("vfs"); setLibraryVfsJumpPath(path); });
+  }, [navigateRoute, setLibraryTab]);
 
   const markdownActions = useMemo(
     () => ({
-      onOpenBlock: handleOpenBlockFromMarkdown,
+      onOpenEntry: handleOpenEntry,
       onOpenCanvas: (cid: string) => handleSelectCanvas(cid, true),
       onLightbox: (url: string, alt?: string) => setEmbedLightbox({ url, alt }),
     }),
-    [handleOpenBlockFromMarkdown, handleSelectCanvas]
+    [handleOpenEntry, handleSelectCanvas]
   );
 
   const canvasChain = useMemo<CanvasTreeItem[]>(() => {
@@ -1335,45 +1323,20 @@ function App() {
 
   const handleLocateNodeOnCanvas = useCallback(
     (nodeId: string) => {
-      void apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(nodeId)}`)
-        .then((res) => {
-          const blk = res.block;
-          if (blk.kind === "canvas") {
-            storeSelectCanvas(blk.id);
-          } else if (blk.parent_id && store.canvases.some((c) => c.id === blk.parent_id)) {
-            storeSelectCanvas(blk.parent_id);
-          }
-          navigateRoute("canvas", () => {
-            setCanvasFocusTarget({ id: nodeId, kind: "node", nonce: Date.now() });
-          });
-        })
-        .catch(() => {
-          navigateRoute("canvas", () => {
-            setCanvasFocusTarget({ id: nodeId, kind: "node", nonce: Date.now() });
-          });
+      void apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(nodeId)}`).then((entry) => {
+        navigateRoute("canvas", () => {
+          storeSelectCanvas(entry.parent_id);
+          setCanvasFocusTarget({ id: nodeId, kind: "node", nonce: Date.now() });
         });
+      }).catch((e) => showToast(errorMessage(e), "danger"));
     },
     [store.canvases, navigateRoute]
   );
 
-  const handleLocateCommitOnCanvas = useCallback(
-    (cardId: string, canvasId?: string | null) => {
-      const curBranchCanvas = store.branches.find((b) => b.id === store.activeId)?.canvas_id || null;
-      const targetCanvas = canvasId || curBranchCanvas;
-      if (targetCanvas && store.canvases.some((c) => c.id === targetCanvas)) {
-        storeSelectCanvas(targetCanvas);
-      }
-      navigateRoute("canvas", () => {
-        setCanvasFocusTarget({ id: cardId, kind: "card", nonce: Date.now() });
-      });
-    },
-    [navigateRoute, store.canvases, store.branches, store.activeId]
-  );
-
   const handleRequestDeleteNodeFromDrawer = useCallback(
-    (node: BlockView) => {
+    (node: VfsEntryInfo) => {
       setConfirmState({
-        title: `${t("Delete")} "${node.title || node.kind}"?`,
+        title: `${t("Delete")} "${node.path}"?`,
         description: t(
           "This permanently deletes the canvas node and its linked comments from the workspace."
         ),
@@ -1381,8 +1344,7 @@ function App() {
         danger: true,
         onConfirm: async () => {
           try {
-            await apiFetch(`/blocks/${encodeURIComponent(node.id)}`, { method: "DELETE" });
-            bumpGraphRefresh();
+            await apiFetch(`/vfs/file?${new URLSearchParams({ path: node.path, recursive: String(node.entry_type === "dir") })}`, { method: "DELETE" });
             showToast(t("Node deleted"), "ok");
           } catch (e) {
             showToast(errorMessage(e), "danger");
@@ -1397,12 +1359,13 @@ function App() {
 
   const handleCompactBranch = useCallback(
     (bid: string) => {
-      void apiFetch(`/branches/${encodeURIComponent(bid)}/compact`, {
+      const summary = window.prompt(locale === "zh" ? "检查点摘要" : "Checkpoint summary")?.trim();
+      if (!summary) return;
+      void apiFetch(`/branches/${encodeURIComponent(bid)}/checkpoint`, {
         method: "POST",
-        body: { keep_recent_turns: 1 },
+        body: { summary, keep_recent_turns: 1 },
       })
         .then(() => {
-          bumpGraphRefresh();
           showToast(locale === "zh" ? "已创建压缩检查点" : "Compaction checkpoint created", "ok");
         })
         .catch((e) => showToast(errorMessage(e), "danger"));
@@ -1424,6 +1387,7 @@ function App() {
   useEffect(() => {
     if (!store.authed) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
       if (mod && key === "k") {
@@ -1488,7 +1452,7 @@ function App() {
       for (const m of ext.ui_mounts || []) {
         if (m.slot === "sidebar") {
           out.push({
-            key: `${ext.id}:${m.path}`,
+            key: `${ext.id}:${ext.content_hash}:${m.path}`, contentHash: ext.content_hash,
             extId: ext.id,
             label: m.label || ext.name,
             path: m.path,
@@ -1505,7 +1469,7 @@ function App() {
       for (const m of ext.ui_mounts || []) {
         if (m.slot === "branch_action") {
           out.push({
-            key: `${ext.id}:${m.path}`,
+            key: `${ext.id}:${ext.content_hash}:${m.path}`, contentHash: ext.content_hash,
             extId: ext.id,
             label: m.label || ext.name,
             path: m.path,
@@ -1520,41 +1484,6 @@ function App() {
     () => store.branches.find((b) => b.id === store.activeId) || null,
     [store.branches, store.activeId]
   );
-
-  const activeBranchExtSig = useMemo(
-    () => JSON.stringify(activeBranch?.extensions || []),
-    [activeBranch?.extensions]
-  );
-
-  useEffect(() => {
-    if (!store.authed || !activeBranch?.id) {
-      setContextPreview(null);
-      return;
-    }
-    const ctrl = new AbortController();
-    const timer = window.setTimeout(() => {
-      getContextPreview(activeBranch.id, ctrl.signal)
-        .then((res) => {
-          if (!ctrl.signal.aborted) setContextPreview(res);
-        })
-        .catch(() => {});
-    }, 120);
-    return () => {
-      window.clearTimeout(timer);
-      ctrl.abort();
-    };
-  }, [
-    store.authed,
-    activeBranch?.id,
-    activeBranch?.model_id,
-    activeBranch?.head_commit_id,
-    activeBranch?.status,
-    activeBranchExtSig,
-    items.length,
-    store.contextRefreshNonce,
-    store.graphRefreshNonce,
-    store.skillsRefreshNonce,
-  ]);
 
   const runningBranchCount = useMemo(
     () => store.branches.filter((b) => b.status === "running" || b.status === "pausing").length,
@@ -1745,7 +1674,7 @@ function App() {
           queuedIds={store.queuedIds}
           retryNotice={store.retryNotice}
           callsById={store.callsById}
-          contextPreview={contextPreview}
+          liveDraft={store.hasDraft}
           highlightItem={highlightItem}
           activeModel={activeModel}
           effortLabel={activeBranch.reasoning_effort}
@@ -1755,8 +1684,8 @@ function App() {
           onLoadMore={loadMore}
           onWithdraw={withdrawActiveMsg}
           onOpenSettings={openModelsSettings}
-          onOpenContextXRay={() => setContextXRayOpen(true)}
-          onOpenBlock={handleOpenBlockFromMarkdown}
+          onOpenContextXRay={openLiveXRay}
+          onOpenBlock={handleOpenEntry}
           onForkFromItem={handleForkFromItem}
           onPinToCanvas={handlePinToCanvas}
           onToast={showToast}
@@ -1775,9 +1704,6 @@ function App() {
           summary={store.summary}
           items={items}
           callsById={store.callsById}
-          graphRefreshNonce={store.graphRefreshNonce}
-          vfsRefreshNonce={store.vfsRefreshNonce}
-          skillsRefreshNonce={store.skillsRefreshNonce}
           clusterNodes={clusterNodes}
           hostNodeId={PROXIED_NODE_ID ? store.hostClusterStatus?.self.node_id : undefined}
           nodeNameById={nodeNameById}
@@ -1793,7 +1719,7 @@ function App() {
           onKillTask={(tid) => killTask(activeBranch.id, tid)}
           onPatchBranch={patchBranch}
           onOpenUsage={openUsageForBranch}
-          onOpenContextXRay={() => setContextXRayOpen(true)}
+          onOpenContextXRay={openLiveXRay}
           onOpenModels={openModelsSettings}
         />
       </div>
@@ -1948,6 +1874,7 @@ function App() {
                   <ExtFrame
                     key={activeExtMount.key}
                     extId={activeExtMount.extId}
+                    contentHash={activeExtMount.contentHash}
                     path={activeExtMount.path}
                     branchId={store.activeId}
                     theme={resolvedTheme}
@@ -1991,12 +1918,12 @@ function App() {
                       } else if (activeBranch) {
                         handleOpenBranch(activeBranch.id);
                       } else {
-                        const inCanvas = store.branches.find((b) => b.canvas_id === store.activeCanvasId) || store.branches[0];
+                        const inCanvas = store.branches.find((b) => (b.directory_id || null) === store.activeCanvasId) || store.branches[0];
                         if (inCanvas) handleOpenBranch(inCanvas.id);
-                        else void handleCreateBranch({ canvas_id: store.activeCanvasId });
+                        else void handleCreateBranch({ directory_id: store.activeCanvasId });
                       }
                     }}
-                    onOpenContextXRay={() => setContextXRayOpen(true)}
+                    onOpenContextXRay={openLiveXRay}
                     onOpenExtensionsSettings={() => openSettings("extensions")}
                     onOpenBranchAction={(m) => setActionModalMount(m)}
                     onOpenSidebar={openSidebar}
@@ -2078,51 +2005,20 @@ function App() {
                       {route === "canvas" && (
                         <CanvasView
                           canvasId={store.activeCanvasId}
-                          activeBranch={activeBranch}
                           branches={store.branches}
-                          hasModels={availableModelsCount > 0}
                           theme={resolvedTheme}
-                          refreshNonce={
-                            store.graphRefreshNonce +
-                            store.contextRefreshNonce +
-                            store.vfsRefreshNonce
-                          }
                           focusTarget={canvasFocusTarget}
-                          callsById={store.callsById}
-                          activeModel={activeModel}
-                          retryNotice={store.retryNotice}
-                          runNode={
-                            activeBranch ? store.runNodeByBid[activeBranch.id] || "" : ""
-                          }
-                          nodeNameById={nodeNameById}
-                          multiNode={clusterNodes.length > 1}
-                          onSelectBranch={selectBranch}
-                          onEnterCanvas={(cid) => handleSelectCanvas(cid, true)}
+                          onEnterCanvas={handleSelectCanvas}
                           onOpenBranchChat={handleOpenBranch}
-                          onOpenDoc={(docId) => {
-                            setActiveDocId(docId);
-                            navigateRoute("doc");
-                          }}
-                          onLocateNode={handleLocateNodeOnCanvas}
-                          onReferenceBlock={(blk) => {
-                            handleReferenceNode({
-                              id: blk.id,
-                              title: blk.title || blk.kind,
-                              kind: blk.kind,
-                            });
-                            if (activeBranch) handleOpenBranch(activeBranch.id);
-                          }}
-                          onCreateBranch={handleCreateBranch}
-                          onOpenModels={openModelsSettings}
-                          onRefreshGraph={bumpGraphRefresh}
+                          onOpenDoc={openDoc}
                           onToast={showToast}
                         />
                       )}
 
                       {route === "doc" && activeDocId && (
                         <DocPageView
+                          key={activeDocId}
                           docId={activeDocId}
-                          refreshNonce={store.graphRefreshNonce + store.vfsRefreshNonce}
                           onBackToCanvas={() => navigateRoute("canvas")}
                           onReferenceBlock={(blk) => {
                             handleReferenceNode({
@@ -2132,7 +2028,6 @@ function App() {
                             });
                             if (activeBranch) handleOpenBranch(activeBranch.id);
                           }}
-                          onRefreshGraph={bumpGraphRefresh}
                           onToast={showToast}
                         />
                       )}
@@ -2141,9 +2036,9 @@ function App() {
                         <LibraryView
                           tab={libraryTab}
                           selectedSkillHint={librarySkillHint}
+                          onOpenDoc={openDoc}
+                          onOpenCanvas={handleSelectCanvas}
                           vfsJumpPath={libraryVfsJumpPath}
-                          skillsRefreshNonce={store.skillsRefreshNonce}
-                          vfsRefreshNonce={store.vfsRefreshNonce}
                           onSkillsCountChange={setSkillsCount}
                           onOpenVfsPath={(p) => {
                             guardNavigation(() => {
@@ -2164,6 +2059,7 @@ function App() {
                           nodeNameById={nodeNameById}
                           branchFilter={usageBranchFilter}
                           onChangeBranchFilter={setUsageBranchFilter}
+                          onInspectRun={(branchId, runId) => setXRay({ branchId, runId })}
                           onOpenBranch={handleOpenBranch}
                         />
                       )}
@@ -2177,7 +2073,7 @@ function App() {
                         width={rightDrawerWidth}
                         theme={resolvedTheme}
                         activeBranch={activeBranch}
-                        refreshNonce={store.graphRefreshNonce + store.vfsRefreshNonce}
+                        directoryPath={store.canvases.find((c) => c.id === store.activeCanvasId)?.path || "/"}
                         onChangeWidth={handleChangeRightDrawerWidth}
                         onClose={() => {
                           setRightDrawerOpen(false);
@@ -2191,11 +2087,8 @@ function App() {
                         }}
                         onCreateBranch={() => void handleCreateBranch()}
                         onReferenceNode={handleReferenceNode}
-                        onOpenWorkbench={(nid) => setDrawerWorkbenchNodeId(nid)}
-                        onOpenDoc={(did) => {
-                          setActiveDocId(did);
-                          navigateRoute("doc");
-                        }}
+                        onOpenVfsPath={openVfsPath}
+                        onOpenDoc={openDoc}
                         onLocateNode={handleLocateNodeOnCanvas}
                         onDeleteNode={handleRequestDeleteNodeFromDrawer}
                         chatContent={
@@ -2286,8 +2179,8 @@ function App() {
               activeBranchId={store.activeId}
               actions={paletteActions}
               onSelectBranch={handleOpenBranch}
-              onLocateNode={handleLocateNodeOnCanvas}
-              onLocateCommit={(cardId, _cid, canvasId) => handleLocateCommitOnCanvas(cardId, canvasId)}
+              onOpenDoc={openDoc}
+              onOpenVfsPath={openVfsPath}
               onOpenSkill={(name) => openLibrary("skills", name)}
               onClose={() => setPaletteOpen(false)}
             />
@@ -2320,20 +2213,6 @@ function App() {
               open={changelogOpen}
               updateCheck={store.updateCheck}
               onClose={() => setChangelogOpen(false)}
-            />
-            <ArtifactWorkbench
-              nodeId={drawerWorkbenchNodeId}
-              activeBranch={activeBranch}
-              hasModels={availableModelsCount > 0}
-              runNode={activeBranch ? store.runNodeByBid[activeBranch.id] || "" : ""}
-              theme={resolvedTheme}
-              refreshNonce={store.graphRefreshNonce + store.vfsRefreshNonce}
-              onSelectBranch={selectBranch}
-              onCreateBranch={handleCreateBranch}
-              onOpenModels={openModelsSettings}
-              onRefreshGraph={bumpGraphRefresh}
-              onToast={showToast}
-              onClose={() => setDrawerWorkbenchNodeId(null)}
             />
             <ModalDialog
               open={Boolean(actionModalMount) && !SAFE_MODE}
@@ -2368,6 +2247,7 @@ function App() {
                   <ExtFrame
                     key={`${actionModalMount.key}:${store.activeId || ""}`}
                     extId={actionModalMount.extId}
+                    contentHash={actionModalMount.contentHash}
                     path={actionModalMount.path}
                     branchId={store.activeId}
                     theme={resolvedTheme}
@@ -2464,24 +2344,18 @@ function App() {
               onConfirm={() => confirmState?.onConfirm()}
               onCancel={() => setConfirmState(null)}
             />
-            {contextXRayOpen && activeBranch && (
+            {xray && (
               <ContextXRayModal
-                branchId={activeBranch.id}
-                onOpenBlock={(bid) => {
-                  setContextXRayOpen(false);
-                  handleOpenBlockFromMarkdown(bid);
-                }}
+                {...xray}
+                onOpenBlock={(id) => { setXRay(null); handleOpenEntry(id); }}
                 onJumpToItem={(itemId) => {
-                  setContextXRayOpen(false);
+                  setXRay(null);
                   navigateRoute("branch", () => {
+                    selectBranch(xray.branchId);
                     setHighlightItem({ id: itemId, nonce: Date.now() });
                   });
                 }}
-                onLocateTurn={(turnId) => {
-                  setContextXRayOpen(false);
-                  handleLocateCommitOnCanvas(turnId, activeBranch.canvas_id);
-                }}
-                onClose={() => setContextXRayOpen(false)}
+                onClose={() => setXRay(null)}
               />
             )}
             <Lightbox directSrc={embedLightbox} onClose={() => setEmbedLightbox(null)} />

@@ -42,42 +42,62 @@ pub fn routes() -> Router<App> {
 #[serde(deny_unknown_fields)]
 struct ListQuery {
     path: Option<String>,
+    directory_id: Option<EntryId>,
     #[serde(default)]
     recursive: bool,
     glob: Option<String>,
+    #[serde(default)]
+    directory_index: bool,
+    after: Option<EntryId>,
 }
 async fn index(
     State(app): State<App>,
     actor: MediaPrincipal,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Value>> {
-    let entries = app
-        .db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor.0)?;
-            if let Some(pat) = q.glob {
-                glob(&s.conn, &pat)
-            } else {
-                list(&s.conn, q.path.as_deref().unwrap_or("/"), q.recursive)
+    app.db.call(move |s| {
+        let conn = &s.conn;
+        blobs::require_workspace_read(conn, &actor.0)?;
+        if q.directory_index {
+            if q.directory_id.is_some() || q.path.is_some() || q.recursive || q.glob.is_some() {
+                return Err(Error::bad("directory_index cannot be combined with a directory, path, recursive listing or glob"));
             }
-        })
-        .await?;
-    Ok(Json(json!({"entries":entries})))
+            let (entries, next) = directory_page(conn, q.after)?;
+            return Ok(Json(json!({"entries":entries,"next":next,"directory_id":null,"commit_cursor":crate::store::commit_cursor(conn)?})));
+        }
+        if q.after.is_some() { return Err(Error::bad("after requires directory_index")); }
+        let (entries, directory_id) = if let Some(id) = q.directory_id {
+            if q.path.is_some() || q.glob.is_some() { return Err(Error::bad("supply directory_id, path or glob")); }
+            let (path, _) = projection::path_for_id(conn, id)?.ok_or_else(|| Error::not_found("directory not found"))?;
+            (list(conn, &path, q.recursive)?, Some(id.to_string()))
+        } else if let Some(pat) = q.glob {
+            (glob(conn, &pat)?, None)
+        } else {
+            let path = normalize_path(q.path.as_deref().unwrap_or("/"))?;
+            let directory = locate(conn, &path)?.map(|loc| match loc.node {
+                Node::Root => String::new(), Node::Recovered => "/_recovered".into(), Node::Entry(id) => id.to_string(),
+            });
+            (list(conn, &path, q.recursive)?, directory)
+        };
+        Ok(Json(json!({"entries":entries,"directory_id":directory_id,"commit_cursor":crate::store::commit_cursor(conn)?})))
+    }).await
 }
 
 async fn entry(
     State(app): State<App>,
     actor: MediaPrincipal,
     Path(id): Path<EntryId>,
-) -> Result<Json<VfsEntryInfo>> {
-    Ok(Json(
-        app.db
-            .call(move |s| {
-                blobs::require_workspace_read(&s.conn, &actor.0)?;
-                stat_by_id(&s.conn, id)?.ok_or_else(|| Error::not_found("entry not found"))
-            })
-            .await?,
-    ))
+) -> Result<Json<Value>> {
+    app.db
+        .call(move |s| {
+            blobs::require_workspace_read(&s.conn, &actor.0)?;
+            let entry =
+                stat_by_id(&s.conn, id)?.ok_or_else(|| Error::not_found("entry not found"))?;
+            let mut view = json!(entry);
+            view["commit_cursor"] = json!(crate::store::commit_cursor(&s.conn)?);
+            Ok(Json(view))
+        })
+        .await
 }
 
 #[derive(Deserialize)]
@@ -189,6 +209,8 @@ async fn read(
 #[serde(deny_unknown_fields)]
 struct WriteReq {
     path: Option<String>,
+    entry_id: Option<EntryId>,
+    command_id: Option<String>,
     content: Option<String>,
     content_base64: Option<String>,
     mime_type: Option<String>,
@@ -202,7 +224,7 @@ async fn write(
     actor: MediaPrincipal,
     headers: HeaderMap,
     body: Body,
-) -> Result<Json<VfsEntryInfo>> {
+) -> Result<Json<Value>> {
     if !crate::is_json_content_type(&headers) {
         return Err(Error::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -221,7 +243,7 @@ async fn write(
             "VFS request exceeds 68 MiB".into(),
         )
     })?;
-    let (path, data, mime, parents, asserted) =
+    let (path, entry_id, command_id, data, mime, parents, asserted) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let req: WriteReq = serde_json::from_slice(&body).map_err(|e| {
                 #[derive(Deserialize)]
@@ -254,8 +276,18 @@ async fn write(
                     ));
                 }
             };
-            let path = normalize_path(&req.path.ok_or_else(|| Error::bad("missing path"))?)?;
-            let parents = match (req.base_revision, req.parent_ids) {
+            let path = req.path.as_deref().map(normalize_path).transpose()?;
+            if path.is_none() && req.entry_id.is_none() {
+                return Err(Error::bad("supply path or entry_id"));
+            }
+            if req.command_id.as_ref().is_some_and(|id| {
+                id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic())
+            }) {
+                return Err(Error::bad(
+                    "command_id must contain 1..128 printable non-space ASCII characters",
+                ));
+            }
+            let mut parents = match (req.base_revision, req.parent_ids) {
                 (Some(rev), None) => vec![rev],
                 (None, None) => vec![],
                 (None, Some(ids)) if !ids.is_empty() && ids.len() <= MAX_HEADS => ids,
@@ -265,7 +297,16 @@ async fn write(
                     ));
                 }
             };
-            Ok((path, data, req.mime_type, parents, req.blob_hash))
+            parents.sort_unstable();
+            Ok((
+                path,
+                req.entry_id,
+                req.command_id,
+                data,
+                req.mime_type,
+                parents,
+                req.blob_hash,
+            ))
         })
         .await
         .map_err(|e| Error::internal(e.to_string()))??;
@@ -277,22 +318,35 @@ async fn write(
             "asserted blob hash does not match supplied bytes",
         ));
     }
-    Ok(Json(
-        app.db
-            .write(
-                move |tx| write_prepared_as(tx, &path, &blob, mime.as_deref(), &parents, &actor.0),
-                |s, e| {
+    let command = command::FileCommand {
+        path,
+        entry_id,
+        command_id,
+        mime,
+        parents,
+    };
+    app.db
+        .write(
+            move |tx| command.commit(tx, &blob, &actor.0),
+            |s, saved| {
+                if let Some(ack) = saved.event {
+                    let path = saved.response["path"]
+                        .as_str()
+                        .expect("file response has a path");
                     changed(
                         s,
-                        &e.path,
+                        path,
                         "write",
-                        json!({"entry_id":e.entry_id,"revision_id":e.revision_id}),
+                        json!({"entry_id":ack["entry_id"],"revision_id":ack["new_revision"]}),
                     );
-                    Ok(e)
-                },
-            )
-            .await?,
-    ))
+                    if !ack["command_id"].is_null() {
+                        s.publish_global("command.committed", ack);
+                    }
+                }
+                Ok(Json(saved.response))
+            },
+        )
+        .await
 }
 
 fn changed(s: &crate::store::Store, path: &str, op: &str, mut event: Value) {
@@ -492,19 +546,30 @@ async fn import_nodefs(
 struct SnapQuery {
     path: Option<String>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotListQuery {
+    path: Option<String>,
+    entry_id: Option<EntryId>,
+}
 async fn snapshots(
     State(app): State<App>,
     actor: MediaPrincipal,
-    Query(q): Query<SnapQuery>,
+    Query(q): Query<SnapshotListQuery>,
 ) -> Result<Json<Value>> {
-    let v = app
-        .db
+    app.db
         .call(move |s| {
             blobs::require_workspace_read(&s.conn, &actor.0)?;
-            list_snapshots(&s.conn, q.path.as_deref().unwrap_or("/"))
+            let views = match (q.entry_id, q.path) {
+                (Some(_), Some(_)) => return Err(Error::bad("supply entry_id or path")),
+                (Some(id), None) => snapshot::list_by_entry(&s.conn, id)?,
+                (None, path) => list_snapshots(&s.conn, path.as_deref().unwrap_or("/"))?,
+            };
+            Ok(Json(
+                json!({"snapshots":views,"commit_cursor":crate::store::commit_cursor(&s.conn)?}),
+            ))
         })
-        .await?;
-    Ok(Json(json!({"snapshots":v})))
+        .await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

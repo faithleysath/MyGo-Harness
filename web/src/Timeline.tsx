@@ -1,38 +1,36 @@
-import { Fragment, type VNode } from "preact";
+import { createContext, Fragment, type VNode } from "preact";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
-  acquireBlobUrl,
-  acquireMediaUrl,
-  acquireVfsUrl,
+
   copyText,
-  downloadAuthPath,
-  errorMessage,
+
+
   formatAbsTime,
   formatDuration,
   formatTokens,
   formatTps,
-  invalidateMediaUrl,
+
   totalCallTokens,
 } from "./api.ts";
 import { useDraft } from "./appStore.ts";
+import { BranchHistoryControls, useHeadHistory } from "./BranchHistory.tsx";
+import { ContextXRayModal } from "./ContextXRay.tsx";
+import { MessagePart, type ImagePreview } from "./MessagePart.tsx";
 import { CallTelemetryDetail } from "./CallTelemetry.tsx";
 import { HighlightedCode } from "./highlight.tsx";
 import { formatShortTimeLoc, type Locale, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
-import { Markdown, MarkdownActionsContext } from "./markdown.tsx";
+import { Markdown } from "./markdown.tsx";
 import { ContextMenu, CopyBtn, Lightbox, shouldAllowNativeContextMenu } from "./ui.tsx";
 import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 import type {
   BranchInfo,
   ContentBlock,
-  ContextPreviewMedia,
-  ContextPreviewResp,
-  ContextPreviewSegment,
+
   DraftItem,
   HistoryItem,
   HistoryPayload,
   LlmCallInfo,
-  MediaKind,
   ModelInfo,
   RetryNotice,
 } from "./types.ts";
@@ -64,124 +62,16 @@ export function extractReasoningText(p: HistoryPayload): string {
   return parts.join("\n\n");
 }
 
-function AuthMedia({
-  kind,
-  attachmentId,
-  blobHash,
-  vfsPath,
-  filename,
-  onPreviewImage,
-}: {
-  kind: MediaKind;
-  attachmentId?: string;
-  blobHash?: string;
-  vfsPath?: string;
-  filename?: string;
-  onPreviewImage?: (attachmentId: string) => void;
-}) {
-  const { t } = useI18n();
-  const mdActions = useContext(MarkdownActionsContext);
-  const [url, setUrl] = useState<string | null>(null);
-  const [err, setErr] = useState("");
-  const [attempt, setAttempt] = useState(0);
-  const sourceKey = attachmentId ? `att:${attachmentId}` : blobHash ? `blob:${blobHash}` : `vfs:${vfsPath || ""}`;
-  const label = filename || attachmentId || vfsPath || (blobHash ? `blob:${blobHash.slice(0, 8)}` : kind);
+const InspectRun = createContext<((id: string) => void) | null>(null);
 
-  useEffect(() => {
-    setAttempt(0);
-  }, [sourceKey]);
-
-  useEffect(() => {
-    let alive = true;
-    let release: (() => void) | null = null;
-    setUrl(null);
-    setErr("");
-    const loader = attachmentId
-      ? acquireMediaUrl(attachmentId)
-      : blobHash
-        ? acquireBlobUrl(blobHash)
-        : vfsPath
-          ? acquireVfsUrl(vfsPath)
-          : Promise.reject(new Error("Missing media source"));
-    loader
-      .then((handle) => {
-        if (!alive) {
-          handle.release();
-          return;
-        }
-        release = handle.release;
-        setUrl(handle.url);
-      })
-      .catch((e) => {
-        if (alive) setErr(errorMessage(e));
-      });
-    return () => {
-      alive = false;
-      release?.();
-    };
-  }, [sourceKey, attachmentId, blobHash, vfsPath, attempt]);
-
-  const handleLoadError = () => {
-    if (url) invalidateMediaUrl(sourceKey, url);
-    if (attempt < 1) {
-      setAttempt((n) => n + 1);
-    } else {
-      setErr(t("Failed"));
-    }
-  };
-
-  if (err) return <div class="media-err">{label}: {err}</div>;
-  if (!url) return <div class="media-loading">{t("Loading")} {kind} {label}…</div>;
-  if (kind === "image") {
-    return (
-      <img
-        class="media-img"
-        src={url}
-        alt={label}
-        title={t("Click to enlarge")}
-        onClick={() => {
-          if (attachmentId && onPreviewImage) onPreviewImage(attachmentId);
-          else mdActions.onLightbox?.(url, label);
-        }}
-        onError={handleLoadError}
-      />
-    );
-  }
-  if (kind === "audio") return <audio class="media-av" controls src={url} onError={handleLoadError} />;
-  if (kind === "video") return <video class="media-av" controls src={url} onError={handleLoadError} />;
-  return null;
-}
-
-function AuthFileCard({ block }: { block: ContentBlock }) {
+function RunPlanButton({ id, call }: { id: string | null; call?: LlmCallInfo }) {
+  const inspect = useContext(InspectRun);
   const { locale } = useI18n();
-  const name = block.filename || block.attachment_id || "file";
-  const mime = block.mime_type || "application/octet-stream";
-  const downloadPath = block.attachment_id
-    ? `/attachments/${encodeURIComponent(block.attachment_id)}`
-    : block.blob_hash
-      ? `/blobs/${encodeURIComponent(block.blob_hash)}`
-      : null;
-  return (
-    <div class="md-embed-card">
-      <Icon n="paperclip" s={14} />
-      <div class="md-embed-meta">
-        <div class="md-embed-title">{name}</div>
-        <div class="md-embed-sub mono">
-          {mime}
-          {block.vfs_path ? ` · ${block.vfs_path}` : ""}
-        </div>
-      </div>
-      {downloadPath && (
-        <button
-          type="button"
-          class="btn-ghost btn-xs"
-          onClick={() => void downloadAuthPath(downloadPath, name)}
-        >
-          <Icon n="download" s={12} /> {locale === "zh" ? "下载" : "Download"}
-        </button>
-      )}
-    </div>
-  );
+  if (!id || !inspect) return null;
+  return <button type="button" class="btn-ghost btn-xs" title={call?.plan_id || id} onClick={() => inspect(id)}>
+    <Icon n="eye" s={12} /> {locale === "zh" ? "历史输入" : "Historical X-Ray"}
+    {call && <span class="mono"> · #{call.attempt_no} · {call.outcome}</span>}
+  </button>;
 }
 
 function ContextEnvelopePill({ text }: { text: string }) {
@@ -196,10 +86,9 @@ function ContextEnvelopePill({ text }: { text: string }) {
   } else if (trimmed.startsWith("<skills_delta")) {
     label = locale === "zh" ? "Skills 目录变更" : "Skills Catalog Delta";
     badge = "SKILLS";
-  } else if (trimmed.startsWith("<block_pointer")) {
-    const tm = /title="([^"]+)"/.exec(trimmed);
-    label = tm ? `${locale === "zh" ? "关联块快照" : "Block Pointer"}: ${tm[1]}` : (locale === "zh" ? "关联块快照" : "Block Pointer");
-    badge = "POINTER";
+  } else if (trimmed.startsWith("<resource")) {
+    label = locale === "zh" ? "引用的工作区条目" : "Referenced workspace entry";
+    badge = "REF";
   } else if (trimmed.startsWith("<context_delta")) {
     label = locale === "zh" ? "实时上下文增量通知" : "Live Context Delta";
     badge = "DELTA";
@@ -224,186 +113,9 @@ function isContextEnvelopeText(text: string): boolean {
   return (
     (t.startsWith("<skills_catalog") && t.endsWith("</skills_catalog>")) ||
     (t.startsWith("<skills_delta") && t.endsWith("</skills_delta>")) ||
-    (t.startsWith("<block_pointer") && t.endsWith("</block_pointer>")) ||
+    (t.startsWith("<resource") && t.endsWith("</resource>")) ||
     (t.startsWith("<context_delta") && t.endsWith("</context_delta>")) ||
     (t.startsWith("<context_checkpoint") && t.endsWith("</context_checkpoint>"))
-  );
-}
-
-function SystemPromptCapsule({
-  preview,
-  onOpenContextXRay,
-}: {
-  preview: ContextPreviewResp;
-  onOpenContextXRay?: () => void;
-}) {
-  const { locale } = useI18n();
-  const zh = locale === "zh";
-  const [open, setOpen] = useState(false);
-  const [rawMode, setRawMode] = useState(false);
-  const sysCount = preview.system_segments.length;
-  const toolsCount = preview.tools_summary.length;
-  const sysTok = preview.budget.system_tokens + preview.budget.tools_tokens;
-
-  return (
-    <div class="ctx-sys-capsule">
-      <div class="ctx-sys-capsule-head">
-        <button
-          type="button"
-          class="ctx-sys-capsule-toggle"
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
-        >
-          <Icon n={open ? "chevronDown" : "chevron"} s={12} />
-          <Icon n="shield" s={12} />
-          <span class="ctx-sys-capsule-title">
-            {zh ? "系统提示词 & 插件注入" : "System & Plugin Prompts"}
-          </span>
-          <span class="pill xs mono">
-            {zh ? `${sysCount} 段 · ${toolsCount} 工具` : `${sysCount} segs · ${toolsCount} tools`}
-          </span>
-          <span class="muted xs mono">~{formatTokens(sysTok)} tok</span>
-        </button>
-        <div class="row gap-1">
-          {open && (
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              onClick={() => setRawMode((v) => !v)}
-            >
-              {rawMode ? "Markdown" : "Raw"}
-            </button>
-          )}
-          {onOpenContextXRay && (
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              title={zh ? "打开完整上下文透视 (0% 黑箱)" : "Open full Context X-Ray (0% Black-Box)"}
-              onClick={onOpenContextXRay}
-            >
-              <Icon n="eye" s={12} /> {zh ? "透视" : "X-Ray"}
-            </button>
-          )}
-        </div>
-      </div>
-      {open && (
-        <div class="ctx-sys-capsule-body">
-          {preview.system_segments.map((ss, idx) => (
-            <div key={idx} class="ctx-sys-seg">
-              <div class="ctx-sys-seg-head">
-                <strong>{ss.label}</strong>
-                <span class="muted xs mono">
-                  {ss.source} · ~{formatTokens(ss.est_tokens)} tok
-                </span>
-              </div>
-              {rawMode ? (
-                <pre class="ctx-inline-pill-pre">{ss.text}</pre>
-              ) : (
-                <div class="ctx-sys-seg-md">
-                  <Markdown text={ss.text} />
-                </div>
-              )}
-            </div>
-          ))}
-          {preview.tools_summary.length > 0 && (
-            <div class="ctx-sys-seg">
-              <div class="ctx-sys-seg-head">
-                <strong>{zh ? "模型可见工具" : "Model Tools"}</strong>
-                <span class="muted xs mono">
-                  {preview.tools_summary.map((x) => x.name).join(", ")} · ~{formatTokens(preview.budget.tools_tokens)} tok
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function ContextSegmentCapsule({
-  seg,
-  onOpenBlock,
-}: {
-  seg: ContextPreviewSegment;
-  onOpenBlock?: (blockId: string) => void;
-}) {
-  const { locale } = useI18n();
-  const zh = locale === "zh";
-  const [open, setOpen] = useState(false);
-  const [rawMode, setRawMode] = useState(false);
-  const badgeMap: Record<string, { label: string; cls: string }> = {
-    skills: { label: "SKILLS", cls: "tone-skills" },
-    pointer: { label: "POINTER", cls: "tone-pointer" },
-    delta: { label: "DELTA", cls: "tone-delta" },
-    checkpoint: { label: "CHECKPOINT", cls: "tone-checkpoint" },
-    ephemeral: { label: zh ? "临时钩子" : "HOOK", cls: "tone-ephemeral" },
-  };
-  const info = badgeMap[seg.category] || { label: "CTX", cls: "" };
-  const degraded = (seg.media_items || []).filter((m) => m.degraded);
-
-  return (
-    <div class={`ctx-inline-pill ${info.cls}`}>
-      <div class="ctx-inline-pill-row">
-        <button
-          type="button"
-          class="ctx-inline-pill-btn"
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
-        >
-          <Icon n={open ? "chevronDown" : "chevron"} s={12} />
-          <span class={`pill xs mono ctx-cat-pill ${info.cls}`}>{info.label}</span>
-          <span class="truncate">{seg.source_label}</span>
-          {seg.cached && (
-            <span class="xs" style={{ color: "#10b981" }} title={zh ? "已命中前缀缓存" : "Cached prefix"}>
-              ⚡
-            </span>
-          )}
-          <span class="muted xs mono">~{formatTokens(seg.est_tokens)} tok</span>
-        </button>
-        <div class="row gap-1">
-          {seg.block_id && onOpenBlock && (
-            <button
-              type="button"
-              class="btn-ghost btn-xs mono"
-              title={zh ? "打开关联块" : "Open linked block"}
-              onClick={() => onOpenBlock(seg.block_id!)}
-            >
-              <Icon n="box" s={11} /> {seg.block_id}
-            </button>
-          )}
-          {open && (
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              onClick={() => setRawMode((v) => !v)}
-            >
-              {rawMode ? "Markdown" : "Raw"}
-            </button>
-          )}
-        </div>
-      </div>
-      {degraded.length > 0 && (
-        <div class="ctx-degraded-strip">
-          {degraded.map((m, idx) => (
-            <span key={idx} class="ctx-degraded-badge" title={m.note || ""}>
-              <Icon n="fileText" s={11} />
-              <span>{m.filename || m.kind}</span>
-              <span class="mono muted">({m.mime_type})</span>
-              <span>· {zh ? "仅传元信息/VFS路径" : "metadata/VFS only"}</span>
-            </span>
-          ))}
-        </div>
-      )}
-      {open &&
-        (rawMode ? (
-          <pre class="ctx-inline-pill-pre">{seg.content_preview || (zh ? "(空)" : "(empty)")}</pre>
-        ) : (
-          <div class="ctx-inline-pill-md">
-            <Markdown text={seg.content_preview || (zh ? "(空)" : "(empty)")} />
-          </div>
-        ))}
-    </div>
   );
 }
 
@@ -414,48 +126,13 @@ export function ContentBlocks({
 }: {
   blocks: string | ContentBlock[] | undefined;
   markdown?: boolean;
-  onPreviewImage?: (attachmentId: string) => void;
+  onPreviewImage?: ImagePreview;
 }) {
   if (typeof blocks === "string") {
     if (isContextEnvelopeText(blocks)) return <ContextEnvelopePill text={blocks} />;
     return markdown ? <Markdown text={blocks} /> : <pre class="plain-pre">{blocks}</pre>;
   }
   if (!Array.isArray(blocks)) return null;
-
-  // Collect vfs:// and blob:// URIs already embedded inline in text blocks so we don't render duplicates.
-  const combinedText = markdown
-    ? blocks
-        .filter((b) => b && (b.type === "text" || b.type === "input_text" || b.type === "output_text"))
-        .map((b) => b.text || "")
-        .join("\n")
-    : "";
-  const combinedLower = combinedText.toLowerCase();
-  const isEmbeddedInline = (vfsPath?: string | null, blobHash?: string | null): boolean => {
-    if (!markdown || !combinedText) return false;
-    if (vfsPath) {
-      const cleanVp = vfsPath.replace(/^\/+/, "");
-      if (
-        combinedText.includes(`vfs:///${cleanVp}`) ||
-        combinedText.includes(`vfs://${cleanVp}`) ||
-        combinedText.includes(`vfs://${vfsPath}`)
-      ) {
-        return true;
-      }
-    }
-    if (blobHash) {
-      const cleanBh = blobHash.replace(/^blake3_/i, "").toLowerCase();
-      if (
-        cleanBh &&
-        (combinedLower.includes(`blob://${cleanBh}`) ||
-          combinedLower.includes(`blob://blake3_${cleanBh}`) ||
-          combinedLower.includes(`#blob=${cleanBh}`) ||
-          combinedLower.includes(`#blob=blake3_${cleanBh}`))
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
 
   return (
     <div class="blocks">
@@ -479,35 +156,31 @@ export function ContentBlocks({
             </div>
           );
         }
-        if (b.type === "file") {
-          if (isEmbeddedInline(b.vfs_path, b.blob_hash)) {
-            return null;
-          }
-          return <AuthFileCard key={i} block={b} />;
-        }
-        if (
-          (b.type === "image" || b.type === "audio" || b.type === "video") &&
-          (b.attachment_id || b.blob_hash || b.vfs_path)
-        ) {
-          if (isEmbeddedInline(b.vfs_path, b.blob_hash)) {
-            return null;
-          }
-          return (
-            <AuthMedia
-              key={i}
-              kind={b.type}
-              attachmentId={b.attachment_id}
-              blobHash={b.blob_hash}
-              vfsPath={b.vfs_path}
-              filename={b.filename}
-              onPreviewImage={onPreviewImage}
-            />
-          );
+        if (b.type === "file" || b.type === "image" || b.type === "audio" || b.type === "video") {
+          return <MessagePart key={i} block={b} onPreview={onPreviewImage} />;
         }
         return <pre key={i} class="plain-pre">{JSON.stringify(b, null, 2)}</pre>;
       })}
     </div>
   );
+}
+
+function MessageDetails({ item, onPreview, onFork }: { item: HistoryItem; onPreview: ImagePreview; onFork?: (id: string) => void }) {
+  const { locale } = useI18n();
+  const zh = locale === "zh";
+  const p = item.payload;
+  const inner = item.kind === "merge_import" && p.payload ? p.payload : p;
+  return <>
+    {p.source_head && <p class="mono small">{zh ? "来源头" : "Source head"} · {p.source_head}</p>}
+    {p.source_message_id && <p class="mono small">{zh ? "原始消息" : "Original message"} · {p.source_message_id} · {p.kind}</p>}
+    {item.kind === "checkpoint" && <p class="muted small">{zh ? "已压缩消息数" : "Messages summarized"} · {p.covered_count}</p>}
+    {typeof inner.summary === "string" ? <Markdown text={inner.summary} />
+      : inner.content != null || inner.output != null ? <ContentBlocks blocks={inner.content ?? inner.output} markdown onPreviewImage={onPreview} />
+      : <pre class="code-box">{JSON.stringify(inner, null, 2)}</pre>}
+    <div class="row gap-2 small"><span class="mono muted">{item.id}{item.parent_id && " ← " + item.parent_id}</span>
+      {onFork && !item.inbox_id && <button class="btn-ghost btn-xs" onClick={() => onFork(item.id)}>{zh ? "从此处分叉" : "Fork from here"}</button>}
+      <RunPlanButton id={item.run_id} /></div>
+  </>;
 }
 
 function tryJson(str: unknown): Record<string, unknown> | null {
@@ -533,7 +206,7 @@ function SummaryBody({
   summary: Record<string, unknown> | null;
   extraBlocks: ContentBlock[] | null;
   rawOut: unknown;
-  onPreviewImage?: (attachmentId: string) => void;
+  onPreviewImage?: ImagePreview;
 }) {
   const { t } = useI18n();
   let restSummary: Record<string, unknown> | null = null;
@@ -659,7 +332,7 @@ function ToolCard({
 }: {
   callItem: HistoryItem;
   outputItem?: HistoryItem;
-  onPreviewImage?: (attachmentId: string) => void;
+  onPreviewImage?: ImagePreview;
 }) {
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -732,6 +405,7 @@ function ToolCard({
           ) : (
             <div class="muted small">{t("No arguments")}</div>
           )}
+          <RunPlanButton id={callItem.run_id} />
           {outputItem && (
             <SummaryBody
               summary={summary}
@@ -821,6 +495,7 @@ function ReasoningBlock({
       {open && (
         <div class="thought-body no-scrollbar" ref={bodyRef} onScroll={onBodyScroll}>
           <Markdown text={body} />
+          {item && <RunPlanButton id={item.run_id} />}
         </div>
       )}
     </details>
@@ -832,7 +507,7 @@ function EventCard({
   onPreviewImage,
 }: {
   item: HistoryItem;
-  onPreviewImage?: (attachmentId: string) => void;
+  onPreviewImage?: ImagePreview;
 }) {
   const { locale } = useI18n();
   const [open, setOpen] = useState(false);
@@ -854,8 +529,8 @@ function EventCard({
       <summary class="card-head">
         <Icon n="chevron" s={13} cls="chev" />
         <Icon n="bolt" s={13} />
-        <span class="pill mono">{p.task_id || "task"}</span>
-        <span class="mono">{p.event}</span>
+        <span class="pill mono">{p.task_id || String(p.source || "event")}</span>
+        <span class="mono">{p.event || String(p.event_type || "")}</span>
         {p.sequence != null && <span class="muted small">#{p.sequence}</span>}
         {evPreview && <span class="muted truncate">{evPreview}</span>}
         <span class="card-spacer" />
@@ -864,6 +539,7 @@ function EventCard({
       </summary>
       {open && (
         <div class="card-body">
+          <RunPlanButton id={item.run_id} />
           {evSummary ? (
             <SummaryBody
               summary={evSummary}
@@ -913,7 +589,7 @@ function formatStepCounts(
 
 function renderProcessHistoryEntry(
   entry: ProcessHistoryEntry,
-  onPreviewImage?: (attachmentId: string) => void
+  onPreviewImage?: ImagePreview
 ): VNode {
   if (entry.kind === "reasoning") {
     return <ReasoningBlock key={entry.item.id} item={entry.item} />;
@@ -936,16 +612,13 @@ function ProcessGroup({
   draftSteps,
   isLive,
   onPreviewImage,
-  contextBeforeItem,
-  onOpenBlock,
+
   highlightItem,
 }: {
   entries: ProcessHistoryEntry[];
   draftSteps?: DraftItem[];
   isLive: boolean;
-  onPreviewImage?: (attachmentId: string) => void;
-  contextBeforeItem?: Map<string, ContextPreviewSegment[]>;
-  onOpenBlock?: (blockId: string) => void;
+  onPreviewImage?: ImagePreview;
   highlightItem?: { id: string; nonce: number } | null;
 }) {
   const { locale, t } = useI18n();
@@ -1087,19 +760,6 @@ function ProcessGroup({
   );
   const dur = stats.totalDurationMs > 0 ? formatDuration(stats.totalDurationMs) : "";
 
-  const innerCtxCount = useMemo(() => {
-    if (!contextBeforeItem) return 0;
-    let count = 0;
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      if (i > 0) count += contextBeforeItem.get(entry.item.id)?.length || 0;
-      if (entry.kind === "function_call" && entry.outputItem) {
-        count += contextBeforeItem.get(entry.outputItem.id)?.length || 0;
-      }
-    }
-    return count;
-  }, [entries, contextBeforeItem]);
-
   return (
     <details class="step-group" open={open} onToggle={onToggle}>
       <summary class="step-group-head">
@@ -1113,9 +773,7 @@ function ProcessGroup({
             </Fragment>
           ))}
         </span>
-        {!open && innerCtxCount > 0 && (
-          <span class="pill xs mono tone-delta">+{innerCtxCount} ctx</span>
-        )}
+
         {!open && stats.preview && (
           <span class="step-group-preview muted truncate">{stats.preview}</span>
         )}
@@ -1140,39 +798,7 @@ function ProcessGroup({
       </summary>
       {everOpened && (
         <div class="step-group-body" onClick={onBodyClick}>
-          {entries.flatMap((entry, idx) => {
-            const out: VNode[] = [];
-            if (idx > 0 && contextBeforeItem) {
-              const pre = contextBeforeItem.get(entry.item.id);
-              if (pre) {
-                for (const cs of pre) {
-                  out.push(
-                    <ContextSegmentCapsule
-                      key={`ctx-in-${cs.index}-${cs.commit_id || cs.category}`}
-                      seg={cs}
-                      onOpenBlock={onOpenBlock}
-                    />
-                  );
-                }
-              }
-            }
-            out.push(renderProcessHistoryEntry(entry, onPreviewImage));
-            if (entry.kind === "function_call" && entry.outputItem && contextBeforeItem) {
-              const mid = contextBeforeItem.get(entry.outputItem.id);
-              if (mid) {
-                for (const cs of mid) {
-                  out.push(
-                    <ContextSegmentCapsule
-                      key={`ctx-out-${cs.index}-${cs.commit_id || cs.category}`}
-                      seg={cs}
-                      onOpenBlock={onOpenBlock}
-                    />
-                  );
-                }
-              }
-            }
-            return out;
-          })}
+          {entries.map((entry) => renderProcessHistoryEntry(entry, onPreviewImage))}
           {draftSteps?.map((d) =>
             d.kind === "reasoning" ? (
               <ReasoningBlock key={`d-${d.output_index}`} streaming text={d.reasoning} />
@@ -1209,8 +835,8 @@ function AssistantMetaFooter({
   const ts = call ? call.finished_at || call.started_at : item.created_at;
   const callTime = ts ? formatShortTimeLoc(ts, locale) : "";
   const originLabel =
-    multiNode && item.origin_node_id
-      ? nodeNameById?.get(item.origin_node_id) || item.origin_node_id.slice(0, 8)
+    multiNode && call?.origin_node_id
+      ? nodeNameById?.get(call.origin_node_id) || call.origin_node_id.slice(0, 8)
       : null;
 
   return (
@@ -1241,6 +867,7 @@ function AssistantMetaFooter({
             </button>
           )}
         </span>
+        <RunPlanButton id={item.run_id} call={call} />
         {call && (
           <button
             type="button"
@@ -1284,7 +911,7 @@ export interface TimelineProps {
   liveDraft?: boolean;
   retryNotice: RetryNotice | null;
   callsById: Map<string, LlmCallInfo>;
-  contextPreview?: ContextPreviewResp | null;
+
   highlightItem?: { id: string; nonce: number } | null;
   activeModel?: ModelInfo;
   effortLabel?: string | null;
@@ -1295,7 +922,7 @@ export interface TimelineProps {
   onWithdraw: (mid: string) => void;
   onOpenSettings?: () => void;
   onOpenContextXRay?: () => void;
-  onOpenBlock?: (blockId: string) => void;
+  onOpenBlock?: (entryId: string) => void;
   onForkFromItem?: (itemId: string) => void;
   onPinToCanvas?: (text: string) => void;
   onToast?: (text: string, tone?: "default" | "ok" | "danger") => void;
@@ -1303,21 +930,20 @@ export interface TimelineProps {
 
 export function Timeline({
   branch,
-  items,
-  hasMore,
-  loadingMore,
-  queuedIds,
+  items: projection,
+  hasMore: hasEarlierProjection,
+  loadingMore: loadingProjection,
   liveDraft = true,
   retryNotice,
   callsById,
-  contextPreview,
+
   highlightItem,
   activeModel,
   effortLabel,
   runNodeName,
   nodeNameById,
   multiNode,
-  onLoadMore,
+  onLoadMore: loadProjection,
   onWithdraw,
   onOpenSettings,
   onOpenContextXRay,
@@ -1328,6 +954,16 @@ export function Timeline({
 }: TimelineProps) {
   const { locale, t } = useI18n();
   const draft = useDraft(liveDraft);
+  const [chosenHead, setChosenHead] = useState("");
+  const head = branch && branch.heads.length > 1 ? (branch.heads.includes(chosenHead) ? chosenHead : branch.heads[0]) : null;
+  const prefix = useHeadHistory(head);
+  const items = useMemo(() => head ? prefix.items.concat(projection.filter((row) => row.inbox_id)) : projection,
+    [head, prefix.items, projection]);
+  const hasMore = head ? prefix.hasMore : hasEarlierProjection;
+  const loadingMore = head ? prefix.busy : loadingProjection;
+  const onLoadMore = head ? prefix.loadMore : loadProjection;
+  const [inspection, setInspection] = useState<{ bid: string; rid: string } | null>(null);
+  const openRun = useCallback((id: string) => { if (branch) setInspection({ bid: branch.id, rid: id }); }, [branch?.id]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const rafRef = useRef(0);
@@ -1336,9 +972,9 @@ export function Timeline({
   const prevScrollHeightRef = useRef<number>(0);
   const [showJump, setShowJump] = useState(false);
   const [activeTurn, setActiveTurn] = useState(0);
-  const [lightboxId, setLightboxId] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ url: string; alt: string } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
-  const closeLightbox = useCallback(() => setLightboxId(null), []);
+  const closeLightbox = useCallback(() => setLightbox(null), []);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -1399,7 +1035,7 @@ export function Timeline({
     if (
       prevFirstIdRef.current !== null &&
       firstId !== null &&
-      firstId < prevFirstIdRef.current &&
+      firstId !== prevFirstIdRef.current && items.some((i) => i.id === prevFirstIdRef.current) &&
       !stickRef.current &&
       prevScrollHeightRef.current > 0
     ) {
@@ -1434,24 +1070,33 @@ export function Timeline({
     setShowJump(false);
   };
 
-  const { withdrawn, callsSet, outputsByTarget, turns, turnIdxByItemId } = useMemo(() => {
-    const withdrawnSet = new Set<string>();
-    const calls = new Set<string>();
-    const outputs = new Map<string, HistoryItem>();
+  const { pairedOutputs, outputsByCall, turns, turnIdxByItemId } = useMemo(() => {
+    const callsByWireId = new Map<string, string>();
+    const visibleCalls = new Set<string>();
+    const outputsByCall = new Map<string, HistoryItem>();
+    const pairedOutputs = new Set<string>();
     for (const item of items) {
-      if (item.kind === "withdrawal" && item.target_id) withdrawnSet.add(item.target_id);
-      if (item.kind === "function_call") calls.add(item.id);
-      if (item.kind === "function_call_output" && item.target_id) outputs.set(item.target_id, item);
+      const call = item.payload.call_id;
+      if (item.kind === "tool_call" && call) {
+        callsByWireId.set(call, item.id);
+        visibleCalls.add(item.id);
+      } else if (item.kind === "tool_result" && call) {
+        const target = item.payload.call_message_id || callsByWireId.get(call);
+        if (target && visibleCalls.has(target) && !outputsByCall.has(target)) {
+          outputsByCall.set(target, item);
+          pairedOutputs.add(item.id);
+        }
+      }
     }
 
     const turnList: Array<{ id: string; role: "user" | "assistant"; label: string }> = [];
     const turnIdx = new Map<string, number>();
     for (const item of items) {
-      if (item.kind === "user_message" && !withdrawnSet.has(item.id)) {
+      if (item.kind === "user") {
         const txt = extractMessageText(item.payload?.content).replace(/\s+/g, " ").trim();
         turnIdx.set(item.id, turnList.length);
         turnList.push({ id: item.id, role: "user", label: txt.slice(0, 64) || item.id });
-      } else if (item.kind === "assistant_message") {
+      } else if (item.kind === "assistant") {
         const txt = extractMessageText(item.payload?.content).replace(/\s+/g, " ").trim();
         if (txt) {
           turnIdx.set(item.id, turnList.length);
@@ -1460,9 +1105,7 @@ export function Timeline({
       }
     }
     return {
-      withdrawn: withdrawnSet,
-      callsSet: calls,
-      outputsByTarget: outputs,
+      pairedOutputs, outputsByCall,
       turns: turnList,
       turnIdxByItemId: turnIdx,
     };
@@ -1483,24 +1126,21 @@ export function Timeline({
     };
 
     for (const item of items) {
-      if (item.kind === "withdrawal") continue;
-      if (item.kind === "function_call_output" && item.target_id && callsSet.has(item.target_id)) {
-        continue;
-      }
+      if (pairedOutputs.has(item.id)) continue;
       if (item.kind === "reasoning") {
         if (!extractReasoningText(item.payload || {})) continue;
         currentProcess.push({ kind: "reasoning", item });
         continue;
       }
-      if (item.kind === "function_call") {
+      if (item.kind === "tool_call") {
         currentProcess.push({
           kind: "function_call",
           item,
-          outputItem: outputsByTarget.get(item.id),
+          outputItem: outputsByCall.get(item.id),
         });
         continue;
       }
-      if (item.kind === "codemode_event") {
+      if (item.kind === "codemode_event" || item.kind === "external_event") {
         currentProcess.push({ kind: "codemode_event", item });
         continue;
       }
@@ -1517,7 +1157,7 @@ export function Timeline({
       };
     }
     return { prefixSegments: segments, trailingProcessSegment: null };
-  }, [items, callsSet, outputsByTarget]);
+  }, [items, pairedOutputs, outputsByCall]);
 
   useEffect(() => {
     if (!highlightItem) return;
@@ -1551,105 +1191,39 @@ export function Timeline({
     };
   }, [highlightItem?.id, highlightItem?.nonce]);
 
-  const { contextBeforeItem, trailingContextSegments, degradedByItemId } = useMemo(() => {
-    const before = new Map<string, ContextPreviewSegment[]>();
-    const trailing: ContextPreviewSegment[] = [];
-    const degraded = new Map<string, ContextPreviewMedia[]>();
-    if (!contextPreview || contextPreview.branch_id !== branch?.id) {
-      return { contextBeforeItem: before, trailingContextSegments: trailing, degradedByItemId: degraded };
-    }
-    const itemIdSet = new Set(items.map((it) => it.id));
-    let pending: ContextPreviewSegment[] = [];
-    for (const seg of contextPreview.segments || []) {
-      if (seg.item_id && seg.media_items && seg.media_items.length > 0) {
-        const deg = seg.media_items.filter((m) => m.degraded);
-        if (deg.length > 0) {
-          const prev = degraded.get(seg.item_id) || [];
-          degraded.set(seg.item_id, [...prev, ...deg]);
-        }
-      }
-      if (!seg.item_id) {
-        if (seg.category === "ephemeral") {
-          trailing.push(seg);
-        } else if (
-          seg.category === "skills" ||
-          seg.category === "pointer" ||
-          seg.category === "delta" ||
-          seg.category === "checkpoint"
-        ) {
-          pending.push(seg);
-        }
-      } else if (itemIdSet.has(seg.item_id)) {
-        if (pending.length > 0) {
-          const prev = before.get(seg.item_id) || [];
-          before.set(seg.item_id, [...prev, ...pending]);
-          pending = [];
-        }
-      } else {
-        // Older-page item not yet loaded (pagination): drop its preceding capsules so they don't pile up.
-        pending = [];
-      }
-    }
-    if (pending.length > 0) {
-      trailing.unshift(...pending);
-    }
-    return { contextBeforeItem: before, trailingContextSegments: trailing, degradedByItemId: degraded };
-  }, [contextPreview, branch?.id, items]);
-
   const prefixNodes = useMemo(
     () =>
       prefixSegments.flatMap((seg): VNode[] => {
-        const leadItemId = seg.kind === "process" ? seg.entries[0]?.item.id : seg.item.id;
-        const preCtx = leadItemId ? contextBeforeItem.get(leadItemId) : undefined;
-        const preNodes: VNode[] = preCtx
-          ? preCtx.map((cs) => (
-              <ContextSegmentCapsule
-                key={`ctx-${cs.index}-${cs.commit_id || cs.category}`}
-                seg={cs}
-                onOpenBlock={onOpenBlock}
-              />
-            ))
-          : [];
 
         if (seg.kind === "process") {
           const node =
             seg.entries.length === 1 ? (
-              renderProcessHistoryEntry(seg.entries[0], setLightboxId)
+              renderProcessHistoryEntry(seg.entries[0], setLightbox)
             ) : (
               <ProcessGroup
                 key={`grp-${seg.key}`}
                 entries={seg.entries}
                 isLive={false}
-                onPreviewImage={setLightboxId}
-                contextBeforeItem={contextBeforeItem}
-                onOpenBlock={onOpenBlock}
+                onPreviewImage={setLightbox}
                 highlightItem={highlightItem}
               />
             );
-          return [...preNodes, node];
+          return [node];
         }
 
         const item = seg.item;
         const tIdx = turnIdxByItemId.get(item.id);
-        const degMedia = degradedByItemId.get(item.id);
-
-        if (item.kind === "user_message") {
-          const isWithdrawn = withdrawn.has(item.id);
-          const isQueued = !isWithdrawn && queuedIds.has(item.id);
+        if (item.kind === "user") {
+          const isQueued = Boolean(item.inbox_id);
           const msgText = extractMessageText(item.payload?.content);
-          const canFork = Boolean(onForkFromItem && !isWithdrawn && !isQueued);
+          const canFork = Boolean(onForkFromItem && !isQueued);
           const userTime = item.created_at ? formatShortTimeLoc(item.created_at, locale) : "";
-          const originLabel =
-            multiNode && item.origin_node_id
-              ? nodeNameById?.get(item.origin_node_id) || item.origin_node_id.slice(0, 8)
-              : null;
           return [
-            ...preNodes,
             <div
               key={item.id}
               data-item-id={item.id}
               data-turn-idx={tIdx}
-              class={`msg-row msg-user ${isWithdrawn ? "withdrawn" : ""}`}
+              class="msg-row msg-user"
               onContextMenu={(e) => {
                 if (shouldAllowNativeContextMenu(e)) return;
                 const menuItems: ContextMenuItem[] = [];
@@ -1680,7 +1254,7 @@ export function Timeline({
                     label: t("Withdraw"),
                     icon: "trash",
                     danger: true,
-                    onSelect: () => onWithdraw(item.id),
+                    onSelect: () => onWithdraw(item.inbox_id!),
                   });
                 }
                 if (menuItems.length === 0) return;
@@ -1690,23 +1264,9 @@ export function Timeline({
               }}
             >
               <div class="user-bubble">
-                <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightboxId} />
+                <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightbox} />
               </div>
-              {degMedia && degMedia.length > 0 && (
-                <div class="ctx-degraded-strip align-end">
-                  {degMedia.map((m, mi) => (
-                    <span key={mi} class="ctx-degraded-badge" title={m.note || ""}>
-                      <Icon n="fileText" s={11} />
-                      <span>{m.filename || m.kind}</span>
-                      <span class="mono muted">({m.mime_type})</span>
-                      <span>
-                        · {locale === "zh" ? "未直传模型，已告知 VFS 路径" : "not sent inline; VFS path sent"}
-                      </span>
-                    </span>
-                  ))}
-                </div>
-              )}
-              {(isWithdrawn || isQueued || msgText || canFork || userTime || originLabel) && (
+              {(isQueued || msgText || canFork || userTime) && (
                 <div class="msg-foot">
                   {(msgText || canFork) && (
                     <span class="msg-copy-wrap">
@@ -1724,17 +1284,17 @@ export function Timeline({
                       )}
                     </span>
                   )}
-                  {originLabel && <span class="meta-time mono">@{originLabel}</span>}
+
                   {userTime && (
                     <span class="meta-time" title={formatAbsTime(item.created_at)}>
                       {userTime}
                     </span>
                   )}
-                  {isWithdrawn && <span class="pill">{t("withdrawn")}</span>}
+
                   {isQueued && (
                     <>
                       <span class="pill pill-queued">{t("queued")}</span>
-                      <button type="button" class="btn-ghost btn-xs" onClick={() => onWithdraw(item.id)}>
+                      <button type="button" class="btn-ghost btn-xs" onClick={() => onWithdraw(item.inbox_id!)}>
                         {t("Withdraw")}
                       </button>
                     </>
@@ -1745,11 +1305,10 @@ export function Timeline({
           ];
         }
 
-        if (item.kind === "assistant_message") {
+        if (item.kind === "assistant") {
           const msgText = extractMessageText(item.payload?.content);
-          const call = item.llm_call_id != null ? callsById.get(item.llm_call_id) : undefined;
+          const call = item.run_id != null ? callsById.get(item.run_id) : undefined;
           return [
-            ...preNodes,
             <div
               key={item.id}
               data-item-id={item.id}
@@ -1792,7 +1351,7 @@ export function Timeline({
                 setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: t("Context menu"), items: menuItems });
               }}
             >
-              <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightboxId} />
+              <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightbox} />
               {(msgText || call || onForkFromItem || onPinToCanvas || item.created_at) && (
                 <AssistantMetaFooter
                   item={item}
@@ -1808,28 +1367,18 @@ export function Timeline({
           ];
         }
 
-        return [
-          ...preNodes,
-          <details key={item.id} data-item-id={item.id} class="card">
-            <summary class="card-head">
-              <Icon n="chevron" s={13} cls="chev" />
-              <span class="mono">{item.kind}</span>
-              <span class="muted">{item.id}</span>
-            </summary>
-            <div class="card-body">
-              <pre class="code-box">{JSON.stringify(item.payload, null, 2)}</pre>
-            </div>
-          </details>,
-        ];
+        return [<details key={item.id} data-item-id={item.id} class="card">
+          <summary class="card-head"><Icon n="chevron" s={13} cls="chev" />
+            <strong>{item.kind === "merge_import" ? (locale === "zh" ? "合流导入" : "Merge import") : item.kind === "checkpoint" ? (locale === "zh" ? "检查点" : "Checkpoint") : item.kind}</strong>
+            <span class="muted mono truncate">{item.payload.source_message_id || item.payload.covered_head || item.id}</span></summary>
+          <div class="card-body"><MessageDetails item={item} onPreview={setLightbox} onFork={onForkFromItem} /></div>
+        </details>];
       }),
     [
       prefixSegments,
-      contextBeforeItem,
-      degradedByItemId,
-      onOpenBlock,
-      withdrawn,
+
       turnIdxByItemId,
-      queuedIds,
+
       callsById,
       nodeNameById,
       multiNode,
@@ -1866,38 +1415,22 @@ export function Timeline({
   const isTailLive =
     draftAfter.length === 0 && (isRunning || hasRunningTool || draftLeadingSteps.length > 0);
 
-  const tailLeadItemId = tailHistoryEntries[0]?.item.id;
-  const tailPreCtx = tailLeadItemId ? contextBeforeItem.get(tailLeadItemId) : undefined;
-  if (tailPreCtx && tailPreCtx.length > 0) {
-    for (const cs of tailPreCtx) {
-      tailNodes.push(
-        <ContextSegmentCapsule
-          key={`ctx-tpre-${cs.index}-${cs.commit_id || cs.category}`}
-          seg={cs}
-          onOpenBlock={onOpenBlock}
-        />
-      );
-    }
-  }
-
   if (totalTailSteps >= 2) {
     const groupKey = trailingProcessSegment
       ? `grp-${trailingProcessSegment.key}`
-      : `grp-d-${draft?.llm_call_id ?? "draft"}-${draftLeadingSteps[0].output_index}`;
+      : `grp-d-${draft?.run_id ?? "draft"}-${draftLeadingSteps[0].output_index}`;
     tailNodes.push(
       <ProcessGroup
         key={groupKey}
         entries={tailHistoryEntries}
         draftSteps={draftLeadingSteps.length > 0 ? draftLeadingSteps : undefined}
         isLive={isTailLive}
-        onPreviewImage={setLightboxId}
-        contextBeforeItem={contextBeforeItem}
-        onOpenBlock={onOpenBlock}
+        onPreviewImage={setLightbox}
         highlightItem={highlightItem}
       />
     );
   } else if (tailHistoryEntries.length === 1) {
-    tailNodes.push(renderProcessHistoryEntry(tailHistoryEntries[0], setLightboxId));
+    tailNodes.push(renderProcessHistoryEntry(tailHistoryEntries[0], setLightbox));
   } else if (draftLeadingSteps.length === 1) {
     const d = draftLeadingSteps[0];
     tailNodes.push(
@@ -1926,7 +1459,7 @@ export function Timeline({
   const timelineNodes = tailNodes.length > 0 ? [...prefixNodes, ...tailNodes] : prefixNodes;
 
   return (
-    <div class="timeline-wrap">
+    <InspectRun.Provider value={openRun}><div class="timeline-wrap">
       <div class="timeline no-scrollbar" ref={scrollRef} onScroll={onScroll}>
         <div class="timeline-inner">
           {hasMore && (
@@ -1937,14 +1470,10 @@ export function Timeline({
             </div>
           )}
 
-          {contextPreview && contextPreview.branch_id === branch?.id && contextPreview.system_segments.length > 0 && (
-            <SystemPromptCapsule
-              preview={contextPreview}
-              onOpenContextXRay={onOpenContextXRay}
-            />
-          )}
-
-          {items.length === 0 && !draft && !showWorking && (
+          {branch && <BranchHistoryControls key={branch.id} branch={branch} head={head} selectHead={setChosenHead}
+            fork={onForkFromItem} inspect={openRun} preview={onOpenContextXRay} />}
+          {head && prefix.error && <p class="err-inline" role="alert">{prefix.error}</p>}
+          {items.length === 0 && !head && !draft && !showWorking && (
             <div class="empty-chat">
               <BrandMark size={32} />
               <h3>{branch?.title || t("Untitled branch")}</h3>
@@ -1975,18 +1504,6 @@ export function Timeline({
           )}
 
           {timelineNodes}
-
-          {trailingContextSegments.length > 0 && (
-            <div class="ctx-trailing-stack">
-              {trailingContextSegments.map((cs) => (
-                <ContextSegmentCapsule
-                  key={`ctx-tail-${cs.index}-${cs.commit_id || cs.category}`}
-                  seg={cs}
-                  onOpenBlock={onOpenBlock}
-                />
-              ))}
-            </div>
-          )}
 
           {showWorking && (
             <div class="thinking-row">
@@ -2042,8 +1559,10 @@ export function Timeline({
         </button>
       )}
 
-      <Lightbox attachmentId={lightboxId} onClose={closeLightbox} />
+      {inspection && inspection.bid === branch?.id && <ContextXRayModal branchId={inspection.bid} runId={inspection.rid}
+        onOpenBlock={onOpenBlock ? (id) => { setInspection(null); onOpenBlock(id); } : undefined} onClose={() => setInspection(null)} />}
+      <Lightbox directSrc={lightbox} onClose={closeLightbox} />
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
-    </div>
+    </div></InspectRun.Provider>
   );
 }

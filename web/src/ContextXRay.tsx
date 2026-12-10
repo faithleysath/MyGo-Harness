@@ -1,478 +1,231 @@
-import { useEffect, useState } from "preact/hooks";
-import { errorMessage, formatTokens, getContextPreview } from "./api.ts";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { ApiError, apiFetch, errorMessage, formatAbsTime, formatBytesCompact, formatTokens } from "./api.ts";
+import { onSubmitComposer, selectFrozenPlan, sendFrozenPlan, useAppSelector } from "./appStore.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import { Markdown } from "./markdown.tsx";
 import type { ContextPreviewResp, ContextPreviewSegment } from "./types.ts";
-import { ModalDialog } from "./ui.tsx";
+import { CopyBtn, ModalDialog } from "./ui.tsx";
 
 export interface ContextXRayModalProps {
   branchId: string;
+  runId?: string;
+  planId?: string;
   onClose: () => void;
-  onOpenBlock?: (blockId: string) => void;
-  onJumpToItem?: (itemId: string) => void;
-  onLocateTurn?: (turnId: string) => void;
+  onOpenBlock?: (entryId: string) => void;
+  onJumpToItem?: (messageId: string) => void;
 }
 
-function categoryMeta(cat: string, zh: boolean): { label: string; color: string } {
-  switch (cat) {
-    case "pointer":
-      return { label: zh ? "指针快照" : "Pointer", color: "#8b5cf6" };
-    case "delta":
-      return { label: zh ? "增量通知" : "Delta", color: "#f59e0b" };
-    case "skills":
-      return { label: zh ? "技能目录" : "Skills", color: "#06b6d4" };
-    case "checkpoint":
-      return { label: zh ? "压缩检查点" : "Checkpoint", color: "#10b981" };
-    case "tool":
-      return { label: zh ? "工具调用" : "Tool", color: "#6366f1" };
-    case "ephemeral":
-      return { label: zh ? "临时钩子" : "Ephemeral", color: "#ec4899" };
-    case "skipped":
-      return { label: zh ? "已跳过" : "Skipped", color: "#64748b" };
-    default:
-      return { label: zh ? "对话消息" : "Message", color: "#3b82f6" };
-  }
-}
+const PAGE = 48;
 
-function pctLabel(tok: number, total: number): string {
-  if (total <= 0 || tok <= 0) return "0%";
-  const p = (tok / total) * 100;
-  return p < 0.1 ? "<0.1%" : `${p.toFixed(1)}%`;
-}
-
-export function ContextXRayModal({
-  branchId,
-  onClose,
-  onOpenBlock,
-  onJumpToItem,
-  onLocateTurn,
-}: ContextXRayModalProps) {
+function Segment({ segment, index, plan, onJump }: {
+  segment: ContextPreviewSegment;
+  index: number;
+  plan: ContextPreviewResp;
+  onJump?: (id: string) => void;
+}) {
   const { locale } = useI18n();
   const zh = locale === "zh";
+  const [open, setOpen] = useState(false);
+  return <details class="xray-seg card" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+    <summary class="card-head">
+      <Icon n="chevron" s={12} cls="chev" />
+      <span class="muted mono">#{index + 1}</span>
+      <strong>{segment.kind}</strong><span class="muted mono truncate" title={segment.source}>{segment.source}</span>
+      <span class="card-spacer" /><span class="pill xs">{segment.status}</span>
+      {segment.cache_breakpoint && <span class="pill xs">{zh ? "协议断点" : "Breakpoint"}</span>}
+    </summary>
+    {open && <div class="card-body">
+      <div class="row gap-2"><span class="mono">{segment.role} · {segment.source}</span>
+        {onJump && segment.source.startsWith("msg_") && <button class="btn-ghost btn-xs" onClick={() => onJump(segment.source)}>{zh ? "定位消息" : "Locate message"}</button>}
+        {segment.wire && <CopyBtn text={segment.wire} />}
+      </div>
+      {segment.origin && <p class="muted mono">{zh ? "来源" : "Origin"} · {segment.origin}</p>}
+      {segment.reason && <p>{segment.reason}</p>}
+      {segment.wire && <pre class="code-box">{segment.wire}</pre>}
+      {segment.media_sources.map((i) => {
+        const file = plan.media[i];
+        if (!file) return null;
+        const offsets = segment.insertions.filter((x) => x.media === i).map((x) => x.offset);
+        return <div key={i} class="xray-media small"><strong>{file.filename}</strong> · {file.mime_type} · {formatBytesCompact(file.byte_len)}
+          {offsets.length > 0 && <div>{zh ? "Base64 插入位置（字节）" : "Base64 insertion offsets (bytes)"} · {offsets.join(", ")}</div>}
+          <div class="muted mono">{file.blob_hash}</div></div>;
+      })}
+    </div>}
+  </details>;
+}
+
+export function ContextXRayModal(props: ContextXRayModalProps) {
+  return <PlanDialog key={[props.branchId, props.runId, props.planId].join(":")} {...props} />;
+}
+
+function PlanDialog({ branchId, runId, planId, onClose, onOpenBlock, onJumpToItem }: ContextXRayModalProps) {
+  const { locale, t } = useI18n();
+  const zh = locale === "zh";
+  const selected = useAppSelector((s) => s.frozenPlans[branchId]);
+  const composer = useAppSelector((s) => s.composers[branchId]);
+  const uploading = useAppSelector((s) => Boolean(s.uploadingByBid[branchId]));
+  const sending = useAppSelector((s) => Boolean(s.sendingByBid[branchId]));
+  const branch = useAppSelector((s) => s.branches.find((b) => b.id === branchId));
+  const hasDraft = Boolean(composer?.text.trim() || composer?.attachments.length || composer?.nodeRefs?.length);
+  const history = Boolean(runId || planId);
   const [data, setData] = useState<ContextPreviewResp | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["sys-0"]));
-  const [rawKeys, setRawKeys] = useState<Set<string>>(() => new Set());
-  const [filterCat, setFilterCat] = useState<string>("all");
-
-  const load = () => {
-    setLoading(true);
-    setErr("");
-    getContextPreview(branchId)
-      .then((res) => setData(res))
-      .catch((e) => setErr(errorMessage(e)))
-      .finally(() => setLoading(false));
+  const [filter, setFilter] = useState("");
+  const [limit, setLimit] = useState(PAGE);
+  const [details, setDetails] = useState(false);
+  const [generation, setGeneration] = useState(0);
+  const [conflict, setConflict] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const writing = useRef(false);
+  const staged = useRef<ContextPreviewResp | null>(null);
+  const path = runId ? `/runs/${encodeURIComponent(runId)}/plan` : (planId || selected)
+    ? `/plans/${encodeURIComponent((planId || selected)!)}` : `/branches/${encodeURIComponent(branchId)}/context-preview`;
+  const live = !history && !selected;
+  const showError = (error: unknown) => {
+    const changed = error instanceof ApiError ? (error.data as { changed_dependencies?: string[] } | null)?.changed_dependencies : null;
+    const message = errorMessage(error);
+    const extra = changed?.filter((part) => !message.includes(part));
+    setErr(message + (extra?.length ? ` (${extra.join(", ")})` : ""));
+    if (error instanceof ApiError && error.status === 409) setConflict(true);
   };
-
   useEffect(() => {
-    load();
-  }, [branchId]);
+    const cached = staged.current;
+    if (!history && selected && cached?.plan_id === selected) {
+      staged.current = null;
+      setData(cached); setBusy(false); setErr(""); setConflict(false);
+      return () => { request.current?.abort(); };
+    }
+    const ctrl = new AbortController();
+    request.current = ctrl;
+    setBusy(true);
+    setErr("");
+    setConflict(false);
+    setData(null);
+    setLimit(PAGE);
+    apiFetch<ContextPreviewResp>(path, { signal: ctrl.signal }).then((value) => {
+      if (!ctrl.signal.aborted) setData(value);
+    }).catch((e) => { if (!ctrl.signal.aborted) showError(e); })
+      .finally(() => { if (!ctrl.signal.aborted) setBusy(false); });
+    return () => { ctrl.abort(); request.current?.abort(); };
+  }, [path, generation]);
 
-  const toggle = (key: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+  const watched = useMemo(() => {
+    const ids = new Set<string>();
+    for (const dep of data?.dependencies ?? []) {
+      ids.add(dep.target_id);
+      if (Array.isArray(dep.deps_json)) for (const ref of dep.deps_json) {
+        if (typeof ref?.target_id === "string") ids.add(ref.target_id);
+        if (typeof ref?.entry_id === "string") ids.add(ref.entry_id);
+      }
+    }
+    return ids;
+  }, [data]);
+  useEffect(() => {
+    if (!live) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const changed = (evt: Event) => {
+      const { name, data: change } = (evt as CustomEvent).detail;
+      if (name === "workspace.changed") {
+        const relevant = change.branch_ids?.includes(branchId) || [change.entry_ids, change.directory_ids, change.comment_entry_ids]
+          .some((ids: string[] | undefined) => ids?.some((id) => watched.has(id)));
+        if (!relevant) return;
+      } else if (!["resync", "catalog.updated", "extension.updated", "extension.deleted", "skills.updated"].includes(name)) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => { if (!writing.current) setGeneration((g) => g + 1); }, 150);
+    };
+    window.addEventListener("mygo:workspace", changed);
+    return () => { window.removeEventListener("mygo:workspace", changed); clearTimeout(timer); };
+  }, [branchId, live, watched]);
+
+  const perform = async (action: (signal: AbortSignal) => Promise<void>) => {
+    if (busy || writing.current) return;
+    request.current?.abort();
+    const ctrl = new AbortController();
+    request.current = ctrl;
+    writing.current = true;
+    setBusy(true);
+    setErr("");
+    try { await action(ctrl.signal); }
+    catch (e) { if (!ctrl.signal.aborted) showError(e); }
+    finally { writing.current = false; if (!ctrl.signal.aborted) setBusy(false); }
   };
-
-  const toggleRaw = (key: string) => {
-    setRawKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+  const refresh = () => {
+    if (!history && selected) selectFrozenPlan(branchId, null);
+    setGeneration((g) => g + 1);
   };
-
-  const budget = data?.budget;
-  const totalTok = budget?.total_tokens || 0;
-  const maxWin = data?.context_window_tokens || Math.max(totalTok, 1);
-  const denom = Math.max(totalTok, 1);
-  const pctUsed = data?.context_window_tokens
-    ? Math.min(100, (totalTok / data.context_window_tokens) * 100)
-    : null;
-
-  const segments: ContextPreviewSegment[] = data?.segments || [];
-  const filteredSegments =
-    filterCat === "all"
-      ? segments
-      : segments.filter((s) =>
-          filterCat === "pointers"
-            ? s.category === "pointer" || s.category === "delta" || s.category === "skills"
-            : filterCat === "history"
-              ? s.category === "history" || s.category === "user" || s.category === "checkpoint"
-              : s.category === filterCat
-        );
-
-  const cacheBreakIdx = budget?.cache_breakpoint_index ?? null;
-
-  return (
-    <ModalDialog
-      open
-      onClose={onClose}
-      ariaLabel={zh ? "模型上下文透视 (0% 黑箱)" : "Model Context X-Ray (0% Black-Box)"}
-      className="modal xray-modal"
-    >
-      <div class="modal-head">
-        <div class="row gap-2">
-          <Icon n="eye" s={16} />
-          <h3>{zh ? "模型上下文透视 (0% 黑箱)" : "Model Context X-Ray (0% Black-Box)"}</h3>
-        </div>
-        <button type="button" class="btn-icon btn-xs" aria-label="Close" onClick={onClose}>
-          <Icon n="x" s={15} />
-        </button>
+  const freeze = () => perform(async (signal) => {
+    if (!data || data.plan_id) return;
+    const frozen = await apiFetch<ContextPreviewResp>(`/branches/${encodeURIComponent(branchId)}/plans`, {
+      method: "POST", body: { preview_fingerprint: data.preview_fingerprint }, signal,
+    });
+    if (!signal.aborted && frozen.plan_id) { staged.current = frozen; selectFrozenPlan(branchId, frozen.plan_id); }
+  });
+  const send = () => perform(async (signal) => {
+    if (!data?.plan_id || data.state !== "staged") return;
+    await sendFrozenPlan(branchId, data.plan_id);
+    if (!signal.aborted) onClose();
+  });
+  const queue = () => perform(async (signal) => {
+    const queued = await onSubmitComposer(branchId, false);
+    if (queued && !signal.aborted) setGeneration((g) => g + 1);
+  });
+  const segments = useMemo(() => (data?.segments || []).map((segment, index) => ({ segment, index }))
+    .filter(({ segment }) => !filter || segment.status === filter), [data, filter]);
+  const title = history ? (zh ? "历史输入透视" : "Historical Context X-Ray") : live
+    ? (zh ? "实时上下文预览" : "Live context preview") : (zh ? "已冻结输入" : "Frozen input");
+  return <ModalDialog open onClose={onClose} ariaLabel={title} className="modal xray-modal">
+    <div class="modal-head"><div class="row gap-2"><Icon n="eye" s={16} /><h3>{title}</h3></div>
+      <button class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}><Icon n="x" s={15} /></button></div>
+    <div class="xray-wrap">
+      <div class="xray-toolbar row gap-2" style={{ flexWrap: "wrap" }}>
+        {!history && live && <button class="btn-primary btn-sm" disabled={busy || !data || conflict || hasDraft} onClick={freeze}>
+          {zh ? "冻结此预览" : "Freeze this preview"}</button>}
+        {!history && selected && data?.state === "staged" && <button class="btn-primary btn-sm" disabled={busy || conflict} onClick={send}>
+          {zh ? "按此计划发送" : "Send frozen plan"}</button>}
+        <button class="btn-ghost btn-sm" disabled={busy} onClick={refresh}><Icon n="refresh" s={12} />
+          {!history && selected ? (zh ? "返回实时预览" : "Return to live preview") : t("Refresh")}</button>
       </div>
-      <div class="xray-wrap">
-        <div class="xray-toolbar">
-          <div class="row gap-2" style={{ flexWrap: "wrap" }}>
-            {data && (
-              <>
-                <span class="pill xs mono">{data.model_key}</span>
-                <span class="pill xs">{data.protocol}</span>
-                {data.context_window_tokens && (
-                  <span class="pill xs mono">
-                    {formatTokens(totalTok)} / {formatTokens(data.context_window_tokens)}
-                    {pctUsed !== null ? ` (${pctUsed.toFixed(1)}%)` : ""}
-                  </span>
-                )}
-              </>
-            )}
-          </div>
-          <button type="button" class="btn-ghost btn-xs" onClick={load} disabled={loading}>
-            <Icon n="refresh" s={12} /> {zh ? "刷新" : "Refresh"}
-          </button>
+      {live && hasDraft && <div class="card-body"><p>{zh ? "当前草稿还在输入框中。加入收件箱后即可预览并冻结它。" : "The current draft is still in the composer. Queue it to include it in this preview."}</p>
+        <button class="btn-ghost btn-sm" disabled={busy || sending || uploading || branch?.status === "running" || branch?.status === "pausing" || (branch?.heads.length ?? 0) > 1} onClick={queue}>
+          {zh ? "将草稿加入收件箱并预览" : "Queue draft and preview"}</button>
+        {composer?.error && <div role="alert" class="err-inline">{composer.error}</div>}
+      </div>}
+      {err && <div class="err-box" role="alert">{err}{conflict && !history && <p>{zh ? "请重新打开实时预览，核对更改后再次冻结。" : "Refresh the live preview, review the changes, and freeze it again."}</p>}</div>}
+      {busy && <p role="status" class="muted small">{t("Loading…")}</p>}
+      {data && <>
+        <div class="xray-budget-card"><div class="row gap-2" style={{ flexWrap: "wrap" }}>
+          <span class="pill mono">{data.protocol}</span><span class="pill mono">{data.state}</span>
+          <span class="mono">≈ {formatTokens(data.est_input_tokens)} tok · {formatBytesCompact(data.wire_bytes)}</span>
         </div>
-
-        {err && <div class="err-box">{err}</div>}
-        {loading && !data && (
-          <div class="muted text-sm" style={{ padding: "24px 0", textAlign: "center" }}>
-            {zh ? "正在计算下一次请求将发送给模型的完整上下文…" : "Computing exact wire context…"}
-          </div>
-        )}
-
-        {data && budget && (
-          <>
-            {/* Proportional Token Budget Bar */}
-            <div class="xray-budget-card">
-              <div class="xray-budget-bar" title={`Total ~${formatTokens(totalTok)} tokens`}>
-                {[
-                  { label: zh ? "系统提示词" : "System", val: budget.system_tokens, color: "#3b82f6" },
-                  { label: zh ? "工具定义" : "Tools", val: budget.tools_tokens, color: "#6366f1" },
-                  {
-                    label: zh ? "指针/增量/技能" : "Pointers & Deltas",
-                    val: budget.pointers_and_deltas_tokens,
-                    color: "#8b5cf6",
-                  },
-                  { label: zh ? "对话历史" : "History", val: budget.history_tokens, color: "#10b981" },
-                  { label: zh ? "临时钩子" : "Ephemeral", val: budget.ephemeral_tokens, color: "#ec4899" },
-                ]
-                  .filter((x) => x.val > 0)
-                  .map((seg) => (
-                    <div
-                      key={seg.label}
-                      class="xray-bar-seg"
-                      style={{
-                        width: `${Math.max(1.5, (seg.val / denom) * 100)}%`,
-                        background: seg.color,
-                      }}
-                      title={`${seg.label}: ~${formatTokens(seg.val)} tokens (${pctLabel(seg.val, denom)})`}
-                    />
-                  ))}
-              </div>
-              <div class="xray-budget-legend">
-                <span>
-                  <i style={{ background: "#3b82f6" }} /> {zh ? "系统" : "System"} {formatTokens(budget.system_tokens)} ({pctLabel(budget.system_tokens, denom)})
-                </span>
-                <span>
-                  <i style={{ background: "#6366f1" }} /> {zh ? "工具" : "Tools"} {formatTokens(budget.tools_tokens)} ({pctLabel(budget.tools_tokens, denom)})
-                </span>
-                <span>
-                  <i style={{ background: "#8b5cf6" }} /> {zh ? "指针/增量" : "Pointers/Deltas"}{" "}
-                  {formatTokens(budget.pointers_and_deltas_tokens)} ({pctLabel(budget.pointers_and_deltas_tokens, denom)})
-                </span>
-                <span>
-                  <i style={{ background: "#10b981" }} /> {zh ? "历史" : "History"} {formatTokens(budget.history_tokens)} ({pctLabel(budget.history_tokens, denom)})
-                </span>
-                {budget.ephemeral_tokens > 0 && (
-                  <span>
-                    <i style={{ background: "#ec4899" }} /> {zh ? "临时" : "Ephemeral"}{" "}
-                    {formatTokens(budget.ephemeral_tokens)} ({pctLabel(budget.ephemeral_tokens, denom)})
-                  </span>
-                )}
-                <span class="xray-cache-pill">
-                  ⚡ {zh ? "已缓存前缀" : "Cached prefix"} ~{formatTokens(budget.cached_prefix_tokens)}
-                </span>
-              </div>
-              {data.context_window_tokens && (
-                <div class="xray-win-meter">
-                  <div
-                    class="xray-win-fill"
-                    style={{ width: `${Math.min(100, (totalTok / maxWin) * 100)}%` }}
-                  />
-                </div>
-              )}
-            </div>
-
-            {/* System Prompt & Tools (always part of cached prefix) */}
-            <div class="xray-section">
-              <div class="xray-section-title">
-                {zh ? "1. 系统提示词与工具（静态前缀，命中 Prompt Cache）" : "1. System Prompt & Tools (Static Cached Prefix)"}
-              </div>
-              {data.system_segments.map((ss, idx) => {
-                const key = `sys-${idx}`;
-                const open = expanded.has(key);
-                const isRaw = rawKeys.has(key);
-                return (
-                  <div key={key} class="xray-seg-card cached">
-                    <div class="xray-seg-head" onClick={() => toggle(key)}>
-                      <div class="row gap-2">
-                        <Icon n={open ? "chevronDown" : "chevron"} s={13} />
-                        <span class="pill xs" style={{ background: "#3b82f622", color: "#3b82f6" }}>
-                          SYSTEM
-                        </span>
-                        <strong>{ss.label}</strong>
-                        <span class="muted text-xs mono">{ss.source}</span>
-                      </div>
-                      <div class="row gap-2">
-                        {open && (
-                          <button
-                            type="button"
-                            class="btn-ghost btn-xs"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleRaw(key);
-                            }}
-                          >
-                            {isRaw ? "Markdown" : "Raw"}
-                          </button>
-                        )}
-                        <span class="mono text-xs muted">
-                          ~{formatTokens(ss.est_tokens)} tok · {pctLabel(ss.est_tokens, denom)}
-                        </span>
-                      </div>
-                    </div>
-                    {open &&
-                      (isRaw ? (
-                        <pre class="xray-seg-pre">{ss.text}</pre>
-                      ) : (
-                        <div class="xray-seg-md">
-                          <Markdown text={ss.text} />
-                        </div>
-                      ))}
-                  </div>
-                );
-              })}
-
-              <div class="xray-seg-card cached">
-                <div class="xray-seg-head" onClick={() => toggle("tools")}>
-                  <div class="row gap-2">
-                    <Icon n={expanded.has("tools") ? "chevronDown" : "chevron"} s={13} />
-                    <span class="pill xs" style={{ background: "#6366f122", color: "#6366f1" }}>
-                      TOOLS ({data.tools_summary.length})
-                    </span>
-                    <strong>{data.tools_summary.map((t) => t.name).join(", ")}</strong>
-                  </div>
-                  <span class="mono text-xs muted">
-                    ~{formatTokens(budget.tools_tokens)} tok · {pctLabel(budget.tools_tokens, denom)}
-                  </span>
-                </div>
-                {expanded.has("tools") && (
-                  <div class="xray-tools-list">
-                    {data.tools_summary.map((tool) => (
-                      <div key={tool.name} class="xray-tool-item">
-                        <div class="row justify-between">
-                          <code class="mono">{tool.name}</code>
-                          <span class="mono text-xs muted">
-                            ~{formatTokens(tool.est_tokens)} tok · {pctLabel(tool.est_tokens, denom)}
-                          </span>
-                        </div>
-                        <div class="muted text-xs" style={{ marginTop: 4, whiteSpace: "pre-wrap" }}>
-                          {tool.description}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Ordered Wire Context Segments */}
-            <div class="xray-section">
-              <div class="xray-section-head">
-                <div class="xray-section-title">
-                  {zh ? `2. 有序消息流 (${segments.length} 段)` : `2. Ordered Wire Context (${segments.length} segments)`}
-                </div>
-                <div class="row gap-1">
-                  {[
-                    { id: "all", label: zh ? "全部" : "All" },
-                    { id: "pointers", label: zh ? "指针/增量/技能" : "Pointers & Deltas" },
-                    { id: "history", label: zh ? "对话" : "Messages" },
-                    { id: "tool", label: zh ? "工具" : "Tools" },
-                    { id: "ephemeral", label: zh ? "临时" : "Ephemeral" },
-                  ].map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      class={filterCat === tab.id ? "btn-primary btn-xs" : "btn-ghost btn-xs"}
-                      onClick={() => setFilterCat(tab.id)}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {filteredSegments.length === 0 ? (
-                <div class="muted text-xs" style={{ padding: "12px 0" }}>
-                  {zh ? "当前筛选下暂无上下文分段。" : "No context segments match this filter."}
-                </div>
-              ) : (
-                filteredSegments.map((seg) => {
-                  const key = `seg-${seg.index}`;
-                  const open = expanded.has(key);
-                  const isRaw = rawKeys.has(key);
-                  const meta = categoryMeta(seg.category, zh);
-                  const showCacheLineAfter =
-                    filterCat === "all" && cacheBreakIdx !== null && seg.index === cacheBreakIdx;
-                  return (
-                    <div key={key}>
-                      <div class={`xray-seg-card ${seg.cached ? "cached" : "uncached"}`}>
-                        <div class="xray-seg-head" onClick={() => toggle(key)}>
-                          <div class="row gap-2" style={{ minWidth: 0, flexWrap: "wrap" }}>
-                            <Icon n={open ? "chevronDown" : "chevron"} s={13} />
-                            <span class="mono text-xs muted">#{seg.index + 1}</span>
-                            <span
-                              class="pill xs"
-                              style={{ background: `${meta.color}22`, color: meta.color }}
-                            >
-                              {meta.label}
-                            </span>
-                            <span class="pill xs mono">{seg.role}</span>
-                            <span class="truncate">{seg.source_label}</span>
-                            {seg.block_id && onOpenBlock && (
-                              <button
-                                type="button"
-                                class="btn-ghost btn-xs mono"
-                                title={zh ? "打开关联 Block" : "Open linked block"}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onOpenBlock(seg.block_id!);
-                                }}
-                              >
-                                <Icon n="box" s={11} /> {seg.block_id}
-                              </button>
-                            )}
-                            {seg.pointer_id && !seg.block_id && (
-                              <span class="pill xs mono">{seg.pointer_id}</span>
-                            )}
-                            {seg.item_id && onJumpToItem && (
-                              <button
-                                type="button"
-                                class="btn-ghost btn-xs"
-                                title={zh ? "跳转到对话中的该消息" : "Jump to message in chat"}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onJumpToItem(seg.item_id!);
-                                }}
-                              >
-                                <Icon n="message" s={11} /> {zh ? "定位消息" : "Message"}
-                              </button>
-                            )}
-                            {seg.turn_id && onLocateTurn && (
-                              <button
-                                type="button"
-                                class="btn-ghost btn-xs"
-                                title={zh ? "在画布上定位此轮卡片" : "Locate turn card on canvas"}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onLocateTurn(seg.turn_id!);
-                                }}
-                              >
-                                <Icon n="network" s={11} /> {zh ? "画布卡片" : "Turn"}
-                              </button>
-                            )}
-                          </div>
-                          <div class="row gap-2">
-                            {open && (
-                              <button
-                                type="button"
-                                class="btn-ghost btn-xs"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleRaw(key);
-                                }}
-                              >
-                                {isRaw ? "Markdown" : "Raw"}
-                              </button>
-                            )}
-                            {seg.cached && (
-                              <span class="text-xs" style={{ color: "#10b981" }} title="Prompt cache hit">
-                                ⚡
-                              </span>
-                            )}
-                            <span class="mono text-xs muted">
-                              ~{formatTokens(seg.est_tokens)} tok · {pctLabel(seg.est_tokens, denom)}
-                            </span>
-                          </div>
-                        </div>
-
-                        {seg.media_items && seg.media_items.length > 0 && (
-                          <div class="xray-media-strip">
-                            {seg.media_items.map((m, mi) => (
-                              <div
-                                key={mi}
-                                class={`xray-media-badge ${m.degraded ? "is-degraded" : "is-inline"}`}
-                                title={m.note || ""}
-                              >
-                                <Icon n={m.degraded ? "fileText" : "image"} s={11} />
-                                <span>{m.filename || m.kind}</span>
-                                <span class="mono muted">({m.mime_type})</span>
-                                <span class="pill xs">
-                                  {m.degraded
-                                    ? zh
-                                      ? "降级为元数据"
-                                      : "Degraded"
-                                    : zh
-                                      ? "直传模态"
-                                      : "Inline"}
-                                </span>
-                                {m.vfs_path && <span class="mono muted">{m.vfs_path}</span>}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-
-                        {open &&
-                          (isRaw ? (
-                            <pre class="xray-seg-pre">
-                              {seg.content_preview || (zh ? "(空内容)" : "(empty)")}
-                            </pre>
-                          ) : (
-                            <div class="xray-seg-md">
-                              <Markdown text={seg.content_preview || (zh ? "(空内容)" : "(empty)")} />
-                            </div>
-                          ))}
-                      </div>
-
-                      {showCacheLineAfter && (
-                        <div class="xray-cache-divider">
-                          <span>
-                            ⚡ {zh ? "以上为上次请求已命中的 Prompt Cache 前缀" : "Prompt Cache Prefix Breakpoint (above cached)"}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </>
-        )}
-      </div>
-    </ModalDialog>
-  );
+        <p class="mono small">{data.plan_id || (zh ? "只读估算" : "Read-only estimate")} {data.plan_id && <CopyBtn text={data.plan_id} />}</p>
+        {data.expires_at != null && <p>{zh ? "到期时间" : "Expires"} · {formatAbsTime(data.expires_at)}</p>}
+        <p class="muted small">{data.model_id} · {zh ? "渲染版本" : "Renderer"} {data.renderer_version} · {zh ? "待投递" : "Queued"} {data.inbox_ids.length}</p>
+        </div>
+        <div class="xray-budget-card small">
+          <p>{zh ? "本机可证明的相同前缀" : "Locally proven prefix"} · <strong>{data.local_prefix.proven_bytes.toLocaleString()} B</strong></p>
+          <p>{zh ? "协议缓存断点" : "Protocol cache breakpoints"} · {data.protocol_breakpoints.map((i) => `#${i + 1}`).join(", ") || "—"}</p>
+          <p>{zh ? "上游实报缓存读取" : "Upstream cache read"} · {data.upstream_receipt?.cache_read_tokens != null ? `${data.upstream_receipt.cache_read_tokens.toLocaleString()} tok` : (zh ? "无回执" : "No reported usage")}</p>
+          {data.upstream_receipt && <p class="mono">{data.upstream_receipt.run_id} · {zh ? "尝试" : "Attempt"} {data.upstream_receipt.attempt_no} · {data.upstream_receipt.outcome}</p>}
+        </div>
+        <details class="card" open={details} onToggle={(e) => setDetails(e.currentTarget.open)}><summary class="card-head">
+          {zh ? "来源与依赖" : "Sources and dependencies"} · {data.dependencies.length}</summary>
+          {details && <div class="card-body"><div class="mono small">{data.head_message_id} {data.inbox_ids.join(" ")}</div>
+            <pre class="code-box">{JSON.stringify(data.system_sources, null, 2)}</pre>
+            {data.dependencies.map((dep) => <details key={dep.target_id}><summary>{dep.target_kind} · {dep.target_id}</summary>
+              <div class="row gap-1"><span class="mono small">{dep.seen_revision_id}</span>
+                {onOpenBlock && dep.target_kind === "entry" && <button class="btn-ghost btn-xs" onClick={() => onOpenBlock(dep.target_id)}>{zh ? "打开条目" : "Open entry"}</button>}</div>
+              <pre class="code-box">{JSON.stringify(dep, null, 2)}</pre></details>)}
+          </div>}
+        </details>
+        <label class="row gap-2 small">{zh ? "协议分段" : "Protocol segments"}
+          <select value={filter} onChange={(e) => { setFilter(e.currentTarget.value); setLimit(PAGE); }}>
+            <option value="">{zh ? "全部" : "All"}</option>
+            {Array.from(new Set(data.segments.map((s) => s.status))).map((v) => <option value={v} key={v}>{v}</option>)}
+          </select> {segments.length}</label>
+        {segments.slice(0, limit).map(({ segment, index }) => <Segment key={index} index={index} segment={segment} plan={data} onJump={onJumpToItem} />)}
+        {limit < segments.length && <button class="btn-ghost btn-sm" onClick={() => setLimit((n) => n + PAGE)}>{zh ? "更多分段" : "More segments"}</button>}
+      </>}
+    </div>
+  </ModalDialog>;
 }

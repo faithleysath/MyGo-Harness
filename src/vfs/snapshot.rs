@@ -210,6 +210,15 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<VfsSnapshotView> {
     })
 }
 
+pub(super) fn list_by_entry(conn: &Connection, id: EntryId) -> Result<Vec<VfsSnapshotView>> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "{COLUMNS} WHERE root_entry_id=?1 ORDER BY created_at DESC,id DESC LIMIT 200"
+        ))?
+        .query_map([id], summary)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn list_snapshots(conn: &Connection, raw: &str) -> Result<Vec<VfsSnapshotView>> {
     if raw.is_empty() || raw == "*" || raw == "/" {
         return Ok(conn

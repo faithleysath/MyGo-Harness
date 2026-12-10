@@ -1,6 +1,6 @@
 import type { TargetedSubmitEvent } from "preact";
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "../api.ts";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { PROXIED_NODE_ID, apiFetch, errorMessage } from "../api.ts";
 import { useI18n } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
 import type { ClusterStatus, ClusterSyncSummary } from "../types.ts";
@@ -14,6 +14,8 @@ import {
 } from "./cluster/EnrollAndJoin.tsx";
 import { ClusterGovernancePanel } from "./cluster/GovernancePanel.tsx";
 import { ClusterPeerRow } from "./cluster/PeerRow.tsx";
+import { EpochMaintenance } from "./cluster/EpochMaintenance.tsx";
+import { listenWorkspace } from "../useVfsListing.ts";
 import {
   HelpTip,
   Kv,
@@ -299,7 +301,7 @@ export function ClusterTab({
   onClusterChanged: () => void;
   onToast?: ToastFn;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [status, setStatus] = useState<ClusterStatus | null>(null);
   const [createdMnemonic, setCreatedMnemonic] = useState("");
   const [showAddDevice, setShowAddDevice] = useState(false);
@@ -311,14 +313,31 @@ export function ClusterTab({
   const [notice, setNotice] = useState("");
   const [err, setErr] = useState("");
 
-  const load = async () => setStatus(await apiFetch<ClusterStatus>("/cluster"));
-
-  useEffect(() => {
-    load().catch((e) => setErr(errorMessage(e)));
+  const loading = useRef<AbortController | null>(null);
+  const operation = useRef<string | null>(null);
+  const load = useCallback(async () => {
+    loading.current?.abort();
+    const ctrl = new AbortController();
+    loading.current = ctrl;
+    try {
+      const result = await apiFetch<ClusterStatus>("/cluster", { signal: ctrl.signal });
+      if (!ctrl.signal.aborted) setStatus(result);
+    } catch (e) {
+      if (!ctrl.signal.aborted) setErr(errorMessage(e));
+    }
   }, []);
 
+  useEffect(() => {
+    void load();
+    const stop = listenWorkspace((name) => {
+      if (name === "cluster.updated" || name === "resync") void load();
+    });
+    return () => { stop(); loading.current?.abort(); };
+  }, [load]);
+
   const runBusy: RunBusyFn = async (key, fn, opts) => {
-    if (busyKey === key) return;
+    if (operation.current) return;
+    operation.current = key;
     setErr("");
     setNotice("");
     setBusyKey(key);
@@ -331,6 +350,7 @@ export function ClusterTab({
       opts?.onError?.(ex);
       setErr(errorMessage(ex));
     } finally {
+      operation.current = null;
       setBusyKey(null);
     }
   };
@@ -350,7 +370,9 @@ export function ClusterTab({
     runBusy("sync", async () => {
       const res = await apiFetch<ClusterSyncSummary>("/cluster/sync", { method: "POST", body: {} });
       onToast?.(
-        `${t("Synced:")} ${res.peers_queried} ${t("peers queried")}, ${res.catalog_rows_updated} ${t("catalog updated")}${res.graph_updated ? `, ${t("graph updated")}` : ""}`,
+        locale === "zh"
+          ? `已与 ${res.peers_queried} 个节点同步，应用了 ${res.catalog_rows_updated} 条操作。`
+          : `Synced with ${res.peers_queried} peers and applied ${res.catalog_rows_updated} operations.`,
         "ok"
       );
     });
@@ -437,6 +459,10 @@ export function ClusterTab({
         />
       )}
 
+      {status && !PROXIED_NODE_ID && !status.self.revoked && (!isClustered || status.self.is_active_admin) && (
+        <EpochMaintenance key={status.cluster_id} clustered={isClustered} busy={busyKey !== null} runBusy={runBusy} onNotice={setNotice} />
+      )}
+
       {status && isClustered && (
         <>
           <section class="panel">
@@ -446,6 +472,9 @@ export function ClusterTab({
                 <span class="pill mono">{onlineCount + 1}/{activePeers.length + 1} {t("online")}</span>
               </div>
               <div class="row gap-1" style="flex-wrap:wrap">
+                <button type="button" class="btn-ghost btn-xs" disabled={busyKey !== null} onClick={() => void load()}>
+                  <Icon n="refresh" s={12} />{t("Refresh")}
+                </button>
                 {status.self.is_active_admin && (
                   <button
                     type="button"

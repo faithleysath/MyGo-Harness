@@ -40,7 +40,7 @@ pub struct PeerNetSummary {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct PeerWorkload {
     pub active_branches: usize,
-    pub active_tasks: usize,
+    pub codemode_tasks: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,7 +306,7 @@ impl PresenceState {
         };
         PeerWorkload {
             active_branches: p.branches.len(),
-            active_tasks: p.branches.iter().map(|b| b.active_tasks).sum(),
+            codemode_tasks: p.branches.iter().map(|b| b.active_tasks).sum(),
         }
     }
 

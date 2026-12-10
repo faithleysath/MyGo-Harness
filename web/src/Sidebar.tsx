@@ -29,8 +29,11 @@ export function clampSidebarWidth(w: number): number {
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(w)));
 }
 
+const rootDirectory: CanvasTreeItem = { id: "", parent_id: null, path: "/", title: "/", updated_at: 0 };
+
 export interface SidebarExtMount {
   key: string;
+  contentHash: string;
   extId: string;
   label: string;
   path: string;
@@ -56,7 +59,7 @@ export interface SidebarProps {
   themePref: ThemePref;
   searchInputRef: RefObject<HTMLInputElement | null>;
   onSelectBranch: (id: string) => void;
-  onSelectCanvas: (canvasId: string, openCanvasView?: boolean) => void;
+  onSelectCanvas: (canvasId: string | null, openCanvasView?: boolean) => void;
   onCreateCanvas: (parentId?: string | null) => void;
   onRenameCanvas: (canvasId: string, title: string) => void;
   onRequestDeleteCanvas: (canvas: CanvasTreeItem) => void;
@@ -124,7 +127,7 @@ export function Sidebar({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renamingCanvasId, setRenamingCanvasId] = useState<string | null>(null);
   const [renameVal, setRenameVal] = useState("");
-  const [collapsedCanvases, setCollapsedCanvases] = useState<Set<string>>(() => new Set());
+  const [expandedDirectories, setExpandedDirectories] = useState<Set<string>>(() => new Set([""]));
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [query, setQuery] = useState("");
   const [resizing, setResizing] = useState(false);
@@ -172,7 +175,7 @@ export function Sidebar({
   };
 
   const toggleCanvasExpand = (cid: string) => {
-    setCollapsedCanvases((prev) => {
+    setExpandedDirectories((prev) => {
       const next = new Set(prev);
       if (next.has(cid)) next.delete(cid);
       else next.add(cid);
@@ -226,9 +229,9 @@ export function Sidebar({
     };
   }, [resizing, onChangeWidth]);
 
-  const sorted = branches.toSorted(
-    (a, b) => (b.updated_at || 0) - (a.updated_at || 0) || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0)
-  );
+  const sorted = useMemo(() => branches.toSorted(
+    (a, b) => b.updated_at - a.updated_at || b.id.localeCompare(a.id)
+  ), [branches]);
 
   const runningCount = branches.filter(
     (b) => b.status === "running" || b.status === "pausing"
@@ -236,30 +239,41 @@ export function Sidebar({
 
   const q = query.trim().toLowerCase();
 
-  // Build nested Canvas directory tree (root canvases -> child sub-canvases -> conversation branches ONLY)
-  const { rootCanvases, childCanvasesByParent, branchesByCanvas } = useMemo(() => {
-    const validIds = new Set(canvases.map((c) => c.id));
-    const roots: CanvasTreeItem[] = [];
-    const byParent = new Map<string, CanvasTreeItem[]>();
-    for (const c of canvases) {
-      if (c.parent_id && validIds.has(c.parent_id)) {
-        const list = byParent.get(c.parent_id) || [];
-        list.push(c);
-        byParent.set(c.parent_id, list);
-      } else {
-        roots.push(c);
-      }
+  const { children, groupedBranches, unlistedBranches, directories } = useMemo(() => {
+    const directories = new Map(canvases.filter((c) => c.id).map((c) => [c.id, c]));
+    const children = new Map<string, CanvasTreeItem[]>();
+    for (const dir of directories.values()) {
+      const parent = dir.parent_id && directories.has(dir.parent_id) ? dir.parent_id : "";
+      const siblings = children.get(parent) || [];
+      siblings.push(dir);
+      children.set(parent, siblings);
     }
-    const defaultRootId = roots[0]?.id || canvases[0]?.id || "";
-    const byCanvas = new Map<string, BranchInfo[]>();
-    for (const b of sorted) {
-      const targetCid = b.canvas_id && validIds.has(b.canvas_id) ? b.canvas_id : defaultRootId;
-      const list = byCanvas.get(targetCid) || [];
-      list.push(b);
-      byCanvas.set(targetCid, list);
+    const groupedBranches = new Map<string, BranchInfo[]>();
+    const unlistedBranches: BranchInfo[] = [];
+    for (const branch of sorted) {
+      const parent = branch.directory_id || "";
+      if (parent && !directories.has(parent)) { unlistedBranches.push(branch); continue; }
+      const list = groupedBranches.get(parent) || [];
+      list.push(branch);
+      groupedBranches.set(parent, list);
     }
-    return { rootCanvases: roots, childCanvasesByParent: byParent, branchesByCanvas: byCanvas };
+    return { children, groupedBranches, unlistedBranches, directories };
   }, [canvases, sorted]);
+
+  const activeDirectory = activeCanvasId ? directories.get(activeCanvasId) : null;
+  useEffect(() => {
+    if (!activeDirectory) return;
+    setExpandedDirectories((old) => {
+      const expanded = new Set(old);
+      let dir: CanvasTreeItem | undefined = activeDirectory;
+      while (dir) {
+        const parent = dir.parent_id || "";
+        expanded.add(parent);
+        dir = directories.get(parent);
+      }
+      return expanded;
+    });
+  }, [activeDirectory?.id, activeDirectory?.path]);
 
   const filtered = q
     ? sorted.filter((b) => {
@@ -268,51 +282,25 @@ export function Sidebar({
       })
     : sorted;
 
-  const buildCanvasContextItems = (c: CanvasTreeItem): ContextMenuItem[] => [
-    {
-      key: "open-canvas",
-      label: zh ? "打开画布视角" : "Open Canvas View",
-      icon: "network",
-      onSelect: () => {
-        onSelectCanvas(c.id, true);
-        onClose();
-      },
-    },
-    {
-      key: "new-chat",
-      label: zh ? "在此画布新建对话" : "New Chat here",
-      icon: "chat",
-      onSelect: () => {
-        if (onCreateBranchInCanvas) onCreateBranchInCanvas(c.id);
-        else {
-          onSelectCanvas(c.id, false);
-          onCreate();
-        }
-        onClose();
-      },
-    },
-    {
-      key: "new-sub",
-      label: zh ? "新建子画布" : "New Sub-Canvas",
-      icon: "folderPlus",
-      onSelect: () => onCreateCanvas(c.id),
-    },
-    {
-      key: "rename",
-      label: t("Rename"),
-      icon: "pencil",
-      onSelect: () => startRenameCanvas(c),
-    },
-    { type: "separator", key: "sep-c-del" },
-    {
-      key: "delete",
-      label: zh ? "删除画布" : "Delete Canvas",
-      icon: "trash",
-      danger: true,
-      disabled: canvases.length <= 1,
-      onSelect: () => onRequestDeleteCanvas(c),
-    },
-  ];
+  const createBranchHere = (id: string) => {
+    if (onCreateBranchInCanvas) onCreateBranchInCanvas(id);
+    else { onSelectCanvas(id || null, false); onCreate(); }
+    onClose();
+  };
+
+  const buildCanvasContextItems = (dir: CanvasTreeItem): ContextMenuItem[] => {
+    const items: ContextMenuItem[] = [
+      { key: "open", label: t("Open Canvas"), icon: "network", onSelect: () => { onSelectCanvas(dir.id || null, true); onClose(); } },
+      { key: "chat", label: t("New Chat"), icon: "chat", onSelect: () => createBranchHere(dir.id) },
+      { key: "sub", label: t("New folder"), icon: "folderPlus", onSelect: () => onCreateCanvas(dir.id || null) },
+    ];
+    if (dir.id) items.push(
+      { key: "rename", label: t("Rename"), icon: "pencil", onSelect: () => startRenameCanvas(dir) },
+      { type: "separator", key: "sep-delete" },
+      { key: "delete", label: t("Delete"), icon: "trash", danger: true, onSelect: () => onRequestDeleteCanvas(dir) }
+    );
+    return items;
+  };
 
   const themeLabel =
     themePref === "system" ? t("System") : themePref === "dark" ? t("Dark") : t("Light");
@@ -398,7 +386,7 @@ export function Sidebar({
         },
       });
     }
-    if (onCompactBranch && b.head_commit_id) {
+    if (onCompactBranch && b.head_message_id) {
       items.push({ key: "compact", label: t("Compact"), icon: "layers", onSelect: () => onCompactBranch(b.id) });
     }
     items.push({ type: "separator", key: "sep-del" });
@@ -648,7 +636,7 @@ export function Sidebar({
 
           <div class="sidebar-section-head">
             <span class="sidebar-section-label row gap-1">
-              <span>{zh ? "画布与对话" : "Canvases & Chats"}</span>
+              <span>{zh ? "目录与对话" : "Folders & Chats"}</span>
               {runningCount > 0 && (
                 <span class="pill pill-running xs mono">{runningCount}</span>
               )}
@@ -657,8 +645,8 @@ export function Sidebar({
               <button
                 type="button"
                 class="btn-icon btn-xs"
-                title={zh ? "新建根画布" : "New root canvas"}
-                aria-label={zh ? "新建根画布" : "New root canvas"}
+                title={t("New folder")}
+                aria-label={t("New folder")}
                 onClick={() => onCreateCanvas(null)}
               >
                 <Icon n="folderPlus" s={13} />
@@ -690,9 +678,12 @@ export function Sidebar({
                   ref={searchInputRef}
                   type="text"
                   value={query}
-                  placeholder={zh ? "筛选画布或对话…" : "Filter canvases or chats…"}
+                  placeholder={zh ? "筛选目录或对话…" : "Filter folders or chats…"}
+                  onCompositionStart={ime.onCompositionStart}
+                  onCompositionEnd={ime.onCompositionEnd}
                   onInput={(e) => setQuery(e.currentTarget.value)}
                   onKeyDown={(e) => {
+                    if (ime.isImeEnter(e)) return;
                     if (e.key === "Escape") {
                       setQuery("");
                       onSetSearchOpen(false);
@@ -828,7 +819,7 @@ export function Sidebar({
 
               if (q) {
                 const matchedCanvases = canvases.filter((c) =>
-                  (c.title || "").toLowerCase().includes(q)
+                  c.path.toLowerCase().includes(q)
                 );
                 if (matchedCanvases.length === 0 && filtered.length === 0) {
                   return <div class="empty-hint">{t("No matching branches")}</div>;
@@ -848,8 +839,8 @@ export function Sidebar({
                             onClose();
                           }}
                         >
-                          <Icon n="network" s={13} />
-                          <span class="truncate">{c.title || (zh ? "未命名画布" : "Untitled Canvas")}</span>
+                          <Icon n="folder" s={13} />
+                          <span class="truncate" title={c.path}>{c.path}</span>
                         </button>
                       </div>
                     ))}
@@ -858,28 +849,20 @@ export function Sidebar({
                 );
               }
 
-              if (rootCanvases.length === 0) {
-                return sorted.length === 0 ? (
-                  <div class="empty-hint">{t("No branches yet.")}</div>
-                ) : (
-                  sorted.map((b) => renderBranchRow(b, 0))
-                );
-              }
-
               const renderCanvasNode = (c: CanvasTreeItem, depth: number): VNode => {
-                const subCanvases = childCanvasesByParent.get(c.id) || [];
-                const cBranches = branchesByCanvas.get(c.id) || [];
-                const isExpanded = !collapsedCanvases.has(c.id);
-                const isActiveCanvas =
-                  !activeExtKey && activeCanvasId === c.id && route === "canvas";
-                const isRenaming = renamingCanvasId === c.id;
-                const displayTitle = c.title || (zh ? "未命名画布" : "Untitled Canvas");
+                const subCanvases = children.get(c.id) || [];
+                const cBranches = groupedBranches.get(c.id) || [];
+                const isExpanded = expandedDirectories.has(c.id);
+                const current = (activeCanvasId || "") === c.id;
+                const isActiveCanvas = !activeExtKey && current && route === "canvas";
+                const isRenaming = Boolean(c.id) && renamingCanvasId === c.id;
+                const displayTitle = c.parent_id || c.path === `/${c.title}` ? c.title : c.path;
                 const hasChildren = subCanvases.length > 0 || cBranches.length > 0;
 
                 return (
                   <div key={c.id} class="canvas-tree-node">
                     <div
-                      class={`canvas-tree-row ${isActiveCanvas ? "active" : ""} ${activeCanvasId === c.id ? "is-current-scope" : ""}`}
+                      class={`canvas-tree-row ${isActiveCanvas ? "active" : ""} ${current ? "is-current-scope" : ""}`}
                       style={`padding-left:${depth * 14 + 4}px`}
                       onContextMenu={(e) => {
                         if (shouldAllowNativeContextMenu(e)) return;
@@ -896,7 +879,9 @@ export function Sidebar({
                       <button
                         type="button"
                         class="canvas-tree-chev"
-                        aria-label={isExpanded ? "Collapse" : "Expand"}
+                        disabled={!hasChildren}
+                        aria-expanded={hasChildren ? isExpanded : undefined}
+                        aria-label={isExpanded ? (zh ? "折叠目录" : "Collapse folder") : (zh ? "展开目录" : "Expand folder")}
                         onClick={(e) => {
                           e.stopPropagation();
                           toggleCanvasExpand(c.id);
@@ -931,29 +916,23 @@ export function Sidebar({
                           <button
                             type="button"
                             class="canvas-tree-btn"
-                            title={displayTitle}
+                            title={c.path}
+                            aria-current={isActiveCanvas ? "page" : undefined}
                             onClick={() => {
-                              onSelectCanvas(c.id, true);
+                              onSelectCanvas(c.id || null, true);
                               onClose();
                             }}
                           >
-                            <Icon n="network" s={13} />
+                            <Icon n={isExpanded ? "folderOpen" : "folder"} s={13} />
                             <span class="truncate">{displayTitle}</span>
                           </button>
                           <div class="canvas-tree-actions">
                             <button
                               type="button"
                               class="btn-icon btn-xs"
-                              title={zh ? "在此画布新建对话" : "New chat in canvas"}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (onCreateBranchInCanvas) onCreateBranchInCanvas(c.id);
-                                else {
-                                  onSelectCanvas(c.id, false);
-                                  onCreate();
-                                }
-                                onClose();
-                              }}
+                              title={t("New Chat")}
+                              aria-label={t("New Chat")}
+                              onClick={() => createBranchHere(c.id)}
                             >
                               <Icon n="plus" s={12} />
                             </button>
@@ -961,6 +940,7 @@ export function Sidebar({
                               type="button"
                               class="btn-icon btn-xs"
                               title={t("More actions")}
+                              aria-label={t("More actions")}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 const rect = e.currentTarget.getBoundingClientRect();
@@ -989,7 +969,11 @@ export function Sidebar({
                 );
               };
 
-              return rootCanvases.map((root) => renderCanvasNode(root, 0));
+              return <>
+                {renderCanvasNode(rootDirectory, 0)}
+                {unlistedBranches.length > 0 && <div class="sidebar-section-label">{zh ? "其他对话" : "Other conversations"}</div>}
+                {unlistedBranches.map((b) => renderBranchRow(b, 0))}
+              </>;
             })()}
           </div>
 

@@ -1,683 +1,181 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch, errorMessage, formatAbsTime } from "./api.ts";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { apiFetch, entryRawPath, downloadAuthPath, errorMessage, makeIdempotencyKey } from "./api.ts";
+import type { CanvasCard, CanvasData, CanvasLink, Placement } from "./canvasData.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import { Markdown } from "./markdown.tsx";
-import { Timeline } from "./Timeline.tsx";
-import type {
-  BlockCommentView,
-  BlockView,
-  BranchInfo,
-  GraphCardView,
-  HistoryItem,
-  LlmCallInfo,
-  ModelInfo,
-  PointerView,
-  RetryNotice,
-  TurnDetailResp,
-} from "./types.ts";
-import { ConfirmDialog, EmptyState, ModalDialog, SkeletonLines, Spinner, useImeGuard } from "./ui.tsx";
+import type { ExtensionSummary, VfsEntryInfo } from "./types.ts";
+import { ModalDialog, useImeGuard } from "./ui.tsx";
+import { joinVfsPath, parentVfsDir, uniqueVfsName, validateSingleSegmentName } from "./vfsUtils.ts";
+import { listenWorkspace } from "./useVfsListing.ts";
 
-const EMPTY_SET = new Set<string>();
-const NOOP = () => {};
+export type CanvasDialog =
+  | { type: "create" }
+  | { type: "link"; link: CanvasLink }
+  | { type: "layout" | "connect" | "merge" | "comments" | "remove" | "delete" | "rename"; card: CanvasCard; to?: string };
+export type Layout = Partial<Pick<Placement, "x" | "y" | "w" | "h" | "collapsed" | "color">>;
 
-export function CanvasTurnDetailModal({
-  card,
-  branch,
-  callsById,
-  activeModel,
-  retryNotice,
-  nodeNameById,
-  multiNode,
-  onClose,
-}: {
-  card: GraphCardView | null;
-  branch: BranchInfo | null;
-  callsById: Map<string, LlmCallInfo>;
-  activeModel?: ModelInfo;
-  retryNotice: RetryNotice | null;
-  nodeNameById?: Map<string, string>;
-  multiNode?: boolean;
-  onClose: () => void;
-}) {
-  const { t } = useI18n();
-  const [items, setItems] = useState<HistoryItem[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [err, setErr] = useState("");
-
+function EntryComments({ card }: { card: CanvasCard }) {
+  const { t, locale } = useI18n();
+  const ime = useImeGuard();
+  const [comments, setComments] = useState<{ id: string; body: string; status: string; revision_id: string; author: string; reply: string }[]>([]);
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const [version, setVersion] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [after, setAfter] = useState("");
+  const [next, setNext] = useState<string | null>(null);
+  const endpoint = `/entries/${encodeURIComponent(card.target)}/comments`;
+  useEffect(() => listenWorkspace((name, data) => {
+    if (name === "resync" || name === "ready" || (name === "workspace.changed" && data.comment_entry_ids?.includes(card.target))) setVersion(v => v + 1);
+  }), [card.target]);
   useEffect(() => {
-    if (!card || card.kind !== "turn") {
-      setItems([]);
-      setErr("");
-      setLoading(false);
-      return;
-    }
-    const ctrl = new AbortController();
-    setItems([]);
-    setErr("");
-    setLoading(true);
-    apiFetch<TurnDetailResp>(`/graph/turns/${encodeURIComponent(card.card_id)}`, {
-      signal: ctrl.signal,
-    })
-      .then((res) => {
-        if (ctrl.signal.aborted) return;
-        const mapped: HistoryItem[] = [];
-        for (const row of res.commits || []) {
-          if (row.item_id && row.kind && row.payload) {
-            mapped.push({
-              id: row.item_id,
-              kind: row.kind,
-              payload: row.payload,
-              target_id: null,
-              llm_call_id: row.llm_call_id,
-            });
-          }
-        }
-        setItems(mapped);
-        setLoading(false);
-      })
-      .catch((e) => {
-        if (ctrl.signal.aborted) return;
-        setErr(errorMessage(e));
-        setLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [card?.card_id, card?.kind]);
-
-  const titleLabel = (() => {
-    if (!card) return t("Node detail");
-    if (card.title) return card.title;
-    switch (card.kind) {
-      case "turn":
-        return t("Turn detail");
-      case "context_snapshot":
-        return t("Context snapshot");
-      case "checkpoint":
-        return t("Checkpoint");
-      default:
-        return card.card_id;
-    }
-  })();
-
-  const extractFullText = (c: GraphCardView): string => {
-    const p = c.payload || {};
-    if (typeof p.text === "string" && p.text) return p.text;
-    if (typeof p.summary === "string" && p.summary) return p.summary;
-    if (Array.isArray(p.content)) {
-      const parts: string[] = [];
-      for (const blk of p.content as Array<{ text?: unknown; type?: unknown; attachment_id?: unknown }>) {
-        if (typeof blk?.text === "string") parts.push(blk.text);
-        else if (typeof blk?.attachment_id === "string") {
-          parts.push(`[${String(blk.type || "media")}: ${blk.attachment_id}]`);
-        }
-      }
-      if (parts.length > 0) return parts.join("\n\n");
-    }
-    return c.text_preview || "";
+    const ac = new AbortController();
+    void apiFetch<{ comments: typeof comments; next: string | null }>(`${endpoint}?limit=64${after ? `&after=${encodeURIComponent(after)}` : ""}`, { signal: ac.signal })
+      .then(page => { if (!ac.signal.aborted) { setComments(page.comments); setNext(page.next); setError(""); } })
+      .catch(e => { if (!ac.signal.aborted) setError(errorMessage(e)); });
+    return () => ac.abort();
+  }, [endpoint, after, version]);
+  const revision = card.entry?.revision_id;
+  const action = async (id?: string, status?: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (id) await apiFetch(`/comments/${encodeURIComponent(id)}`, { method: "PATCH", body: { status } });
+      else { await apiFetch(endpoint, { method: "POST", body: { revision_id: revision, body: text } }); setText(""); }
+      setVersion(v => v + 1);
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(false); }
   };
-
-  return (
-    <ModalDialog
-      open={Boolean(card)}
-      onClose={onClose}
-      ariaLabel={titleLabel}
-      className={`modal ${card?.kind === "turn" ? "canvas-detail-modal" : "modal-compact"}`}
-    >
-      <div class="modal-head">
-        <div class="row gap-1 truncate" style="min-width:0">
-          <span class="modal-title truncate">{titleLabel}</span>
-          {card && <span class="pill mono xs">{card.head_commit_id.slice(0, 14)}</span>}
-        </div>
-        <div class="row gap-1">
-          <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}>
-            <Icon n="x" s={14} />
-          </button>
-        </div>
-      </div>
-
-      {card?.kind === "turn" ? (
-        <div class="modal-body canvas-detail-body">
-          {loading ? (
-            <div class="muted small" style="padding:24px;text-align:center">
-              {t("Loading…")}
-            </div>
-          ) : err ? (
-            <div class="err-inline" style="margin:14px">
-              {err}
-            </div>
-          ) : (
-            <Timeline
-              branch={branch}
-              items={items}
-              hasMore={false}
-              loadingMore={false}
-              queuedIds={EMPTY_SET}
-              liveDraft={false}
-              retryNotice={retryNotice}
-              callsById={callsById}
-              activeModel={activeModel}
-              nodeNameById={nodeNameById}
-              multiNode={multiNode}
-              onLoadMore={NOOP}
-              onWithdraw={NOOP}
-            />
-          )}
-        </div>
-      ) : card ? (
-        <div class="modal-body">
-          <div class="tab-stack">
-            <div class="meta-inline mono xs muted">
-              <span>{card.kind}</span>
-              <span class="meta-div" aria-hidden="true" />
-              <span>{card.head_commit_id.slice(0, 14)}</span>
-              {card.source && (
-                <>
-                  <span class="meta-div" aria-hidden="true" />
-                  <span>{card.source}</span>
-                </>
-              )}
-            </div>
-            <pre class="canvas-detail-pre">{extractFullText(card) || t("(empty)")}</pre>
-          </div>
-        </div>
-      ) : null}
-    </ModalDialog>
-  );
+  return <>
+    {comments.map(c => <div key={c.id} class="vfs-field" style="padding:6px 0">
+      <span class="xs muted">{c.author} · {c.revision_id === revision ? c.status : locale === "zh" ? "历史版本" : "Earlier revision"}</span>
+      <span>{c.body}</span>{c.reply && <span class="xs muted">{c.reply}</span>}
+      <button class="btn-ghost btn-xs" disabled={busy} onClick={() => action(c.id, c.status === "open" ? "resolved" : "open")}>{c.status === "open" ? t("Resolve") : t("Reopen")}</button>
+    </div>)}
+    {(next || after) && <div class="row gap-1">{after && <button class="btn-ghost btn-xs" onClick={() => setAfter("")}>{t("Back")}</button>}{next && <button class="btn-ghost btn-xs" onClick={() => setAfter(next)}>{t("Forward")}</button>}</div>}
+    {error && <p role="alert" class="small">{error}</p>}
+    <label class="vfs-field"><span>{t("Comment")}</span><textarea value={text} rows={3} onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onInput={e => setText(e.currentTarget.value)} /></label>
+    <button class="btn-primary btn-sm" disabled={busy || !text.trim() || !revision} onClick={() => action()}>{locale === "zh" ? "添加评论" : "Add comment"}</button>
+  </>;
 }
 
-export function NodeCommentsModal({
-  node,
-  onChanged,
-  onToast,
-  onClose,
-}: {
-  node: BlockView | null;
-  onChanged: () => void;
-  onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
-  onClose: () => void;
+export function CanvasActionDialog({ dialog, cards, data, extensions, persist, onClose, onChanged, onOpenDoc }: {
+  dialog: CanvasDialog; cards: CanvasCard[]; data: CanvasData; extensions: ExtensionSummary[];
+  persist: (card: CanvasCard, patch?: Layout) => Promise<Placement>;
+  onClose: () => void; onChanged: () => void; onOpenDoc: (id: string) => void;
 }) {
-  const { locale, t } = useI18n();
+  const { t, locale } = useI18n();
   const zh = locale === "zh";
   const ime = useImeGuard();
-  const [comments, setComments] = useState<BlockCommentView[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [body, setBody] = useState("");
-  const [posting, setPosting] = useState(false);
-  const [pendingDelId, setPendingDelId] = useState<string | null>(null);
-  const [replyingId, setReplyingId] = useState<string | null>(null);
-  const [replyDraft, setReplyDraft] = useState("");
-  const [savingReply, setSavingReply] = useState(false);
-
-  const load = async (bid: string) => {
-    setLoading(true);
+  const card = "card" in dialog ? dialog.card : undefined;
+  const type = dialog.type;
+  const [name, setName] = useState(dialog.type === "link" ? dialog.link.label : type === "rename" ? card?.title || "" : "");
+  const [createKind, setCreateKind] = useState("doc");
+  const [propsText, setPropsText] = useState("{}");
+  const [target, setTarget] = useState(("to" in dialog && dialog.to) || cards.find(other => other.key !== card?.key && (other.kind !== "entry" || !!other.entry?.entry_id || !!other.placement))?.key || "");
+  const [sourceHead, setSourceHead] = useState(card?.heads[1] || "");
+  const [targetHead, setTargetHead] = useState(card?.heads[0] || "");
+  const [layout, setLayout] = useState({ x: String(card?.x ?? 0), y: String(card?.y ?? 0), w: String(card?.w ?? 280), h: String(card?.placement?.h ?? card?.h ?? 180) });
+  const [color, setColor] = useState(card?.placement?.color || "");
+  const [collapsed, setCollapsed] = useState(card?.placement?.collapsed || false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const labels = { create: t("Create"), layout: t("Layout"), connect: zh ? "连接卡片" : "Connect cards", link: zh ? "编辑连线" : "Edit link", merge: zh ? "合流" : "Merge heads", rename: t("Rename"), remove: zh ? "移除摆放" : "Remove placement", delete: t("Delete"), comments: t("Comments") };
+  const dir = data.directory?.entry_id || null;
+  const dirPath = data.directory?.path || "/";
+  const nameInput = (label: string, placeholder?: string) => <label class="vfs-field"><span>{label}</span><input value={name} autoFocus placeholder={placeholder} onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onInput={e => setName(e.currentTarget.value)} /></label>;
+  async function submit(removeLink = false) {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError("");
     try {
-      const res = await apiFetch<{ comments: BlockCommentView[] }>(
-        `/blocks/${encodeURIComponent(bid)}/comments`
-      );
-      setComments(res.comments || []);
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!node) {
-      setComments([]);
-      setBody("");
-      return;
-    }
-    void load(node.id);
-  }, [node?.id]);
-
-  const submit = async () => {
-    if (!node || !body.trim() || posting) return;
-    setPosting(true);
-    try {
-      await apiFetch(`/blocks/${encodeURIComponent(node.id)}/comments`, {
-        method: "POST",
-        body: { body: body.trim(), anchor: {}, author: "user" },
-      });
-      setBody("");
+      if (dialog.type === "create" || dialog.type === "rename") {
+        let file = name.trim();
+        if (dialog.type === "create") {
+          const ext: Record<string, string> = { doc: ".md", csv: ".csv", tsv: ".tsv", html: ".html" };
+          if (file && ext[createKind] && !file.toLowerCase().endsWith(ext[createKind])) file += ext[createKind];
+        }
+        if (validateSingleSegmentName(file)) throw new Error(t("Invalid file or folder name"));
+        const path = joinVfsPath(dirPath, file);
+        if (dialog.type === "rename" && card?.entry) {
+          await apiFetch("/vfs/move", { method: "POST", body: { from: card.entry.path, to: joinVfsPath(card.entry.parent_dir, file) } });
+        } else if (createKind === "dir") {
+          if (data.entries.some(e => e.name === file)) throw new Error(t("An item with this name already exists"));
+          await apiFetch("/vfs/mkdir", { method: "POST", body: { path } });
+        } else if (createKind.startsWith("ext:")) {
+          await apiFetch("/entries/ext", { method: "POST", body: { parent_id: dir, name: file, ext_kind: createKind, props: JSON.parse(propsText) } });
+        } else {
+          const content = createKind === "csv" ? "Name,Value\n" : createKind === "tsv" ? "Name\tValue\n" : createKind === "html" ? "<!doctype html>\n<html><head><meta charset=\"utf-8\"></head><body></body></html>\n" : "";
+          const entry = await apiFetch<VfsEntryInfo>("/vfs/file", { method: "PUT", body: { command_id: makeIdempotencyKey(), path, content } });
+          if (createKind === "doc" && entry.entry_id) onOpenDoc(entry.entry_id);
+        }
+      } else if (dialog.type === "layout") {
+        const { x, y, w, h } = layout;
+        if (Object.values(layout).some(v => !v.trim() || !Number.isFinite(Number(v))) || +w <= 0 || +h <= 0) throw new Error(zh ? "需要有效坐标和正的宽高" : "Enter finite coordinates and positive dimensions");
+        await persist(dialog.card, { x: +x, y: +y, w: +w, h: +h, collapsed, color });
+      } else if (dialog.type === "connect") {
+        const to = cards.find(c => c.key === target);
+        if (!to || to.key === dialog.card.key) throw new Error(zh ? "请选择另一张卡片" : "Choose another card");
+        const [from, dest] = await Promise.all([persist(dialog.card), persist(to)]);
+        await apiFetch("/canvas/links", { method: "POST", body: { directory_id: dir, from_placement_id: from.id, to_placement_id: dest.id, label: name } });
+      } else if (dialog.type === "link") {
+        await apiFetch(`/canvas/links/${encodeURIComponent(dialog.link.id)}`, removeLink ? { method: "DELETE" } : { method: "PATCH", body: { label: name } });
+      } else if (dialog.type === "remove" && dialog.card.placement) {
+        await apiFetch(`/placements/${encodeURIComponent(dialog.card.placement.id)}`, { method: "DELETE" });
+      } else if (dialog.type === "delete" && dialog.card.entry?.entry_id) {
+        const entry = dialog.card.entry;
+        await apiFetch(`/vfs/file?path=${encodeURIComponent(entry.path)}&recursive=${entry.entry_type === "dir"}`, { method: "DELETE" });
+      } else if (dialog.type === "merge") {
+        if (dialog.card.kind === "branch") {
+          await apiFetch(`/branches/${encodeURIComponent(dialog.card.target)}/merge`, { method: "POST", body: { target_head: targetHead, source_head: sourceHead } });
+        } else {
+          await apiFetch(`/entries/${encodeURIComponent(dialog.card.target)}/merge`, { method: "POST", body: { parent_ids: dialog.card.heads } });
+        }
+      }
       onChanged();
-      await load(node.id);
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setPosting(false);
-    }
-  };
-
-  return (
-    <ModalDialog
-      open={Boolean(node)}
-      onClose={onClose}
-      ariaLabel={node ? `${t("Comments")} — ${node.title}` : t("Comments")}
-      className="modal modal-compact"
-      closeOnBackdrop={!body.trim()}
-    >
-      <div class="modal-head">
-        <div class="row gap-1 truncate">
-          <Icon n="message" s={14} />
-          <span class="modal-title truncate">{node?.title || t("Comments")}</span>
-        </div>
-        <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}>
-          <Icon n="x" s={14} />
-        </button>
-      </div>
-      <div class="modal-body">
-        <div class="tab-stack">
-          <textarea
-            class="canvas-inline-textarea"
-            rows={2}
-            placeholder={t("Add a comment for teammates or Agent… (⌘Enter)")}
-            value={body}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
-            onInput={(e) => setBody(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !ime.isImeEnter(e)) {
-                e.preventDefault();
-                void submit();
-              }
-            }}
-          />
-          <div class="row" style="justify-content:flex-end">
-            <button type="button" class="btn-primary btn-xs" disabled={posting || !body.trim()} onClick={() => void submit()}>
-              {posting && <Spinner size={12} />}
-              <span>{posting ? t("Posting…") : t("Post comment")}</span>
-            </button>
-          </div>
-          {loading ? (
-            <SkeletonLines rows={3} compact />
-          ) : comments.length === 0 ? (
-            <EmptyState compact icon="message" title={t("No comments yet.")} />
-          ) : (
-            <div class="wb-comments-list" style="max-height:320px;overflow-y:auto">
-              {comments.map((c) => {
-                const anchorQuote = typeof c.anchor?.quote === "string" ? c.anchor.quote.trim() : "";
-                const anchorLabel = anchorQuote
-                  ? `“${anchorQuote.slice(0, 72)}”`
-                  : typeof c.anchor?.selector === "string" && c.anchor.selector
-                    ? c.anchor.selector
-                    : typeof c.anchor?.block_index === "number"
-                      ? zh ? `第 ${c.anchor.block_index + 1} 块` : `Block #${c.anchor.block_index + 1}`
-                      : typeof c.anchor?.slide === "number"
-                        ? `Slide ${c.anchor.slide}`
-                        : "";
-                const isReplying = replyingId === c.id;
-                return (
-                  <div key={c.id} class={`wb-comment-card ${c.status !== "open" ? "is-resolved" : ""}`}>
-                    <div class="wb-comment-top">
-                      <div class="meta-inline xs muted">
-                        <span>{c.author === "agent" ? t("AI") : t("You")}</span>
-                        <span>{formatAbsTime(c.created_at)}</span>
-                      </div>
-                      <div class="row gap-1">
-                        <button
-                          type="button"
-                          class="btn-ghost btn-xs"
-                          onClick={() => {
-                            if (isReplying) {
-                              setReplyingId(null);
-                              setReplyDraft("");
-                            } else {
-                              setReplyingId(c.id);
-                              setReplyDraft(c.reply || "");
-                            }
-                          }}
-                        >
-                          {c.reply ? (zh ? "改回复" : "Edit reply") : (zh ? "回复" : "Reply")}
-                        </button>
-                        <button
-                          type="button"
-                          class="btn-ghost btn-xs"
-                          onClick={async () => {
-                            await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
-                              method: "PATCH",
-                              body: { status: c.status === "open" ? "resolved" : "open" },
-                            });
-                            onChanged();
-                            if (node) await load(node.id);
-                          }}
-                        >
-                          {c.status === "open" ? t("Resolve") : t("Reopen")}
-                        </button>
-                        <button
-                          type="button"
-                          class="btn-icon btn-xs"
-                          aria-label={t("Delete")}
-                          title={t("Delete")}
-                          onClick={() => setPendingDelId(c.id)}
-                        >
-                          <Icon n="trash" s={12} />
-                        </button>
-                      </div>
-                    </div>
-                    {anchorLabel && (
-                      <div class="doc-comment-anchor xs">
-                        <Icon n="quote" s={10} />
-                        <span class="truncate">{anchorLabel}</span>
-                      </div>
-                    )}
-                    <p class="wb-comment-body">{c.body}</p>
-                    {c.reply && (
-                      <div class="wb-comment-reply">
-                        <span class="xs" style="font-weight:600;color:var(--accent)">{zh ? "回复" : "Reply"}:</span> {c.reply}
-                      </div>
-                    )}
-                    {c.resolved_by_commit_id && (
-                      <div class="xs muted mono" style="margin-top:4px">
-                        ✓ {zh ? "由提交解决" : "Resolved by"} {c.resolved_by_commit_id}
-                      </div>
-                    )}
-                    {isReplying && (
-                      <div class="doc-comment-reply-box">
-                        <input
-                          type="text"
-                          class="canvas-inline-input"
-                          autoFocus
-                          value={replyDraft}
-                          placeholder={zh ? "输入回复内容…" : "Write a reply…"}
-                          onInput={(e) => setReplyDraft(e.currentTarget.value)}
-                          onKeyDown={async (e) => {
-                            if (e.key === "Enter" && !ime.isImeEnter(e) && replyDraft.trim() && !savingReply) {
-                              e.preventDefault();
-                              setSavingReply(true);
-                              try {
-                                await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
-                                  method: "PATCH",
-                                  body: { reply: replyDraft.trim() },
-                                });
-                                setReplyingId(null);
-                                setReplyDraft("");
-                                onChanged();
-                                if (node) await load(node.id);
-                              } catch (err) {
-                                onToast(errorMessage(err), "danger");
-                              } finally {
-                                setSavingReply(false);
-                              }
-                            } else if (e.key === "Escape") {
-                              setReplyingId(null);
-                              setReplyDraft("");
-                            }
-                          }}
-                        />
-                        <div class="row gap-1" style="justify-content:flex-end">
-                          <button
-                            type="button"
-                            class="btn-ghost btn-xs"
-                            onClick={() => {
-                              setReplyingId(null);
-                              setReplyDraft("");
-                            }}
-                          >
-                            {zh ? "取消" : "Cancel"}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn-primary btn-xs"
-                            disabled={savingReply || !replyDraft.trim()}
-                            onClick={async () => {
-                              setSavingReply(true);
-                              try {
-                                await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
-                                  method: "PATCH",
-                                  body: { reply: replyDraft.trim() },
-                                });
-                                setReplyingId(null);
-                                setReplyDraft("");
-                                onChanged();
-                                if (node) await load(node.id);
-                              } catch (err) {
-                                onToast(errorMessage(err), "danger");
-                              } finally {
-                                setSavingReply(false);
-                              }
-                            }}
-                          >
-                            {zh ? "保存回复" : "Save"}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-      <ConfirmDialog
-        open={Boolean(pendingDelId)}
-        title={t("Delete comment?")}
-        description={t("This comment will be permanently removed.")}
-        confirmLabel={t("Delete")}
-        danger
-        onConfirm={async () => {
-          const cid = pendingDelId;
-          if (!cid) return;
-          try {
-            await apiFetch(`/blocks/comments/${encodeURIComponent(cid)}`, { method: "DELETE" });
-            setPendingDelId(null);
-            onChanged();
-            if (node) await load(node.id);
-          } catch (e) {
-            setPendingDelId(null);
-            onToast(errorMessage(e), "danger");
-          }
-        }}
-        onCancel={() => setPendingDelId(null)}
-      />
-    </ModalDialog>
-  );
+      onClose();
+    } catch (e) { setError(errorMessage(e)); }
+    finally { lock.current = false; setBusy(false); }
+  }
+  const canSubmit = (!(["create", "rename"].includes(type)) || !!name.trim()) && (type !== "connect" || !!target) &&
+    (type !== "merge" || (card?.kind === "branch" ? sourceHead !== targetHead && !!sourceHead : card?.heads.length === 2));
+  return <ModalDialog open onClose={() => { if (!lock.current) onClose(); }} ariaLabel={labels[type]} className="modal modal-compact">
+    <div class="vfs-dialog-inner"><div class="vfs-dialog-head"><h2 class="modal-title">{labels[type]}</h2><button class="btn-icon btn-xs" disabled={busy} aria-label={t("Close")} onClick={onClose}><Icon n="x" s={14}/></button></div>
+    <form onSubmit={e => { e.preventDefault(); if (type !== "comments" && canSubmit) void submit(); }} onKeyDown={e => { if (e.key === "Enter" && ime.isImeEnter(e)) e.preventDefault(); }}>
+    <div class="vfs-dialog-body">
+      {type === "create" && <><label class="vfs-field"><span>{t("Kind")}</span><select value={createKind} onChange={e => setCreateKind(e.currentTarget.value)}>
+        <option value="doc">Markdown</option><option value="dir">{zh ? "文件夹" : "Folder"}</option><option value="file">{zh ? "文件" : "File"}</option><option value="csv">CSV</option><option value="tsv">TSV</option><option value="html">HTML</option>
+        {extensions.filter(e => e.enabled).flatMap(e => (e.node_kinds || []).map(k => <option key={`${e.id}:${k.kind}`} value={`ext:${e.id}:${k.kind}`}>{k.label}</option>))}
+      </select></label>{nameInput(t("Name"))}{createKind.startsWith("ext:") && <label class="vfs-field"><span>{zh ? "属性 (JSON)" : "Properties (JSON)"}</span><textarea value={propsText} onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onInput={e => setPropsText(e.currentTarget.value)}/></label>}</>}
+      {type === "rename" && nameInput(t("Name"))}
+      {type === "layout" && <>{(["x", "y", "w", "h"] as const).map(key => <label key={key} class="vfs-field"><span>{{ x: "X", y: "Y", w: zh ? "宽" : "Width", h: zh ? "高" : "Height" }[key]}</span><input type="number" value={layout[key]} onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onInput={e => setLayout({ ...layout, [key]: e.currentTarget.value })}/></label>)}
+        <label class="vfs-field"><span>{zh ? "边框颜色" : "Border color"}</span><input value={color} placeholder="#6b7280" onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onInput={e => setColor(e.currentTarget.value)}/></label>
+        <label><input type="checkbox" checked={collapsed} onChange={e => setCollapsed(e.currentTarget.checked)}/> {t("Collapse")}</label></>}
+      {type === "connect" && <label class="vfs-field"><span>{zh ? "目标卡片" : "Destination card"}</span><select value={target} onChange={e => setTarget(e.currentTarget.value)}>{cards.filter(c => c.key !== card?.key && (c.kind !== "entry" || c.entry?.entry_id || c.placement)).map(c => <option key={c.key} value={c.key}>{c.title}</option>)}</select></label>}
+      {(type === "connect" || type === "link") && nameInput(zh ? "连线标签" : "Link label")}
+      {type === "merge" && card && (card.kind === "branch" ? <>
+        <label class="vfs-field"><span>{zh ? "保留这条主线" : "Continue this head"}</span><select value={targetHead} onChange={e => setTargetHead(e.currentTarget.value)}>{card.heads.map(h => <option key={h}>{h}</option>)}</select></label>
+        <label class="vfs-field"><span>{zh ? "导入这条分支的记录" : "Import records from this head"}</span><select value={sourceHead} onChange={e => setSourceHead(e.currentTarget.value)}>{card.heads.map(h => <option key={h}>{h}</option>)}</select></label>
+      </> : <>{card.heads.map(h => <div key={h} class="row gap-1"><code class="xs">{h}</code><button type="button" class="btn-icon btn-xs" aria-label={t("Download")} onClick={() => downloadAuthPath(entryRawPath(card.target, h), `${h}-${card.title}`).catch(e => setError(errorMessage(e)))}><Icon n="download" s={12}/></button></div>)}<button type="button" class="btn-ghost btn-sm" onClick={() => onOpenDoc(card.target)}>{zh ? "打开文档，比较并解决冲突" : "Compare and resolve in editor"}</button></>)}
+      {type === "remove" && <p>{zh ? "移除这个摆放及关联连线。" : "Remove this placement and its links?"}</p>}
+      {type === "delete" && <p>{card?.entry?.entry_type === "dir" ? t("This permanently deletes selected folders and all files inside them.") : t("This permanently removes the selected files from workspace storage.")} <strong>{card?.title}</strong></p>}
+      {type === "comments" && card && <EntryComments card={card} />}
+      {error && <p class="small" role="alert">{error}</p>}
+    </div>
+    {type !== "comments" && <div class="vfs-dialog-foot">
+      {type === "link" && <button type="button" class="btn-danger-muted btn-sm" disabled={busy} onClick={() => submit(true)}>{t("Delete")}</button>}
+      <button type="button" class="btn-ghost btn-sm" disabled={busy} onClick={onClose}>{t("Cancel")}</button>
+      <button type="submit" class="btn-primary btn-sm" disabled={busy || !canSubmit}>{type === "merge" && card?.kind !== "branch" ? (zh ? "尝试三方合并" : "Try three-way merge") : type === "create" || type === "delete" || type === "remove" || type === "merge" ? labels[type] : t("Save")}</button>
+    </div>}
+    </form></div>
+  </ModalDialog>;
 }
 
-export function PointerInspectorModal({
-  pointerId,
-  onJumpToBlock,
-  onChanged,
-  onToast,
-  onClose,
-}: {
-  pointerId: string | null;
-  onJumpToBlock?: (blockId: string) => void;
-  onChanged: () => void;
-  onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
-  onClose: () => void;
-}) {
-  const { locale, t } = useI18n();
-  const zh = locale === "zh";
-  const [ptr, setPtr] = useState<PointerView | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [mutating, setMutating] = useState(false);
-  const [showRaw, setShowRaw] = useState(false);
-
-  useEffect(() => {
-    if (!pointerId) {
-      setPtr(null);
-      return;
-    }
-    let alive = true;
-    setLoading(true);
-    apiFetch<PointerView>(`/pointers/${encodeURIComponent(pointerId)}`)
-      .then((res) => {
-        if (alive) setPtr(res);
-      })
-      .catch((e) => {
-        if (alive) onToast(errorMessage(e), "danger");
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [pointerId]);
-
-  const toggleMute = async () => {
-    if (!ptr || mutating) return;
-    setMutating(true);
-    try {
-      const updated = await apiFetch<PointerView>(`/pointers/${encodeURIComponent(ptr.id)}`, {
-        method: "PATCH",
-        body: { watch_muted: !ptr.watch_muted },
-      });
-      setPtr(updated);
-      onChanged();
-      onToast(
-        updated.watch_muted
-          ? zh
-            ? "已静音此指针的变更通知"
-            : "Muted update notifications for this pointer"
-          : zh
-            ? "已恢复此指针的变更通知"
-            : "Unmuted update notifications for this pointer",
-        "ok"
-      );
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setMutating(false);
-    }
-  };
-
-  return (
-    <ModalDialog
-      open={Boolean(pointerId)}
-      onClose={onClose}
-      ariaLabel={zh ? "一次性指针快照" : "One-Shot Pointer Snapshot"}
-      className="modal modal-compact"
-    >
-      <div class="modal-head">
-        <div class="row gap-1 truncate" style="min-width:0">
-          <Icon n="link" s={14} />
-          <span class="modal-title truncate">
-            {ptr ? ptr.target_title || ptr.target_block_id : zh ? "指针快照" : "Pointer Snapshot"}
-          </span>
-          {ptr && (
-            <span class={`pill xs ${ptr.direction === "out" ? "pill-running" : ""}`}>
-              {ptr.direction === "out" ? (zh ? "模型输出" : "OUT") : zh ? "输入引用" : "IN"}
-            </span>
-          )}
-        </div>
-        <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}>
-          <Icon n="x" s={14} />
-        </button>
-      </div>
-      <div class="modal-body">
-        {loading && !ptr ? (
-          <SkeletonLines rows={4} compact />
-        ) : ptr ? (
-          <div class="tab-stack">
-            <div class="row gap-2" style="flex-wrap:wrap">
-              <span class="pill xs mono">{ptr.target_kind}</span>
-              <span class="pill xs mono">{ptr.id}</span>
-              {ptr.target_deleted ? (
-                <span class="pill pill-failed xs">{zh ? "原块已删除（快照保底）" : "Target deleted (frozen)"}</span>
-              ) : ptr.stale ? (
-                <span class="pill pill-paused xs">{zh ? "原块已更新（有差异）" : "Live block changed (stale)"}</span>
-              ) : (
-                <span class="pill xs">{zh ? "与最新一致" : "Up to date"}</span>
-              )}
-            </div>
-
-            <div class="row gap-2" style="justify-content:space-between;flex-wrap:wrap">
-              <button
-                type="button"
-                class="btn-ghost btn-xs"
-                disabled={mutating}
-                onClick={() => void toggleMute()}
-              >
-                <Icon n={ptr.watch_muted ? "eyeOff" : "eye"} s={12} />
-                <span>
-                  {ptr.watch_muted
-                    ? zh
-                      ? "已静音变更通知（点击恢复）"
-                      : "Notifications muted (click to resume)"
-                    : zh
-                      ? "静音后续变更通知"
-                      : "Mute change notifications"}
-                </span>
-              </button>
-              {!ptr.target_deleted && onJumpToBlock && (
-                <button
-                  type="button"
-                  class="btn-primary btn-xs"
-                  onClick={() => {
-                    onJumpToBlock(ptr.target_block_id);
-                    onClose();
-                  }}
-                >
-                  <Icon n="crosshair" s={12} />
-                  <span>{zh ? "定位实时块" : "Locate Live Block"}</span>
-                </button>
-              )}
-            </div>
-
-            <div class="row" style="justify-content:space-between;align-items:center">
-              <div class="xs muted">
-                {zh ? "冻结时刻的快照内容：" : "Frozen snapshot at link time:"}
-              </div>
-              <button
-                type="button"
-                class="btn-ghost btn-xs"
-                onClick={() => setShowRaw((v) => !v)}
-              >
-                {showRaw ? "Markdown" : "Raw JSON"}
-              </button>
-            </div>
-            {showRaw ? (
-              <pre class="canvas-detail-pre" style="max-height:320px">
-                {JSON.stringify(ptr.snapshot_payload || {}, null, 2)}
-              </pre>
-            ) : (
-              <div class="pointer-snapshot-md no-scrollbar">
-                {(() => {
-                  const sp = (ptr.snapshot_payload || {}) as Record<string, unknown>;
-                  const contentText = Array.isArray(sp.content)
-                    ? (sp.content as Array<{ type?: string; text?: string }>)
-                        .filter((p) => p && p.type === "text" && typeof p.text === "string" && p.text.trim())
-                        .map((p) => p.text || "")
-                        .join("\n\n")
-                        .replace(/^<block_pointer[^>]*>\s*/i, "")
-                        .replace(/\s*<\/block_pointer>$/i, "")
-                        .trim()
-                    : "";
-                  const md =
-                    contentText ||
-                    (typeof sp.markdown === "string" && sp.markdown.trim()
-                      ? sp.markdown
-                      : typeof sp.body === "string" && sp.body.trim()
-                        ? sp.body
-                        : typeof sp.preview === "string" && sp.preview.trim()
-                          ? sp.preview
-                          : typeof sp.text === "string" && sp.text.trim()
-                            ? sp.text
-                            : "");
-                  if (md) return <Markdown text={md} />;
-                  const lines: string[] = [];
-                  if (typeof sp.title === "string" && sp.title) lines.push(`### ${sp.title}`);
-                  if (typeof sp.vfs_path === "string" && sp.vfs_path) lines.push(`- **VFS**: \`${sp.vfs_path}\``);
-                  if (typeof sp.mime_type === "string" && sp.mime_type) lines.push(`- **MIME**: \`${sp.mime_type}\``);
-                  if (typeof sp.entry === "string" && sp.entry) lines.push(`- **Entry**: \`${sp.entry}\``);
-                  if (Array.isArray(sp.files) && sp.files.length > 0) {
-                    lines.push(`- **Files**: ${sp.files.slice(0, 12).map((f) => `\`${String(f)}\``).join(", ")}`);
-                  }
-                  if (lines.length > 0) return <Markdown text={lines.join("\n")} />;
-                  return (
-                    <pre class="canvas-detail-pre" style="max-height:260px">
-                      {JSON.stringify(sp, null, 2)}
-                    </pre>
-                  );
-                })()}
-              </div>
-            )}
-          </div>
-        ) : null}
-      </div>
-    </ModalDialog>
-  );
+export async function duplicateEntry(entry: VfsEntryInfo) {
+  const parent = parentVfsDir(entry.path);
+  const { entries } = await apiFetch<{ entries: VfsEntryInfo[] }>(`/vfs?path=${encodeURIComponent(parent)}`);
+  const name = uniqueVfsName(entry.name, new Set(entries.map(e => e.name)), entry.entry_type === "dir");
+  return apiFetch("/vfs/copy", { method: "POST", body: { from: entry.path, to: joinVfsPath(parent, name) } });
 }

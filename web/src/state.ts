@@ -48,106 +48,37 @@ export function reconcileSubmittedComposer(
   };
 }
 
-function inferMediaFromFilename(name: string): { kind: "image" | "audio" | "video" | "file"; mime?: string } {
-  const lower = name.toLowerCase();
-  const ext = lower.includes(".") ? lower.slice(lower.lastIndexOf(".") + 1) : "";
-  switch (ext) {
-    case "png": return { kind: "image", mime: "image/png" };
-    case "jpg":
-    case "jpeg": return { kind: "image", mime: "image/jpeg" };
-    case "webp": return { kind: "image", mime: "image/webp" };
-    case "gif": return { kind: "image", mime: "image/gif" };
-    case "avif": return { kind: "image", mime: "image/avif" };
-    case "bmp": return { kind: "image", mime: "image/bmp" };
-    case "svg": return { kind: "image", mime: "image/svg+xml" };
-    case "mp3": return { kind: "audio", mime: "audio/mpeg" };
-    case "wav": return { kind: "audio", mime: "audio/wav" };
-    case "ogg": return { kind: "audio", mime: "audio/ogg" };
-    case "m4a": return { kind: "audio", mime: "audio/mp4" };
-    case "flac": return { kind: "audio", mime: "audio/flac" };
-    case "mp4": return { kind: "video", mime: "video/mp4" };
-    case "webm": return { kind: "video", mime: "video/webm" };
-    case "mov": return { kind: "video", mime: "video/quicktime" };
-    default: return { kind: "file" };
-  }
-}
 
 export function buildContentBlocks(draft: ComposerDraft): ContentBlock[] {
-  const blocks: ContentBlock[] = [];
-  if (draft.text.trim()) blocks.push({ type: "text", text: draft.text });
-  const seenVfs = new Set<string>();
-  const seenBlob = new Set<string>();
-  for (const a of draft.attachments) {
-    if (a.vfs_path) seenVfs.add(a.vfs_path.startsWith("/") ? a.vfs_path : `/${a.vfs_path}`);
-    if (a.blob_hash) seenBlob.add(a.blob_hash.replace(/^blake3_/, "").toLowerCase());
-    blocks.push({
-      type: a.kind,
-      attachment_id: a.id,
-      ...(a.blob_hash ? { blob_hash: a.blob_hash } : {}),
-      ...(a.mime_type ? { mime_type: a.mime_type } : {}),
-      ...(a.name ? { filename: a.name } : {}),
-      ...(a.vfs_path ? { vfs_path: a.vfs_path } : {}),
-    });
-  }
-  // Extract inline Markdown ![](vfs://...) and ![](blob://...) embeds (inserted via / or @) so vision models see them.
-  const embedRe = /!\[([^\]]*)\]\(((?:vfs|blob):\/\/[^)\s]+)\)/g;
-  let m: RegExpExecArray | null;
-  while ((m = embedRe.exec(draft.text)) !== null) {
-    const caption = (m[1] || "").trim();
-    const uri = m[2];
-    if (uri.startsWith("vfs://")) {
-      const rest = uri.slice("vfs://".length);
-      const hashIdx = rest.indexOf("#blob=");
-      const rawPath = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
-      const hashFrag = hashIdx >= 0 ? rest.slice(hashIdx + "#blob=".length).replace(/^blake3_/, "").toLowerCase() : "";
-      const normPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
-      if (seenVfs.has(normPath) || (hashFrag && seenBlob.has(hashFrag))) continue;
-      seenVfs.add(normPath);
-      if (hashFrag) seenBlob.add(hashFrag);
-      const fname = caption || normPath.split("/").pop() || "file";
-      const guessed = inferMediaFromFilename(normPath || fname);
-      const validHash = /^[0-9a-f]{64}$/.test(hashFrag) ? hashFrag : undefined;
-      blocks.push({
-        type: guessed.kind,
-        vfs_path: normPath,
-        ...(validHash ? { blob_hash: validHash } : {}),
-        ...(guessed.mime ? { mime_type: guessed.mime } : {}),
-        filename: fname,
-      });
-    } else if (uri.startsWith("blob://")) {
-      const cleanHash = uri.slice("blob://".length).replace(/^blake3_/, "").toLowerCase();
-      if (!/^[0-9a-f]{64}$/.test(cleanHash) || seenBlob.has(cleanHash)) continue;
-      seenBlob.add(cleanHash);
-      const fname = caption || `blob-${cleanHash.slice(0, 8)}`;
-      const guessed = inferMediaFromFilename(fname);
-      blocks.push({
-        type: guessed.kind,
-        blob_hash: cleanHash,
-        ...(guessed.mime ? { mime_type: guessed.mime } : {}),
-        filename: fname,
-      });
-    }
-  }
-  return blocks;
+  const parts: ContentBlock[] = [];
+  if (draft.text.trim()) parts.push({ type: "text", text: draft.text });
+  for (const file of draft.attachments) parts.push({ type: file.kind, upload_id: file.id });
+  return parts;
 }
 
-function compareIds(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-export function mergeItems(prev: HistoryItem[], incoming: HistoryItem[]): HistoryItem[] {
-  if (!incoming || incoming.length === 0) return prev;
+export function mergeItems(prev: HistoryItem[], incoming: HistoryItem[], before = false): HistoryItem[] {
+  if (!incoming.length) return prev;
+  // The server orders the causal prefix, followed by the still-queued inbox. IDs are opaque.
   const byId = new Map<string, HistoryItem>();
-  for (const item of prev) byId.set(item.id, item);
-  for (const item of incoming) byId.set(item.id, item);
-  return [...byId.values()].sort((a, b) => compareIds(a.id, b.id));
+  const add = (item: HistoryItem) => {
+    const existing = byId.get(item.id);
+    if (existing && !existing.inbox_id && item.inbox_id) return;
+    if (existing?.inbox_id && !item.inbox_id) byId.delete(item.id);
+    byId.set(item.id, item);
+  };
+  for (const item of before ? incoming : prev) add(item);
+  for (const item of before ? prev : incoming) add(item);
+  const messages: HistoryItem[] = [];
+  const inbox: HistoryItem[] = [];
+  for (const item of byId.values()) (item.inbox_id ? inbox : messages).push(item);
+  return messages.concat(inbox);
 }
 
 export function applyDraftStarted(prev: ActiveDraft | null, ev: DraftStartedEvent): ActiveDraft {
   const base: ActiveDraft =
-    prev && prev.llm_call_id === ev.llm_call_id
+    prev && prev.run_id === ev.run_id
       ? prev
-      : { llm_call_id: ev.llm_call_id, items: [] };
+      : { run_id: ev.run_id, items: [] };
   const items = base.items.filter((x) => x.output_index !== ev.output_index);
   items.push({
     output_index: ev.output_index,
@@ -159,14 +90,14 @@ export function applyDraftStarted(prev: ActiveDraft | null, ev: DraftStartedEven
     arguments: "",
   });
   items.sort((a, b) => a.output_index - b.output_index);
-  return { llm_call_id: base.llm_call_id, items };
+  return { run_id: base.run_id, items };
 }
 
 export function applyDraftDelta(prev: ActiveDraft | null, ev: DraftDeltaEvent): ActiveDraft {
   const base: ActiveDraft =
-    prev && prev.llm_call_id === ev.llm_call_id
+    prev && prev.run_id === ev.run_id
       ? prev
-      : { llm_call_id: ev.llm_call_id, items: [] };
+      : { run_id: ev.run_id, items: [] };
   const idx = base.items.findIndex((x) => x.output_index === ev.output_index);
   const items = [...base.items];
   const field: "text" | "reasoning" | "arguments" =
@@ -188,22 +119,22 @@ export function applyDraftDelta(prev: ActiveDraft | null, ev: DraftDeltaEvent): 
     const cur = items[idx];
     items[idx] = { ...cur, [field]: (cur[field] || "") + (ev.delta || "") };
   }
-  return { llm_call_id: base.llm_call_id, items };
+  return { run_id: base.run_id, items };
 }
 
 export function dropDraftForSaved(
   prev: ActiveDraft | null,
   item: HistoryItem
 ): { next: ActiveDraft | null; droppedIndex: number | null } {
-  if (!prev) return { next: null, droppedIndex: null };
+  if (!prev || item.run_id !== prev.run_id) return { next: prev, droppedIndex: null };
   let droppedIndex: number | null = null;
   const items = prev.items.filter((d) => {
     if (droppedIndex !== null) return true;
-    if (item.kind === "function_call" && d.kind === "function_call" && d.call_id === item.payload?.call_id) {
+    if (item.kind === "tool_call" && d.kind === "function_call" && d.call_id === item.payload?.call_id) {
       droppedIndex = d.output_index;
       return false;
     }
-    if (item.kind === "assistant_message" && d.kind === "message") {
+    if (item.kind === "assistant" && d.kind === "message") {
       droppedIndex = d.output_index;
       return false;
     }
@@ -269,7 +200,7 @@ export function applyLocalPatch(list: BranchInfo[], updated: BranchInfo): Branch
 function sameBranch(a: BranchInfo, b: BranchInfo): boolean {
   return (
     a.id === b.id &&
-    a.canvas_id === b.canvas_id &&
+    a.directory_id === b.directory_id &&
     a.title === b.title &&
     a.status === b.status &&
     a.model_id === b.model_id &&
@@ -277,7 +208,8 @@ function sameBranch(a: BranchInfo, b: BranchInfo): boolean {
     a.cache_ttl === b.cache_ttl &&
     a.last_error === b.last_error &&
     a.updated_at === b.updated_at &&
-    a.head_commit_id === b.head_commit_id &&
+    a.head_message_id === b.head_message_id &&
+    a.heads.length === b.heads.length && a.heads.every((head, i) => head === b.heads[i]) &&
     a.runner_node_id === b.runner_node_id &&
     JSON.stringify(a.extensions || []) === JSON.stringify(b.extensions || [])
   );
@@ -544,7 +476,7 @@ export interface BranchSyncOptions {
   fetchAfter: (afterId: string, expectedView: string) => Promise<HistoryPageResult>;
   fetchBefore?: (beforeId: string, expectedView: string, signal: AbortSignal) => Promise<HistoryPageResult>;
   onLoadingOlder?: (loading: boolean) => void;
-  onItems: (items: HistoryItem[]) => void;
+  onItems: (items: HistoryItem[], before?: boolean) => void;
   onReplaceItems?: (items: HistoryItem[]) => void;
   onHasMore: (hasMore: boolean) => void;
   onSidecars?: () => Promise<void> | void;
@@ -560,6 +492,7 @@ export interface BranchSync {
   onResync: (view?: string) => void;
   onReset: () => void;
   onLiveItem: (item: HistoryItem) => void;
+  onWithdrawal: (id: string, view?: string) => void;
   dispose: () => void;
   getState: () => { initialLoaded: boolean; syncedThroughId: string; gapOpen: boolean; knownView: string };
 }
@@ -584,9 +517,26 @@ export function createBranchSync({
   let gapOpen = false;
   let inFlight = false;
   let runAgain = false;
-  let replaceNext = false;
+  let replaceNext = true;
   let resetGen = 0;
   let olderRequest: AbortController | null = null;
+  const liveDuringFetch = new Map<string, HistoryItem | null>();
+  const visiblePage = (page: HistoryItem[]) => page.filter((item) => {
+    const buffered = liveDuringFetch.get(item.id);
+    if (buffered === null) return false;
+    if (buffered && (!item.inbox_id || buffered.inbox_id === item.inbox_id)) liveDuringFetch.delete(item.id);
+    return true;
+  });
+  const applyBuffered = () => {
+    const rows: HistoryItem[] = [];
+    for (const item of liveDuringFetch.values()) {
+      if (!item) continue;
+      rows.push(item);
+      if (!item.inbox_id && (item.parent_id ?? "") === syncedThroughId) syncedThroughId = item.id;
+    }
+    liveDuringFetch.clear();
+    if (rows.length) onItems(rows);
+  };
 
   const cancelOlder = (): void => {
     if (!olderRequest) return;
@@ -614,6 +564,7 @@ export function createBranchSync({
   const prepareResetState = (): void => {
     cancelOlder();
     resetGen += 1;
+    liveDuringFetch.clear();
     initialLoaded = false;
     syncedThroughId = "";
     knownView = "";
@@ -638,14 +589,16 @@ export function createBranchSync({
         const { items: hist, view } = await fetchInitial();
         if (disposed || myGen !== resetGen) return;
         knownView = view;
+        const visible = visiblePage(hist);
         if (replaceNext && onReplaceItems) {
-          onReplaceItems(hist);
+          onReplaceItems(visible);
         } else {
-          onItems(hist);
+          onItems(visible);
         }
         replaceNext = false;
         onHasMore(hist.length === 50);
-        syncedThroughId = hist.length ? hist[hist.length - 1].id : "";
+        syncedThroughId = hist.findLast((item) => !item.inbox_id)?.id ?? "";
+        applyBuffered();
         initialLoaded = true;
         if (!runAgain) gapOpen = false;
         retryDelay = 1000;
@@ -653,13 +606,14 @@ export function createBranchSync({
         if (!runAgain) triggerSidecars();
       } else {
         const activeView = knownView;
-        if (!activeView) {
+        if (!activeView || !syncedThroughId) {
           prepareResetState();
           runAgain = true;
           return;
         }
+        let cursor = syncedThroughId;
         while (!disposed) {
-          const page = await fetchAfter(syncedThroughId, activeView);
+          const page = await fetchAfter(cursor, activeView);
           if (disposed || myGen !== resetGen) return;
           if (!page.view || page.view !== activeView) {
             prepareResetState();
@@ -667,12 +621,15 @@ export function createBranchSync({
             return;
           }
           if (page.items.length) {
-            onItems(page.items);
+            onItems(visiblePage(page.items));
             const last = page.items[page.items.length - 1].id;
-            if (last > syncedThroughId) syncedThroughId = last;
+            if (last === cursor) throw new Error("History cursor did not advance");
+            cursor = last;
+            syncedThroughId = page.items.findLast((item) => !item.inbox_id)?.id ?? syncedThroughId;
           }
           if (page.items.length < 200) break;
         }
+        applyBuffered();
         if (!disposed && myGen === resetGen && !runAgain) {
           gapOpen = false;
           retryDelay = 1000;
@@ -682,7 +639,7 @@ export function createBranchSync({
       }
     } catch (e) {
       if (disposed || myGen !== resetGen) return;
-      if (e instanceof ApiError && e.status === 409) {
+      if (initialLoaded && e instanceof ApiError && e.status === 409) {
         prepareResetState();
         runAgain = true;
         return;
@@ -757,7 +714,7 @@ export function createBranchSync({
         onReset();
         return;
       }
-      onItems(page.items);
+      onItems(page.items, true);
       onHasMore(page.items.length === 50);
     } catch (e) {
       if (!request.signal.aborted && myGen === resetGen) {
@@ -778,10 +735,24 @@ export function createBranchSync({
 
   const onLiveItem = (item: HistoryItem): void => {
     if (disposed) return;
-    onItems([item]);
-    if (initialLoaded && !gapOpen && typeof item?.id === "string" && item.id > syncedThroughId) {
-      syncedThroughId = item.id;
+    const gap = !item.inbox_id && item.id !== syncedThroughId && (item.parent_id ?? "") !== syncedThroughId;
+    if (inFlight || !initialLoaded || gapOpen || gap) {
+      // Preserve receipt order when a pending row becomes a durable message while a page is in flight.
+      liveDuringFetch.delete(item.id);
+      liveDuringFetch.set(item.id, item);
+      if (liveDuringFetch.size > 256) onReset();
+      else if (gap && initialLoaded && !inFlight) syncAfterGap();
+      return;
     }
+    if (!item.inbox_id) syncedThroughId = item.id;
+    onItems([item]);
+  };
+
+  const onWithdrawal = (id: string, view?: string): void => {
+    if (disposed) return;
+    cancelOlder();
+    if (inFlight || gapOpen) liveDuringFetch.set(id, null);
+    if (view) knownView = view;
   };
 
   const dispose = (): void => {
@@ -792,5 +763,5 @@ export function createBranchSync({
 
   const getState = () => ({ initialLoaded, syncedThroughId, gapOpen, knownView });
 
-  return { start, onReady, onResync, onReset, onLiveItem, loadOlder, dispose, getState };
+  return { start, onReady, onResync, onReset, onLiveItem, onWithdrawal, loadOlder, dispose, getState };
 }

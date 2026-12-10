@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   ApiError,
   PROXIED_NODE_ID,
@@ -15,6 +15,7 @@ import {
   setToken,
   setUnauthorizedHandler,
 } from "./api.ts";
+import { invalidateExtensionFrames } from "./ExtHost.tsx";
 import { tr } from "./i18n.ts";
 import type { Locale, Msg } from "./i18n.ts";
 import {
@@ -39,6 +40,7 @@ import type {
   BranchStatusEvent,
   CallsSummary,
   CanvasTreeItem,
+  VfsEntryInfo,
   ClusterStatus,
   ComposerAttachment,
   ComposerDraft,
@@ -88,10 +90,6 @@ export interface AppState {
   tasksOpen: boolean;
   summary: CallsSummary | null;
   callsById: Map<string, LlmCallInfo>;
-  contextRefreshNonce: number;
-  graphRefreshNonce: number;
-  vfsRefreshNonce: number;
-  skillsRefreshNonce: number;
   sseStatus: SseStatus;
   globalSseStatus: SseStatus;
   bannerErr: string;
@@ -99,6 +97,7 @@ export interface AppState {
   composers: Record<string, ComposerDraft>;
   uploadingByBid: Record<string, number>;
   sendingByBid: Record<string, boolean>;
+  frozenPlans: Record<string, string>;
   systemInfo: SystemInfo | null;
   updateCheck: UpdateCheck | null;
   updateChecking: boolean;
@@ -131,10 +130,6 @@ function initialState(): AppState {
     tasksOpen: false,
     summary: null,
     callsById: new Map(),
-    contextRefreshNonce: 0,
-    graphRefreshNonce: 0,
-    vfsRefreshNonce: 0,
-    skillsRefreshNonce: 0,
     sseStatus: "open",
     globalSseStatus: "open",
     bannerErr: "",
@@ -142,6 +137,7 @@ function initialState(): AppState {
     composers: {},
     uploadingByBid: {},
     sendingByBid: {},
+    frozenPlans: {},
     systemInfo: null,
     updateCheck: null,
     updateChecking: false,
@@ -257,6 +253,36 @@ export function useAppState(): AppState {
   return snap;
 }
 
+export function useAppSelector<T>(selector: (store: AppState) => T): T {
+  const read = useRef(selector);
+  read.current = selector;
+  const value = selector(state);
+  const last = useRef(value);
+  last.current = value;
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    const update = () => {
+      const next = read.current(state);
+      if (!Object.is(next, last.current)) {
+        last.current = next;
+        refresh((n) => n + 1);
+      }
+    };
+    listeners.add(update);
+    update();
+    return () => { listeners.delete(update); };
+  }, []);
+  return value;
+}
+
+export function selectFrozenPlan(bid: string, planId: string | null): void {
+  if (!state.branches.some((b) => b.id === bid)) return;
+  const next = { ...state.frozenPlans };
+  if (planId) next[bid] = planId;
+  else delete next[bid];
+  patchState({ frozenPlans: next });
+}
+
 export function setStoreLocale(locale: Locale): void {
   currentLocale = locale;
 }
@@ -288,6 +314,11 @@ function updateComposer(sid: string, fn: (cur: ComposerDraft) => ComposerDraft):
 }
 
 function cleanupComposer(sid: string): void {
+  if (state.frozenPlans[sid]) {
+    const next = { ...state.frozenPlans };
+    delete next[sid];
+    patchState({ frozenPlans: next });
+  }
   const existing = state.composers[sid];
   if (!existing) return;
   revokeAttachments(existing.attachments);
@@ -466,59 +497,58 @@ export async function loadCatalog(): Promise<void> {
   patchState({ providers, models, extensions });
 }
 
-export function bumpGraphRefresh(): void {
-  patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
-}
-
+let directoryRequest = 0;
 export async function refreshCanvases(): Promise<CanvasTreeItem[]> {
+  const request = ++directoryRequest;
   try {
-    const resp = await apiFetch<{ canvases: CanvasTreeItem[] }>("/blocks/canvases");
-    const list = resp.canvases || [];
-    patchState((cur) => {
-      let nextCid = cur.activeCanvasId;
-      if (nextCid && !list.some((c) => c.id === nextCid)) {
-        nextCid = null;
+    const list: CanvasTreeItem[] = [];
+    let after: string | null = null;
+    do {
+      const q = new URLSearchParams({ directory_index: "true" });
+      if (after) q.set("after", after);
+      const page: { entries: VfsEntryInfo[]; next: string | null } = await apiFetch(`/vfs?${q}`);
+      if (request !== directoryRequest) return state.canvases;
+      for (const entry of page.entries) {
+        if (entry.entry_id) list.push({ id: entry.entry_id, title: entry.name, path: entry.path,
+          parent_id: entry.parent_dir === "/_recovered" ? null : entry.parent_id, updated_at: entry.updated_at });
       }
-      if (!nextCid && list.length > 0) {
-        let savedCid: string | null = null;
-        try {
-          savedCid = localStorage.getItem(scopedStorageKey("mygo_cid"));
-        } catch {}
-        nextCid = (savedCid && list.find((c) => c.id === savedCid)?.id) || list[0].id;
-      }
-      return { canvases: list, activeCanvasId: nextCid };
-    });
+      after = page.next;
+    } while (after);
+    list.sort((a, b) => a.path.localeCompare(b.path));
+    let selected = state.activeCanvasId;
+    try { selected ??= localStorage.getItem(scopedStorageKey("mygo_cid")); } catch {}
+    patchState({ canvases: list, activeCanvasId: list.some((c) => c.id === selected) ? selected : null });
     return list;
-  } catch {
+  } catch (e) {
+    if (request === directoryRequest) setBannerErr(errorMessage(e));
     return state.canvases;
   }
 }
 
 export function selectCanvas(canvasId: string | null): void {
-  if (canvasId) {
-    try {
-      localStorage.setItem(scopedStorageKey("mygo_cid"), canvasId);
-    } catch {}
-  }
-  if (state.activeCanvasId === canvasId) return;
-  patchState((cur) => ({ activeCanvasId: canvasId, graphRefreshNonce: cur.graphRefreshNonce + 1 }));
+  try {
+    const key = scopedStorageKey("mygo_cid");
+    if (canvasId) localStorage.setItem(key, canvasId);
+    else localStorage.removeItem(key);
+  } catch {}
+  patchState({ activeCanvasId: canvasId || null });
+}
+
+function childPath(parent: string, name: string): string {
+  if (!name.trim() || /[/\\]/.test(name) || name === "." || name === "..") throw new Error("Invalid directory name");
+  return `${parent.replace(/\/$/, "")}/${name}`;
 }
 
 export async function createCanvas(title: string, parentId?: string | null): Promise<CanvasTreeItem | null> {
   setBannerErr("");
   try {
-    const blk = await apiFetch<{ id: string }>("/blocks", {
-      method: "POST",
-      body: {
-        kind: "canvas",
-        title: title.trim() || (currentLocale === "zh" ? "未命名画布" : "Untitled Canvas"),
-        ...(parentId ? { parent_id: parentId } : {}),
-      },
+    const parent = parentId ? await apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(parentId)}`) : null;
+    const entry = await apiFetch<VfsEntryInfo>("/vfs/mkdir", {
+      method: "POST", body: { path: childPath(parent?.path || "/", title.trim()) },
     });
     const list = await refreshCanvases();
-    selectCanvas(blk.id);
-    bumpGraphRefresh();
-    return list.find((c) => c.id === blk.id) || null;
+    selectCanvas(entry.entry_id);
+    return list.find((c) => c.id === entry.entry_id) || null;
   } catch (e) {
     setBannerErr(errorMessage(e));
     return null;
@@ -530,12 +560,9 @@ export async function renameCanvas(canvasId: string, title: string): Promise<voi
   if (!clean) return;
   setBannerErr("");
   try {
-    await apiFetch(`/blocks/${encodeURIComponent(canvasId)}`, {
-      method: "PATCH",
-      body: { title: clean },
-    });
+    const current = await apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(canvasId)}`);
+    await apiFetch("/vfs/move", { method: "POST", body: { from: current.path, to: childPath(current.parent_dir, clean) } });
     await refreshCanvases();
-    bumpGraphRefresh();
   } catch (e) {
     setBannerErr(errorMessage(e));
   }
@@ -544,9 +571,9 @@ export async function renameCanvas(canvasId: string, title: string): Promise<voi
 export async function deleteCanvas(canvasId: string): Promise<void> {
   setBannerErr("");
   try {
-    await apiFetch(`/blocks/${encodeURIComponent(canvasId)}`, { method: "DELETE" });
+    const current = await apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(canvasId)}`);
+    await apiFetch(`/vfs/file?${new URLSearchParams({ path: current.path, recursive: "true" })}`, { method: "DELETE" });
     await refreshCanvases();
-    bumpGraphRefresh();
   } catch (e) {
     setBannerErr(errorMessage(e));
   }
@@ -581,14 +608,14 @@ async function syncVisibleCalls(
   const missing: string[] = [];
   const seen = new Set<string>();
   for (const item of list) {
-    if (item.kind !== "assistant_message" || item.llm_call_id == null) continue;
-    const callId = item.llm_call_id;
+    if (!item.run_id) continue;
+    const callId = item.run_id;
     if (seen.has(callId)) continue;
     seen.add(callId);
     if (inFlightCallIds.has(callId)) continue;
     if (!retryFailed && failedCallIds.has(callId)) continue;
     const existing = state.callsById.get(callId);
-    if (existing && existing.status !== "in_flight") continue;
+    if (existing && existing.outcome !== "running") continue;
     missing.push(callId);
   }
   if (missing.length === 0) return;
@@ -600,11 +627,11 @@ async function syncVisibleCalls(
       if (branchEpoch !== epoch || state.activeId !== bid) return;
       const chunk = missing.slice(i, i + CALL_BATCH_SIZE);
       const params = new URLSearchParams({
-        branch_id: bid,
+
         ids: chunk.join(","),
       });
       try {
-        const batch = await apiFetch<LlmCallInfo[]>(`/calls?${params.toString()}`);
+        const batch = await apiFetch<LlmCallInfo[]>(`/runs?${params.toString()}`);
         if (branchEpoch !== epoch || state.activeId !== bid) return;
         const found = new Set<string>();
         for (const call of batch) {
@@ -678,6 +705,35 @@ function startActiveBranch(bid: string | null): void {
   syncTaskPolling();
 
   let disposed = false;
+  const ctrl = new AbortController();
+  const isCurrent = () => !disposed && branchEpoch === epoch && state.activeId === bid;
+  let inboxVersion = 0;
+  let inboxLoading = false;
+  const refreshInbox = async (): Promise<void> => {
+    const version = ++inboxVersion;
+    if (inboxLoading || !isCurrent()) return;
+    inboxLoading = true;
+    try {
+      const ids = new Set<string>();
+      let after: string | null = null;
+      do {
+        const q = new URLSearchParams({ status: "queued", limit: "200" });
+        if (after) q.set("after", after);
+        const page: { items: { id: string }[]; next: string | null } = await apiFetch(
+          "/branches/" + bid + "/inbox?" + q, { signal: ctrl.signal }
+        );
+        if (!isCurrent() || version !== inboxVersion) return;
+        for (const item of page.items) ids.add(item.id);
+        after = page.next;
+      } while (after);
+      patchState({ queuedIds: ids });
+    } catch (err) {
+      if (isCurrent()) setBannerErr(errorMessage(err));
+    } finally {
+      inboxLoading = false;
+      if (isCurrent() && version !== inboxVersion) void refreshInbox();
+    }
+  };
   let sidecarInFlight = false;
   let sidecarAgain = false;
 
@@ -690,19 +746,12 @@ function startActiveBranch(bid: string | null): void {
     sidecarInFlight = true;
     void (async () => {
       try {
-        const [queued, sum, tlist] = await Promise.all([
-          apiFetch<HistoryItem[]>(`/branches/${bid}/messages?status=queued&limit=200`),
-          apiFetch<CallsSummary>(`/calls/summary?branch_id=${encodeURIComponent(bid)}`),
-          apiFetch<ActiveTask[]>(`/branches/${bid}/tasks${state.tasksOpen ? "?include_output=true" : ""}`),
+        const [sum, tlist] = await Promise.all([
+          apiFetch<CallsSummary>(`/runs/summary?branch_id=${encodeURIComponent(bid)}`, { signal: ctrl.signal }),
+          apiFetch<ActiveTask[]>(`/branches/${bid}/tasks${state.tasksOpen ? "?include_output=true" : ""}`, { signal: ctrl.signal }),
         ]);
         if (disposed || branchEpoch !== epoch || state.activeId !== bid) return;
-        patchState((cur) => ({
-          queuedIds: new Set(queued.map((m) => m.id)),
-          summary: sum,
-          tasks: tlist,
-          contextRefreshNonce: cur.contextRefreshNonce + 1,
-          graphRefreshNonce: cur.graphRefreshNonce + 1,
-        }));
+        patchState({ summary: sum, tasks: tlist });
         syncTaskPolling();
         const visible = state.itemsState.bid === bid ? state.itemsState.list : EMPTY_ITEMS;
         void syncVisibleCalls(bid, visible, true, epoch);
@@ -722,7 +771,7 @@ function startActiveBranch(bid: string | null): void {
   const isCallClosed = (callId: string) => closedCalls.has(callId);
 
   const fetchHistoryPage = async (url: string, signal?: AbortSignal) => {
-    const { data, headers } = await apiFetchWithHeaders<HistoryItem[]>(url, { signal });
+    const { data, headers } = await apiFetchWithHeaders<HistoryItem[]>(url, { signal: signal ?? ctrl.signal });
     return { items: data, view: headers.get("X-History-View") || "" };
   };
 
@@ -740,12 +789,12 @@ function startActiveBranch(bid: string | null): void {
     onLoadingOlder: (loadingMore) => {
       if (state.activeId === bid && branchEpoch === epoch) patchState({ loadingMore });
     },
-    onItems: (page) => {
+    onItems: (page, before) => {
       if (state.activeId !== bid || branchEpoch !== epoch) return;
       const curList = state.itemsState.bid === bid ? state.itemsState.list : EMPTY_ITEMS;
-      const nextList = mergeItems(curList, page);
+      const nextList = mergeItems(curList, page, before);
       patchState({ itemsState: { bid, list: nextList } });
-      void syncVisibleCalls(bid, nextList, false, epoch);
+      void syncVisibleCalls(bid, page, false, epoch);
     },
     onReplaceItems: (hist) => {
       if (state.activeId !== bid || branchEpoch !== epoch) return;
@@ -755,7 +804,7 @@ function startActiveBranch(bid: string | null): void {
     onHasMore: (hasMore) => {
       if (state.activeId === bid && branchEpoch === epoch) patchState({ hasMore });
     },
-    onSidecars: triggerSidecars,
+    onSidecars: () => { void refreshInbox(); triggerSidecars(); },
     onError: (err) => {
       if (state.activeId === bid && branchEpoch === epoch) patchState({ bannerErr: err });
     },
@@ -764,7 +813,6 @@ function startActiveBranch(bid: string | null): void {
   sync.start();
 
   let sseView = "";
-  const ctrl = new AbortController();
   connectSse(`/branches/${bid}/events`, {
     signal: ctrl.signal,
     onOpen: (view) => {
@@ -787,62 +835,73 @@ function startActiveBranch(bid: string | null): void {
         sync.onReady(sseView);
       } else if (name === "stream.snapshot") {
         const snap = data as ActiveDraft;
-        if (!isCallClosed(snap.llm_call_id)) {
+        if (!isCallClosed(snap.run_id)) {
           const liveItems = Array.isArray(snap.items)
-            ? snap.items.filter((d) => !closedItems.has(`${snap.llm_call_id}:${d.output_index}`))
+            ? snap.items.filter((d) => !closedItems.has(`${snap.run_id}:${d.output_index}`))
             : [];
-          setDraft(liveItems.length ? { llm_call_id: snap.llm_call_id, items: liveItems } : null, true);
+          setDraft(liveItems.length ? { run_id: snap.run_id, items: liveItems } : null, true);
         }
-      } else if (name === "item.started") {
+      } else if (name === "message.started") {
         const ev = data as DraftStartedEvent;
-        if (isCallClosed(ev.llm_call_id) || closedItems.has(`${ev.llm_call_id}:${ev.output_index}`)) return;
+        if (isCallClosed(ev.run_id) || closedItems.has(`${ev.run_id}:${ev.output_index}`)) return;
         setDraft(applyDraftStarted(draftState, ev), true);
-      } else if (name === "item.delta") {
+      } else if (name === "message.delta") {
         const ev = data as DraftDeltaEvent;
-        if (isCallClosed(ev.llm_call_id) || closedItems.has(`${ev.llm_call_id}:${ev.output_index}`)) return;
+        if (isCallClosed(ev.run_id) || closedItems.has(`${ev.run_id}:${ev.output_index}`)) return;
         if (state.retryNotice !== null) patchState({ retryNotice: null });
         setDraft(applyDraftDelta(draftState, ev), false);
       } else if (name === "stream.clear") {
-        const ev = data as { llm_call_id?: string } | null;
-        const clearId = ev?.llm_call_id;
+        const ev = data as { run_id?: string } | null;
+        const clearId = ev?.run_id;
         if (clearId != null) {
           rememberBounded(closedCalls, clearId, MAX_CLOSED_CALLS);
-          if (draftState && draftState.llm_call_id === clearId) {
+          if (draftState && draftState.run_id === clearId) {
             setDraft(null, true);
           }
         }
       } else if (name === "attempt.retry") {
         const ev = data as RetryNotice;
-        if (draftState?.llm_call_id != null) {
-          rememberBounded(closedCalls, draftState.llm_call_id, MAX_CLOSED_CALLS);
+        if (draftState?.run_id != null) {
+          rememberBounded(closedCalls, draftState.run_id, MAX_CLOSED_CALLS);
         }
         setDraft(null, true);
         patchState({ retryNotice: ev });
-      } else if (name === "item.saved") {
+      } else if (name === "message.saved" || name === "inbox.saved") {
         const item = data as HistoryItem;
+        if (item.inbox_id) {
+          inboxVersion++;
+          patchState({ queuedIds: new Set([...state.queuedIds, item.inbox_id]) });
+        } else {
+          const queued = state.itemsState.list.find((row) => row.id === item.id)?.inbox_id;
+          if (queued) {
+            inboxVersion++;
+            const remaining = new Set(state.queuedIds);
+            remaining.delete(queued);
+            patchState({ queuedIds: remaining });
+          } else if (state.queuedIds.size && ["user", "tool_result", "external_event"].includes(item.kind)) {
+            void refreshInbox();
+          }
+        }
         sync.onLiveItem(item);
         const { next, droppedIndex } = dropDraftForSaved(draftState, item);
-        if (droppedIndex !== null && item.llm_call_id != null) {
-          rememberBounded(closedItems, `${item.llm_call_id}:${droppedIndex}`, MAX_CLOSED_ITEMS);
+        if (droppedIndex !== null && item.run_id) {
+          rememberBounded(closedItems, item.run_id + ":" + droppedIndex, MAX_CLOSED_ITEMS);
         }
         if (next !== draftState) setDraft(next, true);
-        if (item.kind === "user_message") {
-          patchState((cur) => ({ queuedIds: new Set([...cur.queuedIds, item.id]) }));
-        } else if (item.kind === "withdrawal" && item.target_id) {
-          const targetId = item.target_id;
-          patchState((cur) => {
-            const q = new Set(cur.queuedIds);
-            q.delete(targetId);
-            return { queuedIds: q };
-          });
-        } else {
-          triggerSidecars();
-        }
+        if (!item.inbox_id && item.run_id) triggerSidecars();
+        window.dispatchEvent(new CustomEvent("mygo:workspace", { detail: { name: "branch.input", data: { branch_id: bid } } }));
+      } else if (name === "inbox.withdrawn") {
+        const ev = data as { id: string; inbox_id: string; view?: string };
+        inboxVersion++;
+        sync.onWithdrawal(ev.id, ev.view);
+        const remaining = new Set(state.queuedIds);
+        remaining.delete(ev.inbox_id);
+        patchState({ queuedIds: remaining, itemsState: { bid, list: state.itemsState.list.filter((row) => row.id !== ev.id) } });
       } else if (name === "branch.status") {
         const ev = data as BranchStatusEvent;
         if (ev.status === "idle" || ev.status === "paused") {
-          if (draftState?.llm_call_id != null) {
-            rememberBounded(closedCalls, draftState.llm_call_id, MAX_CLOSED_CALLS);
+          if (draftState?.run_id != null) {
+            rememberBounded(closedCalls, draftState.run_id, MAX_CLOSED_CALLS);
           }
           setDraft(null, true);
         }
@@ -863,36 +922,15 @@ function startActiveBranch(bid: string | null): void {
         }));
         syncTaskPolling();
         triggerSidecars();
-      } else if (name === "graph.changed") {
-        patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
       } else if (name === "branch.updated") {
-        const updated = data as BranchInfo;
-        globalSync?.touchBranch(bid);
-        patchState((cur) => ({
-          branches: cur.branches.map((b) => (b.id === updated.id ? updated : b)),
-          graphRefreshNonce: cur.graphRefreshNonce + 1,
-        }));
+        globalSync?.onEvent("branch.updated", data as BranchInfo);
         syncTaskPolling();
       } else if (name === "branch.reset") {
         closedCalls.clear();
         closedItems.clear();
         setDraft(null, true);
-        patchState((cur) => ({
-          retryNotice: null,
-          graphRefreshNonce: cur.graphRefreshNonce + 1,
-        }));
-        globalSync?.touchBranch(bid);
-        apiFetch<BranchInfo>(`/branches/${bid}`)
-          .then((br) => {
-            if (state.activeId === bid && branchEpoch === epoch) {
-              globalSync?.touchBranch(bid);
-              patchState((cur) => ({
-                branches: cur.branches.map((b) => (b.id === br.id ? br : b)),
-              }));
-              syncTaskPolling();
-            }
-          })
-          .catch(() => {});
+        patchState({ retryNotice: null });
+        void globalSync?.refreshBranch(bid);
         sync.onReset();
       } else if (name === "resync") {
         patchState({ retryNotice: null });
@@ -900,18 +938,7 @@ function startActiveBranch(bid: string | null): void {
           data && typeof data === "object" && typeof (data as { view?: unknown }).view === "string"
             ? (data as { view: string }).view
             : undefined;
-        globalSync?.touchBranch(bid);
-        apiFetch<BranchInfo>(`/branches/${bid}`)
-          .then((br) => {
-            if (state.activeId === bid && branchEpoch === epoch) {
-              globalSync?.touchBranch(bid);
-              patchState((cur) => ({
-                branches: cur.branches.map((b) => (b.id === br.id ? br : b)),
-              }));
-              syncTaskPolling();
-            }
-          })
-          .catch(() => {});
+        void globalSync?.refreshBranch(bid);
         sync.onResync(evView);
       }
     },
@@ -930,11 +957,12 @@ export function selectBranch(bid: string | null): void {
     } catch {}
   }
   const br = bid ? state.branches.find((b) => b.id === bid) : undefined;
-  const nextCanvasId = br?.canvas_id && state.canvases.some((c) => c.id === br.canvas_id) ? br.canvas_id : state.activeCanvasId;
+  const nextCanvasId = br ? br.directory_id || null : state.activeCanvasId;
   if (state.activeId === bid && state.activeCanvasId === nextCanvasId) return;
-  if (nextCanvasId && nextCanvasId !== state.activeCanvasId) {
+  if (nextCanvasId !== state.activeCanvasId) {
     try {
-      localStorage.setItem(scopedStorageKey("mygo_cid"), nextCanvasId);
+      if (nextCanvasId) localStorage.setItem(scopedStorageKey("mygo_cid"), nextCanvasId);
+      else localStorage.removeItem(scopedStorageKey("mygo_cid"));
     } catch {}
   }
   patchState({ activeId: bid, activeCanvasId: nextCanvasId });
@@ -960,9 +988,7 @@ function startGlobal(): void {
   let alive = true;
   let selectedInitial = false;
 
-  loadCatalog().catch((e) => alive && setBannerErr(errorMessage(e)));
-  void refreshCanvases();
-  void refreshClusterBadge();
+
 
   const onFocus = () => {
     if (document.visibilityState === "visible") void refreshClusterBadge();
@@ -979,7 +1005,7 @@ function startGlobal(): void {
     getBranch: (id) => state.branches.find((b) => b.id === id),
     onSnapshot: (merged) => {
       if (!alive) return;
-      patchState((cur) => ({ branches: merged, graphRefreshNonce: cur.graphRefreshNonce + 1 }));
+      patchState({ branches: merged });
       syncTaskPolling();
       if (!selectedInitial) {
         if (state.activeId != null) {
@@ -1006,7 +1032,6 @@ function startGlobal(): void {
       if (!alive) return;
       patchState((cur) => ({
         branches: applyLocalPatch(cur.branches, updated),
-        graphRefreshNonce: cur.graphRefreshNonce + 1,
       }));
       syncTaskPolling();
     },
@@ -1014,7 +1039,6 @@ function startGlobal(): void {
       if (!alive) return;
       patchState((cur) => ({
         branches: applyBranchEvent(cur.branches, name, data),
-        graphRefreshNonce: cur.graphRefreshNonce + 1,
       }));
       syncTaskPolling();
     },
@@ -1028,63 +1052,91 @@ function startGlobal(): void {
     },
   });
   globalSync = sync;
-  void sync.sync();
   void refreshSystemInfo().then((info) => {
     if (info?.can_update) void checkForUpdates(false, true);
   });
 
+
   const ctrl = new AbortController();
+  let needsBranchList = false;
+  let invalidateTimer: ReturnType<typeof setTimeout> | null = null;
+  const changedBranches = new Set<string>();
+  let directoryTreeChanged = false;
+  const dispatchWorkspace = (name: string, data: unknown) =>
+    window.dispatchEvent(new CustomEvent("mygo:workspace", { detail: { name, data } }));
+
+  const flushChanges = () => {
+    invalidateTimer = null;
+    const bids = [...changedBranches];
+
+    changedBranches.clear();
+    if (directoryTreeChanged) {
+      directoryTreeChanged = false;
+      void refreshCanvases();
+    }
+    if (needsBranchList) {
+      needsBranchList = false;
+      void sync.sync();
+    } else {
+      for (const id of bids) {
+        void sync.refreshBranch(id).then(() => {
+          if (!alive || state.activeId !== id) return;
+          const branch = state.branches.find((b) => b.id === id);
+          const tail = state.itemsState.list.findLast((row) => !row.inbox_id);
+          if (branch && branch.head_message_id !== (tail?.id ?? null)) branchSync?.onResync();
+        });
+      }
+    }
+
+  };
   connectSse("/events", {
     signal: ctrl.signal,
     onStatus: (globalSseStatus) => {
       if (alive) patchState({ globalSseStatus });
     },
     onEvent: (name, data) => {
+      if (!alive) return;
       if (name === "ready" || name === "resync") {
+        invalidateExtensionFrames();
+        dispatchWorkspace("resync", data);
         void sync.sync();
         void refreshCanvases();
         void refreshClusterBadge();
+        void loadCatalog().catch(() => {});
+      } else if (name === "command.committed") {
+
+        dispatchWorkspace(name, data);
+      } else if (name === "workspace.changed") {
+        dispatchWorkspace(name, data);
+        const change = data as { entry_ids: string[]; directory_ids: string[]; branch_ids: string[] };
+        // Structural directory changes include the directory itself and its old/new parents.
+        const directories = new Set(change.directory_ids);
+        if (change.entry_ids?.some((id) => directories.has(id))) directoryTreeChanged = true;
+        for (const id of change.branch_ids ?? []) {
+          if (state.branches.some((b) => b.id === id)) changedBranches.add(id);
+          else needsBranchList = true;
+        }
+        if (!invalidateTimer && (changedBranches.size || directoryTreeChanged || needsBranchList)) {
+          invalidateTimer = setTimeout(() => void flushChanges(), 25);
+        }
       } else if (name === "branch.created" || name === "branch.updated") {
         sync.onEvent(name, data as BranchInfo);
-        void refreshCanvases();
       } else if (name === "branch.status") {
         sync.onEvent(name, data as BranchStatusEvent);
       } else if (name === "branch.deleted") {
         sync.onEvent(name, data as BranchDeletedEvent);
-        void refreshCanvases();
-      } else if (
-        name === "graph.changed" ||
-        name === "block.created" ||
-        name === "block.updated" ||
-        name === "block.deleted" ||
-        name === "canvas.placements_updated" ||
-        name === "canvas.links_updated"
-      ) {
-        if (name === "block.created" || name === "block.updated" || name === "block.deleted") {
-          void refreshCanvases();
-        }
-        patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
-      } else if (name === "vfs.updated") {
-        patchState((cur) => ({
-          vfsRefreshNonce: cur.vfsRefreshNonce + 1,
-          graphRefreshNonce:
-            data && typeof data === "object" && typeof (data as { path?: unknown }).path === "string" && (data as { path: string }).path.startsWith("/artifacts/")
-              ? cur.graphRefreshNonce + 1
-              : cur.graphRefreshNonce,
-        }));
       } else if (name === "skills.updated") {
-        patchState((cur) => ({
-          skillsRefreshNonce: cur.skillsRefreshNonce + 1,
-          vfsRefreshNonce: cur.vfsRefreshNonce + 1,
-        }));
-      } else if (
-        name === "catalog.updated" ||
-        name === "extension.updated" ||
-        name === "extension.deleted"
-      ) {
+        dispatchWorkspace(name, data);
+      } else if (name === "extension.updated" || name === "extension.deleted") {
+        invalidateExtensionFrames((data as { id?: string }).id);
+        dispatchWorkspace(name, data);
         void loadCatalog().catch(() => {});
-        patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
+      } else if (name === "catalog.updated") {
+        dispatchWorkspace(name, data);
+        void loadCatalog().catch(() => {});
       } else if (name === "cluster.updated") {
+        invalidateExtensionFrames();
+        dispatchWorkspace(name, data);
         void refreshClusterBadge();
       } else if (name === "mcp.updated") {
         patchState((cur) => ({ mcpRefreshNonce: cur.mcpRefreshNonce + 1 }));
@@ -1106,6 +1158,7 @@ function startGlobal(): void {
 
   globalStop = () => {
     alive = false;
+    if (invalidateTimer !== null) clearTimeout(invalidateTimer);
     clearInterval(clusterTimer);
     window.removeEventListener("focus", onFocus);
     document.removeEventListener("visibilitychange", onFocus);
@@ -1119,12 +1172,14 @@ export function setAuthed(authed: boolean): void {
   if (authed) {
     startGlobal();
   } else {
+    invalidateExtensionFrames();
     stopGlobal();
     setDraft(null, true);
     patchState({
       itemsState: { bid: null, list: EMPTY_ITEMS },
       retryNotice: null,
       queuedIds: new Set(),
+      frozenPlans: {},
       tasks: [],
       summary: null,
       hasMore: false,
@@ -1207,11 +1262,11 @@ export function onToggleTasksOpen(open: boolean): void {
 
 export interface CreateBranchOpts {
   title?: string;
-  canvas_id?: string | null;
+  directory_id?: string | null;
   model_id?: string;
   reasoning_effort?: string | null;
   cache_ttl?: string | null;
-  head_commit_id?: string | null;
+  head_message_id?: string | null;
   from_branch_id?: string | null;
   select?: boolean;
 }
@@ -1223,9 +1278,9 @@ export async function createBranch(
   try {
     const body: Record<string, unknown> = {};
     if (opts?.title) body.title = opts.title;
-    const cid = opts?.canvas_id !== undefined ? opts.canvas_id : state.activeCanvasId;
-    if (cid) body.canvas_id = cid;
-    if (opts?.head_commit_id) body.head_commit_id = opts.head_commit_id;
+    if (opts?.directory_id !== undefined) body.directory_id = opts.directory_id || "";
+    else if (!opts?.from_branch_id) body.directory_id = state.activeCanvasId || "";
+    if (opts?.head_message_id) body.head_message_id = opts.head_message_id;
     if (opts?.from_branch_id) body.from_branch_id = opts.from_branch_id;
 
     if (opts?.model_id) {
@@ -1285,11 +1340,7 @@ export async function deleteBranch(bid: string): Promise<void> {
       patchState((cur) => ({ branches: applyBranchEvent(cur.branches, "branch.deleted", { id: bid }) }));
       if (state.activeId === bid) selectBranch(null);
     }
-    if (!state.clusterStatus || state.clusterStatus.mode === "standalone") {
-      void apiFetch("/graph/gc", { method: "POST" })
-        .then(() => bumpGraphRefresh())
-        .catch(() => {});
-    }
+
   } catch (e) {
     setBannerErr(errorMessage(e));
   }
@@ -1301,11 +1352,11 @@ export async function patchBranch(
     Pick<
       BranchInfo,
       | "title"
-      | "canvas_id"
+      | "directory_id"
       | "model_id"
       | "reasoning_effort"
       | "cache_ttl"
-      | "head_commit_id"
+      | "head_message_id"
       | "extensions"
     >
   >
@@ -1331,7 +1382,7 @@ export async function patchBranch(
     }
     if (globalSync) globalSync.onLocalPatch(updated, baseVersion);
     else patchState((cur) => ({ branches: applyLocalPatch(cur.branches, updated) }));
-    if (patch.head_commit_id !== undefined && bid === state.activeId) {
+    if (patch.head_message_id !== undefined && bid === state.activeId) {
       branchSync?.onReset();
     }
   } catch (e) {
@@ -1346,15 +1397,20 @@ export async function loadMore(): Promise<void> {
   }
 }
 
-export function withdrawActiveMsg(mid: string): void {
+export function withdrawActiveMsg(inboxId: string): void {
   const bid = state.activeId;
   if (!bid) return;
-  void apiFetch(`/branches/${bid}/messages/${mid}`, { method: "DELETE" })
+  void apiFetch(`/branches/${bid}/inbox/${encodeURIComponent(inboxId)}`, { method: "DELETE" })
     .then(() => showToast(msg("Message withdrawn")))
     .catch((e) => setBannerErr(errorMessage(e)));
 }
 
 export function resumeBranch(bid: string): void {
+  const reviewed = state.frozenPlans[bid];
+  if (reviewed) {
+    void sendFrozenPlan(bid, reviewed).catch((e) => setBannerErr(errorMessage(e)));
+    return;
+  }
   const targetNode = state.runNodeByBid[bid];
   void apiFetch(`/branches/${bid}/run`, {
     method: "PUT",
@@ -1429,9 +1485,7 @@ export function onRemoveNodeRef(bid: string, nodeId: string): void {
 
 export async function onUploadFiles(
   targetBid: string,
-  files: FileList | File[] | null,
-  insertAt?: number,
-  skipTextInsert = false
+  files: FileList | File[] | null
 ): Promise<ComposerAttachment[]> {
   const list = Array.from(files || []).filter((f) => f && f.size > 0);
   if (!list.length) {
@@ -1445,23 +1499,20 @@ export async function onUploadFiles(
   patchState((cur) => ({
     uploadingByBid: { ...cur.uploadingByBid, [targetBid]: (cur.uploadingByBid[targetBid] || 0) + 1 },
   }));
-  let cursorPos = insertAt;
+
   const uploadedList: ComposerAttachment[] = [];
   try {
     for (const file of list) {
       const mime = file.type || "application/octet-stream";
       const q = new URLSearchParams({
         filename: file.name || "upload.bin",
-        save_tmp: "true",
+
       }).toString();
       const res = await apiFetch<{
-        id: string;
+        upload_id: string;
         mime_type: string;
         filename: string;
-        byte_len: number;
-        content_hash: string;
-        vfs_path?: string | null;
-      }>(`/attachments?${q}`, {
+      }>(`/uploads?${q}`, {
         method: "POST",
         headers: { "Content-Type": mime },
         body: file,
@@ -1474,48 +1525,22 @@ export async function onUploadFiles(
         if (preview) URL.revokeObjectURL(preview);
         return uploadedList;
       }
-      const displayName = res.filename || file.name || `${kind}-${res.id}`;
+      const displayName = res.filename || file.name || `${kind}-${res.upload_id}`;
       const attItem: ComposerAttachment = {
-        id: res.id,
+        id: res.upload_id,
         kind,
         name: displayName,
         mime_type: res.mime_type || mime,
-        vfs_path: res.vfs_path ?? null,
-        blob_hash: res.content_hash ?? null,
+
         preview,
       };
       uploadedList.push(attItem);
-      const embedSnippet =
-        !skipTextInsert && res.vfs_path
-          ? `![${displayName.replace(/[\[\]]/g, "")}](vfs://${res.vfs_path})`
-          : "";
-      updateComposer(targetBid, (c) => {
-        let nextText = c.text;
-        let nextTextVersion = c.textVersion ?? 0;
-        if (embedSnippet) {
-          if (cursorPos !== undefined && cursorPos >= 0 && cursorPos <= nextText.length) {
-            const before = nextText.slice(0, cursorPos);
-            const after = nextText.slice(cursorPos);
-            const sepBefore = before.length > 0 && !before.endsWith("\n") && !before.endsWith(" ") ? "\n" : "";
-            const sepAfter = after.length > 0 && !after.startsWith("\n") ? "\n" : "";
-            const inserted = `${sepBefore}${embedSnippet}${sepAfter}`;
-            nextText = `${before}${inserted}${after}`;
-            cursorPos += inserted.length;
-          } else {
-            const sep = nextText.length > 0 && !nextText.endsWith("\n") ? "\n" : "";
-            nextText = `${nextText}${sep}${embedSnippet}\n`;
-          }
-          nextTextVersion += 1;
-        }
-        return {
-          ...c,
-          text: nextText,
-          textVersion: nextTextVersion,
-          version: (c.version ?? 0) + 1,
-          pending: null,
-          attachments: [...c.attachments, attItem],
-        };
-      });
+      updateComposer(targetBid, (draft) => ({
+        ...draft,
+        attachments: [...draft.attachments, attItem],
+        version: draft.version + 1,
+        pending: null,
+      }));
     }
     return uploadedList;
   } catch (e) {
@@ -1534,127 +1559,71 @@ export async function onUploadFiles(
   }
 }
 
-export async function onSubmitComposer(targetBid: string, startRun: boolean): Promise<void> {
-  if (state.sendingByBid[targetBid]) return;
-  const cur = state.composers[targetBid] || emptyComposer();
-  const baseContent = buildContentBlocks(cur);
-  const nodeRefs = cur.nodeRefs || [];
+export async function sendFrozenPlan(bid: string, planId: string): Promise<void> {
+  const node = state.runNodeByBid[bid];
+  const version = globalSync?.getBranchVersion(bid) ?? 0;
+  const updated = await apiFetch<BranchInfo>(`/branches/${encodeURIComponent(bid)}/run`, {
+    method: "PUT", body: { plan_id: planId, ...(node ? { node } : {}) },
+  });
+  globalSync?.onLocalPatch(updated, version);
+  if (state.frozenPlans[bid] === planId) selectFrozenPlan(bid, null);
+}
 
-  if (baseContent.length === 0 && nodeRefs.length === 0) {
-    if (!startRun) return;
-    patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: true } }));
-    updateComposer(targetBid, (c) => ({ ...c, error: "" }));
-    const targetNode = state.runNodeByBid[targetBid];
-    try {
-      await apiFetch(`/branches/${targetBid}/run`, {
-        method: "PUT",
-        ...(targetNode ? { body: { node: targetNode } } : {}),
-      });
-    } catch (e) {
-      if (state.branches.some((b) => b.id === targetBid)) {
-        updateComposer(targetBid, (c) => ({ ...c, error: errorMessage(e) }));
-      }
-    } finally {
-      patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: false } }));
-    }
-    return;
+export async function onSubmitComposer(bid: string, startRun: boolean): Promise<boolean> {
+  if (state.sendingByBid[bid] || state.uploadingByBid[bid]) return false;
+  const branch = state.branches.find((b) => b.id === bid);
+  if (!branch) return false;
+  const draft = state.composers[bid] || emptyComposer();
+  const content = buildContentBlocks(draft);
+  const entryIds = (draft.nodeRefs || []).map((n) => n.id);
+  const hasInput = Boolean(content.length || entryIds.length);
+  if (!hasInput && !startRun) return false;
+  const reviewed = state.frozenPlans[bid];
+  if (startRun && reviewed && hasInput) {
+    updateComposer(bid, (c) => ({ ...c, error: currentLocale === "zh"
+      ? "请在上下文透视中发送已冻结的输入，或返回实时预览后再提交新草稿。"
+      : "Open Context X-Ray to send the frozen input or return to live preview before submitting this draft." }));
+    return false;
   }
-
-  const branchObj = state.branches.find((b) => b.id === targetBid);
-  const isRunning = branchObj?.status === "running" || branchObj?.status === "pausing";
-  const hasInlineBlockLink = /block:\/\/blk_[a-z0-9]+/i.test(cur.text || "");
-  const useTurnWithBlocks = startRun && (nodeRefs.length > 0 || hasInlineBlockLink) && !isRunning;
-  const content =
-    baseContent.length > 0
-      ? baseContent
-      : [
-          {
-            type: "text",
-            text:
-              currentLocale === "zh"
-                ? "请结合关联的块继续。"
-                : "Please review the referenced block(s).",
-          },
-        ];
-
-  const finalContent =
-    nodeRefs.length > 0 && !useTurnWithBlocks
-      ? [
-          {
-            type: "text",
-            text: `[Referenced Blocks: ${nodeRefs.map((n) => `${n.title} (block://${n.id})`).join(", ")}]`,
-          },
-          ...content,
-        ]
-      : content;
-
-  const payloadSig = JSON.stringify({ content: finalContent, blockIds: nodeRefs.map((n) => n.id) });
-  const key = cur.pending?.contentJson === payloadSig ? cur.pending.key : makeIdempotencyKey();
-  const submitted: SubmittedComposerSnapshot = {
-    key,
-    version: cur.version ?? 0,
-    textVersion: cur.textVersion ?? 0,
-    attachmentIds: new Set(cur.attachments.map((a) => a.id)),
-    nodeRefIds: new Set(nodeRefs.map((n) => n.id)),
-  };
-  updateComposer(targetBid, (c) => ({ ...c, pending: { key, contentJson: payloadSig }, error: "" }));
-  patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: true } }));
-
-  const targetNode = state.runNodeByBid[targetBid];
+  const stillExists = () => state.branches.some((b) => b.id === bid);
+  patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [bid]: true } }));
+  updateComposer(bid, (c) => ({ ...c, error: "" }));
+  let queued = false;
   try {
-    try {
-      if (useTurnWithBlocks) {
-        await apiFetch(`/branches/${targetBid}/turns`, {
-          method: "POST",
-          headers: { "Idempotency-Key": key },
-          body: {
-            content: finalContent,
-            block_ids: nodeRefs.map((n) => n.id),
-            auto_run: startRun,
-            ...(targetNode ? { node: targetNode } : {}),
-          },
-        });
-      } else {
-        await apiFetch(`/branches/${targetBid}/messages`, {
-          method: "POST",
-          headers: { "Idempotency-Key": key },
-          body: { content: finalContent },
-        });
-      }
-    } catch (e) {
-      const status = e instanceof ApiError ? e.status : 0;
-      const clientRejected = status >= 400 && status < 500;
-      if (!state.branches.some((b) => b.id === targetBid)) return;
-      updateComposer(targetBid, (c) => ({
-        ...c,
-        pending: clientRejected && c.pending?.key === key ? null : c.pending,
-        error: errorMessage(e),
-      }));
-      return;
+    if (hasInput) {
+      const body = { content, entry_ids: entryIds };
+      const signature = JSON.stringify(body);
+      const key = draft.pending?.contentJson === signature ? draft.pending.key : makeIdempotencyKey();
+      const snapshot: SubmittedComposerSnapshot = {
+        key, version: draft.version, textVersion: draft.textVersion,
+        attachmentIds: new Set(draft.attachments.map((a) => a.id)), nodeRefIds: new Set(entryIds),
+      };
+      updateComposer(bid, (c) => ({ ...c, pending: { key, contentJson: signature } }));
+      await apiFetch(`/branches/${encodeURIComponent(bid)}/inbox`, {
+        method: "POST", headers: { "Idempotency-Key": key }, body,
+      });
+      if (!stillExists()) return false;
+      queued = true;
+      updateComposer(bid, (c) => {
+        const { next, removed } = reconcileSubmittedComposer(c, snapshot);
+        revokeAttachments(removed);
+        return next;
+      });
     }
-
-    if (!state.branches.some((b) => b.id === targetBid)) return;
-    updateComposer(targetBid, (c) => {
-      const { next, removed } = reconcileSubmittedComposer(c, submitted);
-      revokeAttachments(removed);
-      return next;
-    });
-
-    if (startRun && !useTurnWithBlocks) {
-      try {
-        await apiFetch(`/branches/${targetBid}/run`, {
-          method: "PUT",
-          ...(targetNode ? { body: { node: targetNode } } : {}),
-        });
-      } catch (e) {
-        if (!state.branches.some((b) => b.id === targetBid)) return;
-        updateComposer(targetBid, (c) => ({
-          ...c,
-          error: `${msg("Message queued, but failed to start run:")} ${errorMessage(e)}`,
-        }));
+    if (startRun) {
+      if (reviewed) await sendFrozenPlan(bid, reviewed);
+      else {
+        const node = state.runNodeByBid[bid];
+        await apiFetch(`/branches/${encodeURIComponent(bid)}/run`, { method: "PUT", body: node ? { node } : {} });
       }
     }
+    return true;
+  } catch (err) {
+    if (stillExists()) updateComposer(bid, (c) => ({ ...c,
+      error: (queued && startRun ? msg("Message queued, but failed to start run:") + " " : "") + errorMessage(err),
+    }));
+    return false;
   } finally {
-    patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: false } }));
+    patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [bid]: false } }));
   }
 }

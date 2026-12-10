@@ -3,7 +3,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
   apiFetch,
   copyText,
-  downloadVfsFile,
+  acquireEntryUrl,
+  downloadAuthPath,
+  entryRawPath,
+  makeIdempotencyKey,
   errorMessage,
   formatAbsTime,
   formatBytesCompact,
@@ -24,10 +27,10 @@ import {
   useImeGuard,
 } from "./ui.tsx";
 import type { ActionMenuItem, ContextMenuItem, ContextMenuState } from "./ui.tsx";
+import { useVfsListing } from "./useVfsListing.ts";
 import { VfsPreviewPane } from "./VfsPreviewPane.tsx";
 import type { FolderStats } from "./VfsPreviewPane.tsx";
 import {
-  acquireVfsThumbUrl,
   arrayBufferToBase64,
   baseVfsName,
   classifyVfsEntry,
@@ -81,7 +84,9 @@ interface FolderNode {
 }
 
 export interface VfsExplorerProps {
-  refreshNonce: number;
+  onOpenDoc?: (id: string) => void;
+  onOpenCanvas?: (id: string | null) => void;
+  initialFile?: VfsEntryInfo | null;
   jumpPath?: string | null;
   onJumpHandled?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
@@ -133,7 +138,7 @@ function VfsThumb({ entry }: { entry: VfsEntryInfo }) {
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const cls = classifyVfsEntry(entry);
-  const canThumb = cls.isImage && entry.byte_len > 0 && entry.byte_len <= MAX_THUMB_BYTES;
+  const canThumb = cls.isImage && entry.local_present && !!entry.entry_id && !!entry.revision_id && entry.byte_len > 0 && entry.byte_len <= MAX_THUMB_BYTES;
 
   useEffect(() => {
     if (!canThumb) return;
@@ -160,7 +165,7 @@ function VfsThumb({ entry }: { entry: VfsEntryInfo }) {
     let alive = true;
     let release: (() => void) | null = null;
     setFailed(false);
-    acquireVfsThumbUrl(entry.path, entry.content_hash || entry.updated_at)
+    acquireEntryUrl(entry.entry_id!, entry.revision_id!)
       .then((handle) => {
         if (!alive) {
           handle.release();
@@ -176,7 +181,7 @@ function VfsThumb({ entry }: { entry: VfsEntryInfo }) {
       alive = false;
       release?.();
     };
-  }, [canThumb, visible, entry.path, entry.content_hash, entry.updated_at]);
+  }, [canThumb, visible, entry.entry_id, entry.revision_id]);
 
   return (
     <div ref={hostRef} class={`vfs-card-media cat-${cls.category}`}>
@@ -192,7 +197,9 @@ function VfsThumb({ entry }: { entry: VfsEntryInfo }) {
 }
 
 export function VfsExplorer({
-  refreshNonce,
+  onOpenDoc,
+  onOpenCanvas,
+  initialFile = null,
   jumpPath = null,
   onJumpHandled,
   onDirtyChange,
@@ -202,19 +209,14 @@ export function VfsExplorer({
   const zh = locale === "zh";
   const ime = useImeGuard();
 
-  // Full VFS metadata index (lightweight SQLite metadata only, zero blob bytes)
-  const [allEntries, setAllEntries] = useState<VfsEntryInfo[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-
   // Navigation & history stack
-  const [currentDir, setCurrentDir] = useState("/");
+  const [currentDir, setCurrentDir] = useState(jumpPath || initialFile?.parent_dir || "/");
   const [history, setHistory] = useState<string[]>(["/"]);
   const [historyIdx, setHistoryIdx] = useState(0);
 
   // View, tree, search, sorting
   const [treeOpen, setTreeOpen] = useState<boolean>(readStoredTreeOpen);
-  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set(["/", "/files", "/skills", "/artifacts"]));
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set(["/"]));
   const [viewMode, setViewMode] = useState<ViewMode>(readStoredView);
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
@@ -232,6 +234,8 @@ export function VfsExplorer({
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const renameSession = useRef<string | null>(null);
+  const resizeCleanup = useRef<(() => void) | null>(null);
 
   // Right preview/editor inspector pane
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -280,24 +284,11 @@ export function VfsExplorer({
     return () => onDirtyChange?.(false);
   }, [previewDirty, onDirtyChange]);
 
-  const loadAllEntries = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    setLoadError(null);
-    try {
-      const res = await apiFetch<{ entries: VfsEntryInfo[] }>("/vfs?path=/&recursive=true");
-      setAllEntries(res.entries || []);
-    } catch (e) {
-      const msg = errorMessage(e);
-      setLoadError(msg);
-      if (!silent) onToast(msg, "danger");
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, [onToast]);
-
-  useEffect(() => {
-    void loadAllEntries(allEntries.length > 0);
-  }, [refreshNonce, loadAllEntries]);
+  const { allEntries, loading, loadError, load: loadAllEntries, lists, fullTree } = useVfsListing(
+    currentDir, expandedDirs, treeOpen, Boolean(searchGlobal && searchQuery.trim()) || !!transferModal,
+    inspectorOpen ? selectedPaths : null
+  );
+  useEffect(() => () => { uploadAbortRef.current = true; resizeCleanup.current?.(); }, []);
 
   // Handle jumpPath hint from Skills tab or Command Palette
   useEffect(() => {
@@ -320,7 +311,16 @@ export function VfsExplorer({
       return next;
     });
     onJumpHandled?.();
-  }, [jumpPath, onJumpHandled]);
+  }, [jumpPath]);
+
+  useEffect(() => {
+    if (!initialFile) return;
+    setCurrentDir(initialFile.parent_dir);
+    setSelectedPaths(new Set([initialFile.path]));
+    setFocusedPath(initialFile.path);
+    setAnchorPath(initialFile.path);
+    setInspectorOpen(true);
+  }, [initialFile?.entry_id]);
 
   // Build normalized lookup maps, folder tree, and folder stats in a single pass
   const { entryByPath, childrenByDir, folderTree, folderStatsByPath, totalFileCount, totalBytes } =
@@ -333,24 +333,6 @@ export function VfsExplorer({
         const entry: VfsEntryInfo = { ...raw, path, name: raw.name || baseVfsName(path) };
         byPath.set(path, entry);
         if (entry.entry_type === "dir") dirSet.add(path);
-        // Synthesize implicit parent dirs if any
-        let p = parentVfsDir(path);
-        while (p !== "/" && !dirSet.has(p)) {
-          dirSet.add(p);
-          if (!byPath.has(p)) {
-            byPath.set(p, {
-              path: p,
-              parent_dir: parentVfsDir(p),
-              name: baseVfsName(p),
-              entry_type: "dir",
-              mime_type: "inode/directory",
-              byte_len: 0,
-              local_present: true,
-              updated_at: entry.updated_at,
-            });
-          }
-          p = parentVfsDir(p);
-        }
       }
 
       const byDir = new Map<string, VfsEntryInfo[]>();
@@ -540,7 +522,7 @@ export function VfsExplorer({
     const factor = sortDir === "asc" ? 1 : -1;
     base.sort((a, b) => {
       // Folders always stay grouped before files (standard Finder/Drive convention)
-      if (a.entry_type !== b.entry_type) return a.entry_type === "dir" ? -1 : 1;
+      if ((a.entry_type === "dir") !== (b.entry_type === "dir")) return a.entry_type === "dir" ? -1 : 1;
       let cmp = 0;
       if (sortKey === "name") {
         cmp = COLLATOR.compare(a.name, b.name);
@@ -576,6 +558,19 @@ export function VfsExplorer({
     sortKey,
     zh,
   ]);
+
+  // Page after filtering and sorting. Select-all and range selection still use the full result.
+  const pageSize = 100;
+  const [page, setPage] = useState(0);
+  const lastPage = Math.max(0, Math.ceil(visibleEntries.length / pageSize) - 1);
+  const currentPage = Math.min(page, lastPage);
+  const pageEntries = useMemo(() => visibleEntries.slice(currentPage * pageSize, (currentPage + 1) * pageSize), [visibleEntries, currentPage]);
+  useEffect(() => setPage(0), [currentDir, searchQuery, searchGlobal, sortKey, sortDir]);
+  useEffect(() => {
+    if (!focusedPath) return;
+    const index = visibleEntries.findIndex(entry => entry.path === focusedPath);
+    if (index >= 0) setPage(Math.floor(index / pageSize));
+  }, [focusedPath, visibleEntries]);
 
   const selectedEntries = useMemo(() => {
     const out: VfsEntryInfo[] = [];
@@ -689,6 +684,10 @@ export function VfsExplorer({
         navigateToDir(entry.path);
         return;
       }
+      if (onOpenDoc && entry.entry_id && classifyVfsEntry(entry).category === "markdown") {
+        guardUnsaved(() => onOpenDoc(entry.entry_id!));
+        return;
+      }
       const switching = previewDirty && activeEntry?.path !== entry.path;
       const run = () => {
         setSelectedPaths(new Set([entry.path]));
@@ -700,7 +699,7 @@ export function VfsExplorer({
       if (switching) guardUnsaved(run);
       else run();
     },
-    [activeEntry?.path, guardUnsaved, navigateToDir, previewDirty]
+    [activeEntry?.path, guardUnsaved, navigateToDir, onOpenDoc, previewDirty]
   );
 
   // =========================================================================
@@ -708,6 +707,7 @@ export function VfsExplorer({
   // =========================================================================
 
   const startInlineRename = useCallback((entry: VfsEntryInfo) => {
+    renameSession.current = entry.path;
     setRenamingPath(entry.path);
     setRenameDraft(entry.name);
     requestAnimationFrame(() => {
@@ -720,7 +720,8 @@ export function VfsExplorer({
   }, []);
 
   const commitInlineRename = async () => {
-    if (!renamingPath) return;
+    if (!renamingPath || renameSession.current !== renamingPath) return;
+    renameSession.current = null;
     const entry = entryByPath.get(renamingPath);
     setRenamingPath(null);
     if (!entry) return;
@@ -791,7 +792,7 @@ export function VfsExplorer({
       } else {
         const created = await apiFetch<VfsEntryInfo>("/vfs/file", {
           method: "PUT",
-          body: { path: fullPath, content: "" },
+          body: { command_id: makeIdempotencyKey(), path: fullPath, content: "" },
         });
         setCreateModal(null);
         setCreateDraft("");
@@ -803,8 +804,8 @@ export function VfsExplorer({
         setSelectedPaths(new Set([created.path]));
         setFocusedPath(created.path);
         setAnchorPath(created.path);
-        setInspectorEditInit(true);
-        setInspectorOpen(true);
+        if (onOpenDoc && created.entry_id && classifyVfsEntry(created).category === "markdown") onOpenDoc(created.entry_id);
+        else { setInspectorEditInit(true); setInspectorOpen(true); }
         onToast(t("File created"), "ok");
       }
     } catch (e) {
@@ -948,39 +949,33 @@ export function VfsExplorer({
         confirmLabel: t("Delete permanently"),
         danger: true,
         onConfirm: async () => {
-          let removed = 0;
-          const deletedSet = new Set<string>();
+          const targets = new Set(entries.map(e => e.path));
+          const deleted = new Set<string>();
+          const inside = (path: string, roots: Set<string>): boolean => {
+            for (let p = path; p !== "/"; p = parentVfsDir(p)) if (roots.has(p)) return true;
+            return roots.has("/");
+          };
           for (const ent of entries) {
+            if (inside(parentVfsDir(ent.path), targets)) continue;
             try {
-              await apiFetch(
-                `/vfs/file?path=${encodeURIComponent(ent.path)}&recursive=${ent.entry_type === "dir" ? "true" : "false"}`,
-                { method: "DELETE" }
-              );
-              removed += 1;
-              deletedSet.add(ent.path);
-            } catch (e) {
-              onToast(`${ent.name}: ${errorMessage(e)}`, "danger");
-            }
+              await apiFetch(`/vfs/file?path=${encodeURIComponent(ent.path)}&recursive=${ent.entry_type === "dir"}`, { method: "DELETE" });
+              deleted.add(ent.path);
+            } catch (e) { onToast(errorMessage(e), "danger"); }
           }
           setConfirmState(null);
-          if (removed > 0) {
-            await loadAllEntries(true);
-            setSelectedPaths((prev) => {
-              const next = new Set(prev);
-              for (const p of deletedSet) next.delete(p);
-              return next;
-            });
-            if (focusedPath && deletedSet.has(focusedPath)) {
-              setFocusedPath(null);
+          const removed = deleted.size;
+          if (removed) {
+            setSelectedPaths(prev => new Set(Array.from(prev).filter(p => !inside(p, deleted))));
+            setAnchorPath(prev => prev && !inside(prev, deleted) ? prev : null);
+            setFocusedPath(prev => prev && !inside(prev, deleted) ? prev : null);
+            setExpandedDirs(prev => new Set(Array.from(prev).filter(p => !inside(p, deleted))));
+            if (focusedPath && inside(focusedPath, deleted)) {
               setPreviewDirty(false);
+              setInspectorOpen(false);
               setInspectorExpanded(false);
             }
-            for (const p of deletedSet) {
-              if (currentDir === p || currentDir.startsWith(`${p}/`)) {
-                setCurrentDir(parentVfsDir(p));
-                break;
-              }
-            }
+            for (const path of deleted) if (isDescendantOrSame(path, currentDir)) setCurrentDir(parentVfsDir(path));
+            await loadAllEntries(true);
             const msg = zh ? `已删除 ${removed} 项` : `Deleted ${removed} item(s)`;
             onToast(msg, "ok");
             setLiveStatus(msg);
@@ -1034,7 +1029,7 @@ export function VfsExplorer({
         if (item.file.size > MAX_VFS_FILE_BYTES) {
           skippedTooLarge += 1;
           onToast(
-            `${item.file.name}: ${t("File exceeds 16 MB limit")} (${formatBytesCompact(item.file.size)})`,
+            `${item.file.name}: ${zh ? "超过 50 MiB" : "exceeds 50 MiB"} (${formatBytesCompact(item.file.size)})`,
             "danger"
           );
           done += 1;
@@ -1042,12 +1037,15 @@ export function VfsExplorer({
         }
         const fullPath = joinVfsPath(destRoot, cleanRel);
         try {
+          const existing = entryByPath.get(fullPath);
           const buf = await item.file.arrayBuffer();
           const b64 = arrayBufferToBase64(buf);
           await apiFetch<VfsEntryInfo>("/vfs/file", {
             method: "PUT",
             body: {
               path: fullPath,
+              command_id: makeIdempotencyKey(),
+              ...(existing ? { entry_id: existing.entry_id, base_revision: existing.revision_id } : {}),
               content_base64: b64,
               mime_type: item.file.type || undefined,
             },
@@ -1077,7 +1075,7 @@ export function VfsExplorer({
           : skippedTooLarge > 0
             ? zh
               ? `已上传 ${okCount} 项，跳过 ${skippedTooLarge} 个超大文件`
-              : `Uploaded ${okCount} item(s), skipped ${skippedTooLarge} over 16 MB`
+              : `Uploaded ${okCount} item(s), skipped ${skippedTooLarge} over 50 MiB`
             : zh
               ? `已上传 ${okCount} 项到 ${destRoot}`
               : `Uploaded ${okCount} item(s) to ${destRoot}`;
@@ -1085,7 +1083,7 @@ export function VfsExplorer({
         setLiveStatus(msg);
       }
     },
-    [currentDir, loadAllEntries, onToast, t, zh]
+    [currentDir, entryByPath, loadAllEntries, onToast, t, zh]
   );
 
   // =========================================================================
@@ -1307,6 +1305,7 @@ export function VfsExplorer({
           : Math.max(0, Math.min(visibleEntries.length - 1, curIdx + delta));
       const nextEntry = visibleEntries[nextIdx];
       if (nextEntry) {
+        setPage(Math.floor(nextIdx / pageSize));
         selectEntryClick(nextEntry, { shiftKey: e.shiftKey, keepFocus: true });
         requestAnimationFrame(() => {
           const row = stageRef.current?.querySelector<HTMLElement>(
@@ -1320,30 +1319,46 @@ export function VfsExplorer({
 
   // Resizable right preview pane drag
   const startInspectorResize = (e: PointerEvent) => {
+    if (e.button !== 0) return;
     e.preventDefault();
+    resizeCleanup.current?.();
+    const pointer = e.pointerId;
     const startX = e.clientX;
     const startW = inspectorWidth;
     let lastW = startW;
     document.body.classList.add("is-col-resizing");
     const onMove = (ev: PointerEvent) => {
-      lastW = Math.max(320, Math.min(760, Math.round(startW + (startX - ev.clientX))));
+      if (ev.pointerId !== pointer) return;
+      lastW = Math.max(320, Math.min(760, Math.round(startW + startX - ev.clientX)));
       setInspectorWidth(lastW);
     };
-    const onUp = () => {
+    const stop = (ev?: PointerEvent) => {
+      if (ev && ev.pointerId !== pointer) return;
       document.body.classList.remove("is-col-resizing");
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      try {
-        localStorage.setItem(INSPECTOR_WIDTH_KEY, String(lastW));
-      } catch {}
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      resizeCleanup.current = null;
+      try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(lastW)); } catch {}
     };
+    resizeCleanup.current = stop;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
   };
 
   // =========================================================================
   // Context Menus (Item + Blank Area + Tree Folder)
   // =========================================================================
+
+  const downloadEntries = async (entries: VfsEntryInfo[]) => {
+    for (const entry of entries) {
+      if (entry.entry_type !== "file") continue;
+      if (!entry.entry_id || !entry.revision_id) { onToast(zh ? "请先选择版本" : "Choose a revision first", "danger"); continue; }
+      try { await downloadAuthPath(entryRawPath(entry.entry_id, entry.revision_id), entry.name); }
+      catch (e) { onToast(errorMessage(e), "danger"); }
+    }
+  };
 
   const buildEntryActionItems = (entry: VfsEntryInfo): ActionMenuItem[] => {
     const batch = selectedPaths.has(entry.path) && selectedEntries.length > 1 ? selectedEntries : [entry];
@@ -1437,7 +1452,7 @@ export function VfsExplorer({
               ? `下载 ${fileBatch.length} 个文件`
               : `Download ${fileBatch.length} files`,
         icon: "download",
-        onClick: () => void Promise.all(fileBatch.map((f) => downloadVfsFile(f.path, f.name))),
+        onClick: () => void downloadEntries(fileBatch),
       });
     }
 
@@ -1588,7 +1603,6 @@ export function VfsExplorer({
     { path: "/", label: t("All Files"), icon: "hardDrive" },
     { path: "/files", label: t("User Files"), icon: "folder" },
     { path: "/skills", label: t("Global Skills"), icon: "bookOpen" },
-    { path: "/artifacts", label: t("Canvas Artifacts"), icon: "layers" },
   ];
 
   const cutSet = useMemo(
@@ -1599,7 +1613,7 @@ export function VfsExplorer({
   // Recursive folder tree renderer (for Left Sidebar AND Move/Copy dialog)
   const renderSidebarTreeNode = (node: FolderNode, depth: number) => {
     const isExpanded = expandedDirs.has(node.path);
-    const hasKids = node.children.length > 0;
+    const hasKids = node.children.length > 0 || (!fullTree && !lists.has(`dir:${node.path}`) && !lists.has(`tree:${node.path}`));
     const isActive = currentDir === node.path;
     const isDrop = dragTargetPath === node.path;
     const count = folderStatsByPath.get(node.path)?.directCount ?? 0;
@@ -1770,7 +1784,7 @@ export function VfsExplorer({
           <div class="vfs-nav-scroll no-scrollbar">
             <div class="vfs-nav-section">
               <div class="vfs-nav-heading">{t("Places")}</div>
-              {quickPlaces.map((qp) => {
+              {quickPlaces.filter(qp => qp.path === "/" || entryByPath.has(qp.path)).map((qp) => {
                 const isActive = currentDir === qp.path && !searchGlobal;
                 const isDrop = dragTargetPath === qp.path;
                 const count =
@@ -1914,11 +1928,14 @@ export function VfsExplorer({
                     type="text"
                     class="vfs-path-input mono xs"
                     value={pathBarDraft}
+                    onCompositionStart={ime.onCompositionStart}
+                    onCompositionEnd={ime.onCompositionEnd}
                     autoFocus
                     aria-label={t("Go to path")}
                     onInput={(e) => setPathBarDraft(e.currentTarget.value)}
                     onBlur={() => setEditingPathBar(false)}
                     onKeyDown={(e) => {
+                      if (ime.isImeEnter(e)) { if (e.key === "Enter") e.preventDefault(); return; }
                       if (e.key === "Escape") {
                         e.stopPropagation();
                         setEditingPathBar(false);
@@ -1983,6 +2000,8 @@ export function VfsExplorer({
                   type="search"
                   class="vfs-search-input"
                   value={searchQuery}
+                  onCompositionStart={ime.onCompositionStart}
+                  onCompositionEnd={ime.onCompositionEnd}
                   placeholder={searchGlobal ? t("Search all files…") : t("Filter folder…")}
                   aria-label={t("Search files")}
                   onInput={(e) => setSearchQuery(e.currentTarget.value)}
@@ -2035,6 +2054,10 @@ export function VfsExplorer({
                 >
                   <Icon n="gridView" s={13} />
                 </button>
+                {onOpenCanvas && (currentDir === "/" || entryByPath.get(currentDir)?.entry_id) && (
+                  <button class="vfs-seg-ico" title={zh ? "空间画布" : "Spatial canvas"} aria-label={zh ? "空间画布" : "Spatial canvas"}
+                    onClick={() => guardUnsaved(() => onOpenCanvas(entryByPath.get(currentDir)?.entry_id || null))}><Icon n="network" s={14} /></button>
+                )}
               </div>
 
               {viewMode === "grid" && (
@@ -2319,7 +2342,7 @@ export function VfsExplorer({
                     </tr>
                   </thead>
                   <tbody>
-                    {visibleEntries.map((ent) => {
+                    {pageEntries.map((ent) => {
                       const cls = classifyVfsEntry(ent);
                       const isDir = ent.entry_type === "dir";
                       const isSelected = selectedPaths.has(ent.path);
@@ -2393,7 +2416,8 @@ export function VfsExplorer({
                                     onBlur={() => void commitInlineRename()}
                                     onKeyDown={(e) => {
                                       e.stopPropagation();
-                                      if (e.key === "Escape") {
+                                      if (e.key === "Escape" && !ime.isImeEnter(e)) {
+                                        renameSession.current = null;
                                         setRenamingPath(null);
                                       } else if (e.key === "Enter" && !ime.isImeEnter(e)) {
                                         e.preventDefault();
@@ -2461,7 +2485,7 @@ export function VfsExplorer({
             ) : (
               <div class="vfs-grid-wrap vfs-blank-area">
                 <div class="vfs-grid">
-                  {visibleEntries.map((ent) => {
+                  {pageEntries.map((ent) => {
                     const cls = classifyVfsEntry(ent);
                     const isDir = ent.entry_type === "dir";
                     const isSelected = selectedPaths.has(ent.path);
@@ -2550,7 +2574,8 @@ export function VfsExplorer({
                               onBlur={() => void commitInlineRename()}
                               onKeyDown={(e) => {
                                 e.stopPropagation();
-                                if (e.key === "Escape") {
+                                if (e.key === "Escape" && !ime.isImeEnter(e)) {
+                                  renameSession.current = null;
                                   setRenamingPath(null);
                                 } else if (e.key === "Enter" && !ime.isImeEnter(e)) {
                                   e.preventDefault();
@@ -2624,8 +2649,7 @@ export function VfsExplorer({
                     type="button"
                     class="btn-ghost btn-xs"
                     onClick={() => {
-                      const files = selectedEntries.filter((x) => x.entry_type === "file");
-                      void Promise.all(files.map((f) => downloadVfsFile(f.path, f.name)));
+                      void downloadEntries(selectedEntries);
                     }}
                   >
                     <Icon n="download" s={12} />
@@ -2757,6 +2781,11 @@ export function VfsExplorer({
                 </>
               )}
             </div>
+            {lastPage > 0 && <div class="row gap-1">
+              <button class="btn-icon btn-xs" aria-label={t("Back")} disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}><Icon n="arrowLeft" s={13} /></button>
+              <span class="mono tnum">{currentPage + 1} / {lastPage + 1}</span>
+              <button class="btn-icon btn-xs" aria-label={t("Forward")} disabled={currentPage === lastPage} onClick={() => setPage(currentPage + 1)}><Icon n="arrowRight" s={13} /></button>
+            </div>}
             <div class="vfs-status-hints mono">
               <span>Space {t("Preview")}</span>
               <span>·</span>
@@ -2771,6 +2800,8 @@ export function VfsExplorer({
       {/* Right Preview / Editor / Inspector Pane */}
       {inspectorOpen && (
         <VfsPreviewPane
+          key={selectedEntries.length > 1 ? "multi" : activeEntry?.entry_id || activeEntry?.path || "none"}
+          onOpenDoc={onOpenDoc}
           selectedEntries={selectedEntries}
           activeEntry={activeEntry}
           folderStatsByPath={folderStatsByPath}

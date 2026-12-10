@@ -1,24 +1,29 @@
 import type { TargetedKeyboardEvent } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   apiFetch,
   copyText,
-  downloadVfsFile,
+  downloadAuthPath,
+  entryRawPath,
+  makeIdempotencyKey,
   errorMessage,
-  fetchVfsBlobUrl,
   formatAbsTime,
   formatBytesCompact,
 } from "./api.ts";
+import { SafePdfPreview } from "./SafePdfPreview.tsx";
+import { applyEditorInput, editorText } from "./documentText.ts";
+import { listenWorkspace } from "./useVfsListing.ts";
 import { HighlightedCode } from "./highlight.tsx";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import type { VfsEntryInfo, VfsReadResp, VfsSnapshotView } from "./types.ts";
-import { ActionMenu, EmptyState, SkeletonLines, Spinner } from "./ui.tsx";
+import { ActionMenu, EmptyState, SkeletonLines, Spinner, useImeGuard } from "./ui.tsx";
 import type { ActionMenuItem } from "./ui.tsx";
 import {
   arrayBufferToBase64,
   classifyVfsEntry,
+  fetchEntryMedia,
   formatVfsTime,
   isTabularFile,
   MAX_INLINE_TEXT_BYTES,
@@ -45,6 +50,7 @@ export interface VfsPreviewPaneProps {
   onStartResize: (e: PointerEvent) => void;
   onClose: () => void;
   onOpenFolder: (path: string) => void;
+  onOpenDoc?: (entryId: string) => void;
   onNewFileInFolder: (dirPath: string) => void;
   onRename: (entry: VfsEntryInfo) => void;
   onDuplicate: (entry: VfsEntryInfo) => void;
@@ -57,7 +63,12 @@ export interface VfsPreviewPaneProps {
 
 type PreviewMode = "preview" | "edit" | "web";
 
-export function VfsPreviewPane({
+export function VfsPreviewPane(props: VfsPreviewPaneProps) {
+  const single = props.selectedEntries.length > 1 ? null : props.activeEntry || props.selectedEntries[0];
+  return <EntryInspector key={single?.entry_id || single?.path || "selection"} {...props} />;
+}
+
+function EntryInspector({
   selectedEntries,
   activeEntry,
   folderStatsByPath,
@@ -68,6 +79,7 @@ export function VfsPreviewPane({
   onStartResize,
   onClose,
   onOpenFolder,
+  onOpenDoc,
   onNewFileInFolder,
   onRename,
   onDuplicate,
@@ -79,6 +91,7 @@ export function VfsPreviewPane({
 }: VfsPreviewPaneProps) {
   const { locale, t } = useI18n();
   const zh = locale === "zh";
+  const ime = useImeGuard();
 
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -89,7 +102,8 @@ export function VfsPreviewPane({
   const [content, setContent] = useState("");
   const [origContent, setOrigContent] = useState("");
   const [fileMeta, setFileMeta] = useState<VfsEntryInfo | null>(null);
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [media, setMedia] = useState<{ url: string; mimeType: string; revision: string | null } | null>(null);
+  const [truncated, setTruncated] = useState(false);
   const [imgSize, setImgSize] = useState<{ w: number; h: number } | null>(null);
   const [imgZoomFull, setImgZoomFull] = useState(false);
 
@@ -116,231 +130,131 @@ export function VfsPreviewPane({
     [singleEntry?.name, singleEntry?.entry_type, singleEntry?.mime_type]
   );
 
-  const isSvg = Boolean(singleEntry && singleEntry.name.toLowerCase().endsWith(".svg"));
-  const canTextEdit = Boolean(
-    isSingleFile &&
-      !tooLarge &&
-      (!isBinary || isSvg) &&
-      (info?.isTextPreferred || isSvg || !info?.isMedia)
-  );
-  const isDirty = Boolean(isSingleFile && canTextEdit && !isBinary && content !== origContent);
-
+  const isDoc = info?.category === "markdown" && !!onOpenDoc;
+  const blobUrl = media && media.revision === singleEntry?.revision_id ? media.url : null;
+  const canTextEdit = isSingleFile && !isDoc && !truncated && !tooLarge && !isBinary && !!fileMeta?.revision_id && !loadError && !loading;
+  const isDirty = content !== origContent;
+  const dirty = useRef(isDirty);
+  dirty.current = isDirty;
+  const life = useRef(new AbortController());
+  const readSeq = useRef(0);
+  const snapshotRead = useRef<AbortController | null>(null);
+  const snapshotSeq = useRef(0);
+  const mutation = useRef(false);
+  const retry = useRef<{ id: string; base: string; content: string } | null>(null);
+  useEffect(() => () => { life.current.abort(); snapshotRead.current?.abort(); }, []);
   useEffect(() => {
     onDirtyChange(isDirty);
     return () => onDirtyChange(false);
   }, [isDirty, onDirtyChange]);
-
-  // Reset per-file toggles when path changes
   useEffect(() => {
-    setForceLoadLarge(false);
-    setImgSize(null);
-    setImgZoomFull(false);
-    if (!singleEntry || singleEntry.entry_type !== "file") {
-      setMode("preview");
-      return;
-    }
-    const cls = classifyVfsEntry(singleEntry);
-    if (initialEditMode && (cls.isTextPreferred || singleEntry.name.toLowerCase().endsWith(".svg"))) {
-      setMode("edit");
-    } else if (cls.category === "markdown" || cls.category === "html" || cls.isMedia) {
-      setMode("preview");
-    } else if (cls.isTextPreferred && singleEntry.byte_len === 0) {
-      setMode("edit");
-    } else {
-      setMode("preview");
-    }
-  }, [singleEntry?.path, initialEditMode]);
+    if (!singleEntry) return;
+    setMode(!isDoc && (initialEditMode || !singleEntry.byte_len) && info?.isTextPreferred ? "edit" : "preview");
+  }, [singleEntry?.entry_id, initialEditMode]);
 
-  // Load file payload (stream raw blob for media/PDF; JSON UTF-8 for text/code)
   useEffect(() => {
-    if (!singleEntry || singleEntry.entry_type !== "file") {
-      setFileMeta(null);
-      setContent("");
-      setOrigContent("");
-      setIsBinary(false);
-      setLoadError(null);
-      setTooLarge(false);
-      setLoading(false);
-      setBlobUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
-      return;
-    }
-
-    const cls = classifyVfsEntry(singleEntry);
-    const svg = singleEntry.name.toLowerCase().endsWith(".svg");
-    const wantRawMedia = cls.isMedia && !svg;
+    if (!singleEntry || !isSingleFile || !info || dirty.current) return;
     const ac = new AbortController();
-    let revoked = false;
-    let activeUrl: string | null = null;
-
-    setFileMeta(singleEntry);
+    const sequence = ++readSeq.current;
+    const current = () => !ac.signal.aborted && sequence === readSeq.current && !life.current.signal.aborted;
+    let url: string | undefined;
+    setFileMeta(null);
     setLoadError(null);
-
-    if (wantRawMedia) {
-      setTooLarge(false);
-      setIsBinary(!svg);
-      setLoading(true);
-      void fetchVfsBlobUrl(singleEntry.path, ac.signal)
-        .then((url) => {
-          if (ac.signal.aborted) {
-            URL.revokeObjectURL(url);
-            return;
-          }
-          activeUrl = url;
-          setBlobUrl((prev) => {
-            if (prev && prev !== url) URL.revokeObjectURL(prev);
-            return url;
-          });
-          setLoading(false);
-        })
-        .catch((err) => {
-          if (ac.signal.aborted) return;
-          setLoadError(errorMessage(err));
-          setLoading(false);
-        });
-      return () => {
-        ac.abort();
-        if (activeUrl && !revoked) {
-          revoked = true;
-          URL.revokeObjectURL(activeUrl);
-        }
-      };
-    }
-
-    // Revoke any previous media blob URL when reading text/binary metadata
-    setBlobUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
-
-    if (cls.category === "binary" || cls.category === "archive") {
-      setIsBinary(true);
-      setTooLarge(false);
-      setContent("");
-      setOrigContent("");
-      setLoading(false);
-      return;
-    }
-
-    if (singleEntry.byte_len > MAX_INLINE_TEXT_BYTES && !forceLoadLarge) {
-      setTooLarge(true);
-      setIsBinary(false);
-      setContent("");
-      setOrigContent("");
-      setLoading(false);
-      return;
-    }
-
+    setTruncated(false);
+    setMedia(null);
+    setContent("");
+    setOrigContent("");
+    setIsBinary(false);
     setTooLarge(false);
     setLoading(true);
-    void apiFetch<VfsReadResp>(`/vfs/file?path=${encodeURIComponent(singleEntry.path)}`, {
-      signal: ac.signal,
-    })
-      .then((res) => {
-        if (ac.signal.aborted) return;
-        setFileMeta(res.entry);
-        setIsBinary(Boolean(res.is_binary));
-        const txt = res.content ?? "";
-        setContent(txt);
-        setOrigContent(txt);
-        setLoading(false);
-        if (initialEditMode || (txt === "" && cls.isTextPreferred)) {
-          requestAnimationFrame(() => editorRef.current?.focus());
+    async function read(entry: VfsEntryInfo, kind: NonNullable<typeof info>) {
+      if (!entry.revision_id) throw new Error(zh ? "请选择要查看的版本" : "Choose a revision to preview");
+      if (kind.isMedia) {
+        if (entry.byte_len > MAX_INLINE_TEXT_BYTES && !forceLoadLarge) { setTooLarge(true); return; }
+        const blob = await fetchEntryMedia(entry, ac.signal);
+        if (!current()) return;
+        url = URL.createObjectURL(blob);
+        setMedia({ url, mimeType: blob.type, revision: entry.revision_id });
+        setIsBinary(true);
+      } else if (kind.category === "binary" || kind.category === "archive") {
+        setIsBinary(true);
+      } else {
+        const limit = forceLoadLarge && entry.byte_len <= 8 * 1024 * 1024 ? entry.byte_len : 64 * 1024;
+        const query = new URLSearchParams({ path: entry.path, max_bytes: String(limit) });
+        const result = await apiFetch<VfsReadResp>(`/vfs/file?${query}`, { signal: ac.signal });
+        if (!current() || dirty.current) return;
+        if (result.entry.entry_id !== entry.entry_id || result.entry.revision_id !== entry.revision_id) {
+          throw new Error(zh ? "文件版本已变化，请刷新" : "File revision changed. Refresh to read it.");
         }
-      })
-      .catch((err) => {
-        if (ac.signal.aborted) return;
-        setLoadError(errorMessage(err));
-        setLoading(false);
-      });
+        setTruncated(result.truncated);
+        setIsBinary(result.is_binary);
+        setContent(result.content ?? "");
+        setOrigContent(result.content ?? "");
+        if (result.truncated) setMode("preview");
+      }
+      if (current()) setFileMeta(entry);
+    }
+    void read(singleEntry, info).catch(e => { if (current()) setLoadError(errorMessage(e)); })
+      .finally(() => { if (current()) setLoading(false); });
+    return () => { ac.abort(); if (url) URL.revokeObjectURL(url); };
+  }, [singleEntry?.entry_id, singleEntry?.path, singleEntry?.revision_id, forceLoadLarge]);
 
-    return () => ac.abort();
-  }, [
-    singleEntry?.path,
-    singleEntry?.content_hash,
-    singleEntry?.updated_at,
-    singleEntry?.entry_type,
-    forceLoadLarge,
-  ]);
-
-  const loadSnapshots = async (targetPath: string) => {
+  const targetId = singleEntry?.entry_id;
+  const [snapError, setSnapError] = useState("");
+  const loadSnapshots = useCallback(async () => {
+    snapshotRead.current?.abort();
+    const ac = new AbortController();
+    snapshotRead.current = ac;
+    const seq = ++snapshotSeq.current;
+    if (!targetId || life.current.signal.aborted) return;
+    setSnapError("");
     try {
-      const res = await apiFetch<{ snapshots: VfsSnapshotView[] }>(
-        `/vfs/snapshots?path=${encodeURIComponent(targetPath)}`
-      );
-      setSnapshots(res.snapshots || []);
-    } catch {
-      setSnapshots([]);
+      const result = await apiFetch<{ snapshots: VfsSnapshotView[] }>(`/snapshots?entry_id=${encodeURIComponent(targetId)}`, { signal: ac.signal });
+      if (!ac.signal.aborted && seq === snapshotSeq.current) setSnapshots(result.snapshots.filter(s => s.root_entry_id === targetId));
+    } catch (e) {
+      if (!ac.signal.aborted && seq === snapshotSeq.current) setSnapError(errorMessage(e));
     }
-  };
-
+  }, [targetId]);
   useEffect(() => {
-    if (!singleEntry) {
-      setSnapshots([]);
-      setSnapsOpen(false);
-      return;
-    }
-    void loadSnapshots(singleEntry.path);
-  }, [singleEntry?.path, singleEntry?.updated_at]);
+    if (!targetId || (!isSingleDir && !snapsOpen)) return;
+    void loadSnapshots();
+    const off = listenWorkspace((name, data) => {
+      if (name === "ready" || name === "resync" || (name === "workspace.changed" && (data.snapshot_entry_ids?.includes(targetId) || data.snapshot_paths?.includes(singleEntry!.path)))) void loadSnapshots();
+    });
+    return () => { off(); snapshotRead.current?.abort(); };
+  }, [targetId, singleEntry?.path, isSingleDir, snapsOpen, loadSnapshots]);
 
-  const handleCreateVfsSnapshot = async (targetPath: string) => {
-    if (snapBusy) return;
+  const changeSnapshot = async (snap?: VfsSnapshotView) => {
+    if (mutation.current || !singleEntry || !targetId || (snap && snap.root_entry_id !== targetId)) return;
+    mutation.current = true;
     setSnapBusy(true);
     try {
-      const label = `Snapshot #${snapshots.length + 1}`;
-      await apiFetch("/vfs/snapshots", { method: "POST", body: { path: targetPath, label } });
-      await loadSnapshots(targetPath);
-      setSnapsOpen(true);
-      onToast(zh ? `已为 ${targetPath} 创建快照` : `Snapshot saved for ${targetPath}`, "ok");
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setSnapBusy(false);
-    }
+      if (snap) {
+        await apiFetch(`/snapshots/${encodeURIComponent(snap.id)}/restore`, { method: "POST" });
+        if (!life.current.signal.aborted) onSaved(singleEntry);
+      } else {
+        const created = await apiFetch<VfsSnapshotView>("/snapshots", { method: "POST", body: { path: singleEntry.path, label: `Snapshot #${snapshots.length + 1}` } });
+        if (created.root_entry_id !== targetId) throw new Error("The selected entry changed");
+      }
+      if (!life.current.signal.aborted) { setSnapsOpen(true); await loadSnapshots(); }
+      onToast(snap ? (zh ? "快照已恢复" : "Snapshot restored") : (zh ? "快照已保存" : "Snapshot saved"), "ok");
+    } catch (e) { onToast(errorMessage(e), "danger"); }
+    finally { mutation.current = false; if (!life.current.signal.aborted) setSnapBusy(false); }
   };
-
-  const handleRestoreVfsSnapshot = async (snap: VfsSnapshotView, targetPath: string) => {
-    if (snapBusy) return;
-    setSnapBusy(true);
-    try {
-      await apiFetch(`/vfs/snapshots/${encodeURIComponent(snap.id)}/restore`, {
-        method: "POST",
-        body: { path: targetPath },
-      });
-      await loadSnapshots(targetPath);
-      if (singleEntry) onSaved({ ...singleEntry, updated_at: Date.now() });
-      onToast(zh ? `已恢复快照：${snap.label || snap.id}` : `Restored snapshot: ${snap.label || snap.id}`, "ok");
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setSnapBusy(false);
-    }
-  };
-
-  // Live safe SVG image preview from UTF-8 content (never executes scripts inside <img>)
-  const svgPreviewUrl = useMemo(() => {
-    if (!isSvg || isBinary || !content) return null;
-    return URL.createObjectURL(new Blob([content], { type: "image/svg+xml" }));
-  }, [isSvg, isBinary, content]);
-
-  useEffect(() => {
-    return () => {
-      if (svgPreviewUrl) URL.revokeObjectURL(svgPreviewUrl);
-    };
-  }, [svgPreviewUrl]);
-
-  const effectiveMediaUrl = isSvg ? svgPreviewUrl : blobUrl;
 
   const handleSave = async () => {
-    if (!singleEntry || !isDirty || saving) return;
+    if (!singleEntry?.entry_id || !fileMeta?.revision_id || !isDirty || !canTextEdit || mutation.current) return;
+    mutation.current = true;
+    const base = fileMeta.revision_id;
+    if (retry.current?.base !== base || retry.current?.content !== content) retry.current = { id: makeIdempotencyKey(), base, content };
     setSaving(true);
     try {
       const updated = await apiFetch<VfsEntryInfo>("/vfs/file", {
         method: "PUT",
-        body: { path: singleEntry.path, content },
+        body: { command_id: retry.current.id, entry_id: singleEntry.entry_id, base_revision: base, mime_type: fileMeta.mime_type, content },
       });
+      if (life.current.signal.aborted) return;
+      retry.current = null;
       setFileMeta(updated);
       setOrigContent(content);
       onSaved(updated);
@@ -348,19 +262,21 @@ export function VfsPreviewPane({
     } catch (e) {
       onToast(errorMessage(e), "danger");
     } finally {
-      setSaving(false);
+      mutation.current = false;
+      if (!life.current.signal.aborted) setSaving(false);
     }
   };
 
   const handleReplaceFile = async (file: File) => {
-    if (!singleEntry) return;
+    if (!singleEntry?.entry_id || !singleEntry.revision_id || mutation.current || isDirty) return;
     if (file.size > MAX_VFS_FILE_BYTES) {
       onToast(
-        `${file.name}: ${t("File exceeds 16 MB limit")} (${formatBytesCompact(file.size)})`,
+        `${file.name}: ${zh ? "超过 50 MiB" : "exceeds 50 MiB"} (${formatBytesCompact(file.size)})`,
         "danger"
       );
       return;
     }
+    mutation.current = true;
     setReplacing(true);
     try {
       const buf = await file.arrayBuffer();
@@ -368,30 +284,35 @@ export function VfsPreviewPane({
       const updated = await apiFetch<VfsEntryInfo>("/vfs/file", {
         method: "PUT",
         body: {
-          path: singleEntry.path,
+          entry_id: singleEntry.entry_id,
+          command_id: makeIdempotencyKey(),
+          base_revision: singleEntry.revision_id,
           content_base64: b64,
           mime_type: file.type || undefined,
         },
       });
+      if (life.current.signal.aborted) return;
       setFileMeta(updated);
       onSaved(updated);
       onToast(t("File replaced"), "ok");
     } catch (e) {
       onToast(errorMessage(e), "danger");
     } finally {
-      setReplacing(false);
+      mutation.current = false;
+      if (!life.current.signal.aborted) setReplacing(false);
     }
   };
 
   const handleDownload = async (entry: VfsEntryInfo) => {
     try {
-      await downloadVfsFile(entry.path, entry.name);
+      if (entry.entry_id && entry.revision_id) await downloadAuthPath(entryRawPath(entry.entry_id, entry.revision_id), entry.name);
     } catch (e) {
       onToast(errorMessage(e), "danger");
     }
   };
 
   const onEditorKeyDown = (e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
+    if (ime.isImeEnter(e)) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
       if (isDirty) void handleSave();
@@ -402,16 +323,28 @@ export function VfsPreviewPane({
       const el = e.currentTarget;
       const start = el.selectionStart;
       const end = el.selectionEnd;
-      const next = `${content.slice(0, start)}  ${content.slice(end)}`;
-      setContent(next);
+      const next = `${el.value.slice(0, start)}  ${el.value.slice(end)}`;
+      setContent(applyEditorInput(content, next));
       requestAnimationFrame(() => {
         el.selectionStart = el.selectionEnd = start + 2;
       });
     }
   };
 
-  const lineCount = useMemo(() => (content ? content.split("\n").length : 0), [content]);
+  function openEditor() {
+    if (isDoc && singleEntry?.entry_id) { onOpenDoc!(singleEntry.entry_id); return; }
+    if (canTextEdit) { setMode("edit"); requestAnimationFrame(() => editorRef.current?.focus()); }
+  }
 
+  const lineCount = useMemo(() => {
+    let lines = content.length ? 1 : 0;
+    for (let i = content.indexOf("\n"); i !== -1; i = content.indexOf("\n", i + 1)) lines++;
+    return lines;
+  }, [content]);
+
+  const table = useMemo(() => mode === "preview" && singleEntry && isTabularFile(singleEntry.name, singleEntry.mime_type) && content.trim()
+    ? parseCsv(content, tabularFormatMeta(singleEntry.name, singleEntry.mime_type).delimiter) : null,
+    [mode, singleEntry?.name, singleEntry?.mime_type, content]);
   const paneStyle = expanded ? undefined : `width:${width}px`;
 
   // Multi-selection inspector
@@ -629,25 +562,26 @@ export function VfsPreviewPane({
             <button
               type="button"
               class="btn-ghost btn-sm"
-              disabled={snapBusy}
-              onClick={() => void handleCreateVfsSnapshot(singleEntry.path)}
+              disabled={snapBusy || !targetId}
+              onClick={() => void changeSnapshot()}
             >
               <Icon n="history" s={13} />
               <span>{zh ? `打目录快照 (${snapshots.length})` : `Snapshot folder (${snapshots.length})`}</span>
             </button>
+            {snapError && <p class="xs muted" role="status">{snapError}</p>}
             {snapshots.length > 0 && (
               <div class="vfs-snap-list">
                 {snapshots.slice(0, 6).map((s) => (
                   <div key={s.id} class="vfs-snap-row">
                     <div class="truncate" style="min-width:0;flex:1">
                       <div class="xs truncate">{s.label || s.id.slice(0, 12)}</div>
-                      <div class="xs muted mono">{formatAbsTime(s.created_at)} · {s.files.length} files</div>
+                      <div class="xs muted mono">{formatAbsTime(s.created_at)} · {s.file_count} files</div>
                     </div>
                     <button
                       type="button"
                       class="btn-ghost btn-xs"
                       disabled={snapBusy}
-                      onClick={() => void handleRestoreVfsSnapshot(s, singleEntry.path)}
+                      onClick={() => void changeSnapshot(s)}
                     >
                       {zh ? "恢复" : "Restore"}
                     </button>
@@ -708,10 +642,9 @@ export function VfsPreviewPane({
   const meta = fileMeta || singleEntry;
   const showModeTabs =
     !tooLarge &&
-    !loadError &&
+    !loadError && !loading &&
     (info.category === "markdown" ||
       info.category === "html" ||
-      isSvg ||
       (!info.isMedia && !isBinary));
 
   const menuItems: ActionMenuItem[] = [
@@ -738,7 +671,7 @@ export function VfsPreviewPane({
     {
       label: t("Replace file…"),
       icon: "upload",
-      disabled: replacing,
+      disabled: replacing || isDirty || !singleEntry.revision_id,
       onClick: () => replaceInputRef.current?.click(),
     },
     { type: "separator" },
@@ -863,17 +796,15 @@ export function VfsPreviewPane({
               class={`seg-btn ${mode === "preview" ? "active" : ""}`}
               onClick={() => setMode("preview")}
             >
-              {info.category === "markdown" || isSvg ? t("Preview") : t("Code")}
+              {info.category === "markdown" ? t("Preview") : t("Code")}
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={mode === "edit"}
+              disabled={!isDoc && !canTextEdit}
               class={`seg-btn ${mode === "edit" ? "active" : ""}`}
-              onClick={() => {
-                setMode("edit");
-                requestAnimationFrame(() => editorRef.current?.focus());
-              }}
+              onClick={openEditor}
             >
               {t("Edit")}
             </button>
@@ -890,7 +821,7 @@ export function VfsPreviewPane({
             )}
           </div>
           <div class="row gap-1">
-            {mode !== "web" && !isSvg && info.category !== "markdown" && (
+            {mode !== "web" && info.category !== "markdown" && (
               <button
                 type="button"
                 class={`btn-icon btn-xs ${wrapLines ? "is-active-toggle" : ""}`}
@@ -918,7 +849,7 @@ export function VfsPreviewPane({
               type="button"
               class="btn-primary btn-xs"
               disabled={snapBusy}
-              onClick={() => void handleCreateVfsSnapshot(meta.path)}
+              onClick={() => void changeSnapshot()}
             >
               <Icon n="plus" s={11} />
               <span>{zh ? "打快照" : "Save Snapshot"}</span>
@@ -938,7 +869,7 @@ export function VfsPreviewPane({
                     type="button"
                     class="btn-ghost btn-xs"
                     disabled={snapBusy}
-                    onClick={() => void handleRestoreVfsSnapshot(s, meta.path)}
+                    onClick={() => void changeSnapshot(s)}
                   >
                     {zh ? "恢复" : "Restore"}
                   </button>
@@ -950,6 +881,11 @@ export function VfsPreviewPane({
       )}
 
       <div class="vfs-insp-body">
+        {snapError && <p class="xs muted" role="status">{snapError}</p>}
+        {truncated && <div class="row gap-2" style="padding:8px">
+          <span class="xs muted">{zh ? "仅显示文件前缀" : "Showing a file prefix"}</span>
+          {!isDoc && meta.byte_len <= 8 * 1024 * 1024 && <button class="btn-ghost btn-xs" onClick={() => setForceLoadLarge(true)}>{t("Load anyway")}</button>}
+        </div>}
         {loading ? (
           <div style="padding:16px">
             <SkeletonLines rows={6} />
@@ -991,11 +927,11 @@ export function VfsPreviewPane({
               </div>
             }
           />
-        ) : info.isImage && mode !== "edit" && effectiveMediaUrl ? (
+        ) : info.isImage && mode !== "edit" && blobUrl ? (
           <div class="vfs-media-stage">
             <div class={`vfs-img-frame ${imgZoomFull ? "is-zoom-full" : ""}`}>
               <img
-                src={effectiveMediaUrl}
+                src={blobUrl}
                 alt={meta.name}
                 class="media-img"
                 onClick={() => setImgZoomFull((v) => !v)}
@@ -1043,7 +979,7 @@ export function VfsPreviewPane({
           </div>
         ) : info.category === "pdf" && blobUrl ? (
           <div class="vfs-pdf-stage">
-            <iframe class="vfs-pdf-frame" src={blobUrl} title={meta.name} />
+            <SafePdfPreview url={blobUrl} mimeType={media!.mimeType} title={meta.name} className="vfs-pdf-frame" />
           </div>
         ) : isBinary ? (
           <div class="vfs-insp-summary">
@@ -1089,7 +1025,7 @@ export function VfsPreviewPane({
               <button
                 type="button"
                 class="btn-ghost btn-sm"
-                disabled={replacing}
+                disabled={replacing || isDirty || !singleEntry.revision_id}
                 onClick={() => replaceInputRef.current?.click()}
               >
                 {replacing ? <Spinner size={12} /> : <Icon n="upload" s={13} />}
@@ -1104,13 +1040,15 @@ export function VfsPreviewPane({
             srcDoc={content}
             title={meta.name}
           />
-        ) : mode === "edit" ? (
+        ) : mode === "edit" && canTextEdit ? (
           <textarea
             ref={editorRef}
             class={`wb-code-textarea mono vfs-editor ${wrapLines ? "" : "is-nowrap"}`}
             spellcheck={false}
-            value={content}
-            onInput={(e) => setContent(e.currentTarget.value)}
+            value={editorText(content)}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onInput={(e) => setContent(applyEditorInput(content, e.currentTarget.value))}
             onKeyDown={onEditorKeyDown}
           />
         ) : info.category === "markdown" ? (
@@ -1126,7 +1064,7 @@ export function VfsPreviewPane({
                   <button
                     type="button"
                     class="btn-primary btn-xs"
-                    onClick={() => setMode("edit")}
+                    onClick={openEditor}
                   >
                     <Icon n="pencil" s={12} />
                     <span>{t("Start editing")}</span>
@@ -1135,41 +1073,20 @@ export function VfsPreviewPane({
               />
             )}
           </div>
-        ) : isTabularFile(meta.name, meta.mime_type) && content.trim() ? (
-          (() => {
-            const fmt = tabularFormatMeta(meta.name, meta.mime_type);
-            const parsed = parseCsv(content, fmt.delimiter);
-            return (
-              <div class="vfs-md-preview">
-                <div class="md-table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        {parsed.headers.map((h, i) => (
-                          <th key={i}>{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {parsed.rows.slice(0, 200).map((r, ri) => (
-                        <tr key={ri}>
-                          {parsed.headers.map((_, ci) => (
-                            <td key={ci}>{r[ci] ?? ""}</td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            );
-          })()
+        ) : table ? (
+          <div class="vfs-md-preview">
+            <div class="md-table-wrap"><table>
+              <thead><tr>{table.headers.map((h, i) => <th key={i}>{h}</th>)}</tr></thead>
+              <tbody>{table.rows.map((row, i) => <tr key={i}>{table.headers.map((_, j) => <td key={j}>{row[j] ?? ""}</td>)}</tr>)}</tbody>
+            </table></div>
+            {table.truncated && <p class="xs muted">{zh ? "表格预览已截取，源码保留全部行和列。" : "Table preview shortened. Open the source to see every row and column."}</p>}
+          </div>
         ) : (
           <div class="vfs-code-preview">
             {content ? (
               <pre class={`vfs-code-pre mono ${wrapLines ? "is-wrap" : ""}`}>
                 <code>
-                  <HighlightedCode code={content} lang={info.lang} />
+                  {content.length <= 64 * 1024 ? <HighlightedCode code={content} lang={info.lang} /> : content}
                 </code>
               </pre>
             ) : (

@@ -15,23 +15,13 @@ import {
 } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
-import {
-  collectEmbeddedRefs,
-  markdownToPmDoc,
-  normalizeBlobKey,
-  normalizeVfsKey,
-} from "./pm/codec.ts";
-import {
-  NotionEditor,
-  type NotionEditorHandle,
-  type PmMentionSignal,
-} from "./pm/NotionEditor.tsx";
+import { useAppSelector } from "./appStore.ts";
+import { SavePart } from "./MessagePart.tsx";
 import { CopyBtn, MenuSelect, Spinner, useImeGuard } from "./ui.tsx";
 import type { MenuSelectOption } from "./ui.tsx";
 
 import type {
   ActiveTask,
-  BlockView,
   BranchDiagnostics,
   BranchInfo,
   CallsSummary,
@@ -69,8 +59,7 @@ interface MentionTrigger {
 
 type MentionOption =
   | { kind: "skill"; key: string; name: string; subtitle: string }
-  | { kind: "node"; key: string; node: ComposerNodeRef; subtitle: string }
-  | { kind: "file"; key: string; path: string; name: string };
+  | { kind: "entry"; key: string; node: ComposerNodeRef; subtitle: string };
 
 function detectMentionTrigger(text: string, caret: number): MentionTrigger | null {
   const safeCaret = Math.max(0, Math.min(caret, text.length));
@@ -87,7 +76,7 @@ function nodeRefIcon(kind: string): IconName {
   if (kind === "artifact") return "layout";
   if (kind === "doc") return "fileText";
   if (kind === "file") return "paperclip";
-  if (kind === "canvas") return "network";
+  if (kind === "dir") return "folder";
   if (kind.includes("pr")) return "gitPr";
   if (kind.includes("issue")) return "circleDot";
   return "box";
@@ -107,9 +96,7 @@ export interface ComposerProps {
   summary: CallsSummary | null;
   items?: HistoryItem[];
   callsById?: Map<string, LlmCallInfo>;
-  graphRefreshNonce?: number;
-  vfsRefreshNonce?: number;
-  skillsRefreshNonce?: number;
+
   clusterNodes?: ClusterNodeOption[];
   hostNodeId?: string;
   nodeNameById?: Map<string, string>;
@@ -118,9 +105,7 @@ export interface ComposerProps {
   onChangeText: (bid: string, text: string) => void;
   onUploadFiles: (
     bid: string,
-    files: FileList | File[] | null,
-    insertAt?: number,
-    skipTextInsert?: boolean
+    files: FileList | File[] | null
   ) => Promise<ComposerAttachment[]> | void;
   onRemoveAttachment: (bid: string, aid: string) => void;
   onAttachNodeRef?: (bid: string, node: ComposerNodeRef) => void;
@@ -153,12 +138,10 @@ export function Composer({
   summary,
   items = [],
   callsById,
-  graphRefreshNonce = 0,
-  vfsRefreshNonce = 0,
-  skillsRefreshNonce = 0,
+
   clusterNodes = [],
   hostNodeId,
-  nodeNameById,
+
   runNode = "",
   onChangeRunNode,
   onChangeText,
@@ -181,31 +164,13 @@ export function Composer({
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagErr, setDiagErr] = useState("");
   const [caretPos, setCaretPos] = useState(0);
-  const [composerMode, setComposerMode] = useState<"blocks" | "markdown">(() => {
-    try {
-      return localStorage.getItem("mygo_composer_mode") === "markdown" ? "markdown" : "blocks";
-    } catch {
-      return "blocks";
-    }
-  });
-  const pmEditorRef = useRef<NotionEditorHandle | null>(null);
-  const lastEmittedMdRef = useRef<string>(draft.text || "");
-  const [pmMention, setPmMention] = useState<PmMentionSignal | null>(null);
-  const [inlineRefs, setInlineRefs] = useState<{ vfsPaths: Set<string>; blobHashes: Set<string> }>(
-    () => collectEmbeddedRefs(markdownToPmDoc(draft.text || ""))
-  );
-  const prevInlineRefsRef = useRef(inlineRefs);
+
   const [dismissedSig, setDismissedSig] = useState("");
   const [mentionIdx, setMentionIdx] = useState(0);
-  const [skillsCache, setSkillsCache] = useState<{ nonce: number; list: SkillSummary[] }>({
-    nonce: -1,
-    list: [],
-  });
-  const [atCache, setAtCache] = useState<{
-    key: string;
-    nodes: BlockView[];
-    files: VfsEntryInfo[];
-  }>({ key: "", nodes: [], files: [] });
+  const [candidates, setCandidates] = useState<MentionOption[]>([]);
+  const [mentionError, setMentionError] = useState("");
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const frozenPlan = useAppSelector((s) => s.frozenPlans[branch.id]);
   const dragDepthRef = useRef(0);
   const fileRef = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -220,315 +185,89 @@ export function Composer({
   const nodeRefs = draft.nodeRefs || [];
   const error = draft.error || "";
   const hasPayload = Boolean(text.trim() || attachments.length > 0 || nodeRefs.length > 0);
-  const busy = uploading || sending;
+  const busy = uploading || sending || branch.heads.length > 1;
   const hasUnansweredUserInput = useMemo(() => {
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      const k = items[i]?.kind;
-      if (!k || k === "withdrawal") continue;
-      return k === "user_message" || k === "codemode_event" || k === "external_event";
-    }
-    return false;
+    const last = items.at(-1);
+    return !!last && ["user", "external_event", "tool_result", "tool_call", "context_delta"].includes(last.kind);
   }, [items]);
 
-  // Sync ProseMirror view ONLY on external resets (clear after send, branch switch) — NEVER overwrite while user is typing!
-  const prevBranchIdRef = useRef(branch.id);
-  useEffect(() => {
-    if (composerMode !== "blocks") return;
-    const branchChanged = prevBranchIdRef.current !== branch.id;
-    prevBranchIdRef.current = branch.id;
-    if (branchChanged) {
-      lastEmittedMdRef.current = text;
-      pmEditorRef.current?.setMarkdown(text);
-      const doc = pmEditorRef.current?.getDoc();
-      const refs = collectEmbeddedRefs(doc || markdownToPmDoc(text));
-      prevInlineRefsRef.current = refs;
-      setInlineRefs(refs);
-      return;
-    }
-    if (text === "" && lastEmittedMdRef.current !== "") {
-      lastEmittedMdRef.current = "";
-      pmEditorRef.current?.setMarkdown("");
-      const emptyRefs = { vfsPaths: new Set<string>(), blobHashes: new Set<string>() };
-      prevInlineRefsRef.current = emptyRefs;
-      setInlineRefs(emptyRefs);
-    }
-  }, [branch.id, text, composerMode]);
-
-  const toggleComposerMode = () => {
-    setComposerMode((prev) => {
-      const next = prev === "blocks" ? "markdown" : "blocks";
-      try {
-        localStorage.setItem("mygo_composer_mode", next);
-      } catch {}
-      setPmMention(null);
-      if (next === "blocks") {
-        lastEmittedMdRef.current = text;
-        const refs = collectEmbeddedRefs(markdownToPmDoc(text));
-        prevInlineRefsRef.current = refs;
-        setInlineRefs(refs);
-        requestAnimationFrame(() => pmEditorRef.current?.focus());
-      } else {
-        requestAnimationFrame(() => taRef.current?.focus());
-      }
-      return next;
-    });
-  };
-
-  const uploadIntoPm = async (files: FileList | File[] | null) => {
-    const res = await onUploadFiles(branch.id, files, undefined, true);
-    if (!Array.isArray(res) || res.length === 0) return [];
-    return res
-      .map((a) => {
-        const uri = a.vfs_path
-          ? `vfs://${a.vfs_path}`
-          : a.blob_hash
-            ? `blob://${a.blob_hash}`
-            : "";
-        return uri
-          ? { uri, caption: a.name, vfsPath: a.vfs_path ?? null, blobHash: a.blob_hash ?? null }
-          : null;
-      })
-      .filter((x): x is NonNullable<typeof x> => Boolean(x));
-  };
-
-  const visibleAttachments = useMemo(
-    () =>
-      composerMode === "blocks"
-        ? attachments.filter((a) => {
-            const vp = normalizeVfsKey(a.vfs_path);
-            if (vp && inlineRefs.vfsPaths.has(vp)) return false;
-            const bh = normalizeBlobKey(a.blob_hash);
-            if (bh && inlineRefs.blobHashes.has(bh)) return false;
-            return true;
-          })
-        : attachments,
-    [composerMode, attachments, inlineRefs]
-  );
-
-  const mentionTrigger = useMemo<MentionTrigger | null>(() => {
-    if (composerMode === "blocks") {
-      if (!pmMention) return null;
-      return {
-        kind: pmMention.kind,
-        start: pmMention.from,
-        end: pmMention.to,
-        query: pmMention.query,
-      };
-    }
-    return detectMentionTrigger(text, caretPos);
-  }, [composerMode, pmMention, text, caretPos]);
-  const triggerSig = mentionTrigger
-    ? `${composerMode}:${mentionTrigger.kind}:${mentionTrigger.start}:${mentionTrigger.query}`
-    : "";
+  const mentionTrigger = useMemo(() => detectMentionTrigger(text, caretPos), [text, caretPos]);
+  const triggerSig = mentionTrigger ? [branch.id, mentionTrigger.kind, mentionTrigger.start, mentionTrigger.query].join(":") : "";
   const mentionOpen = Boolean(mentionTrigger && triggerSig !== dismissedSig);
-
+  const menuKind = mentionOpen ? mentionTrigger?.kind : undefined;
   useEffect(() => {
-    if (!mentionOpen || !mentionTrigger) return;
-    let alive = true;
-    if (mentionTrigger.kind === "/") {
-      if (skillsCache.nonce !== skillsRefreshNonce) {
-        apiFetch<SkillSummary[] | { skills?: SkillSummary[] }>("/skills")
-          .then((res) => {
-            if (alive) {
-              const list = Array.isArray(res) ? res : Array.isArray(res?.skills) ? res.skills : [];
-              setSkillsCache({ nonce: skillsRefreshNonce, list });
-            }
-          })
-          .catch(() => {});
+    if (!menuKind) return;
+    let request: AbortController;
+    const load = async () => {
+      request?.abort();
+      const ctrl = new AbortController();
+      request = ctrl;
+      setMentionLoading(true);
+      setMentionError("");
+      try {
+        let options: MentionOption[];
+        if (menuKind === "/") {
+          const { skills } = await apiFetch<{ skills: SkillSummary[] }>("/skills", { signal: ctrl.signal });
+          options = skills.map((s) => ({ kind: "skill", key: s.path, name: s.name, subtitle: s.description || s.path }));
+        } else {
+          const { entries } = await apiFetch<{ entries: VfsEntryInfo[] }>("/vfs?recursive=true", { signal: ctrl.signal });
+          options = entries.flatMap((entry) => entry.entry_id ? [{ kind: "entry", key: entry.entry_id,
+            node: { id: entry.entry_id, title: entry.name, kind: entry.entry_type }, subtitle: entry.path }] : []);
+        }
+        if (!ctrl.signal.aborted) setCandidates(options);
+      } catch (err) {
+        if (!ctrl.signal.aborted) setMentionError(errorMessage(err));
+      } finally {
+        if (!ctrl.signal.aborted) setMentionLoading(false);
       }
-    } else {
-      const nextKey = `${graphRefreshNonce}:${vfsRefreshNonce}`;
-      if (atCache.key !== nextKey) {
-        Promise.all([
-          apiFetch<{ blocks?: BlockView[] }>("/blocks?recursive=true").catch(() => ({ blocks: [] as BlockView[] })),
-          apiFetch<VfsEntryInfo[] | { entries?: VfsEntryInfo[] }>("/vfs?recursive=true").catch(() => []),
-        ]).then(([blocksRes, filesRes]) => {
-          if (!alive) return;
-          const allBlocks = Array.isArray(blocksRes?.blocks) ? blocksRes.blocks : [];
-          const topBlocks = allBlocks.filter(
-            (b) =>
-              b.kind === "doc" ||
-              b.kind === "artifact" ||
-              b.kind === "file" ||
-              b.kind === "canvas" ||
-              b.kind.startsWith("ext:")
-          );
-          const files = Array.isArray(filesRes)
-            ? filesRes
-            : Array.isArray(filesRes?.entries)
-              ? filesRes.entries
-              : [];
-          const sortedNodes = [...topBlocks].sort(
-            (a, b) => (b.updated_at || 0) - (a.updated_at || 0)
-          );
-          const filteredFiles = files.filter(
-            (f) =>
-              f.entry_type === "file" &&
-              !f.path.startsWith("/skills/") &&
-              !f.path.startsWith("/artifacts/")
-          );
-          setAtCache({ key: nextKey, nodes: sortedNodes, files: filteredFiles });
-        });
-      }
-    }
-    return () => {
-      alive = false;
     };
-  }, [mentionOpen, mentionTrigger?.kind, skillsRefreshNonce, graphRefreshNonce, vfsRefreshNonce, skillsCache.nonce, atCache.key]);
+    const invalidate = (event: Event) => {
+      const { name, data } = (event as CustomEvent).detail;
+      if (name === "resync" || (menuKind === "/" ? name === "skills.updated" : name === "workspace.changed" && data.directory_ids?.length)) void load();
+    };
+    setCandidates([]);
+    void load();
+    window.addEventListener("mygo:workspace", invalidate);
+    return () => { request.abort(); window.removeEventListener("mygo:workspace", invalidate); };
+  }, [menuKind, branch.id]);
 
-  const mentionOptions = useMemo<MentionOption[]>(() => {
-    if (!mentionOpen || !mentionTrigger) return [];
-    const q = mentionTrigger.query.trim().toLowerCase();
-    if (mentionTrigger.kind === "/") {
-      return skillsCache.list
-        .filter(
-          (s) =>
-            !q ||
-            s.name.toLowerCase().includes(q) ||
-            (s.description || "").toLowerCase().includes(q)
-        )
-        .slice(0, 12)
-        .map((s) => ({
-          kind: "skill",
-          key: `skill:${s.name}`,
-          name: s.name,
-          subtitle: s.description || s.path,
-        }));
-    }
-    const opts: MentionOption[] = [];
-    for (const n of atCache.nodes) {
-      const title = n.title || n.kind;
-      if (q && !title.toLowerCase().includes(q) && !n.kind.toLowerCase().includes(q)) continue;
-      opts.push({
-        kind: "node",
-        key: `node:${n.id}`,
-        node: { id: n.id, title, kind: n.kind },
-        subtitle: n.kind,
-      });
-      if (opts.length >= 10) break;
-    }
-    for (const f of atCache.files) {
-      if (q && !f.path.toLowerCase().includes(q) && !f.name.toLowerCase().includes(q)) continue;
-      opts.push({
-        kind: "file",
-        key: `file:${f.path}`,
-        path: f.path,
-        name: f.name,
-      });
-      if (opts.length >= 18) break;
-    }
-    return opts;
-  }, [mentionOpen, mentionTrigger, skillsCache.list, atCache.nodes, atCache.files]);
-
-  useEffect(() => {
-    setMentionIdx(0);
-  }, [triggerSig, mentionOptions.length]);
-
+  const mentionOptions = useMemo(() => {
+    const q = mentionTrigger?.query.toLowerCase() || "";
+    return candidates.filter((c) => (menuKind === "/" ? c.kind === "skill" : c.kind === "entry") &&
+      (!q || c.subtitle.toLowerCase().includes(q) || (c.kind === "entry" ? c.node.title : c.name).toLowerCase().includes(q))).slice(0, 18);
+  }, [menuKind, candidates, mentionTrigger?.query]);
+  useEffect(() => setMentionIdx(0), [triggerSig, mentionOptions.length]);
   useEffect(() => {
     if (!mentionOpen) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        mentionBoxRef.current &&
-        target &&
-        !mentionBoxRef.current.contains(target) &&
-        !target.closest(".composer-block-flow") &&
-        (!taRef.current || !taRef.current.contains(target))
-      ) {
-        setDismissedSig(triggerSig);
-      }
+    const outside = (e: PointerEvent) => {
+      if (!mentionBoxRef.current?.contains(e.target as Node) && e.target !== taRef.current) setDismissedSig(triggerSig);
     };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
   }, [mentionOpen, triggerSig]);
 
-  const applyMentionOption = (opt: MentionOption) => {
-    if (!mentionTrigger) return;
-    if (composerMode === "blocks" && pmMention) {
-      if (opt.kind === "skill") {
-        pmEditorRef.current?.replaceRange(pmMention.from, pmMention.to, `/${opt.name} `);
-        setPmMention(null);
-        setDismissedSig("");
-        return;
-      }
-      if (opt.kind === "file") {
-        pmEditorRef.current?.replaceRangeWithEmbed(pmMention.from, pmMention.to, {
-          uri: `vfs://${opt.path}`,
-          caption: opt.name || opt.path.split("/").pop() || "file",
-          vfsPath: opt.path,
-        });
-        setPmMention(null);
-        setDismissedSig("");
-        return;
-      }
-      onAttachNodeRef?.(branch.id, opt.node);
-      pmEditorRef.current?.replaceRange(pmMention.from, pmMention.to, "");
-      setPmMention(null);
-      setDismissedSig("");
-      return;
-    }
-
-    const before = text.slice(0, mentionTrigger.start);
-    const after = text.slice(mentionTrigger.end);
-    if (opt.kind === "skill") {
-      const inserted = `/${opt.name} `;
-      const next = `${before}${inserted}${after}`;
-      const nextCaret = before.length + inserted.length;
-      onChangeText(branch.id, next);
-      setDismissedSig("");
-      setCaretPos(nextCaret);
-      requestAnimationFrame(() => {
-        taRef.current?.focus();
-        taRef.current?.setSelectionRange(nextCaret, nextCaret);
-      });
-      return;
-    }
-    if (opt.kind === "file") {
-      const label = opt.name || opt.path.split("/").pop() || "file";
-      const inserted = `![${label}](vfs://${opt.path}) `;
-      const next = `${before}${inserted}${after}`;
-      const nextCaret = before.length + inserted.length;
-      onChangeText(branch.id, next);
-      setDismissedSig("");
-      setCaretPos(nextCaret);
-      requestAnimationFrame(() => {
-        taRef.current?.focus();
-        taRef.current?.setSelectionRange(nextCaret, nextCaret);
-      });
-      return;
-    }
-    // Canvas node: attach structured node ref & remove raw @query trigger cleanly
-    onAttachNodeRef?.(branch.id, opt.node);
-    const trimmedAfter = after.startsWith(" ") ? after.slice(1) : after;
-    const next = `${before}${trimmedAfter}`;
-    const nextCaret = before.length;
-    onChangeText(branch.id, next);
+  const replaceAtCaret = (start: number, end: number, insert: string) => {
+    const el = taRef.current;
+    onChangeText(branch.id, text.slice(0, start) + insert + text.slice(end));
+    const pos = start + insert.length;
+    setCaretPos(pos);
     setDismissedSig("");
-    setCaretPos(nextCaret);
     requestAnimationFrame(() => {
-      taRef.current?.focus();
-      taRef.current?.setSelectionRange(nextCaret, nextCaret);
+      if (!el || taRef.current !== el || el.dataset.branch !== branch.id) return;
+      el.focus();
+      el.setSelectionRange(pos, pos);
     });
   };
-
+  const applyMentionOption = (opt: MentionOption) => {
+    if (!mentionTrigger) return;
+    if (opt.kind === "entry" && onAttachNodeRef) onAttachNodeRef(branch.id, opt.node);
+    const inserted = opt.kind === "skill" ? "/" + opt.name + " " : onAttachNodeRef ? "" : "entry://" + opt.node.id + " ";
+    replaceAtCaret(mentionTrigger.start, mentionTrigger.end, inserted);
+  };
   const triggerAtMenu = () => {
-    if (composerMode === "blocks") {
-      pmEditorRef.current?.insertAtCaret("@");
-      setDismissedSig("");
-      return;
-    }
     const el = taRef.current;
-    const pos = el ? el.selectionStart ?? text.length : text.length;
-    const prefix = pos > 0 && !/[\s\n]$/.test(text.slice(0, pos)) ? " @" : "@";
-    const next = `${text.slice(0, pos)}${prefix}${text.slice(pos)}`;
-    const nextCaret = pos + prefix.length;
-    onChangeText(branch.id, next);
-    setDismissedSig("");
-    setCaretPos(nextCaret);
-    requestAnimationFrame(() => {
-      el?.focus();
-      el?.setSelectionRange(nextCaret, nextCaret);
-    });
+    const pos = el?.selectionStart ?? text.length;
+    replaceAtCaret(pos, el?.selectionEnd ?? pos, pos && !/\s/.test(text[pos - 1]) ? " @" : "@");
   };
 
   const availableModels = useMemo(
@@ -553,17 +292,14 @@ export function Composer({
   const ringLevel = ctxPct == null ? "" : ctxPct >= 90 ? "danger" : ctxPct >= 75 ? "warn" : "";
 
   const { turnCount, latestTps } = useMemo(() => {
-    const withdrawn = new Set<string>();
-    for (const it of items) {
-      if (it.kind === "withdrawal" && it.target_id) withdrawn.add(it.target_id);
-    }
+
     let turns = 0;
     let tps: number | null = null;
     for (let i = items.length - 1; i >= 0; i -= 1) {
       const it = items[i];
-      if (it.kind === "user_message" && !withdrawn.has(it.id)) turns += 1;
-      if (tps == null && it.llm_call_id && callsById) {
-        const c = callsById.get(it.llm_call_id);
+      if (it.kind === "user" && !it.inbox_id) turns += 1;
+      if (tps == null && it.run_id && callsById) {
+        const c = callsById.get(it.run_id);
         if (c && c.net_tps != null && c.net_tps > 0) tps = c.net_tps;
       }
     }
@@ -766,7 +502,7 @@ export function Composer({
     const files = e.clipboardData?.files;
     if (files?.length) {
       e.preventDefault();
-      onUploadFiles(branch.id, files, taRef.current?.selectionStart ?? text.length);
+      onUploadFiles(branch.id, files);
     }
   };
 
@@ -787,16 +523,9 @@ export function Composer({
   const onDrop = (e: TargetedDragEvent<HTMLDivElement>) => {
     dragDepthRef.current = 0;
     setDragging(false);
-    if (e.defaultPrevented) return;
-    e.preventDefault();
-    if (e.dataTransfer?.files?.length) {
-      if (composerMode === "blocks") {
-        void uploadIntoPm(e.dataTransfer.files).then((embeds) => {
-          for (const em of embeds) pmEditorRef.current?.insertEmbed(em);
-        });
-      } else {
-        onUploadFiles(branch.id, e.dataTransfer.files, taRef.current?.selectionStart ?? text.length);
-      }
+    if (!e.defaultPrevented && e.dataTransfer?.files?.length) {
+      e.preventDefault();
+      onUploadFiles(branch.id, e.dataTransfer.files);
     }
   };
 
@@ -937,18 +666,21 @@ export function Composer({
         </div>
       )}
 
-      {error && <div class="composer-err">{error}</div>}
+      {error && <div class="composer-err" role="alert">{error}</div>}
+      {frozenPlan && <button type="button" class="btn-ghost btn-xs" onClick={onOpenContextXRay}>
+        <Icon n="eye" s={12} /> {locale === "zh" ? "已冻结输入" : "Frozen input"} · {frozenPlan}
+      </button>}
 
       <div
         class={`composer-box ${dragging ? "dragging" : ""}`}
         onDragEnter={onDragEnter}
-        onDragOver={(e) => e.preventDefault()}
+        onDragOver={(e) => { if (e.dataTransfer?.types.includes("Files")) e.preventDefault(); }}
         onDragLeave={onDragLeave}
         onDrop={onDrop}
       >
         {dragging && (
           <div class="drop-overlay">
-            {locale === "zh" ? "松开以上传并内联插入文件或图片" : "Drop any file or media to upload & embed inline"}
+            {locale === "zh" ? "松开以添加附件" : "Drop to attach files"}
           </div>
         )}
 
@@ -957,89 +689,26 @@ export function Composer({
             ref={mentionBoxRef}
             class="mention-popover no-scrollbar"
             role="listbox"
-            aria-label={mentionTrigger.kind === "/" ? t("Skills") : t("Canvas Nodes")}
+            id={"mentions-" + branch.id}
+            aria-label={mentionTrigger.kind === "/" ? t("Skills") : t("Files")}
           >
-            <div class="mention-head">
-              <span>{mentionTrigger.kind === "/" ? t("Skills") : `${t("Canvas Nodes")} / ${t("Files")}`}</span>
-              <span class="muted xs">↑↓ ↵</span>
-            </div>
-            {mentionOptions.length === 0 ? (
-              <div class="mention-empty muted small">
-                {mentionTrigger.kind === "/" ? t("No matching skills") : t("No matching nodes or files")}
-              </div>
-            ) : (
-              mentionOptions.map((opt, idx) => {
-                const active = idx === mentionIdx;
-                if (opt.kind === "skill") {
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      class={`mention-item ${active ? "is-active" : ""}`}
-                      onMouseEnter={() => setMentionIdx(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        applyMentionOption(opt);
-                      }}
-                    >
-                      <span class="mention-ic"><Icon n="bookOpen" s={13} /></span>
-                      <span class="mention-body">
-                        <span class="mention-title mono">/{opt.name}</span>
-                        {opt.subtitle && <span class="mention-sub truncate">{opt.subtitle}</span>}
-                      </span>
-                    </button>
-                  );
-                }
-                if (opt.kind === "node") {
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      class={`mention-item ${active ? "is-active" : ""}`}
-                      onMouseEnter={() => setMentionIdx(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        applyMentionOption(opt);
-                      }}
-                    >
-                      <span class="mention-ic"><Icon n={nodeRefIcon(opt.node.kind)} s={13} /></span>
-                      <span class="mention-body">
-                        <span class="mention-title truncate">{opt.node.title}</span>
-                        <span class="mention-sub">{t("Canvas Nodes")}</span>
-                      </span>
-                    </button>
-                  );
-                }
-                return (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    role="option"
-                    aria-selected={active}
-                    class={`mention-item ${active ? "is-active" : ""}`}
-                    onMouseEnter={() => setMentionIdx(idx)}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      applyMentionOption(opt);
-                    }}
-                  >
-                    <span class="mention-ic"><Icon n="fileText" s={13} /></span>
-                    <span class="mention-body">
-                      <span class="mention-title truncate">{opt.name}</span>
-                      <span class="mention-sub mono truncate">{opt.path}</span>
-                    </span>
-                  </button>
-                );
-              })
-            )}
+            <div class="mention-head"><span>{mentionTrigger.kind === "/" ? t("Skills") : t("Files")}</span><span class="muted xs">↑↓ ↵</span></div>
+            {mentionError || !mentionOptions.length ? <div class="mention-empty muted small" role="status">
+              {mentionError || (mentionLoading ? t("Loading…") : mentionTrigger.kind === "/" ? t("No matching skills") : t("No matching nodes or files"))}
+            </div> : mentionOptions.map((opt, idx) => (
+              <button key={opt.key} type="button" role="option" aria-selected={idx === mentionIdx}
+                id={"mention-" + branch.id + "-" + idx} tabIndex={-1}
+                class={"mention-item" + (idx === mentionIdx ? " is-active" : "")}
+                onMouseEnter={() => setMentionIdx(idx)} onMouseDown={(e) => e.preventDefault()} onClick={() => applyMentionOption(opt)}>
+                <span class="mention-ic"><Icon n={opt.kind === "skill" ? "bookOpen" : nodeRefIcon(opt.node.kind)} s={13} /></span>
+                <span class="mention-body"><span class="mention-title truncate">{opt.kind === "skill" ? "/" + opt.name : opt.node.title}</span>
+                  <span class="mention-sub truncate">{opt.subtitle}</span></span>
+              </button>
+            ))}
           </div>
         )}
 
-        {(visibleAttachments.length > 0 || nodeRefs.length > 0) && (
+        {(attachments.length > 0 || nodeRefs.length > 0) && (
           <div class="attach-strip">
             {nodeRefs.map((nr) => (
               <div key={nr.id} class="attach-chip is-node-ref" title={nr.title}>
@@ -1054,7 +723,7 @@ export function Composer({
                 </button>
               </div>
             ))}
-            {visibleAttachments.map((a) => (
+            {attachments.map((a) => (
               <div key={a.id} class="attach-chip">
                 {a.preview ? (
                   <img src={a.preview} alt={a.name} />
@@ -1062,6 +731,7 @@ export function Composer({
                   <span class="attach-kind mono">{a.kind}</span>
                 )}
                 <span class="truncate">{a.name}</span>
+                <SavePart path={`/uploads/${encodeURIComponent(a.id)}`} filename={a.name} />
                 <button
                   type="button"
                   aria-label={`Remove ${a.name}`}
@@ -1074,93 +744,14 @@ export function Composer({
           </div>
         )}
 
-        {composerMode === "blocks" ? (
-          <div class="composer-block-flow no-scrollbar">
-            <NotionEditor
-              key={`pm-composer:${branch.id}`}
-              mode="composer"
-              initialMarkdown={text}
-              readOnly={sending}
-              showGutter={false}
-              compact
-              placeholder={
-                running
-                  ? t("Steer running chat…")
-                  : locale === "zh"
-                    ? "输入消息…（粘贴/拖入图片或文件即图文混排，/ 技能，@ 引用，Shift+Enter 换行）"
-                    : "Message… (paste/drop media inline, / skills, @ refs, Shift+Enter newline)"
-              }
-              editorRef={pmEditorRef}
-              onChange={(pmDoc, md) => {
-                lastEmittedMdRef.current = md;
-                const nextRefs = collectEmbeddedRefs(pmDoc);
-                const prevRefs = prevInlineRefsRef.current;
-                // If an inline embed was deleted via Backspace/Cut/Undo, prune its backing draft attachment too.
-                if (attachments.length > 0) {
-                  for (const a of attachments) {
-                    const vp = normalizeVfsKey(a.vfs_path);
-                    const bh = normalizeBlobKey(a.blob_hash);
-                    const wasVfs = Boolean(vp && prevRefs.vfsPaths.has(vp));
-                    const stillVfs = Boolean(vp && nextRefs.vfsPaths.has(vp));
-                    const wasBlob = Boolean(bh && prevRefs.blobHashes.has(bh));
-                    const stillBlob = Boolean(bh && nextRefs.blobHashes.has(bh));
-                    if ((wasVfs && !stillVfs) || (wasBlob && !stillBlob)) {
-                      onRemoveAttachment(branch.id, a.id);
-                    }
-                  }
-                }
-                prevInlineRefsRef.current = nextRefs;
-                setInlineRefs(nextRefs);
-                onChangeText(branch.id, md);
-              }}
-              onSubmit={() => {
-                if (hasPayload && !busy) onSubmit(branch.id, !running);
-              }}
-              onUploadFiles={(files) => uploadIntoPm(files)}
-              onRemoveEmbed={(attrs) => {
-                const vp = normalizeVfsKey(attrs.vfsPath || (attrs.uri?.startsWith("vfs://") ? attrs.uri : null));
-                const bh = normalizeBlobKey(attrs.blobHash || (attrs.uri?.startsWith("blob://") ? attrs.uri : null));
-                const matched = attachments.find(
-                  (a) =>
-                    (vp && normalizeVfsKey(a.vfs_path) === vp) ||
-                    (bh && normalizeBlobKey(a.blob_hash) === bh)
-                );
-                if (matched) onRemoveAttachment(branch.id, matched.id);
-              }}
-              onMentionChange={(sig) => {
-                setPmMention(sig);
-                if (!sig) setDismissedSig("");
-              }}
-              mentionOpen={mentionOpen}
-              onMentionKeyDown={(e) => {
-                if (!mentionOpen) return false;
-                if (e.key === "ArrowDown" && mentionOptions.length > 0) {
-                  e.preventDefault();
-                  setMentionIdx((i) => (i + 1) % mentionOptions.length);
-                  return true;
-                }
-                if (e.key === "ArrowUp" && mentionOptions.length > 0) {
-                  e.preventDefault();
-                  setMentionIdx((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
-                  return true;
-                }
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  setDismissedSig(triggerSig);
-                  return true;
-                }
-                if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && mentionOptions[mentionIdx]) {
-                  e.preventDefault();
-                  applyMentionOption(mentionOptions[mentionIdx]);
-                  return true;
-                }
-                return false;
-              }}
-            />
-          </div>
-        ) : (
+
           <textarea
             ref={taRef}
+            data-branch={branch.id}
+            aria-label={locale === "zh" ? "消息" : "Message"}
+            aria-autocomplete="list"
+            aria-controls={mentionOpen ? "mentions-" + branch.id : undefined}
+            aria-activedescendant={mentionOpen && mentionOptions[mentionIdx] ? "mention-" + branch.id + "-" + mentionIdx : undefined}
             class="no-scrollbar"
             rows={1}
             value={text}
@@ -1181,7 +772,6 @@ export function Composer({
             onKeyDown={onKeyDown}
             onPaste={onPaste}
           />
-        )}
 
         <div class="composer-actions">
           <div class="row gap-1 composer-left">
@@ -1193,31 +783,12 @@ export function Composer({
               onChange={(e) => {
                 const picked = e.currentTarget.files;
                 if (picked && picked.length > 0) {
-                  if (composerMode === "blocks") {
-                    void uploadIntoPm(picked).then((embeds) => {
-                      for (const em of embeds) pmEditorRef.current?.insertEmbed(em);
-                    });
-                  } else {
-                    onUploadFiles(branch.id, picked, taRef.current?.selectionStart ?? text.length);
-                  }
+                  onUploadFiles(branch.id, picked);
                 }
                 e.currentTarget.value = "";
               }}
             />
-            {composerMode === "blocks" && (
-              <button
-                type="button"
-                class="composer-icon-btn"
-                title={locale === "zh" ? "插入块（标题 / 待办 / 代码 / 图片 / 文件 / Block）" : "Insert block (heading, todo, code, media, block)"}
-                aria-label={locale === "zh" ? "插入块" : "Insert block"}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={(e) => {
-                  pmEditorRef.current?.openInsertMenu(e.currentTarget.getBoundingClientRect());
-                }}
-              >
-                <Icon n="plus" s={14} />
-              </button>
-            )}
+
             <button
               type="button"
               class="composer-icon-btn"
@@ -1226,8 +797,8 @@ export function Composer({
                 uploading
                   ? t("Uploading…")
                   : locale === "zh"
-                    ? "插入图片或任意文件（同步存入 VFS /tmp/uploads）"
-                    : "Upload & embed image or file (saved to VFS /tmp/uploads)"
+                    ? "添加图片或文件"
+                    : "Attach an image or file"
               }
               aria-label={locale === "zh" ? "插入图片或文件" : "Upload file"}
               onClick={() => fileRef.current?.click()}
@@ -1237,34 +808,18 @@ export function Composer({
             <button
               type="button"
               class="composer-icon-btn"
-              title={locale === "zh" ? "引用块或 VFS 文件 (@)" : "Reference block or VFS file (@)"}
-              aria-label={locale === "zh" ? "引用块或 VFS 文件" : "Reference block or VFS file"}
+              title={locale === "zh" ? "引用工作区条目 (@)" : "Reference workspace entry (@)"}
+              aria-label={locale === "zh" ? "引用工作区条目" : "Reference workspace entry"}
               onClick={triggerAtMenu}
             >
               <Icon n="atSign" s={14} />
             </button>
-            <button
-              type="button"
-              class={`composer-icon-btn ${composerMode === "blocks" ? "is-active-toggle" : ""}`}
-              title={
-                composerMode === "blocks"
-                  ? locale === "zh"
-                    ? "当前：所见即所得块流（点击切换为 Markdown 源码）"
-                    : "Mode: Rich Blocks (click for Markdown source)"
-                  : locale === "zh"
-                    ? "当前：Markdown 源码（点击切换为所见即所得块流）"
-                    : "Mode: Markdown Source (click for Rich Blocks)"
-              }
-              aria-label={locale === "zh" ? "切换块流/源码模式" : "Toggle block flow / markdown mode"}
-              onClick={toggleComposerMode}
-            >
-              <Icon n={composerMode === "blocks" ? "layers" : "code"} s={14} />
-            </button>
+
             {onOpenContextXRay && (
               <button
                 type="button"
                 class="composer-icon-btn"
-                title={locale === "zh" ? "上下文透视 (查看模型实际可见的全部内容)" : "Context X-Ray (inspect 100% of model context)"}
+                title={locale === "zh" ? "预览或冻结下一次模型输入" : "Preview or freeze the next model input"}
                 aria-label={locale === "zh" ? "上下文透视" : "Context X-Ray"}
                 onClick={onOpenContextXRay}
               >
@@ -1428,7 +983,7 @@ export function Composer({
               <button
                 type="button"
                 class="send-circle"
-                disabled={busy || (branch.status !== "paused" && queuedCount === 0 && !hasUnansweredUserInput)}
+                disabled={busy || (!frozenPlan && branch.status !== "paused" && queuedCount === 0 && !hasUnansweredUserInput)}
                 title={branch.status === "paused" ? t("Resume") : t("Run")}
                 aria-label={branch.status === "paused" ? t("Resume") : t("Run")}
                 onClick={() => onSubmit(branch.id, true)}
@@ -1461,15 +1016,15 @@ export function Composer({
               {diag && (() => {
                 const cb = diag.context_breakdown;
                 const kinds = Object.entries(cb.by_kind).sort((a, b) => b[1].payload_bytes - a[1].payload_bytes);
-                const totalBytes = Math.max(1, cb.total_payload_bytes);
+                const totalBytes = Math.max(1, cb.payload_bytes);
                 return (
                   <div class="diag-body small">
                     <div class="obs-section">
                       <div class="obs-sec-head">
                         <span class="muted">{t("Context composition")}</span>
                         <span class="mono muted">
-                          {cb.total_items} {t("items")} / {formatBytesCompact(cb.total_payload_bytes)}
-                          {cb.total_attachment_bytes > 0 ? ` + ${formatBytesCompact(cb.total_attachment_bytes)} ${t("media")}` : ""}
+                          {cb.truncated ? cb.sampled_messages + "/" + cb.total_messages : cb.total_messages} {t("items")} / {formatBytesCompact(cb.payload_bytes)}
+                          {cb.referenced_media_bytes > 0 ? ` + ${formatBytesCompact(cb.referenced_media_bytes)} ${t("media")}` : ""}
                         </span>
                       </div>
                       {kinds.length > 0 && (
@@ -1508,12 +1063,12 @@ export function Composer({
                       </div>
                     )}
 
-                    {cb.missing_attachment_ids.length > 0 && (
+                    {cb.missing_parts.length > 0 && (
                       <div class="obs-warn-row xs">
                         <Icon n="alert" s={12} />
                         <span>
                           {t("Missing attachments")}:{" "}
-                          <strong class="mono">{cb.missing_attachment_ids.length}</strong>
+                          <strong class="mono">{cb.missing_parts.length}</strong>
                         </span>
                       </div>
                     )}
@@ -1543,7 +1098,7 @@ export function Composer({
                           {t("Pending background events")} ({diag.state_machine.pending_codemode_events.length})
                         </div>
                         {diag.state_machine.pending_codemode_events.slice(0, 5).map((ev) => (
-                          <div key={ev.id} class="meta-inline mono xs muted">
+                          <div key={ev.inbox_id} class="meta-inline mono xs muted">
                             <span>{ev.task_id}</span>
                             <span>{ev.event} #{ev.sequence}</span>
                           </div>
@@ -1554,29 +1109,28 @@ export function Composer({
                     <div class="meta-inline mono xs muted">
                       <span>needs_model:{diag.state_machine.needs_model ? "yes" : "no"}</span>
                       <span>subs:{diag.state_machine.active_subscribers}</span>
-                      <span>sync_vec:{diag.sync_vectors.length}</span>
+                      <span>{locale === "zh" ? "分支头" : "Heads"} {diag.heads.length}</span>
                     </div>
 
-                    {cb.top_items.length > 0 && (
+                    {cb.top_messages.length > 0 && (
                       <details class="obs-l3-details">
                         <summary class="obs-l3-summary xs" style="justify-content:flex-start">
                           <Icon n="chevron" s={11} cls="chev" />
-                          <span>{t("Top heavy items")} ({cb.top_items.length})</span>
+                          <span>{t("Top heavy items")} ({cb.top_messages.length})</span>
                         </summary>
                         <div class="diag-top-list">
-                          {cb.top_items.map((it) => {
-                            const nodeLabel = nodeNameById?.get(it.origin_node_id) || it.origin_node_id.slice(0, 8);
+                          {cb.top_messages.map((it) => {
                             return (
-                              <div key={it.item_id} class="diag-top-row xs">
+                              <div key={it.message_id} class="diag-top-row xs">
                                 <div class="row gap-1" style="justify-content:space-between">
                                   <span class="row gap-1" style="min-width:0">
                                     <span class="pill mono">#{it.position}</span>
                                     <span class={`kind-badge kind-${it.kind} mono`}>{it.kind}</span>
-                                    {clusterNodes.length > 1 && <span class="muted mono">@{nodeLabel}</span>}
+
                                   </span>
                                   <span class="mono muted" style="flex-shrink:0">
                                     {formatBytesCompact(it.payload_bytes)}
-                                    {it.attachment_bytes > 0 ? ` + ${formatBytesCompact(it.attachment_bytes)}` : ""}
+                                    {it.media_bytes > 0 ? ` + ${formatBytesCompact(it.media_bytes)}` : ""}
                                   </span>
                                 </div>
                                 {it.preview && <div class="muted truncate">{it.preview}</div>}
@@ -1626,7 +1180,7 @@ export function Composer({
               <button
                 type="button"
                 class="telemetry-bar telemetry-diag-btn"
-                title={locale === "zh" ? "上下文透视 (0% 黑箱)" : "Context X-Ray (0% Black-Box)"}
+                title={locale === "zh" ? "上下文透视" : "Context X-Ray"}
                 onClick={onOpenContextXRay}
               >
                 <Icon n="eye" s={12} />

@@ -934,17 +934,19 @@ impl Hub {
     }
 }
 
-pub async fn subscribe_global(State(app): State<App>) -> Response {
-    let (tx, rx) = app.streams.subscribe_global();
-    sse_response(futures_util::stream::unfold(
-        (true, tx, rx, app),
-        |(mut send_ready, tx, mut rx, app)| async move {
-            if send_ready {
-                send_ready = false;
-                return Some((
-                    Bytes::from_static(b"event: ready\ndata: {}\n\n"),
-                    (send_ready, tx, rx, app),
-                ));
+pub async fn subscribe_global(State(app): State<App>) -> Result<Response> {
+    // Register on the writer thread so every change after this read is already queued.
+    let (rx, cursor) = app
+        .db
+        .call(crate::store::Store::open_workspace_stream)
+        .await?;
+    Ok(sse_response(futures_util::stream::unfold(
+        (Some(cursor), rx, app),
+        |(ready, mut rx, app)| async move {
+            let cursor_frame =
+                |name, cursor| text_frame(name, &json!({"commit_cursor":cursor}).to_string());
+            if let Some(cursor) = ready {
+                return Some((cursor_frame("ready", cursor), (None, rx, app)));
             }
             let received = tokio::select! {
                 biased;
@@ -955,13 +957,19 @@ pub async fn subscribe_global(State(app): State<App>) -> Response {
                 Ok(msg) => msg.frame,
                 Err(RecvError::Lagged(_)) => {
                     app.streams.record_lagged();
-                    Bytes::from_static(b"event: resync\ndata: {}\n\n")
+                    let (fresh, cursor) = app
+                        .db
+                        .call(crate::store::Store::open_workspace_stream)
+                        .await
+                        .ok()?;
+                    rx = fresh;
+                    cursor_frame("resync", cursor)
                 }
                 Err(RecvError::Closed) => return None,
             };
-            Some((frame, (send_ready, tx, rx, app)))
+            Some((frame, (None, rx, app)))
         },
-    ))
+    )))
 }
 
 pub enum NextBranchNotice {

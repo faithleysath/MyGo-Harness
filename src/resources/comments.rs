@@ -186,7 +186,7 @@ async fn get_comments(
         .query_map(params![id, q.after, q.status, q.revision_id, limit as i64 + 1], comment_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
         let next = next_cursor(&mut comments, limit, |c| c.id);
-        Ok(json!({"comments":comments,"next":next}))
+        Ok(json!({"comments":comments,"next":next,"commit_cursor":crate::store::commit_cursor(&s.conn)?}))
     }).await?;
     Ok(Json(page))
 }

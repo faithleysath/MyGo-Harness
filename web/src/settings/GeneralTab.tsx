@@ -1,14 +1,10 @@
 import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "../api.ts";
 import { useI18n } from "../i18n.ts";
 import type { LocalePref } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
 import type { ThemePref } from "../types.ts";
-import { ConfirmDialog, Spinner } from "../ui.tsx";
-import type { ToastItem } from "../ui.tsx";
-
-type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
+import { ConfirmDialog } from "../ui.tsx";
 
 function SettingRow({
   title,
@@ -35,37 +31,18 @@ export function GeneralTab({
   localePref,
   onSetThemePref,
   onSetLocalePref,
-  onToast,
+  onOpenStorage,
   onSignOut,
 }: {
   themePref: ThemePref;
   localePref: LocalePref;
   onSetThemePref: (pref: ThemePref) => void;
   onSetLocalePref: (pref: LocalePref) => void;
-  onToast?: ToastFn;
+  onOpenStorage: () => void;
   onSignOut: () => void;
 }) {
-  const { t } = useI18n();
-  const [gcBusy, setGcBusy] = useState(false);
+  const { locale, t } = useI18n();
   const [confirmSignOut, setConfirmSignOut] = useState(false);
-
-  const handleStorageCleanup = async () => {
-    if (gcBusy) return;
-    setGcBusy(true);
-    try {
-      const res = await apiFetch<{ removed_commits: number }>("/graph/gc", { method: "POST" });
-      onToast?.(
-        res.removed_commits > 0
-          ? `${t("Cleaned orphan commits")}: ${res.removed_commits}`
-          : t("No unreachable orphan commits to clean"),
-        "ok"
-      );
-    } catch (e) {
-      onToast?.(errorMessage(e), "danger");
-    } finally {
-      setGcBusy(false);
-    }
-  };
 
   return (
     <div class="tab-stack">
@@ -117,16 +94,11 @@ export function GeneralTab({
 
       <SettingRow
         title={t("Storage maintenance")}
-        desc={t("Clean up unused history records")}
+        desc={locale === "zh" ? "服务会自动回收过期的上传、输入计划和超过宽限期的无引用文件内容。" : "The daemon automatically cleans up expired uploads and staged plans, and reclaims unreferenced file data after a grace period."}
       >
-        <button
-          type="button"
-          class="btn-ghost btn-sm"
-          disabled={gcBusy}
-          onClick={() => void handleStorageCleanup()}
-        >
-          {gcBusy ? <Spinner size={12} /> : <Icon n="trash" s={13} />}
-          <span>{gcBusy ? t("Cleaning…") : t("Clean up")}</span>
+        <button type="button" class="btn-ghost btn-sm" onClick={onOpenStorage}>
+          <Icon n="layers" s={13} />
+          <span>{locale === "zh" ? "查看存储用量" : "View storage usage"}</span>
         </button>
       </SettingRow>
 

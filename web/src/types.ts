@@ -47,222 +47,45 @@ export type WorkspaceRoute = "branch" | "canvas" | "doc" | "library" | "usage";
 export type SseStatus = "open" | "reconnecting";
 export type BranchStatus = "idle" | "running" | "pausing" | "paused";
 
-export interface CardLayoutView {
-  x: number;
-  y: number;
-  collapsed: boolean;
-  color: string;
-  pinned: boolean;
-}
-
-export interface TurnSteerView {
-  kind: "event" | "user" | string;
-  text: string;
-  source?: string;
-}
-
-export interface GraphCardView {
-  card_id: string;
-  kind: "turn" | "checkpoint" | "context_snapshot" | "meta_marker" | string;
-  root_commit_id: string;
-  head_commit_id: string;
-  commit_ids: string[];
-  depth: number;
-  created_at: number;
-  attached: boolean;
-  title?: string;
-  user_preview?: string;
-  assistant_preview?: string;
-  text_preview?: string;
-  source?: string;
-  steers?: TurnSteerView[];
-  is_external_event: boolean;
-  char_len?: number;
-  step_count: number;
-  tool_call_count: number;
-  attachment_count: number;
-  model_id?: string;
-  total_cost_nano_usd: number;
-  status: string;
-  payload?: Record<string, unknown>;
-  layout: CardLayoutView;
-}
-
-export interface GraphEdgeView {
-  from_card_id: string;
-  to_card_id: string;
-  parent_commit_id: string;
-  child_commit_id: string;
-  ord: number;
-  edge_kind: "primary" | "secondary" | "checkpoint" | string;
-}
-
-export interface GraphBranchPointer {
-  id: string;
-  canvas_id: string;
-  title: string;
-  head_commit_id: string | null;
-  head_card_id: string | null;
-  status: BranchStatus;
-  model_id: string;
-  runner_node_id?: string | null;
-}
-
-export interface PlacementView {
-  canvas_id: string;
-  target_kind: "block" | "turn" | "commit" | string;
-  target_id: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  collapsed: boolean;
-  color: string;
-}
-
-export interface BlockView {
-  id: string;
-  kind:
-    | "canvas"
-    | "doc"
-    | "artifact"
-    | "file"
-    | "paragraph"
-    | "heading"
-    | "code"
-    | "quote"
-    | "callout"
-    | "list_item"
-    | "todo"
-    | "divider"
-    | "embed"
-    | string;
-  parent_id: string | null;
-  order_key: string;
-  title: string;
-  props: Record<string, unknown>;
-  blob_hash: string | null;
-  vfs_path: string | null;
-  content_hash: string;
-  open_comment_count: number;
-  total_comment_count: number;
-  child_count: number;
-  created_at: number;
-  updated_at: number;
-}
-
 export interface CanvasTreeItem {
   id: string;
   parent_id: string | null;
-  order_key: string;
   title: string;
-  branch_count: number;
-  child_canvas_count: number;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface BlockCommentAnchor {
-  type?: "element" | "text" | "pin" | "slide" | "cell" | "line" | "block" | string;
-  selector?: string;
-  quote?: string;
-  xPct?: number;
-  yPct?: number;
-  slide?: number;
-  row?: number;
-  col?: number;
-  line?: number;
-  sub_block_id?: string;
-  [k: string]: unknown;
-}
-
-export interface BlockCommentView {
-  id: string;
-  block_id: string;
-  author: string;
-  anchor: BlockCommentAnchor;
-  body: string;
-  status: "open" | "resolved" | string;
-  reply: string;
-  resolved_by_commit_id?: string | null;
-  created_at: number;
+  path: string;
   updated_at: number;
 }
 
 export interface VfsSnapshotEntry {
   path: string;
+  entry_id: string | null;
+  kind: string;
+  revision_id: string | null;
   mime_type: string;
-  content_hash: string;
+  content_hash: string | null;
   byte_len: number;
+  meta_json: Record<string, unknown>;
+  payload_json: unknown;
 }
 
 export interface VfsSnapshotView {
   id: string;
   root_path: string;
-  commit_id?: string | null;
-  branch_id?: string | null;
+  root_entry_id: string | null;
+  root_kind: string;
+  branch_id: string | null;
   label: string;
-  files: VfsSnapshotEntry[];
+  file_count: number;
+  entries?: VfsSnapshotEntry[];
   created_at: number;
 }
 
-export interface VfsSnapshotDetailResp {
-  snapshot: VfsSnapshotView;
-  contents: Record<string, string>;
-}
-
-export interface CanvasLinkView {
-  canvas_id: string;
-  from_id: string;
-  to_id: string;
-  label: string;
-}
-
-export interface BlockKindDescriptor {
-  kind: string;
-  label: string;
-  icon: string;
-  color: string;
-  builtin: boolean;
-  ext_id?: string | null;
-  card_ui?: string | null;
-  default_w: number;
-  default_h: number;
-  schema: Record<string, unknown>;
-}
-
-export interface GraphPointerEdgeView {
-  pointer_id: string;
-  direction: "in" | "out" | string;
-  from_block_id: string;
-  to_card_id: string;
-  commit_id: string;
-  target_kind: string;
-  target_title: string;
-  snapshot_hash: string;
-  stale: boolean;
-  target_deleted: boolean;
-  watch_muted: boolean;
-}
-
-export interface PointerView {
-  id: string;
-  commit_id: string;
-  direction: "in" | "out" | string;
-  target_block_id: string;
-  target_kind: string;
-  target_title: string;
-  snapshot_hash: string;
-  comments_hash: string;
-  watch_muted: boolean;
-  live_hash?: string | null;
-  live_comments_hash?: string | null;
-  stale: boolean;
-  target_deleted: boolean;
-  snapshot_payload?: Record<string, unknown> | null;
-}
-
 export interface VfsEntryInfo {
+  entry_id: string | null;
+  parent_id: string | null;
+  revision_id: string | null;
+  heads: string[];
+  place_ts: string;
+  meta_json: Record<string, unknown>;
   path: string;
   parent_dir: string;
   name: string;
@@ -276,6 +99,7 @@ export interface VfsEntryInfo {
 
 export interface VfsReadResp {
   entry: VfsEntryInfo;
+  truncated: boolean;
   is_binary: boolean;
   content: string | null;
   content_base64: string | null;
@@ -292,7 +116,12 @@ export interface SkillSummary {
 
 export interface SkillFileDetail {
   path: string;
-  content: string;
+  entry_id: string;
+  revision_id: string | null;
+  heads: string[];
+  content: string | null;
+  truncated: boolean;
+  content_hash: string | null;
   byte_len: number;
   mime_type: string;
 }
@@ -302,112 +131,55 @@ export interface SkillDetailResp {
   files: Record<string, SkillFileDetail>;
 }
 
-export interface BlockDetailResp {
-  block: BlockView;
-  children: BlockView[];
-  markdown?: string | null;
-  comments: BlockCommentView[];
-  placement?: PlacementView | null;
-  files: VfsEntryInfo[];
-  snapshots: VfsSnapshotView[];
-}
-
-export interface GlobalGraphView {
-  canvas_id: string | null;
-  canvases: CanvasTreeItem[];
-  active_branch_id: string | null;
-  branches: GraphBranchPointer[];
-  active_order: string[];
-  active_ancestor_card_ids: string[];
-  covered_card_ids: string[];
-  cards: GraphCardView[];
-  edges: GraphEdgeView[];
-  blocks: BlockView[];
-  placements: PlacementView[];
-  canvas_links: CanvasLinkView[];
-  pointers: GraphPointerEdgeView[];
-  block_kinds: BlockKindDescriptor[];
-}
-
-export interface GraphSearchResult {
-  type: "branch" | "commit" | "block" | "skill";
-  id: string;
-  card_id?: string;
-  commit_id?: string | null;
-  block_id?: string;
-  canvas_id?: string;
-  path?: string;
-  kind?: string;
-  label: string;
-  sub: string;
-}
-
-export interface GraphSearchResp {
-  results: GraphSearchResult[];
-}
-
-export interface ContextPreviewMedia {
-  kind: string;
-  filename?: string;
-  mime_type: string;
-  degraded: boolean;
-  vfs_path?: string;
-  blob_hash?: string;
-  attachment_id?: string;
-  note?: string;
-}
-
 export interface ContextPreviewSegment {
-  index: number;
-  role: string;
-  category: string;
-  source_label: string;
-  commit_id?: string;
-  item_id?: string;
-  block_id?: string;
-  pointer_id?: string;
-  turn_id?: string;
-  est_tokens: number;
-  cached: boolean;
-  content_preview: string;
-  media_items?: ContextPreviewMedia[];
-}
-
-export interface ContextPreviewBudget {
-  system_tokens: number;
-  tools_tokens: number;
-  history_tokens: number;
-  pointers_and_deltas_tokens: number;
-  ephemeral_tokens: number;
-  total_tokens: number;
-  cached_prefix_tokens: number;
-  cache_breakpoint_index: number | null;
-}
-
-export interface ContextPreviewSystemSegment {
   source: string;
-  label: string;
-  text: string;
-  est_tokens: number;
+  kind: string;
+  origin: string | null;
+  role: string;
+  status: string;
+  reason?: string;
+  cache_breakpoint: boolean;
+  media_sources: number[];
+  insertions: { offset: number; media: number }[];
+  wire: string;
 }
 
-export interface ContextPreviewToolSummary {
-  name: string;
-  est_tokens: number;
-  description: string;
+export interface PlanDependency {
+  target_kind: string;
+  target_id: string;
+  seen_revision_id: string;
+  deps_json: unknown;
+  comments_hash: string;
 }
 
 export interface ContextPreviewResp {
   branch_id: string;
+  head_message_id: string | null;
+  inbox_ids: string[];
+  plan_id: string | null;
+  state: "preview" | "staged" | "committed" | "expired";
+  preview_fingerprint: string;
+  expires_at: number | null;
   model_id: string;
-  model_key: string;
   protocol: string;
-  context_window_tokens: number | null;
-  modalities: Record<string, unknown>;
-  budget: ContextPreviewBudget;
-  system_segments: ContextPreviewSystemSegment[];
-  tools_summary: ContextPreviewToolSummary[];
+  renderer_version: number;
+  est_input_tokens: number;
+  wire_bytes: number;
   segments: ContextPreviewSegment[];
+  media: { blob_hash: string; filename: string; mime_type: string; byte_len: number }[];
+  dependencies: PlanDependency[];
+  system_sources: unknown[];
+  local_prefix: { plan_id: string | null; proven_bytes: number };
+  protocol_breakpoints: number[];
+  upstream_receipt: {
+    run_id: string;
+    attempt_no: number;
+    outcome: RunOutcome;
+    cache_read_tokens: number | null;
+    cache_write_tokens: number | null;
+    cache_write_1h_tokens: number | null;
+    input_uncached_tokens: number | null;
+  } | null;
 }
 
 export interface ExtensionUiMount {
@@ -465,28 +237,13 @@ export interface ExtensionFilesResp {
   files: Record<string, string | { base64: string }>;
 }
 
-export interface TurnDetailCommitRow {
-  commit_id: string;
-  depth: number;
-  commit_kind: string;
-  item_id: string | null;
-  kind: string | null;
-  payload: HistoryPayload | null;
-  llm_call_id: string | null;
-}
-
-export interface TurnDetailResp {
-  turn_id: string;
-  commits: TurnDetailCommitRow[];
-}
-
 export type BranchExtensionEntry =
   | string
   | { id: string; enabled?: boolean; config?: Record<string, unknown> };
 
 export interface BranchInfo {
   id: string;
-  canvas_id: string;
+  directory_id: string;
   title: string;
   created_at: number;
   updated_at: number;
@@ -496,7 +253,8 @@ export interface BranchInfo {
   last_error: string;
   model_id: string;
   extensions?: BranchExtensionEntry[];
-  head_commit_id: string | null;
+  heads: string[];
+  head_message_id: string | null;
   runner_node_id: string | null;
 }
 
@@ -610,7 +368,7 @@ export interface PeerConnectionInfo {
 
 export interface PeerWorkload {
   active_branches: number;
-  active_tasks: number;
+  codemode_tasks: number;
 }
 
 export interface PeerSyncView {
@@ -949,6 +707,8 @@ export interface CallMetrics {
   upstream?: CallUpstreamInfo;
 }
 
+export type RunOutcome = "running" | "ok" | "error" | "cancelled" | "unknown";
+
 export interface LlmCallInfo {
   id: string;
   branch_id: string | null;
@@ -960,7 +720,9 @@ export interface LlmCallInfo {
   started_at: number;
   finished_at: number | null;
   duration_ms?: number | null;
-  status: string;
+  outcome: RunOutcome;
+  plan_id: string;
+  attempt_no: number;
   upstream_response_id: string | null;
   http_status: number | null;
   error_summary: string | null;
@@ -991,11 +753,10 @@ export interface ContentBlock {
   type?: string;
   text?: string;
   refusal?: string;
-  attachment_id?: string;
-  blob_hash?: string;
+  upload_id?: string;
+  source?: { owner_kind: string; owner_id: string; slot: string };
   filename?: string;
   mime_type?: string;
-  vfs_path?: string;
   [k: string]: unknown;
 }
 
@@ -1005,9 +766,17 @@ export type HistoryPayload = {
   content?: string | ContentBlock[];
   name?: string;
   call_id?: string;
+  call_message_id?: string;
+  origin_node_id?: string;
   arguments?: string;
   output?: string | ContentBlock[];
-  summary?: Array<{ text?: string }>;
+  summary?: string | Array<{ text?: string }>;
+  source_head?: string;
+  source_message_id?: string;
+  kind?: string;
+  payload?: HistoryPayload;
+  covered_head?: string;
+  covered_count?: number;
   task_id?: string;
   event?: string;
   sequence?: number;
@@ -1019,21 +788,22 @@ export interface HistoryItem {
   id: string;
   kind: string;
   payload: HistoryPayload;
-  target_id: string | null;
-  llm_call_id: string | null;
-  created_at?: number;
-  origin_node_id?: string;
+  parent_id: string | null;
+  inbox_id?: string;
+  run_id: string | null;
+  turn_id: string | null;
+  created_at: number;
 }
 
 export interface ContextItem {
   position: number;
-  commit_id?: string;
-  kind?: string;
-  item_id: string | null;
-  llm_call_id: string | null;
+  message_id: string;
+  parent_id: string | null;
+  kind: string;
+  run_id: string | null;
+  turn_id: string | null;
   payload: HistoryPayload;
-  created_at?: number;
-  origin_node_id?: string;
+  created_at: number;
 }
 
 export interface DraftItem {
@@ -1047,12 +817,12 @@ export interface DraftItem {
 }
 
 export interface ActiveDraft {
-  llm_call_id: string;
+  run_id: string;
   items: DraftItem[];
 }
 
 export interface DraftStartedEvent {
-  llm_call_id: string;
+  run_id: string;
   output_index: number;
   kind?: string;
   name?: string | null;
@@ -1060,7 +830,7 @@ export interface DraftStartedEvent {
 }
 
 export interface DraftDeltaEvent {
-  llm_call_id: string;
+  run_id: string;
   output_index: number;
   field: "text" | "reasoning" | "arguments" | string;
   delta?: string;
@@ -1186,13 +956,14 @@ export interface RuntimeSnapshot {
     journal_mode: string;
     rows: {
       branches: number;
-      commits: number;
-      items: number;
-      llm_calls: number;
-      attachments: number;
+      messages: number;
+      inbox: number;
+      input_plans: number;
+      runs: number;
+      blobs: number;
     };
-    attachment_bytes: number;
-    missing_attachments: number;
+    blob_bytes: number;
+    missing_blobs: number;
     writer: WriterStatsSnapshot;
   };
   pools: {
@@ -1234,12 +1005,12 @@ export interface RuntimeSnapshot {
 }
 
 export interface PendingCodemodeEventView {
-  id: string;
+  inbox_id: string;
   created_at: number;
   task_id: string;
   event: string;
   sequence: number;
-  notify: boolean;
+
 }
 
 export interface KindBreakdown {
@@ -1249,17 +1020,17 @@ export interface KindBreakdown {
 
 export interface TopContextItemDiag {
   position: number;
-  item_id: string;
+  message_id: string;
   kind: string;
   payload_bytes: number;
-  attachment_bytes: number;
+  media_bytes: number;
   created_at: number;
-  origin_node_id: string;
-  preview: string;
+  preview: string | null;
 }
 
 export interface CacheBreakDiag {
-  call_id: string;
+  plan_id: string;
+  run_id: string;
   started_at: number;
   input_end_position: number | null;
   prev_input_end_position: number | null;
@@ -1270,18 +1041,15 @@ export interface CacheBreakDiag {
   idle_ms?: number;
 }
 
-export interface SyncVectorEntry {
-  node_id: string;
-  seq: number;
-}
 
 export interface BranchDiagnostics {
   branch_id: string;
   model_id: string;
-  protocol: string;
-  head_commit_id: string | null;
+  protocol: string | null;
+  head_message_id: string | null;
+  heads: string[];
   state_machine: {
-    needs_model: boolean;
+    needs_model: boolean | null;
     view_token: string;
     active_subscribers: number;
     active_draft_bytes: number;
@@ -1289,20 +1057,18 @@ export interface BranchDiagnostics {
     pending_codemode_events: PendingCodemodeEventView[];
   };
   context_breakdown: {
-    total_items: number;
-    total_payload_bytes: number;
-    total_attachment_bytes: number;
-    missing_attachment_ids: string[];
+    total_messages: number;
+    sampled_messages: number;
+    truncated: boolean;
+    payload_bytes: number;
+    referenced_media_bytes: number;
+    missing_parts: { message_id: string; slot: string; byte_len: number }[];
     by_kind: Record<string, KindBreakdown>;
     skipped_reasoning: { count: number; payload_bytes: number };
-    top_items: TopContextItemDiag[];
+    top_messages: TopContextItemDiag[];
     cache_breaks: CacheBreakDiag[];
   };
-  dag: {
-    live_blocks_count: number;
-    skills_count: number;
-  };
-  sync_vectors: SyncVectorEntry[];
+
 }
 
 export type MediaKind = "image" | "audio" | "video";
@@ -1312,8 +1078,7 @@ export interface ComposerAttachment {
   kind: MediaKind | "file";
   name: string;
   mime_type?: string;
-  vfs_path?: string | null;
-  blob_hash?: string | null;
+
   preview: string | null;
 }
 
