@@ -3335,7 +3335,7 @@
         "tags": [
           "Extensions"
         ],
-        "summary": "Disable an extension and stop its managed services (human-only)",
+        "summary": "Disable an extension and stop its managed services",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3404,7 +3404,7 @@
         "tags": [
           "Extensions"
         ],
-        "summary": "Enable an extension (human-only; rejects X-Mygo-From-Sandbox with 403)",
+        "summary": "Enable an extension",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3578,7 +3578,7 @@
         "tags": [
           "Extensions"
         ],
-        "summary": "Save extension manifest and source files into SQLite (sandbox calls always land disabled)",
+        "summary": "Save extension manifest and source files into SQLite",
         "requestBody": {
           "required": true,
           "content": {

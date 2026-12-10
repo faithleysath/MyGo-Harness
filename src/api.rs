@@ -26,7 +26,7 @@ use tokio::io::AsyncReadExt;
 
 pub async fn authorize_tcp(
     State(token): State<Arc<str>>,
-    mut request: Request,
+    request: Request,
     next: axum::middleware::Next,
 ) -> Response {
     let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
@@ -43,9 +43,6 @@ pub async fn authorize_tcp(
                 )
         });
     if authorized && headers.next().is_none() {
-        request
-            .headers_mut()
-            .remove(crate::extensions::runtime::SANDBOX_HEADER);
         next.run(request).await
     } else {
         (
@@ -57,38 +54,6 @@ pub async fn authorize_tcp(
         )
             .into_response()
     }
-}
-
-async fn sandbox_guard(request: Request, next: axum::middleware::Next) -> Response {
-    if request
-        .headers()
-        .contains_key(crate::extensions::runtime::SANDBOX_HEADER)
-    {
-        let path = request.uri().path();
-        let is_read = matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD);
-        let forbidden = path.starts_with("/nodes/")
-            || path == "/vfs/import-nodefs"
-            || (!is_read
-                && (path == "/system"
-                    || path.starts_with("/system/")
-                    || path == "/settings"
-                    || path.starts_with("/settings/")
-                    || path == "/cluster"
-                    || path.starts_with("/cluster/")))
-            || (!is_read
-                && path.starts_with("/extensions/")
-                && (path.contains("/services/") || path.ends_with("/events")));
-        if forbidden {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(ErrorBody {
-                    error: format!("route {} {} is not permitted from sandbox", request.method(), path),
-                }),
-            )
-                .into_response();
-        }
-    }
-    next.run(request).await
 }
 
 pub fn routes(app: App) -> Router {
@@ -137,7 +102,6 @@ pub fn routes(app: App) -> Router {
         .merge(crate::observability::routes())
         .with_state(app)
         .merge(system)
-        .layer(axum::middleware::from_fn(sandbox_guard))
 }
 
 // The service owns this router until shutdown. Handler state only points back weakly.

@@ -35,8 +35,6 @@ const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
 const CIRCUIT_OPEN_SECS: u64 = 120;
 const MAX_RECURSION_DEPTH: u8 = 4;
 
-pub const SANDBOX_HEADER: &str = "x-mygo-from-sandbox";
-
 const EXT_BOOTSTRAP_JS: &str = r#"
 (function(metaJson) {
   const meta = JSON.parse(metaJson);
@@ -1319,15 +1317,9 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
         .internal_router
         .upgrade()
         .ok_or_else(|| Error::internal("internal router unavailable"))?;
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(path)
-        .header(SANDBOX_HEADER, "1");
+    let mut builder = Request::builder().method(method).uri(path);
     if let Some(hdrs) = args.get("headers").and_then(Value::as_object) {
         for (k, v) in hdrs {
-            if k.eq_ignore_ascii_case(SANDBOX_HEADER) {
-                continue;
-            }
             if let (Ok(hn), Some(vs)) = (HeaderName::from_bytes(k.as_bytes()), v.as_str())
                 && let Ok(hv) = HeaderValue::from_str(vs)
             {

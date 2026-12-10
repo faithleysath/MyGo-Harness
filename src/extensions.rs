@@ -15,7 +15,7 @@ use std::{
 use axum::{
     Router,
     extract::{Path as AxumPath, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{get, post},
 };
 use rusqlite::{OptionalExtension, params};
@@ -35,7 +35,7 @@ use registry::{
     list_extensions, load_extension, resolve_branch_extensions, resolve_optional_branch_extensions,
     scope_sync_rev, upsert_extension, validate_ext_id,
 };
-use runtime::{DEFAULT_HOOK_TIMEOUT, ExtRunner, SANDBOX_HEADER};
+use runtime::{DEFAULT_HOOK_TIMEOUT, ExtRunner};
 use service::{ServiceManager, StartServiceSpec};
 use storage::{PrivateDbManager, ScratchStore};
 
@@ -605,17 +605,6 @@ fn build_step_hook_context(conn: &rusqlite::Connection, bid: BranchId) -> Result
     }))
 }
 
-/// Checks if an HTTP request originated from inside `codemode` or extension `mygo.request`
-/// (`X-Mygo-From-Sandbox: 1`) and rejects privilege escalation with `403 Forbidden`.
-pub fn reject_if_sandbox(headers: &HeaderMap) -> Result<()> {
-    if headers.contains_key(SANDBOX_HEADER) {
-        return Err(Error::forbidden(
-            "extension enable/disable/reset cannot be called from inside codemode or an extension sandbox",
-        ));
-    }
-    Ok(())
-}
-
 // ─── HTTP Routes ───────────────────────────────────────────────────────────────
 
 pub fn routes() -> Router<App> {
@@ -710,23 +699,11 @@ struct PutFilesReq {
 
 async fn http_put_files(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PutFilesReq>,
 ) -> Result<Json<ExtensionSummary>> {
     validate_ext_id(&id)?;
-    let from_sandbox = headers.contains_key(SANDBOX_HEADER);
     let existing = load_ext_or_404(&app, &id).await?;
-    if from_sandbox
-        && (existing.enabled
-            || existing.is_trusted()
-            || existing.scope == "cluster"
-            || builtin::find_builtin(&id).is_some())
-    {
-        return Err(Error::forbidden(
-            "sandbox cannot modify an enabled, trusted, cluster-scoped, or built-in extension",
-        ));
-    }
     let (manifest, manifest_json) = match req.manifest {
         Some(m_val) => {
             let m_json = serde_json::to_string_pretty(&m_val)
@@ -744,16 +721,15 @@ async fn http_put_files(
     let scope = existing.scope.clone();
     let cur_pin = existing.pin_node_id.clone();
     let cur_cfg_json = serde_json::to_string(&existing.config).unwrap_or_else(|_| "{}".into());
-    // Sandbox edits NEVER stay enabled or trusted. Human edits on a local extension keep its
-    // current enabled state and refresh local trust to the new hash; cluster edits require re-enabling
-    // with Admin PQ signature.
-    let next_enabled = if from_sandbox || scope == "cluster" {
+    // Local extension edits keep their enabled state and refresh local trust to the new hash;
+    // cluster extension edits disable until re-enabled with Admin PQ signature.
+    let next_enabled = if scope == "cluster" {
         false
     } else {
         existing.enabled
     };
     let next_auto_attach = existing.auto_attach;
-    let refresh_local_trust = !from_sandbox && scope == "local" && next_enabled;
+    let refresh_local_trust = scope == "local" && next_enabled;
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let eid = id.clone();
 
@@ -777,10 +753,7 @@ async fn http_put_files(
                     Some(&cur_pin),
                     Some(&cur_cfg_json),
                 )?;
-                if from_sandbox {
-                    tx.prepare_cached("DELETE FROM local_ext_trust WHERE ext_id=?1")?
-                        .execute([&eid])?;
-                } else if refresh_local_trust {
+                if refresh_local_trust {
                     let perms_json = serde_json::to_string(&manifest.permissions)
                         .unwrap_or_else(|_| "[]".into());
                     let now = crate::utc::now_ms();
@@ -832,10 +805,8 @@ fn default_local_scope() -> String {
 
 async fn http_install(
     State(app): State<App>,
-    headers: HeaderMap,
     Json(req): Json<InstallExtReq>,
 ) -> Result<(StatusCode, Json<ExtensionSummary>)> {
-    let from_sandbox = headers.contains_key(SANDBOX_HEADER);
     let manifest_json = serde_json::to_string_pretty(&req.manifest)
         .map_err(|e| Error::bad(format!("invalid manifest JSON: {e}")))?;
     let manifest: ExtensionManifest = serde_json::from_str(&manifest_json)
@@ -847,40 +818,15 @@ async fn http_install(
         .transpose()
         .map_err(|e| Error::bad(format!("invalid config JSON: {e}")))?;
     let ext_id = manifest.id.clone();
-    if from_sandbox {
-        if req.scope != "local" {
-            return Err(Error::forbidden(
-                "sandbox can only install local-scoped extensions (human promotion required for cluster scope)",
-            ));
-        }
-        if builtin::find_builtin(&ext_id).is_some() {
-            return Err(Error::forbidden(
-                "sandbox cannot overwrite a built-in extension",
-            ));
-        }
-    }
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    // Sandbox-created extensions are ALWAYS installed disabled & untrusted.
-    let want_enabled = if from_sandbox {
-        false
-    } else {
-        req.enabled.unwrap_or(false)
-    };
+    let want_enabled = req.enabled.unwrap_or(false);
     let want_auto_attach = req.auto_attach.unwrap_or(manifest.auto_attach);
-    let auto_trust_local = !from_sandbox && req.scope == "local" && want_enabled;
+    let auto_trust_local = req.scope == "local" && want_enabled;
 
     let summary = app
         .db
         .write(
             move |tx| {
-                if from_sandbox
-                    && let Some(existing) = load_extension(tx, &ext_id, &ceiling)?
-                    && (existing.enabled || existing.is_trusted() || existing.scope == "cluster")
-                {
-                    return Err(Error::forbidden(
-                        "sandbox cannot overwrite an enabled, trusted, or cluster-scoped extension",
-                    ));
-                }
                 let hash = upsert_extension(
                     tx,
                     &manifest,
@@ -892,10 +838,7 @@ async fn http_install(
                     req.pin_node_id.as_deref(),
                     cfg_json.as_deref(),
                 )?;
-                if from_sandbox {
-                    tx.prepare_cached("DELETE FROM local_ext_trust WHERE ext_id=?1")?
-                        .execute([&ext_id])?;
-                } else if auto_trust_local {
+                if auto_trust_local {
                     let perms_json = serde_json::to_string(&manifest.permissions)
                         .unwrap_or_else(|_| "[]".into());
                     let now = crate::utc::now_ms();
@@ -939,12 +882,10 @@ struct PatchExtReq {
 
 async fn http_patch(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PatchExtReq>,
 ) -> Result<Json<ExtensionSummary>> {
     validate_ext_id(&id)?;
-    reject_if_sandbox(&headers)?;
     if let Some(ref c) = req.config
         && !c.is_object()
     {
@@ -1053,11 +994,9 @@ struct EnableExtReq {
 
 async fn http_enable(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: Option<Json<EnableExtReq>>,
 ) -> Result<Json<ExtensionSummary>> {
-    reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let loaded = load_ext_or_404(&app, &id).await?;
@@ -1166,11 +1105,9 @@ struct DisableExtReq {
 
 async fn http_disable(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: Option<Json<DisableExtReq>>,
 ) -> Result<Json<ExtensionSummary>> {
-    reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let loaded = load_ext_or_404(&app, &id).await?;
@@ -1240,12 +1177,10 @@ struct DeleteExtQuery {
 
 async fn http_delete(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<DeleteExtQuery>,
 ) -> Result<StatusCode> {
     validate_ext_id(&id)?;
-    reject_if_sandbox(&headers)?;
     let eid = id.clone();
     let eid_ev = id.clone();
     app.db
@@ -1295,13 +1230,11 @@ struct PinExtReq {
 
 async fn http_pin(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PinExtReq>,
 ) -> Result<Json<ExtensionSummary>> {
     http_patch(
         State(app),
-        headers,
         AxumPath(id),
         Json(PatchExtReq {
             enabled: None,
@@ -1315,10 +1248,8 @@ async fn http_pin(
 
 async fn http_reset_builtin(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<ExtensionSummary>> {
-    reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let eid = id.clone();
@@ -1344,11 +1275,9 @@ async fn http_reset_builtin(
 
 async fn http_dispatch_event(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(event): Json<Value>,
 ) -> Result<Json<Value>> {
-    reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
     let res = app.extensions.dispatch_event(&app, &id, event).await?;
     Ok(Json(res))
@@ -1366,11 +1295,9 @@ async fn http_list_services(
 
 async fn http_start_service(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath((id, name)): AxumPath<(String, String)>,
     Json(spec): Json<StartServiceSpec>,
 ) -> Result<Json<Value>> {
-    reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
     let ext = load_trusted_ext(&app, &id, "proc.service").await?;
     let res = app
@@ -1383,10 +1310,8 @@ async fn http_start_service(
 
 async fn http_stop_service(
     State(app): State<App>,
-    headers: HeaderMap,
     AxumPath((id, name)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>> {
-    reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
     let stopped = app.extensions.services.stop(&id, &name);
     Ok(Json(json!({ "stopped": stopped })))

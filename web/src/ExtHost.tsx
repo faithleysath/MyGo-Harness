@@ -78,8 +78,8 @@ export function ExtFrame({
   const [loading, setLoading] = useState<boolean>(true);
   const [frameHeight, setFrameHeight] = useState<number>(256);
 
-  const liveRef = useRef({ extId, theme, branchId, nodeId, node, locale, autoHeight, onToast, onClose });
-  liveRef.current = { extId, theme, branchId, nodeId, node, locale, autoHeight, onToast, onClose };
+  const liveRef = useRef({ theme, branchId, nodeId, node, locale, autoHeight, onToast, onClose });
+  liveRef.current = { theme, branchId, nodeId, node, locale, autoHeight, onToast, onClose };
 
   useEffect(() => {
     let alive = true;
@@ -172,30 +172,14 @@ export function ExtFrame({
       if (msg.type === "mygo:ext-req" && typeof msg.reqId === "string" && typeof msg.path === "string") {
         const rawPath = msg.path.trim();
         const method = (typeof msg.method === "string" ? msg.method : "GET").toUpperCase();
-        const pathname = rawPath.split(/[?#]/, 1)[0];
-        const safeShape =
-          rawPath.startsWith("/") &&
-          !rawPath.startsWith("//") &&
-          !pathname.includes("..") &&
-          !pathname.includes("\\") &&
-          !/[\s\x00-\x1f]/.test(rawPath);
-        const ownApiPrefix = `/ext/${encodeURIComponent(cur.extId)}/api`;
-        const isOwnApi = pathname === ownApiPrefix || pathname.startsWith(`${ownApiPrefix}/`);
-        const mountedNodePrefix = cur.nodeId ? `/blocks/${encodeURIComponent(cur.nodeId)}` : "";
-        const isOwnNodeAction =
-          Boolean(mountedNodePrefix) &&
-          ((method === "GET" && pathname === mountedNodePrefix) ||
-            (method === "POST" &&
-              (pathname === `${mountedNodePrefix}/action` ||
-                pathname === `${mountedNodePrefix}/refresh`)));
-        if (!safeShape || (!isOwnApi && !isOwnNodeAction)) {
+        if (!rawPath.startsWith("/") || rawPath.startsWith("//") || /[\s\x00-\x1f]/.test(rawPath)) {
           win.postMessage(
             {
               type: "mygo:ext-res",
               reqId: msg.reqId,
               ok: false,
-              status: 403,
-              error: `Extension iframe request not permitted: ${method} ${pathname}`,
+              status: 400,
+              error: "requires a relative path starting with '/'",
             },
             "*"
           );

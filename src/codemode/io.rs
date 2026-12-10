@@ -416,7 +416,6 @@ fn parse_method(ctx: &HttpCtx<'_>, args: &Value) -> Result<Method, HostError> {
 fn parse_req_headers(
     ctx: &HttpCtx<'_>,
     args: &Value,
-    skip_sandbox: bool,
 ) -> Result<Vec<(HeaderName, HeaderValue)>, HostError> {
     let mut out = Vec::new();
     let Some(headers) = args.get("headers") else {
@@ -426,9 +425,6 @@ fn parse_req_headers(
         .as_object()
         .ok_or_else(|| ctx.validate("headers must be an object"))?
     {
-        if skip_sandbox && name.eq_ignore_ascii_case(crate::extensions::runtime::SANDBOX_HEADER) {
-            continue;
-        }
         let hname = HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| ctx.validate(&format!("invalid header name: {e}")))?;
         let raw_val = value
@@ -500,7 +496,7 @@ async fn local_request(
     let prep = if op == "http.request" {
         execute_http_prepared(&host.client, args, upload, data, stream_mode).await?
     } else {
-        execute_mygo_prepared(&host.app, args, upload, data, stream_mode, true).await?
+        execute_mygo_prepared(&host.app, args, upload, data, stream_mode).await?
     };
     deliver_prepared_http(op, prep, slot).await
 }
@@ -550,7 +546,7 @@ pub(crate) async fn execute_http_prepared(
     if follow_redirects && upload.is_some() {
         return Err(ctx.validate("followRedirects is not supported with streaming request bodies"));
     }
-    let mut req_headers = parse_req_headers(&ctx, args, false)?;
+    let mut req_headers = parse_req_headers(&ctx, args)?;
     let duration = timeout(args).map_err(|e| ctx.validate(&e))?;
     let deadline = duration.map(|d| tokio::time::Instant::now() + d);
     let mut current_url = url;
@@ -675,7 +671,6 @@ pub(crate) async fn execute_mygo_prepared(
     upload: Option<(BoxUploadStream, Option<CancellationToken>)>,
     data: Option<Vec<u8>>,
     stream_mode: bool,
-    from_sandbox: bool,
 ) -> Result<PreparedHttpResponse, HostError> {
     let pre = HttpCtx::new("mygo.request", None);
     let path = string(args, "path").map_err(|e| pre.validate(&e))?;
@@ -694,16 +689,7 @@ pub(crate) async fn execute_mygo_prepared(
     let target = sanitize_mygo_path(path);
     let ctx = HttpCtx::new("mygo.request", Some(&target));
     let mut builder = Request::builder().method(parse_method(&ctx, args)?).uri(uri);
-    if from_sandbox {
-        builder = builder.header(crate::extensions::runtime::SANDBOX_HEADER, "1");
-    }
-    for (name, value) in parse_req_headers(&ctx, args, true)? {
-        if name
-            .as_str()
-            .eq_ignore_ascii_case(crate::extensions::runtime::SANDBOX_HEADER)
-        {
-            continue;
-        }
+    for (name, value) in parse_req_headers(&ctx, args)? {
         builder = builder.header(name, value);
     }
     let deadline = timeout(args)

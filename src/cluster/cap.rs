@@ -137,8 +137,6 @@ enum CapReq {
         has_data: bool,
         has_upload: bool,
         stream_response: bool,
-        #[serde(default)]
-        human_proxy: bool,
     },
 }
 
@@ -593,10 +591,10 @@ impl CapServer {
                 let local = crate::cluster::identity::load_local_node(&s.conn)?;
                 let Some(caller_gov) = crate::cluster::gov::load_gov_node(&s.conn, &caller_id)?
                 else {
-                    return Ok((false, false, false, false));
+                    return Ok((false, false, false));
                 };
                 if !caller_gov.is_active() {
-                    return Ok((false, false, false, false));
+                    return Ok((false, false, false));
                 }
                 let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
                 let eff = crate::cluster::gov::effective_remote_capabilities(
@@ -606,18 +604,16 @@ impl CapServer {
                     &local.node_id,
                     &ceiling,
                 );
-                let is_admin = matches!(caller_gov.preset, crate::cluster::gov::AclPreset::Admin);
                 Ok((
                     eff.allows(prim),
                     caller_gov.acl.data.sessions_read && self_acl.data.sessions_read,
                     caller_gov.acl.data.sessions_write && self_acl.data.sessions_write,
-                    is_admin,
                 ))
             })
             .await;
-        let (caller_sessions_r, caller_sessions_w, caller_is_admin) = match auth {
-            Ok((true, sessions_r, sessions_w, is_admin)) => (sessions_r, sessions_w, is_admin),
-            Ok((false, _, _, _)) => {
+        let (caller_sessions_r, caller_sessions_w) = match auth {
+            Ok((true, sessions_r, sessions_w)) => (sessions_r, sessions_w),
+            Ok((false, _, _)) => {
                 Self::send_err(
                     &mut send,
                     HostError::coded(
@@ -677,7 +673,6 @@ impl CapServer {
                 has_data,
                 has_upload,
                 stream_response,
-                human_proxy,
             } => {
                 self.handle_http_stream(
                     method,
@@ -685,7 +680,6 @@ impl CapServer {
                     (has_data && !has_upload).then_some(req_body),
                     has_upload,
                     stream_response,
-                    !(human_proxy && caller_is_admin),
                     send,
                     recv,
                     call_cancel,
@@ -782,7 +776,7 @@ impl CapServer {
                     let prep = if method == "http.request" {
                         cm_io::execute_http_prepared(self.app.codemode.client(), &args, None, data_vec, false).await?
                     } else {
-                        cm_io::execute_mygo_prepared(&self.app, &args, None, data_vec, false, true).await?
+                        cm_io::execute_mygo_prepared(&self.app, &args, None, data_vec, false).await?
                     };
                     cm_io::collect_http_body(&method, prep).await
                 } => res,
@@ -1215,7 +1209,6 @@ impl CapServer {
         data: Option<PermittedBytes>,
         has_upload: bool,
         stream_response: bool,
-        from_sandbox: bool,
         mut send: SendStream,
         mut recv: RecvStream,
         call_cancel: CancellationToken,
@@ -1329,9 +1322,8 @@ impl CapServer {
                         upload,
                         data_vec,
                         stream_response,
-                        from_sandbox,
                     )
-                        .await
+                    .await
                 }
             } => res,
         };
@@ -1945,7 +1937,6 @@ async fn execute_remote_http_stream(
         has_data: inline.is_some(),
         has_upload,
         stream_response,
-        human_proxy: false,
     };
     let (_conn, peer_cancel, send, mut recv) = open_and_send_cap(
         &host.app.cluster.net,
@@ -2258,7 +2249,6 @@ pub(crate) async fn proxy_remote_http(
         has_data,
         has_upload,
         stream_response: true,
-        human_proxy: true,
     };
     let inline_bytes = has_data.then(|| Bytes::from(inline_buf.clone()));
     let (_conn, peer_cancel, send, recv) =
