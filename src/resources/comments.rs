@@ -285,7 +285,7 @@ async fn post_comment(
             "INSERT INTO comments(id,entry_id,revision_id,anchor_json,author,body,created_at,updated_at,hlc_ts)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8)",
         )?.execute(params![id, entry, input.revision_id, anchor, author, input.body, now, ts])?;
-        tx.record(crate::cluster::ops::Record::Comment,&[id.as_str()])?;
+        tx.stage_graph();
         comment(tx.conn, id)
     }, publish_comment).await?;
     Ok((StatusCode::CREATED, Json(c)))
@@ -336,7 +336,7 @@ fn update_comment(tx: &mut DbTx<'_>, id: CommentId, patch: CommentPatch) -> Resu
     c.updated_at = now_ms();
     tx.prepare_cached("UPDATE comments SET body=?2,status=?3,reply=?4,resolved_by_message_id=?5,updated_at=?6,hlc_ts=?7 WHERE id=?1 AND deleted=0")?
         .execute(params![id,c.body,c.status,c.reply,c.resolved_by_message_id,c.updated_at,c.hlc_ts])?;
-    tx.record(crate::cluster::ops::Record::Comment, &[id.as_str()])?;
+    tx.stage_graph();
     Ok(c)
 }
 
@@ -373,7 +373,7 @@ async fn delete_comment(
                 tx.prepare_cached(
             "UPDATE comments SET deleted=1,hlc_ts=?2,updated_at=?3 WHERE id=?1 AND deleted=0",
         )?.execute(params![id, ts, now_ms()])?;
-                tx.record(crate::cluster::ops::Record::Comment, &[id.as_str()])?;
+                tx.stage_graph();
                 Ok(c)
             },
             publish_comment,

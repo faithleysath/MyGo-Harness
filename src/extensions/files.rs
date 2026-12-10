@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{App, Error, Result, blobs, store::DbTx};
 
-const MAX_FILES: usize = 256;
+pub(super) const MAX_FILES: usize = 256;
 const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -29,11 +29,28 @@ pub struct FileMeta {
     pub len: usize,
 }
 
+pub(super) enum PackageFile {
+    Prepared(blobs::PreparedBlob),
+    Local(FileMeta),
+}
+
+impl PackageFile {
+    fn metadata(&self) -> FileMeta {
+        match self {
+            Self::Prepared(blob) => FileMeta {
+                hash: *blob.hash(),
+                len: blob.len(),
+            },
+            Self::Local(meta) => *meta,
+        }
+    }
+}
+
 pub(super) struct Package {
     pub manifest: ExtensionManifest,
     pub manifest_json: String,
     pub hash: String,
-    pub files: BTreeMap<String, blobs::PreparedBlob>,
+    pub files: BTreeMap<String, PackageFile>,
 }
 
 // Every physical hash has already been verified on ingestion. Binding those hashes to their paths
@@ -73,7 +90,7 @@ fn charge_file(total: &mut usize, count: usize, path: &str, bytes: usize) -> Res
 }
 
 impl Package {
-    fn new(manifest_json: String, files: BTreeMap<String, blobs::PreparedBlob>) -> Result<Self> {
+    pub(super) fn new(manifest_json: String, files: BTreeMap<String, PackageFile>) -> Result<Self> {
         if manifest_json.len() > MAX_MANIFEST_BYTES {
             return Err(Error::bad("extension manifest exceeds 64 KiB"));
         }
@@ -82,19 +99,13 @@ impl Package {
         validate_manifest(&manifest)?;
         let mut total = manifest_json.len();
         for (path, file) in &files {
-            charge_file(&mut total, files.len(), path, file.len())?;
+            charge_file(&mut total, files.len(), path, file.metadata().len)?;
         }
         let hash = package_hash(
             &manifest_json,
-            files.iter().map(|(path, file)| {
-                (
-                    path.as_str(),
-                    FileMeta {
-                        hash: *file.hash(),
-                        len: file.len(),
-                    },
-                )
-            }),
+            files
+                .iter()
+                .map(|(path, file)| (path.as_str(), file.metadata())),
         );
         Ok(Self {
             manifest,
@@ -148,7 +159,7 @@ impl Package {
                     bytes.len(),
                 )?;
                 if bytes.len() <= 64 * 1024 {
-                    prepared.insert(path, blobs::prepare_small(bytes)?);
+                    prepared.insert(path, PackageFile::Prepared(blobs::prepare_small(bytes)?));
                 } else {
                     large.insert(path, bytes);
                 }
@@ -159,7 +170,7 @@ impl Package {
         .map_err(|e| Error::internal(format!("extension decoding failed: {e}")))??;
         let (_permit, manifest_json, mut prepared, large) = decoded;
         for (path, bytes) in large {
-            prepared.insert(path, blobs::prepare(bytes).await?);
+            prepared.insert(path, PackageFile::Prepared(blobs::prepare(bytes).await?));
         }
         Self::new(manifest_json, prepared)
     }
@@ -169,7 +180,7 @@ pub(super) async fn prepare_builtin(ext: &BuiltinExtension) -> Result<Package> {
     let mut files = BTreeMap::new();
     for file in ext.files {
         let blob = blobs::prepare(Bytes::from_static(file.content())).await?;
-        files.insert(file.path.to_owned(), blob);
+        files.insert(file.path.to_owned(), PackageFile::Prepared(blob));
     }
     Package::new(ext.manifest_json().to_owned(), files)
 }
@@ -299,7 +310,7 @@ pub(super) fn replace_files(
     id: &str,
     scope: &str,
     ts: &str,
-    files: &BTreeMap<String, blobs::PreparedBlob>,
+    files: &BTreeMap<String, PackageFile>,
 ) -> Result<()> {
     let paths = tx
         .prepare_cached("SELECT path FROM extension_files WHERE ext_id=?1 AND deleted=0 LIMIT ?2")?
@@ -317,16 +328,23 @@ pub(super) fn replace_files(
             "UPDATE extension_files SET deleted=1, hlc_ts=?3 WHERE ext_id=?1 AND path=?2",
         )?
         .execute(params![id, path, ts])?;
-        tx.record(crate::cluster::ops::Record::ExtFile, &[id, &path])?;
     }
-    for (path, blob) in files {
-        let hash = blobs::store_prepared(tx, blob)?;
+    for (path, file) in files {
+        let FileMeta { hash, len } = file.metadata();
+        match file {
+            PackageFile::Prepared(blob) => {
+                blobs::store_prepared(tx, blob)?;
+            }
+            PackageFile::Local(_) if !blobs::blob_present(tx, &hash, Some(len as i64))? => {
+                return Err(Error::conflict("package file bytes unavailable locally"));
+            }
+            PackageFile::Local(_) => (),
+        }
         check_package_scope(scope)?;
         tx.prepare_cached("INSERT INTO extension_files(ext_id,path,content_hash,byte_len,deleted,hlc_ts)
             VALUES(?1,?2,?3,?4,0,?5) ON CONFLICT(ext_id,path) DO UPDATE SET
             content_hash=excluded.content_hash,byte_len=excluded.byte_len,deleted=0,hlc_ts=excluded.hlc_ts")?
-            .execute(params![id,path,&hash[..],blob.len() as i64,ts])?;
-        tx.record(crate::cluster::ops::Record::ExtFile, &[id, path])?;
+            .execute(params![id,path,&hash[..],len as i64,ts])?;
     }
     sync_file_refs(tx, id, None)
 }

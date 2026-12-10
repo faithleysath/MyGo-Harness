@@ -14,6 +14,7 @@ use crate::{
     id::{BranchId, EntryId, LinkId, MessageId, PlacementId},
     media::MediaPrincipal,
     store::DbTx,
+    vfs,
 };
 
 pub(super) fn routes() -> Router<App> {
@@ -108,21 +109,16 @@ fn link(conn: &Connection, id: LinkId) -> Result<CanvasLink> {
 }
 
 fn canvas_page(conn: &Connection, q: CanvasQuery) -> Result<Value> {
-    ensure_directory(conn, q.directory_id)?;
     let dir = directory_key(&q.directory_id);
     let limit = page_limit(q.limit)?;
     let take = limit as i64 + 1;
-    let mut entries = conn.prepare_cached(
-        "SELECT id,name,kind FROM entries WHERE parent_id IS ?1 AND deleted=0 AND id>coalesce(?2,'') ORDER BY id LIMIT ?3",
-    )?.query_map(params![q.directory_id,q.after_entry,take], |r| {
-        Ok((r.get::<_,EntryId>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))
-    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut entries = vfs::directory_member_page(conn, q.directory_id, q.after_entry, limit + 1)?;
     let next_entry = next_cursor(&mut entries, limit, |e| e.0);
     let entries = entries
         .into_iter()
         .map(|(id, name, kind)| {
-            let heads = entry_heads(conn, id)?;
-            Ok(json!({"id":id,"name":name,"kind":kind,"heads":heads}))
+            let (heads, truncated) = entry_heads(conn, id)?;
+            Ok(json!({"id":id,"name":name,"kind":kind,"heads":heads,"heads_truncated":truncated}))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -132,18 +128,18 @@ fn canvas_page(conn: &Connection, q: CanvasQuery) -> Result<Value> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_branch = next_cursor(&mut branches, limit, |b| b.0);
     let mut branch_heads = conn.prepare_cached(
-        "SELECT message_id FROM branch_heads WHERE branch_id=?1 ORDER BY message_id LIMIT 65",
+        "SELECT message_id FROM branch_heads WHERE branch_id=?1 ORDER BY message_id LIMIT ?2",
     )?;
     let branches = branches
         .into_iter()
         .map(|(id, title)| {
-            let heads = branch_heads
-                .query_map([id], |r| r.get::<_, MessageId>(0))?
+            let mut heads = branch_heads
+                .query_map(params![id, vfs::MAX_HEADS as i64 + 1], |r| {
+                    r.get::<_, MessageId>(0)
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if heads.len() > 64 {
-                return Err(Error::conflict("branch has more than 64 heads"));
-            }
-            Ok(json!({"id":id,"title":title,"heads":heads}))
+            let truncated = vfs::truncate_heads(&mut heads);
+            Ok(json!({"id":id,"title":title,"heads":heads,"heads_truncated":truncated}))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -241,7 +237,7 @@ pub fn create_placement(tx: &mut DbTx<'_>, input: &PlacementInput) -> Result<Pla
         "INSERT INTO placements(id,directory_id,target_kind,target_id,x,y,w,h,collapsed,color,hlc_ts)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
     )?.execute(params![id,directory_key(&input.directory_id),input.target_kind,input.target_id,input.x,input.y,input.w,input.h,input.collapsed,input.color,ts])?;
-    tx.record(crate::cluster::ops::Record::Placement, &[id.as_str()])?;
+    tx.stage_graph();
     placement(tx.conn, id)
 }
 
@@ -318,7 +314,7 @@ async fn patch_placement(
                     p.color,
                     p.hlc_ts
                 ])?;
-                tx.record(crate::cluster::ops::Record::Placement, &[id.as_str()])?;
+                tx.stage_graph();
                 Ok(p)
             },
             publish_placement,
@@ -342,7 +338,7 @@ async fn delete_placement(
                     "UPDATE placements SET deleted=1,hlc_ts=?2 WHERE id=?1 AND deleted=0",
                 )?
                 .execute(params![id, ts])?;
-                tx.record(crate::cluster::ops::Record::Placement, &[id.as_str()])?;
+                tx.stage_graph();
                 Ok(p)
             },
             publish_placement,
@@ -416,7 +412,7 @@ async fn post_link(
                 "INSERT INTO canvas_links(id,directory_id,from_placement_id,to_placement_id,label,hlc_ts)
                  VALUES(?1,?2,?3,?4,?5,?6)",
             )?.execute(params![id, dir, input.from_placement_id, input.to_placement_id, input.label, ts])?;
-            tx.record(crate::cluster::ops::Record::Link,&[id.as_str()])?;
+            tx.stage_graph();
             link(tx.conn, id)
         },
         publish_link,
@@ -455,7 +451,7 @@ async fn patch_link(
                     "UPDATE canvas_links SET label=?2,hlc_ts=?3 WHERE id=?1 AND deleted=0",
                 )?
                 .execute(params![id, edge.label, edge.hlc_ts])?;
-                tx.record(crate::cluster::ops::Record::Link, &[id.as_str()])?;
+                tx.stage_graph();
                 Ok(edge)
             },
             publish_link,
@@ -479,7 +475,7 @@ async fn delete_link(
                     "UPDATE canvas_links SET deleted=1,hlc_ts=?2 WHERE id=?1 AND deleted=0",
                 )?
                 .execute(params![id, ts])?;
-                tx.record(crate::cluster::ops::Record::Link, &[id.as_str()])?;
+                tx.stage_graph();
                 Ok(edge)
             },
             publish_link,

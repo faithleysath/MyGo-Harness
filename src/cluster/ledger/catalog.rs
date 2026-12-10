@@ -76,7 +76,6 @@ pub fn tombstone_shared_mcp(tx: &mut DbTx<'_>, id: McpServerId) -> Result<bool> 
         return Ok(false);
     }
     upsert_tombstoned_mcp(tx, id)?;
-    tx.record(crate::cluster::ops::Record::Mcp, &[id.as_str()])?;
     tx.stage_catalog();
     Ok(true)
 }
@@ -167,10 +166,9 @@ fn provider_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderWir
     )
 }
 
-pub fn merge_provider_wire_with_secret_policy(
+pub fn merge_public_provider(
     tx: &mut DbTx<'_>,
     w: &ProviderWire,
-    allow_endpoint_secrets: bool,
 ) -> Result<(bool, Option<ProviderId>)> {
     id::observe_id(w.id);
     observe_hlcs!(
@@ -186,26 +184,18 @@ pub fn merge_provider_wire_with_secret_policy(
         .prepare_cached(provider_wire_sql!(" FROM llm_providers WHERE id=?1"))?
         .query_row([w.id], provider_wire_from_row)
         .optional()?;
-    let mut sanitized_new = w.clone();
-    if !allow_endpoint_secrets {
-        sanitized_new.api_key = None;
-        // A redacted endpoint cannot claim the clock of a key this node has never received.
-        sanitized_new.endpoint_ts.clear();
-    }
     let merged = match local.as_mut() {
-        None => &sanitized_new,
+        None => w,
         Some(p) => {
             let mut changed = lww_take(&mut p.name, &mut p.name_ts, w.name.clone(), &w.name_ts);
-            if allow_endpoint_secrets {
-                changed |= lww_take_pair(
-                    &mut p.base_url,
-                    &mut p.api_key,
-                    &mut p.endpoint_ts,
-                    w.base_url.clone(),
-                    w.api_key.clone(),
-                    &w.endpoint_ts,
-                );
-            }
+            changed |= lww_take_pair(
+                &mut p.base_url,
+                &mut p.api_key,
+                &mut p.endpoint_ts,
+                w.base_url.clone(),
+                None,
+                &w.endpoint_ts,
+            );
             changed |= lww_take(
                 &mut p.protocol,
                 &mut p.protocol_ts,
@@ -226,10 +216,11 @@ pub fn merge_provider_wire_with_secret_policy(
     };
 
     conn.prepare_cached(
-        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,archived_at,archived_ts)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,archived_at,archived_ts,key_known)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name, name_ts=excluded.name_ts,
+           key_known=CASE WHEN endpoint_ts=excluded.endpoint_ts THEN key_known ELSE 0 END,
            base_url=excluded.base_url, api_key=excluded.api_key, endpoint_ts=excluded.endpoint_ts,
            protocol=excluded.protocol, protocol_ts=excluded.protocol_ts,
            archived_at=excluded.archived_at, archived_ts=excluded.archived_ts",
@@ -632,7 +623,9 @@ pub fn merge_extension_wire(tx: &mut DbTx<'_>, w: &ExtensionWire) -> Result<bool
          ON CONFLICT(id) DO UPDATE SET
             content_hash=excluded.content_hash, manifest_json=excluded.manifest_json,
             enabled=excluded.enabled, auto_attach=excluded.auto_attach,
-            pin_node_id=excluded.pin_node_id, config_json=excluded.config_json,
+            pin_node_id=excluded.pin_node_id,
+            config_json=CASE WHEN content_hash=excluded.content_hash THEN config_json ELSE '{}' END,
+            config_ts=CASE WHEN content_hash=excluded.content_hash THEN config_ts ELSE '' END,
             deleted=excluded.deleted, hlc_ts=excluded.hlc_ts",
     )?
     .execute(params![
@@ -685,15 +678,6 @@ pub(crate) fn merge_extension_file_wire(
     verified: Option<&blobs::PreparedBlob>,
 ) -> Result<bool> {
     registry::validate_file_path(&w.path)?;
-    let ext_scope: Option<String> = tx
-        .prepare_cached("SELECT scope FROM extensions WHERE id=?1")?
-        .query_row([&w.ext_id], |r| r.get(0))
-        .optional()?;
-    if ext_scope.as_deref() == Some("local")
-        || (ext_scope.is_none() && crate::extensions::builtin::find_builtin(&w.ext_id).is_some())
-    {
-        return Ok(false);
-    }
     tx.observe_hlc(&w.hlc_ts)?;
     let cur_ts: Option<String> = tx
         .prepare_cached("SELECT hlc_ts FROM extension_files WHERE ext_id=?1 AND path=?2")?
@@ -729,15 +713,6 @@ pub(crate) fn merge_extension_file_wire(
 }
 
 pub fn merge_ext_kv_wire(tx: &mut DbTx<'_>, w: &ExtKvWire) -> Result<bool> {
-    let ext_scope: Option<String> = tx
-        .prepare_cached("SELECT scope FROM extensions WHERE id=?1")?
-        .query_row([&w.ext_id], |r| r.get(0))
-        .optional()?;
-    if ext_scope.as_deref() == Some("local")
-        || (ext_scope.is_none() && crate::extensions::builtin::find_builtin(&w.ext_id).is_some())
-    {
-        return Ok(false);
-    }
     merge_hlc_ext_child(
         tx,
         "SELECT hlc_ts FROM ext_kv WHERE ext_id=?1 AND key=?2",

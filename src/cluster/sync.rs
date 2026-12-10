@@ -35,14 +35,13 @@ use crate::{
     store::Db,
 };
 
-pub(super) mod barrier;
 mod blob;
 mod config_records;
 mod dialogue;
 mod metadata;
-mod operations;
+mod reconcile;
 use blob::ScopedBlobRef;
-use operations::{Operation, Scope};
+use reconcile::{Leaf, PrefixSummary, PullRound, RecordValue, Scope, Walk};
 
 const MAX_CHUNK_CONCURRENCY: usize = 4;
 const MAX_ATT_BYTE_PERMITS: usize = 128 * 1024 * 1024 / RPC_BYTE_UNIT;
@@ -72,33 +71,23 @@ enum RpcReq {
         catalog: bool,
         graph: bool,
     },
-    PrepareBarrier(Box<barrier::SignedBarrier>),
-    AbortBarrier {
-        nonce: String,
-    },
-    PullJournal,
-    EpochManifest {
+    Reconcile,
+    RecordRoot {
         scope: Scope,
     },
-    BaselineChunk {
+    RecordPrefix {
         scope: Scope,
-        hash: [u8; 32],
-        offset: u32,
-        len: u32,
-        import: bool,
+        prefix: String,
     },
-    JournalStatus {
+    ReadRecords {
         scope: Scope,
+        #[serde(deserialize_with = "reconcile::read_page")]
+        leaves: Vec<Leaf>,
     },
     MessageChunk {
         id: crate::id::MessageId,
         offset: u32,
         len: u32,
-    },
-    ReadOps {
-        scope: Scope,
-        epoch: i64,
-        after: i64,
     },
     HasBlob {
         proof: ScopedBlobRef,
@@ -143,15 +132,16 @@ enum RpcResp {
         observed_addr: Option<String>,
     },
     Ack,
-    Operations(Vec<Operation>),
-    EpochManifest(Option<operations::EpochManifest>),
-    BaselineChunk,
-    JournalStatus {
-        epoch: i64,
-        tip: i64,
-        applied: i64,
-        baseline: Option<[u8; 32]>,
+    Reconciled {
+        complete: bool,
+        more: bool,
+        changed: bool,
     },
+    RecordRoot(PrefixSummary),
+    RecordChildren(Box<[PrefixSummary; 16]>),
+    RecordLeaves(#[serde(deserialize_with = "reconcile::read_page")] Vec<Leaf>),
+    Records(#[serde(deserialize_with = "reconcile::read_page")] Vec<RecordValue>),
+    RecordStream(reconcile::RecordStream),
     MessageChunk,
     BlobAvailable,
     BlobChunk,
@@ -199,18 +189,15 @@ pub(crate) struct OAuthRefreshOutcome {
 
 enum InboundWork {
     Gov { mgen: i64, peer_id: String },
-    Catalog { mgen: i64, peer_id: String },
-    Graph { mgen: i64, peer_id: String },
+    Records { mgen: i64, peer_id: String },
 }
 
 #[derive(Default)]
 struct InboundState {
     gov_peers: HashSet<(i64, String)>,
     gov_fifo: VecDeque<(i64, String)>,
-    catalog_peers: HashSet<(i64, String)>,
-    catalog_fifo: VecDeque<(i64, String)>,
-    graph_peers: HashSet<(i64, String)>,
-    graph_fifo: VecDeque<(i64, String)>,
+    record_peers: HashSet<(i64, String)>,
+    record_fifo: VecDeque<(i64, String)>,
 }
 
 #[derive(Default)]
@@ -255,13 +242,17 @@ pub struct SyncEngine {
     net: Arc<ClusterNet>,
     signal: Arc<ClusterSignal>,
     gov_locks: WeakMap<String, AsyncMutex<()>>,
-    operation_locks: WeakMap<String, AsyncMutex<()>>,
+    record_locks: WeakMap<String, AsyncMutex<()>>,
+    walks: Mutex<HashMap<(i64, String, Scope), Walk>>,
+    record_batches: Semaphore,
+    record_supplies: Semaphore,
     mcp_locks: WeakMap<McpServerId, AsyncMutex<()>>,
     att_locks: WeakMap<[u8; 32], AsyncMutex<()>>,
     att_byte_budget: Arc<Semaphore>,
     data_slots: Semaphore,
     peer_data_slots: WeakMap<String, Semaphore>,
     attachment_probes: Semaphore,
+    seed_changed: Notify,
     blocking_sem: Arc<Semaphore>,
     inbound: Mutex<InboundState>,
     inbound_notify: Notify,
@@ -284,13 +275,17 @@ impl SyncEngine {
             net,
             signal,
             gov_locks: WeakMap::default(),
-            operation_locks: WeakMap::default(),
+            record_locks: WeakMap::default(),
+            walks: Mutex::default(),
+            record_batches: Semaphore::new(4),
+            record_supplies: Semaphore::new(4),
             mcp_locks: WeakMap::default(),
             att_locks: WeakMap::default(),
             att_byte_budget: Arc::new(Semaphore::new(MAX_ATT_BYTE_PERMITS)),
             data_slots: Semaphore::new(32),
             peer_data_slots: WeakMap::default(),
             attachment_probes: Semaphore::new(MAX_ATTACHMENT_PROBES),
+            seed_changed: Notify::new(),
             blocking_sem: Arc::new(Semaphore::new(MAX_BLOCKING_CODEC)),
             inbound: Mutex::default(),
             inbound_notify: Notify::new(),
@@ -305,8 +300,11 @@ impl SyncEngine {
         self.peer_sync.lock().unwrap().get(peer_id).cloned()
     }
 
-    fn record_peer_sync(&self, peer_id: &str, dur_ms: i64, err: Option<&str>) {
+    fn record_peer_sync(&self, mgen: i64, peer_id: &str, dur_ms: i64, status: Option<String>) {
         let mut map = self.peer_sync.lock().unwrap();
+        if self.net.membership_gen() != mgen {
+            return;
+        }
         if map.len() >= 256 && !map.contains_key(peer_id) {
             return;
         }
@@ -316,7 +314,7 @@ impl SyncEngine {
             PeerSyncStats {
                 last_sync_at: Some(now),
                 last_sync_duration_ms: Some(dur_ms.max(0)),
-                last_sync_error: err.map(|e| crate::calls::truncate_utf8(e, 256)),
+                last_sync_error: status,
             },
         );
     }
@@ -342,13 +340,15 @@ impl SyncEngine {
         let mut st = self.inbound.lock().unwrap();
         st.gov_peers.clear();
         st.gov_fifo.clear();
-        st.catalog_peers.clear();
-        st.catalog_fifo.clear();
-        st.graph_peers.clear();
-        st.graph_fifo.clear();
+        st.record_peers.clear();
+        st.record_fifo.clear();
         drop(st);
         self.outbound_retries.lock().unwrap().clear();
         self.gov_locks.clear();
+        self.record_locks.clear();
+        self.peer_sync.lock().unwrap().clear();
+        self.wake_eager_seed();
+        self.walks.lock().unwrap().clear();
     }
 
     async fn run_blocking<F, R>(&self, f: F) -> Result<R>
@@ -372,7 +372,9 @@ impl SyncEngine {
 
     async fn encode_resp_owned(&self, resp: RpcResp) -> Result<Vec<u8>> {
         let needs_offload = match &resp {
-            RpcResp::Operations(_) => true,
+            RpcResp::Records(rows) => {
+                rows.iter().map(RecordValue::bytes).sum::<usize>() > OFFLOAD_BYTES_THRESHOLD
+            }
             RpcResp::OAuthRefreshResult {
                 server: Some(s), ..
             } => {
@@ -401,6 +403,7 @@ impl SyncEngine {
     }
 
     pub fn spawn_loops(self: &Arc<Self>, stopping: CancellationToken, workers: &TaskTracker) {
+        workers.spawn(Arc::clone(self).maintain_eager_seed(stopping.clone()));
         let out_eng = self.clone();
         let out_stop = stopping.clone();
         workers.spawn(async move {
@@ -416,7 +419,7 @@ impl SyncEngine {
                             out_eng.broadcast_peers().await;
                         }
                         if batch.full_sync {
-                            let _ = out_eng.sync_with_peers(None).await;
+                            let _ = out_eng.sync_with_peers(None, false).await;
                         } else if batch.gov || batch.catalog || batch.graph {
                             out_eng
                                 .broadcast_dirty(batch.gov, batch.catalog, batch.graph, None)
@@ -451,7 +454,7 @@ impl SyncEngine {
                         if now >= next_anti_entropy {
                             next_anti_entropy = now + ANTI_ENTROPY_INTERVAL;
                             if !out_eng.net.online_peer_ids().is_empty() {
-                                let _ = out_eng.sync_with_peers(None).await;
+                                let _ = out_eng.sync_with_peers(None, false).await;
                             }
                         }
                     }
@@ -549,14 +552,11 @@ impl SyncEngine {
         if gov && st.gov_peers.insert((mgen, from_peer.clone())) {
             st.gov_fifo.push_back((mgen, from_peer.clone()));
         }
-        if catalog && st.catalog_peers.insert((mgen, from_peer.clone())) {
-            st.catalog_fifo.push_back((mgen, from_peer.clone()));
-        }
-        if graph && st.graph_peers.insert((mgen, from_peer.clone())) {
-            st.graph_fifo.push_back((mgen, from_peer));
+        if (catalog || graph) && st.record_peers.insert((mgen, from_peer.clone())) {
+            st.record_fifo.push_back((mgen, from_peer));
         }
         drop(st);
-        self.inbound_notify.notify_waiters();
+        self.inbound_notify.notify_one();
     }
 
     fn pop_inbound_work(&self) -> Option<InboundWork> {
@@ -565,13 +565,9 @@ impl SyncEngine {
             st.gov_peers.remove(&(mgen, peer_id.clone()));
             return Some(InboundWork::Gov { mgen, peer_id });
         }
-        if let Some((mgen, peer_id)) = st.catalog_fifo.pop_front() {
-            st.catalog_peers.remove(&(mgen, peer_id.clone()));
-            return Some(InboundWork::Catalog { mgen, peer_id });
-        }
-        if let Some((mgen, peer_id)) = st.graph_fifo.pop_front() {
-            st.graph_peers.remove(&(mgen, peer_id.clone()));
-            return Some(InboundWork::Graph { mgen, peer_id });
+        if let Some((mgen, peer_id)) = st.record_fifo.pop_front() {
+            st.record_peers.remove(&(mgen, peer_id.clone()));
+            return Some(InboundWork::Records { mgen, peer_id });
         }
         None
     }
@@ -591,30 +587,10 @@ impl SyncEngine {
                         .await;
                 }
             }
-            InboundWork::Catalog { mgen, peer_id } => {
-                if mgen != cur_mgen {
-                    return;
+            InboundWork::Records { mgen, peer_id } => {
+                if mgen == cur_mgen {
+                    let _ = self.pull_records_from_peer(&peer_id, mgen).await;
                 }
-                if let Ok((rows, _)) = self.pull_operations_from_peer(&peer_id, mgen).await
-                    && rows > 0
-                    && self.net.membership_gen() == cur_mgen
-                {
-                    self.broadcast_dirty(false, true, false, Some(&peer_id))
-                        .await;
-                }
-            }
-            InboundWork::Graph { mgen, peer_id } => {
-                if mgen != cur_mgen {
-                    return;
-                }
-                let _ = self.pull_operations_from_peer(&peer_id, mgen).await;
-                let _ = self
-                    .db
-                    .call(|s| {
-                        s.note_graph_sync_hint(None);
-                        Ok(())
-                    })
-                    .await;
             }
         }
     }
@@ -626,7 +602,10 @@ impl SyncEngine {
         req: &RpcReq,
         timeout: Duration,
     ) -> Result<(RpcResp, Vec<u8>)> {
-        let _slots = if matches!(req, RpcReq::GetBlobChunk { .. } | RpcReq::ReadOps { .. }) {
+        let _slots = if matches!(
+            req,
+            RpcReq::GetBlobChunk { .. } | RpcReq::MessageChunk { .. } | RpcReq::ReadRecords { .. }
+        ) {
             let per_peer = self
                 .peer_data_slots
                 .get_or_insert_with(peer_id, || Semaphore::new(8));
@@ -643,17 +622,17 @@ impl SyncEngine {
         } else {
             None
         };
-        let bytes = encode_rpc(req)?;
-        self.rpc_encoded(peer_id, mgen, bytes.into(), timeout).await
-    }
-
-    async fn rpc_encoded(
-        &self,
-        peer_id: &str,
-        mgen: i64,
-        req_bytes: Bytes,
-        timeout: Duration,
-    ) -> Result<(RpcResp, Vec<u8>)> {
+        let (header_limit, body_limit) = match req {
+            RpcReq::RecordRoot { .. } | RpcReq::NotifyDirty { .. } | RpcReq::Reconcile => (1024, 0),
+            RpcReq::RecordPrefix { .. } => (reconcile::PREFIX_RESPONSE_MAX, 0),
+            RpcReq::ReadRecords { .. } => (reconcile::BATCH_BYTES + 128, 0),
+            RpcReq::GovSync { .. } => (RPC_RESP_HEADER_MAX, 0),
+            RpcReq::MessageChunk { len, .. } | RpcReq::GetBlobChunk { len, .. } => {
+                (1024, (*len as usize).min(RPC_BODY_MAX))
+            }
+            _ => (RPC_RESP_HEADER_MAX, RPC_BODY_MAX),
+        };
+        let req_bytes = Bytes::from(encode_rpc(req)?);
         let Some(conn) = self.net.get_connection(peer_id, mgen) else {
             return Err(Error::conflict(format!("peer {peer_id} is offline")));
         };
@@ -661,29 +640,42 @@ impl SyncEngine {
             return Err(Error::bad("RPC request header exceeds bound"));
         }
         let byte_budget = self.net.rpc_byte_budget().clone();
-        let (hdr, body, _permits) = tokio::time::timeout(timeout, async {
+        let (mut recv, (hdr, body, permits)) = tokio::time::timeout(timeout, async {
             let (mut send, mut recv) = conn
                 .open_bi()
                 .await
                 .map_err(|e| Error::internal(format!("open RPC stream failed: {e}")))?;
             write_frame_timed(&mut send, req_bytes, None, RPC_WRITE_DEADLINE).await?;
-            read_frame_bounded(
-                &mut recv,
-                RPC_RESP_HEADER_MAX,
-                RPC_BODY_MAX,
-                &byte_budget,
-                timeout,
-            )
-            .await
+            let frame =
+                read_frame_bounded(&mut recv, header_limit, body_limit, &byte_budget, timeout)
+                    .await?;
+            Ok::<_, Error>((recv, frame))
         })
         .await
         .map_err(|_| Error::internal("cluster RPC timed out"))??;
 
         let resp: RpcResp = self.decode_rpc(hdr).await?;
-        if let RpcResp::Error { message } = resp {
-            return Err(Error::conflict(message));
+        drop(permits);
+        match resp {
+            RpcResp::RecordStream(descriptor) => {
+                let RpcReq::ReadRecords { scope, leaves } = req else {
+                    return Err(Error::bad("unexpected record stream"));
+                };
+                let reply = self
+                    .receive_record_stream(
+                        &mut recv,
+                        peer_id,
+                        mgen,
+                        *scope,
+                        leaves.first(),
+                        descriptor,
+                    )
+                    .await?;
+                Ok((reply, body))
+            }
+            RpcResp::Error { message } => Err(Error::conflict(message)),
+            reply => Ok((reply, body)),
         }
-        Ok((resp, body))
     }
 
     pub async fn handle_rpc(
@@ -720,10 +712,10 @@ impl SyncEngine {
                 if net.membership_gen() != conn_gen {
                     return Err(Error::conflict("membership generation superseded"));
                 }
-                let (hdr, _body, permits) = read_frame_bounded(
+                let (hdr, _, permits) = read_frame_bounded(
                     &mut recv,
                     RPC_REQ_HEADER_MAX,
-                    1024,
+                    0,
                     net.rpc_byte_budget(),
                     RPC_READ_DEADLINE,
                 )
@@ -736,7 +728,27 @@ impl SyncEngine {
                         .await;
                     return Ok(None);
                 }
-                self.dispatch_rpc(&from_peer, req, conn_gen).await.map(Some)
+                // Slow readers retain their page slot until the frame is sent. Pulling from
+                // another node uses a different pool so bidirectional sync can always serve.
+                let page_slot = if matches!(&req, RpcReq::ReadRecords { .. }) {
+                    Some(tokio::time::timeout(Duration::from_secs(2), self.record_supplies.acquire())
+                        .await.map_err(|_| Error::conflict("record supply queue is busy"))?
+                        .map_err(|_| Error::internal("record supply scheduler closed"))?)
+                } else { None };
+                let record_scope = match &req {
+                    RpcReq::RecordRoot { scope } | RpcReq::RecordPrefix { scope, .. } | RpcReq::ReadRecords { scope, .. } => Some(*scope),
+                    RpcReq::MessageChunk { .. } => Some(Scope::Workspace),
+                    _ => None,
+                };
+                let (reply, body) = self.dispatch_rpc(&from_peer, req, conn_gen).await?;
+                if let RpcResp::RecordStream(descriptor) = reply {
+                    let (Some(scope), Some(raw)) = (record_scope, body) else { return Err(Error::internal("missing record stream")); };
+                    if self.send_record_stream(&mut send, &from_peer, conn_gen, scope, descriptor, raw).await.is_err() {
+                        let _ = send.reset(1u32.into());
+                    }
+                    return Ok(None);
+                }
+                Ok(Some((reply, body, record_scope, page_slot)))
             } => r,
         };
 
@@ -745,19 +757,25 @@ impl SyncEngine {
         }
         match res {
             Ok(None) => {}
-            Ok(Some((resp, bin))) => {
+            Ok(Some((resp, bin, record_scope, _page_slot))) => {
                 if let Ok(hdr) = self.encode_resp_owned(resp).await {
-                    let _ = write_frame_timed(
-                        &mut send,
-                        hdr.into(),
-                        bin.map(Bytes::from),
-                        RPC_WRITE_DEADLINE,
-                    )
-                    .await;
+                    // A large page may have waited for a codec worker since its SQL read.
+                    if let Some(scope) = record_scope
+                        && !self
+                            .load_peer_sync_scopes(&from_peer, conn_gen)
+                            .await
+                            .is_ok_and(|(local, remote)| scope.permits(&remote, &local))
+                    {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = gen_cancel.cancelled() => (),
+                        _ = write_frame_timed(&mut send, hdr.into(), bin.map(Bytes::from), RPC_WRITE_DEADLINE) => (),
+                    }
                 }
             }
             Err(err) => {
-                tracing::warn!(peer = %from_peer, status = %err.0, error = %err.1, "cluster RPC failed");
+                tracing::warn!(peer = %from_peer, status = %err.0, "cluster RPC failed");
                 if let Ok(hdr) = encode_rpc(&RpcResp::Error { message: err.1 }) {
                     let _ =
                         write_frame_timed(&mut send, hdr.into(), None, RPC_WRITE_DEADLINE).await;
@@ -810,9 +828,7 @@ impl SyncEngine {
             .db
             .call(move |s| {
                 assert_membership_gen(&s.conn, conn_gen)?;
-                let peer_gov = gov::load_gov_node(&s.conn, &from_id)?
-                    .filter(gov::GovNodeRecord::is_active)
-                    .ok_or_else(|| Error::forbidden("peer is not active in governance"))?;
+                let peer_gov = active_peer(&s.conn, &from_id)?;
                 let self_acl = gov::self_effective_acl(&s.conn, &ceiling)?;
                 Ok((peer_gov, self_acl))
             })
@@ -822,6 +838,7 @@ impl SyncEngine {
                 peer_db_epoch,
                 since_gov_rev,
             } => {
+                let peer = from_peer.to_owned();
                 let delta = self
                     .db
                     .call(move |s| {
@@ -829,6 +846,7 @@ impl SyncEngine {
                         if local.membership_gen != conn_gen {
                             return Err(Error::conflict("membership changed"));
                         }
+                        active_peer(&s.conn, &peer)?;
                         let rev = if peer_db_epoch == local.db_epoch {
                             since_gov_rev.max(0)
                         } else {
@@ -902,12 +920,12 @@ impl SyncEngine {
                 catalog,
                 graph,
             } => {
-                let peer_can_push_catalog = peer_gov.acl.data.catalog_write
-                    || peer_gov.acl.data.secrets_write
-                    || peer_gov.acl.data.sessions_write;
-                let want_catalog = catalog && peer_can_push_catalog && self_acl.data.any_read();
-                let want_graph =
-                    graph && peer_gov.acl.data.sessions_write && self_acl.data.sessions_read;
+                let reader = &self_acl.data;
+                let writer = &peer_gov.acl.data;
+                let want_catalog = catalog
+                    && (Scope::Catalog.permits(reader, writer)
+                        || Scope::Secrets.permits(reader, writer));
+                let want_graph = graph && Scope::Workspace.permits(reader, writer);
                 self.enqueue_inbound_dirty(
                     conn_gen,
                     from_peer.to_owned(),
@@ -924,72 +942,51 @@ impl SyncEngine {
                         .await?,
                 ),
             )),
-            RpcReq::PrepareBarrier(proposal) => {
-                self.accept_barrier(from_peer, conn_gen, *proposal).await?;
-                Ok((RpcResp::Ack, None))
+            RpcReq::Reconcile => {
+                // Leave RPC stream capacity for data requests while a pull is already running.
+                let lock = self.record_lock(from_peer);
+                let Ok(_guard) = lock.try_lock() else {
+                    return Ok((
+                        RpcResp::Reconciled {
+                            complete: false,
+                            more: true,
+                            changed: false,
+                        },
+                        None,
+                    ));
+                };
+                let round = self.run_record_round(from_peer, conn_gen).await?;
+                self.load_peer_sync_scopes(from_peer, conn_gen).await?;
+                Ok((
+                    RpcResp::Reconciled {
+                        complete: round.complete,
+                        more: round.more,
+                        changed: round.changed,
+                    },
+                    None,
+                ))
             }
-            RpcReq::AbortBarrier { nonce } => {
-                self.release_barrier(from_peer.to_owned(), conn_gen, nonce)
-                    .await?;
-                Ok((RpcResp::Ack, None))
+            RpcReq::RecordRoot { scope } => {
+                Ok((self.serve_root(from_peer, conn_gen, scope).await?, None))
             }
-            RpcReq::PullJournal => {
-                self.pull_operations_from_peer(from_peer, conn_gen).await?;
-                Ok((RpcResp::Ack, None))
-            }
-            RpcReq::EpochManifest { scope } => Ok((
-                RpcResp::EpochManifest(self.epoch_manifest(from_peer, conn_gen, scope).await?),
+            RpcReq::RecordPrefix { scope, prefix } => Ok((
+                self.serve_prefix(from_peer, conn_gen, scope, prefix)
+                    .await?,
                 None,
             )),
-            RpcReq::BaselineChunk {
-                scope,
-                hash,
-                offset,
-                len,
-                import,
-            } => Ok((
-                RpcResp::BaselineChunk,
-                Some(
-                    self.baseline_chunk(from_peer, conn_gen, scope, hash, (offset, len), import)
-                        .await?,
-                ),
-            )),
-            RpcReq::JournalStatus { scope } => {
-                Ok((self.journal_status(from_peer, conn_gen, scope).await?, None))
+            RpcReq::ReadRecords { scope, leaves } => {
+                self.serve_records(from_peer, conn_gen, scope, leaves).await
             }
-            RpcReq::ReadOps {
-                scope,
-                epoch,
-                after,
-            } => Ok((
-                RpcResp::Operations(
-                    self.serve_ops(from_peer, conn_gen, scope, epoch, after)
-                        .await?,
-                ),
-                None,
-            )),
             RpcReq::HasBlob { proof } => self.serve_blob(from_peer, conn_gen, proof, None).await,
             RpcReq::GetBlobChunk { proof, offset, len } => {
                 self.serve_blob(from_peer, conn_gen, proof, Some((offset, len)))
                     .await
             }
             RpcReq::HasMcpServer { server_id } => {
-                if !peer_gov.acl.data.secrets_read
-                    || !peer_gov.acl.data.secrets_write
-                    || !self_acl.data.secrets_read
-                {
-                    return Err(Error::forbidden("peer lacks secrets permission"));
-                }
                 let active = self
-                    .db
-                    .call(move |s| {
-                        Ok(s.conn
-                            .prepare_cached(
-                                "SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id=?1 AND shared=1 AND deleted=0)",
-                            )?
-                            .query_row([server_id], |r| r.get::<_, bool>(0))?)
-                    })
-                    .await?;
+                    .check_oauth_peer(from_peer, conn_gen, server_id)
+                    .await
+                    .is_ok();
                 Ok((RpcResp::McpServerPresence { active }, None))
             }
             RpcReq::OAuthRefresh {
@@ -1009,7 +1006,7 @@ impl SyncEngine {
                 }
                 match crate::mcp::oauth::coord::handle_refresh_rpc(
                     self,
-                    conn_gen,
+                    (from_peer, conn_gen),
                     server_id,
                     generation,
                     caller_server.map(|s| *s),
@@ -1018,14 +1015,18 @@ impl SyncEngine {
                 )
                 .await
                 {
-                    Ok(res) => Ok((
-                        RpcResp::OAuthRefreshResult {
-                            status: res.status,
-                            server: res.server.map(Box::new),
-                            error: res.error,
-                        },
-                        None,
-                    )),
+                    Ok(res) => {
+                        self.check_oauth_peer(from_peer, conn_gen, server_id)
+                            .await?;
+                        Ok((
+                            RpcResp::OAuthRefreshResult {
+                                status: res.status,
+                                server: res.server.map(Box::new),
+                                error: res.error,
+                            },
+                            None,
+                        ))
+                    }
                     Err(err) => Ok((RpcResp::Error { message: err.1 }, None)),
                 }
             }
@@ -1048,16 +1049,16 @@ impl SyncEngine {
     async fn on_peer_connected(&self, peer_id: &str) -> Result<()> {
         let mgen = self.net.membership_gen();
         if let Err(e) = self.pull_gov_from_peer(peer_id, mgen).await {
-            tracing::warn!(%peer_id, error = %e, "initial governance sync failed");
+            tracing::warn!(%peer_id, status = %e.0, "initial governance sync failed");
         }
         if !self.net.is_peer_online(peer_id) {
             return Ok(());
         }
         if let Err(e) = self.exchange_peers_with(peer_id).await {
-            tracing::warn!(%peer_id, error = %e, "peer exchange failed");
+            tracing::warn!(%peer_id, status = %e.0, "peer exchange failed");
         }
-        if let Err(e) = self.sync_with_peers(Some(peer_id)).await {
-            tracing::warn!(%peer_id, error = %e, "initial peer sync failed");
+        if let Err(e) = self.sync_with_peers(Some(peer_id), false).await {
+            tracing::warn!(%peer_id, status = %e.0, "initial peer sync failed");
         }
         Ok(())
     }
@@ -1181,28 +1182,16 @@ impl SyncEngine {
             return;
         }
 
-        // Filter hints per peer's read scopes so Workers only receive `gov` hints.
-        let scopes_by_peer: HashMap<String, gov::DataScopes> = self
-            .db
-            .call(move |s| {
-                let mut map = HashMap::new();
-                for n in gov::list_gov_nodes(&s.conn)? {
-                    if n.is_active() {
-                        map.insert(n.node_id, n.acl.data);
-                    }
-                }
-                Ok(map)
-            })
-            .await
-            .unwrap_or_default();
-
-        let scopes_ref = &scopes_by_peer;
         stream::iter(targets)
             .for_each_concurrent(8, |peer| async move {
-                let peer_scopes = scopes_ref.get(&peer).cloned().unwrap_or_default();
+                let Ok((local, remote)) = self.load_peer_sync_scopes(&peer, mgen).await else {
+                    return;
+                };
                 let send_gov = gov;
-                let send_catalog = catalog && peer_scopes.any_read();
-                let send_graph = graph && peer_scopes.sessions_read;
+                let send_catalog = catalog
+                    && (Scope::Catalog.permits(&remote, &local)
+                        || Scope::Secrets.permits(&remote, &local));
+                let send_graph = graph && Scope::Workspace.permits(&remote, &local);
                 if !send_gov && !send_catalog && !send_graph {
                     return;
                 }
@@ -1214,11 +1203,8 @@ impl SyncEngine {
                     catalog: send_catalog,
                     graph: send_graph,
                 };
-                if let Ok(bytes) = encode_rpc(&req).map(Bytes::from)
-                    && self
-                        .rpc_encoded(&peer, mgen, bytes, RPC_TIMEOUT_SHORT)
-                        .await
-                        .is_ok()
+                if matches!(self.rpc(&peer, mgen, &req, RPC_TIMEOUT_SHORT).await,
+                    Ok((RpcResp::Ack, body)) if body.is_empty())
                 {
                     return;
                 }
@@ -1227,18 +1213,25 @@ impl SyncEngine {
             .await;
     }
 
-    async fn pull_operations_from_peer(&self, peer: &str, mgen: i64) -> Result<(usize, bool)> {
+    fn record_lock(&self, peer: &str) -> Arc<AsyncMutex<()>> {
+        self.record_locks
+            .get_or_insert_with(peer, || AsyncMutex::new(()))
+    }
+
+    async fn pull_records_from_peer(&self, peer: &str, mgen: i64) -> Result<PullRound> {
+        let lock = self.record_lock(peer);
+        let _guard = lock.lock().await;
+        self.run_record_round(peer, mgen).await
+    }
+
+    async fn run_record_round(&self, peer: &str, mgen: i64) -> Result<PullRound> {
         let started = Instant::now();
-        let lock = self
-            .operation_locks
-            .get_or_insert_with(peer, || AsyncMutex::new(()));
-        let _permit = lock.lock().await;
-        let result = self.pull_ops(peer, mgen).await;
-        self.record_peer_sync(
-            peer,
-            started.elapsed().as_millis() as i64,
-            result.as_ref().err().map(|e| e.1.as_str()),
-        );
+        let result = self.pull_round(peer, mgen).await;
+        let status = match &result {
+            Ok(round) => round.status(),
+            Err(err) => Some(format!("Reconciliation failed ({})", err.0)),
+        };
+        self.record_peer_sync(mgen, peer, started.elapsed().as_millis() as i64, status);
         result
     }
 
@@ -1258,6 +1251,7 @@ impl SyncEngine {
                 .db
                 .call(move |s| {
                     assert_membership_gen(&s.conn, expected_mgen)?;
+                    active_peer(&s.conn, &pid)?;
                     let row: Option<(String, i64)> = s
                         .conn
                         .prepare_cached(
@@ -1269,7 +1263,7 @@ impl SyncEngine {
                     Ok(row.unwrap_or_else(|| (String::new(), 0)))
                 })
                 .await?;
-            let (resp, _) = self
+            let (resp, body) = self
                 .rpc(
                     peer_id,
                     expected_mgen,
@@ -1280,6 +1274,9 @@ impl SyncEngine {
                     RPC_TIMEOUT_SHORT,
                 )
                 .await?;
+            if !body.is_empty() {
+                return Err(Error::bad("unexpected governance response body"));
+            }
             let RpcResp::GovDelta(delta) = resp else {
                 return Err(Error::bad("unexpected GovSync response"));
             };
@@ -1288,12 +1285,12 @@ impl SyncEngine {
             }
             let has_more = delta.has_more;
             let pid_w = peer_id.to_owned();
-            let streams = self.streams.clone();
             let (inserted, outcome) = self
                 .db
                 .call(move |s| {
-                    assert_membership_gen(&s.conn, expected_mgen)?;
                     s.transaction_silent(|tx| {
+                        assert_membership_gen(tx, expected_mgen)?;
+                        active_peer(tx, &pid_w)?;
                         let local = load_local_node(tx.conn)?;
                         let Some(root_pk) = local.root_pubkey else {
                             return Ok((0usize, gov::ReplayOutcome::default()));
@@ -1317,15 +1314,15 @@ impl SyncEngine {
                             )?
                             .execute(params![pid_w, delta.db_epoch, delta.next_gov_rev])?;
                         }
-                        if inserted > 0 {
-                            streams.publish_global("cluster.updated", json!({}));
-                        }
                         Ok((inserted, outcome))
                     })
                 })
                 .await?;
 
             total_inserted += inserted;
+            if inserted > 0 {
+                self.streams.publish_global("cluster.updated", json!({}));
+            }
             if outcome.self_revoked {
                 self.net.disconnect_all_peers(b"self revoked");
                 break;
@@ -1347,11 +1344,14 @@ impl SyncEngine {
     }
 
     pub(super) async fn catch_up(&self, peer: &str) -> Result<()> {
-        self.sync_with_peers(Some(peer)).await?;
-        self.finish_peer_sync(peer, self.net.membership_gen()).await
+        self.sync_with_peers(Some(peer), true).await.map(|_| ())
     }
 
-    async fn sync_with_peers(&self, specific_peer: Option<&str>) -> Result<SyncSummary> {
+    async fn sync_with_peers(
+        &self,
+        specific_peer: Option<&str>,
+        finish: bool,
+    ) -> Result<SyncSummary> {
         let mgen = self.net.membership_gen();
         let peers = match specific_peer {
             Some(p) if self.net.is_peer_online(p) => vec![p.to_owned()],
@@ -1362,7 +1362,11 @@ impl SyncEngine {
         let mut pulls = stream::iter(peers)
             .map(|peer| async move {
                 self.pull_gov_from_peer(&peer, mgen).await?;
-                self.pull_operations_from_peer(&peer, mgen).await
+                if finish {
+                    return self.finish_peer_sync(&peer, mgen).await;
+                }
+                let round = self.pull_records_from_peer(&peer, mgen).await?;
+                Ok((round.catalog_rows, round.graph_changed))
             })
             .buffer_unordered(4);
         let mut rows = 0;
@@ -1389,28 +1393,62 @@ impl SyncEngine {
         })
     }
 
-    async fn finish_peer_sync(&self, peer: &str, mgen: i64) -> Result<()> {
-        let (resp, body) = self
-            .rpc(peer, mgen, &RpcReq::PullJournal, RPC_TIMEOUT_DATA)
-            .await?;
-        if !matches!(resp, RpcResp::Ack) || !body.is_empty() {
-            return Err(Error::bad("expected operation pull acknowledgement"));
+    async fn finish_peer_sync(&self, peer: &str, mgen: i64) -> Result<(usize, bool)> {
+        let mut rows = 0;
+        let mut graph = false;
+        for _ in 0..64 {
+            let ours = self.pull_records_from_peer(peer, mgen).await?;
+            rows += ours.catalog_rows;
+            graph |= ours.graph_changed;
+            let (local, remote) = self.load_peer_sync_scopes(peer, mgen).await?;
+            let supply = [Scope::Catalog, Scope::Secrets, Scope::Workspace]
+                .into_iter()
+                .any(|scope| scope.permits(&remote, &local));
+            let (complete, more, changed) = if supply {
+                let (reply, body) = self
+                    .rpc(peer, mgen, &RpcReq::Reconcile, RPC_TIMEOUT_DATA)
+                    .await?;
+                let RpcResp::Reconciled {
+                    complete,
+                    more,
+                    changed,
+                } = reply
+                else {
+                    return Err(Error::bad("unexpected reconciliation response"));
+                };
+                if !body.is_empty() {
+                    return Err(Error::bad("unexpected reconciliation body"));
+                }
+                self.load_peer_sync_scopes(peer, mgen).await?;
+                (complete, more, changed)
+            } else {
+                (true, false, false)
+            };
+            if ours.complete && complete && !changed {
+                // Both directions visited their supplier's stable set. A receiver may have
+                // explicitly excluded a colliding private key during admission.
+                return Ok((rows, graph));
+            }
+            if ours.complete && !complete && more && !changed && !ours.changed {
+                // A peer already walking this domain can answer immediately while its active
+                // round finishes. Avoid exhausting foreground rounds on busy acknowledgements.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !(ours.more || ours.changed || more || changed) {
+                return Err(Error::conflict(
+                    ours.status()
+                        .unwrap_or_else(|| "peer has pending or rejected records".into()),
+                ));
+            }
         }
-        self.check_peer_journals(peer, mgen).await
-    }
-
-    async fn check_workspace_sync(&self) -> Result<()> {
-        let mgen = self.net.membership_gen();
-        for peer in self.net.online_peer_ids() {
-            self.finish_peer_sync(&peer, mgen).await?;
-        }
-        Ok(())
+        Err(Error::conflict(
+            "record reconciliation is still in progress",
+        ))
     }
 
     pub async fn sync_now(&self, branch_id: Option<BranchId>) -> Result<SyncSummary> {
         let _exclusive = self.sync_now_gate.lock().await;
-        let summary = self.sync_with_peers(None).await?;
-        self.check_workspace_sync().await?;
+        let summary = self.sync_with_peers(None, true).await?;
         if let Some(bid) = branch_id {
             self.db
                 .call(move |s| {
@@ -1427,45 +1465,42 @@ impl SyncEngine {
 
     pub(crate) async fn query_mcp_participants(&self, server_id: McpServerId) -> Vec<String> {
         let online = self.net.online_peer_ids();
-        let req = RpcReq::HasMcpServer { server_id };
-        let replies = futures_util::future::join_all(online.iter().map(|peer_id| {
-            let req_ref = &req;
-            async move {
-                (
-                    peer_id.clone(),
-                    self.rpc(
-                        peer_id,
-                        self.net.membership_gen(),
-                        req_ref,
-                        RPC_TIMEOUT_SHORT,
-                    )
-                    .await,
-                )
-            }
-        }))
-        .await;
-        let mut holders = Vec::new();
-        for (peer_id, reply) in replies {
-            if let Ok((RpcResp::McpServerPresence { active: true }, _)) = reply {
-                holders.push(peer_id);
-            }
-        }
-        holders
+        let mgen = self.net.membership_gen();
+        stream::iter(online).map(|peer| async move {
+            self.check_oauth_peer(&peer,mgen,server_id).await.ok()?;
+            let reply=self.rpc(&peer,mgen,&RpcReq::HasMcpServer { server_id },RPC_TIMEOUT_SHORT).await.ok()?;
+            matches!(reply,(RpcResp::McpServerPresence{active:true}, ref body) if body.is_empty()).then_some(peer)
+        }).buffer_unordered(4).filter_map(std::future::ready).collect().await
+    }
+
+    pub(crate) async fn check_oauth_peer(
+        &self,
+        peer: &str,
+        mgen: i64,
+        id: McpServerId,
+    ) -> Result<()> {
+        let peer = peer.to_owned();
+        let ceiling = self.net.local_cap_ceiling().clone();
+        self.db
+            .call(move |s| authorize_oauth_peer(&s.conn, &peer, mgen, id, &ceiling))
+            .await
     }
 
     pub(crate) async fn send_oauth_refresh_rpc(
         &self,
-        peer_id: &str,
+        destination: (&str, i64),
         server_id: McpServerId,
         generation: String,
         caller_server: Option<McpServerWire>,
         rejected_token_hash: Option<[u8; 32]>,
         hops_left: u8,
     ) -> Result<OAuthRefreshOutcome> {
+        let (peer_id, mgen) = destination;
+        self.check_oauth_peer(peer_id, mgen, server_id).await?;
         match self
             .rpc(
                 peer_id,
-                self.net.membership_gen(),
+                mgen,
                 &RpcReq::OAuthRefresh {
                     server_id,
                     generation,
@@ -1559,16 +1594,24 @@ impl SyncEngine {
 
     pub(crate) async fn merge_mcp_wire(
         &self,
+        peer: &str,
         server_id: McpServerId,
         mgen: i64,
         wire: McpServerWire,
         notify_on_change: bool,
     ) -> Result<bool> {
+        if wire.id != server_id {
+            return Err(Error::bad("OAuth server identity mismatch"));
+        }
+        let peer = peer.to_owned();
+        let ceiling = self.net.local_cap_ceiling().clone();
         let changed = self
             .db
             .call(move |s| {
-                assert_membership_gen(&s.conn, mgen)?;
-                let (changed, ch) = s.tx_silent(|tx| merge_mcp_server_wire(tx, &wire))?;
+                let (changed, ch) = s.transaction_silent(|tx| {
+                    authorize_oauth_peer(tx, &peer, mgen, server_id, &ceiling)?;
+                    merge_mcp_server_wire(tx, &wire)
+                })?;
                 if let Some(ch) = ch {
                     s.mcp.apply_sync_change(ch);
                 }
@@ -1588,15 +1631,30 @@ impl SyncEngine {
         if let Some(peer) = priority_peer
             && self.net.is_peer_online(peer)
         {
-            let _ = self.pull_operations_from_peer(peer, mgen).await;
+            let _ = self.pull_records_from_peer(peer, mgen).await;
         }
         let peers = self.net.online_peer_ids();
         stream::iter(peers)
             .for_each_concurrent(4, |peer| async move {
-                let _ = self.pull_operations_from_peer(&peer, mgen).await;
+                let _ = self.pull_records_from_peer(&peer, mgen).await;
             })
             .await;
     }
+}
+
+fn authorize_oauth_peer(
+    conn: &rusqlite::Connection,
+    peer: &str,
+    mgen: i64,
+    id: McpServerId,
+    ceiling: &gov::LocalCapCeiling,
+) -> Result<()> {
+    assert_membership_gen(conn, mgen)?;
+    let (local, remote) = catalog_scopes(conn, peer, ceiling)?;
+    if !(local.secrets_read && local.secrets_write && remote.secrets_read && remote.secrets_write && conn.prepare_cached("SELECT 1 FROM sync_digests WHERE scope='secrets' AND item_key=json_array('mcp_servers',?1) AND EXISTS(SELECT 1 FROM mcp_servers WHERE id=?1 AND shared=1 AND deleted=0)")?.exists([id])?) {
+        return Err(Error::forbidden("OAuth coordination outside shared secrets scope"));
+    }
+    Ok(())
 }
 
 fn catalog_scopes(
@@ -1605,12 +1663,14 @@ fn catalog_scopes(
     ceiling: &gov::LocalCapCeiling,
 ) -> Result<(gov::DataScopes, gov::DataScopes)> {
     let local = gov::self_effective_acl(conn, ceiling)?.data;
-    let remote = gov::load_gov_node(conn, peer)?
-        .filter(gov::GovNodeRecord::is_active)
-        .ok_or_else(|| Error::forbidden("peer is not active in governance"))?
-        .acl
-        .data;
+    let remote = active_peer(conn, peer)?.acl.data;
     Ok((local, remote))
+}
+
+fn active_peer(conn: &rusqlite::Connection, peer: &str) -> Result<gov::GovNodeRecord> {
+    gov::load_gov_node(conn, peer)?
+        .filter(gov::GovNodeRecord::is_active)
+        .ok_or_else(|| Error::forbidden("peer is not active in governance"))
 }
 
 fn apply_pex_peers(

@@ -375,7 +375,7 @@ impl BlobSource {
     }
     pub(crate) fn inbox_part(id: InboxId, index: usize) -> Self {
         Self {
-            owner_kind: "in_flight".into(),
+            owner_kind: "inbox_part".into(),
             owner_id: id.to_string(),
             slot: index.to_string(),
         }
@@ -525,7 +525,7 @@ pub fn resolve_source(
                 AND slot='' AND scope='local' AND created_by=?2 AND created_by<>'' AND expires_at>?3")?
                 .exists((id, principal, crate::utc::now_ms()))?
         }
-        "in_flight" | "plan" | "snapshot" | "ext_file" => {
+        "inbox_part" | "in_flight" | "plan" | "snapshot" | "ext_file" => {
             return Err(Error::forbidden("this owner is not a public media source"));
         }
         _ => {
@@ -553,14 +553,13 @@ pub fn put_ref(
     if !matches!(
         (kind, scope),
         (
-            "revision" | "message_part" | "snapshot" | "plan",
+            "revision" | "message_part" | "inbox_part" | "snapshot" | "plan",
             "workspace"
         ) | ("ext_file", "catalog" | "local")
-            | ("epoch", "local")
     ) {
         return Err(Error::bad("invalid durable blob owner or scope"));
     }
-    insert_ref(tx, kind, owner, slot, blob, scope, None, "")
+    insert_ref(tx, kind, owner, slot, blob, scope, None, "", None)
 }
 
 #[allow(
@@ -576,6 +575,7 @@ pub(crate) fn insert_ref(
     scope: &str,
     expires: Option<i64>,
     creator: &str,
+    source_created_at: Option<i64>,
 ) -> Result<()> {
     if !(0..=MAX_BLOB_BYTES as i64).contains(&blob.byte_len)
         || blob.filename.len() > 255
@@ -597,14 +597,14 @@ pub(crate) fn insert_ref(
     }
     let changed = tx.prepare_cached("INSERT INTO blob_refs(owner_kind,owner_id,slot,blob_hash,byte_len,mime_type,filename,scope,expires_at,created_by,created_at)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(owner_kind,owner_id,slot) DO NOTHING")?
-        .execute(params![kind, owner, slot, &blob.hash, blob.byte_len, &blob.mime_type, &blob.filename, scope, expires, creator, crate::utc::now_ms()])?;
+        .execute(params![kind, owner, slot, &blob.hash, blob.byte_len, &blob.mime_type, &blob.filename, scope, expires, creator, source_created_at.unwrap_or_else(crate::utc::now_ms)])?;
     if changed == 0 && !tx.prepare_cached("SELECT 1 FROM blob_refs WHERE owner_kind=?1 AND owner_id=?2 AND slot=?3 AND blob_hash=?4
-        AND byte_len=?5 AND mime_type=?6 AND filename=?7 AND scope=?8 AND expires_at IS ?9 AND created_by=?10")?
-        .exists(params![kind,owner,slot,&blob.hash,blob.byte_len,&blob.mime_type,&blob.filename,scope,expires,creator])? {
+        AND byte_len=?5 AND mime_type=?6 AND filename=?7 AND scope=?8 AND expires_at IS ?9 AND created_by=?10 AND (?11 IS NULL OR created_at=?11)")?
+        .exists(params![kind,owner,slot,&blob.hash,blob.byte_len,&blob.mime_type,&blob.filename,scope,expires,creator,source_created_at])? {
         return Err(Error::conflict("blob reference slot is already bound"));
     }
     if changed != 0 && scope == "workspace" && kind != "revision" {
-        tx.record(crate::cluster::ops::Record::BlobRef, &[kind, owner, slot])?;
+        tx.stage_graph();
     }
     tx.staged.attachment_presence_changed |= !present && changed != 0;
     Ok(())

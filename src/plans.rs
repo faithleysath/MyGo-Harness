@@ -258,23 +258,6 @@ impl Document {
         )?;
         Ok(media)
     }
-    fn actual_head(&self, pid: PlanId) -> Result<Option<MessageId>> {
-        if self.delta.is_some() {
-            Ok(Some(
-                format!("msg_{}", pid.suffix())
-                    .parse()
-                    .map_err(Error::internal)?,
-            ))
-        } else {
-            Ok(self
-                .base
-                .inbox
-                .last()
-                .copied()
-                .map(crate::store::inbox_message_id)
-                .or(self.base.head))
-        }
-    }
 }
 
 pub(crate) struct Frozen {

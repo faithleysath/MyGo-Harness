@@ -87,6 +87,7 @@ enum Command {
         name: Option<String>,
         description: Option<String>,
         domain: Option<String>,
+        eager_seed: Option<bool>,
     },
     Identity,
     Init {
@@ -170,7 +171,7 @@ fn help() {
     );
     s.row(
         "self",
-        "Update this node's name, description, or DDNS domain",
+        "Update this node's metadata or automatic blob downloads",
     );
     s.row(
         "identity",
@@ -245,8 +246,8 @@ fn subcommand_help(cmd: &str) {
             println!("Show current cluster status, this node, peers, and admin count.");
         }
         "self" => {
-            s.usage("mygo cluster self [--name <NAME>] [--desc <TEXT>] [--domain <HOST>]");
-            println!("Update this node's name, description, or optional DDNS domain.");
+            s.usage("mygo cluster self [--name <NAME>] [--desc <TEXT>] [--domain <HOST>] [--eager-seed <on|off>]");
+            println!("Update this node's metadata or automatic blob downloads.");
             s.section("Options:");
             s.row("--name <NAME>", "Set display name for this device");
             s.row(
@@ -254,6 +255,10 @@ fn subcommand_help(cmd: &str) {
                 "Set short description (alias: --description)",
             );
             s.row("--domain <HOST>", "Set DDNS hostname (pass \"\" to clear)");
+            s.row(
+                "--eager-seed <on|off>",
+                "Automatically fetch missing authorized blob contents",
+            );
         }
         "identity" => {
             s.usage("mygo cluster identity [--json]");
@@ -273,7 +278,7 @@ fn subcommand_help(cmd: &str) {
             s.usage("mygo cluster join [TOKEN|-] [--force] [--import-existing] [--json]");
             s.row(
                 "--import-existing",
-                "Record existing local data as this node's scoped baseline import",
+                "Publish existing local records in authorized write scopes",
             );
             println!("Join a cluster with an online ticket (mygo-ticket-v1:...) or offline grant.");
             s.section("Options:");
@@ -786,6 +791,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         }
         "self" => {
             let (mut name, mut description, mut domain) = (None, None, None);
+            let mut eager_seed = None;
             scan_args(
                 &mut iter,
                 &mut connect,
@@ -799,21 +805,29 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                             description = Some(take_val(it, flag, inline)?)
                         }
                         "--domain" => domain = Some(take_val(it, flag, inline)?),
+                        "--eager-seed" => {
+                            eager_seed = Some(match take_val(it, flag, inline)?.as_str() {
+                                "on" | "true" => true,
+                                "off" | "false" => false,
+                                _ => return Err("--eager-seed expects on or off".into()),
+                            });
+                        }
                         _ => return Ok(false),
                     }
                     Ok(true)
                 },
                 "cluster self",
             )?;
-            if name.is_none() && description.is_none() && domain.is_none() {
+            if name.is_none() && description.is_none() && domain.is_none() && eager_seed.is_none() {
                 return Err(
-                    "cluster self requires at least one of --name, --desc, or --domain".into(),
+                    "cluster self requires --name, --desc, --domain, or --eager-seed".into(),
                 );
             }
             Command::SelfMeta {
                 name,
                 description,
                 domain,
+                eager_seed,
             }
         }
         "identity" => {
@@ -1679,6 +1693,16 @@ fn print_status(st: &Value) {
     } else {
         println!("  P2P:        {p2p} [{}]", net_flags.join(", "));
     }
+    println!(
+        "  Eager seed: {} ({} missing blobs, {} bytes)",
+        if v_bool(me, "eager_seed") {
+            "on"
+        } else {
+            "off"
+        },
+        me["missing_blobs"].as_u64().unwrap_or(0),
+        me["missing_bytes"].as_u64().unwrap_or(0),
+    );
     let domain = v_str(me, "domain");
     if !domain.is_empty() {
         println!("  Domain:     {domain}");
@@ -1817,6 +1841,15 @@ fn print_status(st: &Value) {
                 s.dim(&short_id(v_str(p, "node_id"))),
                 s.dim(&os)
             );
+            let sync = &p["sync"];
+            if let Some(at) = sync["last_sync_at"].as_i64() {
+                println!(
+                    "    Last reconciliation {} ({} ms), {}",
+                    crate::utc::format_rfc3339_ms(at),
+                    sync["last_sync_duration_ms"].as_u64().unwrap_or(0),
+                    sync["last_sync_error"].as_str().unwrap_or("OK"),
+                );
+            }
         }
     }
     if revoked_count > 0 {
@@ -1918,8 +1951,12 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             name,
             description,
             domain,
+            eager_seed,
         } => {
             let mut body = serde_json::Map::new();
+            if let Some(enabled) = eager_seed {
+                body.insert("eager_seed".into(), json!(enabled));
+            }
             for (k, v) in [
                 ("name", name),
                 ("description", description),
@@ -1942,13 +1979,14 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             }
             let domain = v_str(&resp, "domain");
             println!(
-                "Updated this node: name={}{}",
+                "Updated this node: name={}{}, eager_seed={}",
                 v_str(&resp, "name"),
                 if domain.is_empty() {
                     String::new()
                 } else {
                     format!(", domain={domain}")
-                }
+                },
+                v_bool(&resp, "eager_seed")
             );
             Ok(())
         }

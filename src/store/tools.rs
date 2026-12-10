@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{DbTx, message_inbox_id, stage_tool_result};
+use super::{DbTx, stage_tool_result};
 use crate::{
     Error, Result, graph,
     id::{BranchId, InboxId, MessageId, RunId},
@@ -61,7 +61,7 @@ pub fn publish_tools(
     };
     let calls = tx.prepare_cached("SELECT m.id,json_extract(m.payload_json,'$.call_id'),i.id,i.consumed_by_message_id
         FROM messages m JOIN branch_context c ON c.branch_id=?1 AND c.message_id=m.id
-        LEFT JOIN inbox i ON i.branch_id=?1 AND i.idempotency_key='tool:'||m.id
+        LEFT JOIN inbox i ON i.branch_id=?1 AND i.idempotency_key='tool:'||m.id AND i.origin_node_id=m.origin_node_id
         WHERE m.run_id=?2 AND m.kind='tool_call' AND m.branch_origin_id=?1 ORDER BY c.position LIMIT 1025")?
         .query_map((bid,run),|r| Ok((r.get::<_,MessageId>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<InboxId>>(2)?,r.get::<_,Option<MessageId>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     if calls.len() > 1024 {
@@ -76,8 +76,7 @@ pub fn publish_tools(
             Some(id) => id,
             None if recovering => {
                 let body = json!({"type":"function_call_output","call_id":wire_id,"output":"Execution interrupted; result unknown."});
-                let id = stage_tool_result(tx, bid, call, &body, &[], false)?;
-                message_inbox_id(id)
+                stage_tool_result(tx, bid, call, &body, &[], false)?
             }
             None => return Err(Error::conflict("tool call is still awaiting a result")),
         };
@@ -278,7 +277,7 @@ pub fn loop_reminder_for_pending(
         .flatten();
     let Some(run) = run else { return Ok(None) };
     let mut stmt=conn.prepare_cached("SELECT c.id,json_extract(c.payload_json,'$.name'),json_extract(c.payload_json,'$.arguments'),i.payload_json
-        FROM messages c LEFT JOIN inbox i ON i.branch_id=c.branch_origin_id AND i.idempotency_key='tool:'||c.id
+        FROM messages c LEFT JOIN inbox i ON i.branch_id=c.branch_origin_id AND i.idempotency_key='tool:'||c.id AND i.origin_node_id=c.origin_node_id
         WHERE c.branch_origin_id=?1 AND c.run_id=?2 AND c.kind='tool_call' ORDER BY c.id LIMIT 1025")?;
     let mut rows = stmt.query((bid, run))?;
     let mut calls = Vec::new();

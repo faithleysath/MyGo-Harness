@@ -67,7 +67,7 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 14;
+pub const CLUSTER_WIRE_VERSION: u16 = 15;
 const MAX_WITNESS_SESSIONS: usize = 4;
 const MAX_JOIN_PROXY_SESSIONS: usize = 4;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
@@ -3328,6 +3328,7 @@ impl ClusterNet {
         self.record_observed_addr(observed_self.as_deref()).await;
         let cid_for_db = cluster_id.clone();
         let rpk_for_db = root_pk.clone();
+        let ceiling = self.local_cap_ceiling().clone();
         let admission = self
             .db
             .call(move |s| {
@@ -3355,13 +3356,20 @@ impl ClusterNet {
                         },
                     )?;
                     gov::verify_and_insert_gov_events(tx, &cid_for_db, &rpk_for_db, &[admit_ev])?;
-                    let now = crate::utc::now_ms();
+                    let member = gov::load_gov_node(tx, &client_node_id)?
+                        .filter(|n| {
+                            n.is_active() && n.iroh_endpoint_id == remote_peer.iroh_endpoint_id
+                        })
+                        .ok_or_else(|| Error::forbidden("ticket did not admit this peer"))?;
+                    let recipient = member.acl.data.intersect(&ticket.acl.data);
+                    let issuer = gov::self_effective_acl(tx, &ceiling)?.data;
                     let occupied = collect_occupied_names(
                         tx.conn,
                         &remote_peer.node_id,
-                        ticket.acl.data.catalog_read,
-                        ticket.acl.data.secrets_read,
+                        recipient.catalog_read && issuer.catalog_read && issuer.catalog_write,
+                        recipient.secrets_read && issuer.secrets_read && issuer.secrets_write,
                     )?;
+                    let now = crate::utc::now_ms();
                     upsert_peer_if_gen_with_live(
                         tx,
                         &cur.node_id,

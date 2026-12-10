@@ -15,7 +15,10 @@ use crate::{
             ALG_ML_DSA_65, MlDsaKeyPair, TaggedPubKey, derive_node_id, generate_random_32,
             is_valid_node_id,
         },
-        gov::{self, AclPreset, LocalAdminVaultRecord, LocalCapCeiling, NodeAcl, SignedGovEvent},
+        gov::{
+            self, AclPreset, DataScopes, LocalAdminVaultRecord, LocalCapCeiling, NodeAcl,
+            SignedGovEvent,
+        },
     },
     store::DbTx,
 };
@@ -85,6 +88,7 @@ pub struct LocalNode {
     pub description: String,
     pub domain: String,
     pub last_public_addrs: Vec<SocketAddr>,
+    pub eager_seed: bool,
     pub db_epoch: String,
     pub meta_seq: i64,
     pub membership_gen: i64,
@@ -336,7 +340,7 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
     conn.query_row(
         "SELECT iroh_secret_key, iroh_endpoint_id, node_pq_alg, node_pq_seed, node_pq_pubkey,
                 node_id, cluster_id, root_pubkey_alg, root_pubkey,
-                name, description, domain, last_public_addrs, db_epoch, meta_seq, membership_gen
+                name, description, domain, last_public_addrs, db_epoch, meta_seq, membership_gen, eager_seed
          FROM local_node WHERE id=1",
         [],
         |r| {
@@ -400,6 +404,7 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                 db_epoch: r.get(13)?,
                 meta_seq: r.get(14)?,
                 membership_gen: r.get(15)?,
+                eager_seed: r.get(16)?,
             })
         },
     )
@@ -646,8 +651,8 @@ pub fn collect_occupied_names(
     include_catalog: bool,
     include_secrets: bool,
 ) -> Result<OccupiedNames> {
-    let local = load_local_node(conn)?;
-    let mut nodes = vec![local.name];
+    let mut nodes =
+        vec![conn.query_row("SELECT name FROM local_node WHERE id=1", [], |r| r.get(0))?];
     {
         let mut stmt = conn.prepare_cached("SELECT name FROM cluster_peers WHERE node_id != ?1")?;
         let rows = stmt.query_map([exclude_node_id], |r| r.get::<_, String>(0))?;
@@ -658,7 +663,9 @@ pub fn collect_occupied_names(
     let mut providers = Vec::new();
     if include_catalog {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, name FROM llm_providers WHERE archived_at IS NULL ORDER BY id",
+            "SELECT p.id,p.name FROM llm_providers p WHERE p.archived_at IS NULL AND EXISTS (
+                 SELECT 1 FROM sync_digests d WHERE d.scope='catalog'
+                 AND d.item_key=json_array('llm_providers',p.id)) ORDER BY p.id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(NamedEntry {
@@ -673,7 +680,9 @@ pub fn collect_occupied_names(
     let mut mcp_servers = Vec::new();
     if include_secrets {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, name FROM mcp_servers WHERE shared = 1 AND deleted = 0 ORDER BY id",
+            "SELECT m.id,m.name FROM mcp_servers m WHERE m.shared=1 AND m.deleted=0 AND EXISTS (
+                 SELECT 1 FROM sync_digests d WHERE d.scope='secrets'
+                 AND d.item_key=json_array('mcp_servers',m.id)) ORDER BY m.id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(NamedEntry {
@@ -774,7 +783,6 @@ fn resolve_join_collisions(
                 "UPDATE llm_providers SET name=?2, name_ts=?3 WHERE id=?1",
                 params![id, new_name, ts],
             )?;
-            tx.record(crate::cluster::ops::Record::Provider, &[id])?;
             tx.stage_catalog();
             Ok(())
         },
@@ -797,7 +805,6 @@ fn resolve_join_collisions(
                     "UPDATE mcp_servers SET name=?2, name_ts=?3, revision=revision+1 WHERE id=?1",
                     params![id, new_name, ts],
                 )?;
-                tx.record(crate::cluster::ops::Record::Mcp, &[id])?;
                 tx.stage_catalog();
             } else {
                 tx.conn.execute(
@@ -813,20 +820,10 @@ fn resolve_join_collisions(
 }
 
 fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
-    if let Some(j) = tx.journal {
-        j.invalidate();
-    }
+    // Capture any pending changes while their origin proofs still match this membership.
+    super::records::flush(tx)?;
     let conn = tx.conn;
-    conn.execute(
-        "DELETE FROM blob_refs WHERE owner_kind IN ('epoch','epoch_source','op')",
-        [],
-    )?;
     for table in [
-        "ops",
-        "op_staging",
-        "sync_watermarks",
-        "sync_epochs",
-        "epoch_barriers",
         "local_admin_vault",
         "gov_events",
         "gov_admins",
@@ -842,13 +839,43 @@ fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
     Ok(())
 }
 
+fn set_record_publication(
+    tx: &DbTx<'_>,
+    allowed: &DataScopes,
+    import_existing: bool,
+) -> Result<()> {
+    // Include join-time renames and rebound proofs in the keys covered by this decision.
+    super::records::flush(tx)?;
+    let sessions = allowed.sessions_read && allowed.sessions_write;
+    let scopes = [
+        ("workspace", sessions),
+        ("calls", sessions),
+        ("catalog", allowed.catalog_read && allowed.catalog_write),
+        ("secrets", allowed.secrets_read && allowed.secrets_write),
+    ];
+    for (scope, can_share) in scopes {
+        if !can_share {
+            super::records::clear_scope(tx, scope)?;
+        }
+    }
+    if import_existing {
+        for (scope, can_share) in scopes {
+            if can_share {
+                super::records::restore_scope(tx, scope)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn apply_init_cluster(
     tx: &mut DbTx<'_>,
     cluster_id: String,
     root_pubkey: TaggedPubKey,
     admin_vault: LocalAdminVaultRecord,
     genesis_events: &[SignedGovEvent],
-) -> Result<(i64, LocalNode)> {
+    ceiling: &LocalCapCeiling,
+) -> Result<i64> {
     let local = load_local_node(tx.conn)?;
     if local.is_clustered() {
         return Err(Error::conflict(
@@ -891,10 +918,14 @@ pub fn apply_init_cluster(
         "UPDATE local_node SET effective_read_mask=?1 WHERE id=1",
         [self_gov.acl.data.read_mask()],
     )?;
+    let allowed = ceiling.apply_to_self_acl(&self_gov.acl).data;
+    if allowed.sessions_write {
+        super::proofs::bind_local_records(tx)?;
+    }
+    set_record_publication(tx, &allowed, false)?;
     tx.stage_gov();
     tx.stage_peers_changed();
-    let updated = load_local_node(tx.conn)?;
-    Ok((next_gen, updated))
+    Ok(next_gen)
 }
 
 #[allow(
@@ -910,18 +941,30 @@ pub fn apply_join_cluster(
     gov_events: &[SignedGovEvent],
     occupied: Option<&OccupiedNames>,
     force: bool,
+    import_existing: bool,
+    ceiling: &LocalCapCeiling,
 ) -> Result<(bool, i64, JoinOutcome)> {
     let mut local = load_local_node(tx.conn)?;
     let cluster_changed =
         local.cluster_id != cluster_id || local.root_pubkey.as_ref() != Some(&root_pubkey);
+    if cluster_changed && local.is_clustered() && !force {
+        return Err(Error::conflict(
+            "node already belongs to another cluster; pass force=true to switch clusters",
+        ));
+    }
+    let old_scopes = if cluster_changed && import_existing {
+        gov::self_effective_acl(tx, ceiling)?.data
+    } else {
+        DataScopes::none()
+    };
     let next_gen = if cluster_changed {
-        if local.is_clustered() && !force {
-            return Err(Error::conflict(
-                "node already belongs to another cluster; pass force=true to switch clusters",
-            ));
-        }
         let next_gen = local.membership_gen + 1;
         clear_cluster_state_tables(tx)?;
+        if local.is_clustered() && import_existing {
+            // Force-switch imports must reproject records signed for the previous cluster.
+            super::records::clear_scope(tx, "workspace")?;
+            super::records::clear_scope(tx, "calls")?;
+        }
         tx.conn.execute(
             "UPDATE local_node
              SET cluster_id=?1, root_pubkey_alg=?2, root_pubkey=?3,
@@ -944,21 +987,24 @@ pub fn apply_join_cluster(
 
     gov::verify_and_insert_gov_events(tx, &cluster_id, &root_pubkey, gov_events)?;
     let self_gov = gov::load_gov_node(tx.conn, &local.node_id)?
-        .filter(|n| n.is_active())
-        .ok_or_else(|| {
-            Error::forbidden("governance log does not admit this node as an active cluster member")
-        })?;
+        .filter(|n| {
+            n.is_active()
+                && n.node_pq_pubkey == local.node_pq_pubkey
+                && n.iroh_endpoint_id == local.iroh_endpoint_id
+        })
+        .ok_or_else(|| Error::forbidden("governance log does not admit this node identity"))?;
 
     let renamed = if cluster_changed {
-        if let Some(occ) = occupied {
+        let effective = ceiling.apply_to_self_acl(&self_gov.acl).data;
+        let renamed = if let Some(occ) = occupied {
             let scoped = OccupiedNames {
                 nodes: occ.nodes.clone(),
-                providers: if self_gov.acl.data.catalog_read {
+                providers: if effective.catalog_read {
                     occ.providers.clone()
                 } else {
                     Vec::new()
                 },
-                mcp_servers: if self_gov.acl.data.secrets_read {
+                mcp_servers: if effective.secrets_read {
                     occ.mcp_servers.clone()
                 } else {
                     Vec::new()
@@ -967,7 +1013,14 @@ pub fn apply_join_cluster(
             resolve_join_collisions(tx, &mut local, &scoped)?
         } else {
             JoinRenames::default()
+        };
+        if effective.sessions_write {
+            // Locally authored inputs can still be used on this node after a private join.
+            super::proofs::bind_local_records(tx)?;
         }
+        let allowed = effective.intersect(&old_scopes);
+        set_record_publication(tx, &allowed, import_existing)?;
+        renamed
     } else {
         JoinRenames::default()
     };
@@ -1001,6 +1054,7 @@ pub fn apply_join_cluster(
 pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
     let local = load_local_node(tx.conn)?;
     let next_gen = local.membership_gen + 1;
+    clear_cluster_state_tables(tx)?;
     tx.conn.execute(
         "UPDATE local_node
          SET cluster_id='', root_pubkey_alg=0, root_pubkey=X'',
@@ -1008,7 +1062,10 @@ pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
          WHERE id=1",
         params![next_gen],
     )?;
-    clear_cluster_state_tables(tx)?;
+    if local.is_clustered() {
+        super::proofs::bind_local_records(tx)?;
+        set_record_publication(tx, &DataScopes::none(), false)?;
+    }
     tx.stage_peers_changed();
     let updated = load_local_node(tx.conn)?;
     Ok((next_gen, updated))

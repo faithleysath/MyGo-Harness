@@ -60,6 +60,55 @@ define_ids! {
     (Plan, PlanId, "pln"), (Run, RunId, "run"), (Upload, UploadId, "upl"),
 }
 
+/// Queued inputs and committed messages both appear in history and have independent identities.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HistoryId {
+    Inbox(InboxId),
+    Message(MessageId),
+}
+impl HistoryId {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Inbox(id) => id.as_str(),
+            Self::Message(id) => id.as_str(),
+        }
+    }
+}
+impl From<InboxId> for HistoryId {
+    fn from(id: InboxId) -> Self {
+        Self::Inbox(id)
+    }
+}
+impl From<MessageId> for HistoryId {
+    fn from(id: MessageId) -> Self {
+        Self::Message(id)
+    }
+}
+impl fmt::Display for HistoryId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl FromStr for HistoryId {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        if s.starts_with("inb_") {
+            s.parse().map(Self::Inbox)
+        } else {
+            s.parse().map(Self::Message)
+        }
+    }
+}
+impl FromSql for HistoryId {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        value
+            .as_str()?
+            .parse()
+            .map_err(|err: String| FromSqlError::Other(err.into()))
+    }
+}
+
 pub struct Id<K: Prefix> {
     bytes: [u8; 30],
     _kind: PhantomData<fn() -> K>,

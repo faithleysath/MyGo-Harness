@@ -23,6 +23,7 @@ mod snapshot;
 
 pub(crate) use command::FILE_COMMAND_RECEIPTS;
 pub use mount::{MountBaseline, export_mount, sync_back_mount};
+pub(crate) use projection::directory_member_page;
 pub use projection::{check_destination, resolve_entry_id};
 pub use routes::routes;
 pub use skills::{ensure_skills_md_blobs, list_skills, skills_catalog_fingerprint};
@@ -35,7 +36,7 @@ const MAX_PATH: usize = 4096;
 const MAX_ENTRIES: usize = 4096;
 const MAX_TREE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_METADATA: usize = 8 * 1024 * 1024;
-const MAX_HEADS: usize = 64;
+pub(crate) const MAX_HEADS: usize = 64;
 
 #[derive(Serialize, Default)]
 pub struct VfsSyncBackReport {
@@ -56,12 +57,20 @@ pub struct VfsEntryInfo {
     pub mime_type: String,
     pub revision_id: Option<RevisionId>,
     pub heads: Vec<RevisionId>,
+    pub heads_truncated: bool,
     pub content_hash: Option<String>,
     pub byte_len: i64,
     pub local_present: bool,
     pub place_ts: String,
     pub meta_json: Value,
     pub updated_at: i64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct WrittenFile {
+    #[serde(flatten)]
+    pub entry: VfsEntryInfo,
+    pub new_revision: RevisionId,
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -173,6 +182,7 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
         mime_type: "inode/directory".into(),
         revision_id: None,
         heads: vec![],
+        heads_truncated: false,
         content_hash: None,
         byte_len: 0,
         local_present: true,
@@ -209,9 +219,7 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
         while let Some(r) = rows.next()? {
             out.heads.push(r.get(6)?);
         }
-        if out.heads.len() > MAX_HEADS {
-            return Err(Error::bad("too many VFS revision heads"));
-        }
+        out.heads_truncated = truncate_heads(&mut out.heads);
         if out.heads.len() > 1 {
             out.revision_id = None;
             out.content_hash = None;
@@ -235,16 +243,34 @@ pub fn stat_by_id(conn: &Connection, id: EntryId) -> Result<Option<VfsEntryInfo>
         .transpose()
 }
 
-fn conflict(entry: Option<EntryId>, heads: &[RevisionId]) -> Error {
+pub(crate) fn truncate_heads<T>(heads: &mut Vec<T>) -> bool {
+    let truncated = heads.len() > MAX_HEADS;
+    heads.truncate(MAX_HEADS);
+    truncated
+}
+
+pub(crate) fn entry_heads(conn: &Connection, id: EntryId) -> Result<(Vec<RevisionId>, bool)> {
+    let mut heads = conn
+        .prepare_cached(
+            "SELECT revision_id FROM entry_heads WHERE entry_id=?1 ORDER BY revision_id LIMIT ?2",
+        )?
+        .query_map(params![id, MAX_HEADS as i64 + 1], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let truncated = truncate_heads(&mut heads);
+    Ok((heads, truncated))
+}
+
+fn conflict(entry: Option<EntryId>, heads: &[RevisionId], heads_truncated: bool) -> Error {
     Error::conflict_details(
-        "base_revision does not match the current heads",
+        "base or merge parents do not match the current heads",
         [
             ("entry_id".into(), json!(entry)),
             ("heads".into(), json!(heads)),
+            ("heads_truncated".into(), json!(heads_truncated)),
             (
                 "merge_hint".into(),
                 json!(
-                    "Read the current revisions and submit base_revision or all current parent_ids."
+                    "Use the sole current head as base_revision, or select 2 to 64 current heads to merge."
                 ),
             ),
         ]
@@ -253,23 +279,55 @@ fn conflict(entry: Option<EntryId>, heads: &[RevisionId]) -> Error {
     )
 }
 
+pub(crate) fn merge_parents(mut ids: Vec<RevisionId>) -> Result<Vec<RevisionId>> {
+    if !(2..=MAX_HEADS).contains(&ids.len()) {
+        return Err(Error::bad("parent_ids must contain 2 to 64 revisions"));
+    }
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::bad("merge parents must be distinct"));
+    }
+    Ok(ids)
+}
+
 pub(crate) fn check_parents(
+    conn: &Connection,
     id: Option<EntryId>,
-    heads: &[RevisionId],
     parents: &[RevisionId],
 ) -> Result<()> {
-    if parents.len() > MAX_HEADS
-        || parents.len() != heads.len()
-        || parents.iter().copied().collect::<HashSet<_>>().len() != heads.len()
-        || !heads.iter().all(|h| parents.contains(h))
-    {
-        return Err(conflict(id, heads));
+    let Some(id) = id else {
+        return if parents.is_empty() {
+            Ok(())
+        } else {
+            Err(conflict(None, &[], false))
+        };
+    };
+    let valid = match parents {
+        [base] => conn
+            .prepare_cached(
+                "SELECT 1 FROM entry_heads WHERE entry_id=?1 AND revision_id=?2
+             AND NOT EXISTS (SELECT 1 FROM entry_heads WHERE entry_id=?1 AND revision_id<>?2)",
+            )?
+            .exists(params![id, base])?,
+        parents if (2..=MAX_HEADS).contains(&parents.len()) => {
+            // Use the indexed full set even when a selected head is outside the read preview.
+            let matched: i64 = conn.prepare_cached(
+                "SELECT count(*) FROM entry_heads WHERE entry_id=?1 AND revision_id IN (SELECT value FROM json_each(?2))",
+            )?.query_row(params![id, json!(parents)], |r| r.get(0))?;
+            matched == parents.len() as i64
+        }
+        _ => false,
+    };
+    if !valid {
+        let (heads, truncated) = entry_heads(conn, id)?;
+        return Err(conflict(Some(id), &heads, truncated));
     }
     Ok(())
 }
 
 fn current_revision(e: &VfsEntryInfo) -> Result<RevisionId> {
-    e.revision_id.ok_or_else(|| conflict(e.entry_id, &e.heads))
+    e.revision_id
+        .ok_or_else(|| conflict(e.entry_id, &e.heads, e.heads_truncated))
 }
 
 fn insert_entry(
@@ -290,8 +348,7 @@ fn insert_entry(
     let ts = tx.tick_hlc()?;
     let now = crate::utc::now_ms();
     tx.prepare_cached("INSERT INTO entries(id,parent_id,name,place_ts,kind,mime_type,meta_json,meta_ts,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?4,?8,?8)")?.execute(params![id,parent.id(),name,ts,kind,mime,meta,now])?;
-    tx.record(crate::cluster::ops::Record::Entry, &[id.as_str()])?;
-    tx.stage_catalog();
+    tx.stage_graph();
     Ok(id)
 }
 
@@ -364,8 +421,7 @@ fn append_revision(
         .execute(params![id, rev])?;
     tx.prepare_cached("UPDATE entries SET updated_at=max(updated_at,?2) WHERE id=?1")?
         .execute(params![id, now])?;
-    tx.record(crate::cluster::ops::Record::Revision, &[rev.as_str()])?;
-    tx.stage_catalog();
+    tx.stage_graph();
     Ok(rev)
 }
 
@@ -380,7 +436,7 @@ pub(crate) fn write_prepared_as(
     mime: Option<&str>,
     parents: &[RevisionId],
     principal: &str,
-) -> Result<VfsEntryInfo> {
+) -> Result<WrittenFile> {
     let source = ResolvedBlobRef {
         hash: *bytes.hash(),
         byte_len: bytes.len() as i64,
@@ -398,16 +454,16 @@ pub fn write_file_from_source(
     source: &ResolvedBlobRef,
     parents: &[RevisionId],
 ) -> Result<VfsEntryInfo> {
-    write_file_from_source_as(tx, raw, source, parents, crate::media::LOCAL_PRINCIPAL)
+    Ok(write_file_from_source_as(tx, raw, source, parents, crate::media::LOCAL_PRINCIPAL)?.entry)
 }
 
-pub(crate) fn write_file_from_source_as(
+fn write_file_from_source_as(
     tx: &mut DbTx<'_>,
     raw: &str,
     source: &ResolvedBlobRef,
     parents: &[RevisionId],
     principal: &str,
-) -> Result<VfsEntryInfo> {
+) -> Result<WrittenFile> {
     blobs::require_workspace_write(tx, principal)?;
     let path = normalize_path(raw)?;
     if source.byte_len < 0 || source.byte_len as u64 > MAX_VFS_FILE_BYTES as u64 {
@@ -422,17 +478,17 @@ pub(crate) fn write_file_from_source_as(
     let name = base_name(&path);
     let parent = ensure_dir(tx, parent_path(&path))?;
     let loc = if let Some(existing) = locate(tx.conn, &path)? {
-        let old = info(tx.conn, existing, path.clone())?;
-        if old.entry_type != "file" {
+        let id = existing.id();
+        if !tx
+            .prepare_cached("SELECT 1 FROM entries WHERE id=?1 AND kind='file' AND deleted=0")?
+            .exists([id])?
+        {
             return Err(Error::conflict("destination is not a file"));
         }
-        if old.heads.is_empty() {
-            return Err(conflict(old.entry_id, &old.heads));
-        }
-        check_parents(old.entry_id, &old.heads, parents)?;
+        check_parents(tx, id, parents)?;
         existing
     } else {
-        check_parents(None, &[], parents)?;
+        check_parents(tx, None, parents)?;
         parent.descend(insert_entry(
             tx,
             parent,
@@ -446,7 +502,7 @@ pub(crate) fn write_file_from_source_as(
         filename: name,
         ..source.clone()
     };
-    append_revision(
+    let new_revision = append_revision(
         tx,
         loc.id().unwrap(),
         parents,
@@ -455,7 +511,10 @@ pub(crate) fn write_file_from_source_as(
         &reference.mime_type,
         principal,
     )?;
-    info(tx.conn, loc, path)
+    Ok(WrittenFile {
+        entry: info(tx.conn, loc, path)?,
+        new_revision,
+    })
 }
 
 async fn get_readable_file(
@@ -681,12 +740,7 @@ pub fn remove(tx: &mut DbTx<'_>, raw: &str, recursive: bool) -> Result<usize> {
     let ts = tx.tick_hlc()?;
     let count=tx.prepare_cached("UPDATE entries SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3) WHERE id IN (SELECT value FROM json_each(?1)) AND deleted=0")?
         .execute(params![json!(targets),ts,crate::utc::now_ms()])?;
-    if tx.recording()? {
-        for id in targets {
-            tx.record(crate::cluster::ops::Record::Entry, &[id.as_str()])?;
-        }
-    }
-    tx.stage_catalog();
+    tx.stage_graph();
     Ok(count)
 }
 
@@ -712,8 +766,7 @@ pub fn move_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize> {
     let (id, parent, name) = destination(tx, &from, &to)?;
     let ts = tx.tick_hlc()?;
     let count=tx.prepare_cached("UPDATE entries SET parent_id=?1,name=?2,place_ts=?3,updated_at=max(updated_at,?4) WHERE id=?5 AND deleted=0")?.execute(params![parent.id(),name,ts,crate::utc::now_ms(),id])?;
-    tx.record(crate::cluster::ops::Record::Entry, &[id.as_str()])?;
-    tx.stage_catalog();
+    tx.stage_graph();
     Ok(count)
 }
 

@@ -258,6 +258,7 @@ fn append_copy(
         parent,
         NewMessage {
             id,
+            inbox_id: None,
             kind: "merge_import",
             payload: &payload,
             observations: &record.observations,
@@ -268,7 +269,7 @@ fn append_copy(
         },
     )?;
     tx.prepare_cached("INSERT INTO turn_settled(message_id) SELECT ?1 FROM turn_settled WHERE message_id=?2 ON CONFLICT(message_id) DO NOTHING")?.execute((id,record.id))?;
-    tx.record(crate::cluster::ops::Record::Settled, &[id.as_str()])?;
+    tx.stage_graph();
     Ok(id)
 }
 
@@ -340,16 +341,10 @@ pub fn merge(
     imported_tools.finish()?;
     let head = head.ok_or_else(|| Error::conflict("empty merge"))?;
     if source_head != head && branch.heads.contains(&source_head) {
-        tx.prepare_cached("DELETE FROM branch_heads WHERE branch_id=? AND message_id=?")?
-            .execute((bid, source_head))?;
-        if tx.recording()? {
-            tx.append_op(
-                "workspace",
-                "branch.head_set",
-                &serde_json::json!({"branch_id":bid,"remove":source_head,"add":null}),
-            )?;
-        }
-        tx.stage_graph();
+        super::replace_head(tx, bid, Some(source_head), None)?;
+    }
+    if branch.heads.len() > 1 {
+        super::refresh_head_projection(tx, bid)?;
     }
     Ok(Change {
         head_message_id: head,
@@ -422,6 +417,7 @@ pub fn checkpoint(
         Some(head),
         NewMessage {
             id,
+            inbox_id: None,
             kind: "checkpoint",
             payload: &payload,
             observations: &observations,
@@ -437,7 +433,7 @@ pub fn checkpoint(
     }
     if kept.is_empty() {
         tx.prepare_cached("INSERT INTO turn_settled(message_id) SELECT ? FROM turn_settled WHERE message_id=? ON CONFLICT(message_id) DO NOTHING")?.execute((next,head))?;
-        tx.record(crate::cluster::ops::Record::Settled, &[next.as_str()])?;
+        tx.stage_graph();
     }
     Ok(Change {
         head_message_id: next,
@@ -540,7 +536,6 @@ async fn subscription_route(
         let params = params![bid,req.target_kind,req.target_id,req.muted,ts];
         tx.prepare_cached("INSERT INTO branch_subscriptions(branch_id,target_kind,target_id,muted,hlc_ts) VALUES(?1,?2,?3,?4,?5)
             ON CONFLICT(branch_id,target_kind,target_id) DO UPDATE SET muted=excluded.muted,hlc_ts=excluded.hlc_ts")?.execute(params)?;
-        tx.record(crate::cluster::ops::Record::Subscription,&[bid.as_str(),&req.target_kind,&req.target_id])?;
         tx.stage_graph();
         Ok(())
     },move |s,()| { s.bump_view_rev(bid); s.streams.publish_branch(bid,"branch.reset",json!({})); Ok(axum::http::StatusCode::NO_CONTENT) }).await

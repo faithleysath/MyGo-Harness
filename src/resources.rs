@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::{
     App, Error, Result,
     id::{EntryId, RevisionId},
+    vfs::entry_heads,
 };
 
 pub use references::extract_references;
@@ -32,20 +33,11 @@ fn entry_kind(conn: &Connection, id: EntryId) -> Result<String> {
         .ok_or_else(|| Error::not_found(format!("entry not found: {id}")))
 }
 
-fn entry_heads(conn: &Connection, id: EntryId) -> Result<Vec<RevisionId>> {
-    let heads = conn
-        .prepare_cached(
-            "SELECT revision_id FROM entry_heads WHERE entry_id=?1 ORDER BY revision_id LIMIT 65",
-        )?
-        .query_map([id], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if heads.len() > 64 {
-        return Err(Error::conflict("entry has more than 64 heads"));
-    }
-    Ok(heads)
-}
-
-fn single_revision(entry: EntryId, heads: &[RevisionId]) -> Result<RevisionId> {
+fn single_revision(
+    entry: EntryId,
+    heads: &[RevisionId],
+    heads_truncated: bool,
+) -> Result<RevisionId> {
     match heads {
         [head] => Ok(*head),
         _ => Err(Error::conflict_details(
@@ -53,9 +45,10 @@ fn single_revision(entry: EntryId, heads: &[RevisionId]) -> Result<RevisionId> {
             [
                 ("entry_id".into(), serde_json::json!(entry)),
                 ("heads".into(), serde_json::json!(heads)),
+                ("heads_truncated".into(), serde_json::json!(heads_truncated)),
                 (
                     "merge_hint".into(),
-                    "Select a revision or merge all current heads.".into(),
+                    "Select a revision or merge 2 to 64 current heads.".into(),
                 ),
             ]
             .into_iter()

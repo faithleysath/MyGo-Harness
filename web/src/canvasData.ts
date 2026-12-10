@@ -23,7 +23,7 @@ export interface CanvasLink {
   label: string;
 }
 
-type Branch = Pick<BranchInfo, "id" | "title" | "heads">;
+type Branch = Pick<BranchInfo, "id" | "title" | "heads"> & { heads_truncated: boolean };
 interface CanvasPage {
   commit_cursor: number;
   branches: Branch[];
@@ -48,6 +48,7 @@ export interface CanvasCard {
   target: string;
   title: string;
   heads: string[];
+  headsTruncated?: boolean;
   entry?: VfsEntryInfo;
   placement?: Placement;
   x: number;
@@ -105,7 +106,7 @@ export function canvasCards(data: CanvasData, allBranches: BranchInfo[]): Canvas
     members.set(target, { kind: "entry", target, title: entry.name, heads: entry.heads, entry });
   }
   for (const branch of data.branches) {
-    members.set(branch.id, { kind: "branch", target: branch.id, title: branch.title, heads: branch.heads });
+    members.set(branch.id, { kind: "branch", target: branch.id, title: branch.title, heads: branch.heads, headsTruncated: branch.heads_truncated });
   }
   const branches = new Map(allBranches.map(b => [b.id, b]));
   const placed = new Set<string>();

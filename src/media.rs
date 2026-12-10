@@ -78,6 +78,7 @@ fn new_upload(
         "local",
         Some(expires),
         principal,
+        None,
     )?;
     Ok((id, reference, expires))
 }
@@ -279,12 +280,12 @@ fn replay_inbox_ref(conn: &Connection, source: &BlobSource) -> Result<ResolvedBl
         .map_err(|_| Error::bad("invalid inbox part index"))?;
     if idx.to_string() != source.slot
         || !conn
-            .prepare_cached("SELECT 1 FROM inbox WHERE id=?1 AND consumed_by_message_id IS NULL")?
+            .prepare_cached("SELECT 1 FROM inbox WHERE id=?1 AND withdrawn=0 AND consumed_by_message_id IS NULL")?
             .exists([id])?
     {
         return Err(Error::conflict("inbox media pin has expired"));
     }
-    blobs::lookup_ref(conn, "in_flight", id.as_str(), &source.slot)?
+    blobs::lookup_ref(conn, "inbox_part", id.as_str(), &source.slot)?
         .ok_or_else(|| Error::conflict("missing inbox media pin"))
 }
 
@@ -293,7 +294,7 @@ fn replay_inbox_ref(conn: &Connection, source: &BlobSource) -> Result<ResolvedBl
 pub(crate) fn resolve_replay_part(conn: &Connection, part: &Value) -> Result<ResolvedBlobRef> {
     let source = source_for_part(conn, part)?;
     let r = match source.owner_kind.as_str() {
-        "in_flight" => replay_inbox_ref(conn, &source)?,
+        "inbox_part" => replay_inbox_ref(conn, &source)?,
         "message_part" | "revision" => blobs::resolve_source(conn, &source, LOCAL_PRINCIPAL)?,
         _ => return Err(Error::conflict("model media needs an immutable source pin")),
     };
@@ -335,30 +336,18 @@ fn bind_parts(tx: &mut DbTx<'_>, owner: Owner, content: &mut Value, principal: &
         let r = blobs::resolve_source(tx, &source, principal).map_err(|e| at_part(index, e))?;
         check_part_reference(tx, part, &r).map_err(|e| at_part(index, e))?;
         let pin = owner.source(index);
-        match owner {
-            Owner::Message(_) => blobs::put_ref(
-                tx,
-                &pin.owner_kind,
-                &pin.owner_id,
-                &pin.slot,
-                &r,
-                "workspace",
-            )?,
-            Owner::Inbox(_) => blobs::insert_ref(
-                tx,
-                "in_flight",
-                &pin.owner_id,
-                &pin.slot,
-                &r,
-                "local",
-                None,
-                principal,
-            )?,
-        }
+        blobs::put_ref(
+            tx,
+            &pin.owner_kind,
+            &pin.owner_id,
+            &pin.slot,
+            &r,
+            "workspace",
+        )?;
         if source.owner_kind == "temp_upload" {
             uploads.insert(source.owner_id);
         }
-        *part = json!({"type":kind,"source":pin});
+        *part = json!({"type":kind,"source":pin,"blob_hash":blobs::hex_encode(&r.hash),"byte_len":r.byte_len,"mime_type":r.mime_type,"filename":r.filename});
     }
     // An upload may appear in several slots of one message. Consume it after all pins exist.
     for id in uploads {
@@ -396,11 +385,11 @@ pub fn consume_inbox_parts(
             return Err(Error::bad("too many message parts"));
         }
         for (index, part) in parts.iter_mut().enumerate() {
-            let Some(kind) = media_kind(part) else {
+            if media_kind(part).is_none() {
                 continue;
-            };
+            }
             let source = source_for_part(tx, part)?;
-            if source.owner_kind != "in_flight"
+            if source.owner_kind != "inbox_part"
                 || source.owner_id != inbox.as_str()
                 || source.slot != index.to_string()
             {
@@ -409,6 +398,7 @@ pub fn consume_inbox_parts(
                 ));
             }
             let r = replay_inbox_ref(tx, &source)?;
+            check_part_reference(tx, part, &r)?;
             let pin = BlobSource::message_part(message, index);
             blobs::put_ref(
                 tx,
@@ -418,14 +408,14 @@ pub fn consume_inbox_parts(
                 &r,
                 "workspace",
             )?;
-            *part = json!({"type":kind,"source":pin});
+            part["source"] = json!(pin);
         }
     }
     release_inbox_parts(tx, inbox)
 }
 
 pub fn release_inbox_parts(tx: &mut DbTx<'_>, inbox: InboxId) -> Result<()> {
-    tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='in_flight' AND owner_id=?1")?
+    tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='inbox_part' AND owner_id=?1")?
         .execute([inbox])?;
     Ok(())
 }

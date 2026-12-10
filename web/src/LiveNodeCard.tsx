@@ -92,6 +92,7 @@ export function LiveNodeCard({ card, selected, dragging, compact, extensions, br
   }, [card.kind, card.target, card.entry]);
   const entry = card.entry ?? (external?.entry_id === card.target ? external : undefined);
   const heads = entry?.heads || card.heads;
+  const headsTruncated = entry?.heads_truncated ?? card.headsTruncated;
   const title = entry?.name || card.title || card.target;
   const item = entry ? { ...card, entry, heads, title } : card;
   const act = (name: CardAction) => onAction(name, item);
@@ -117,7 +118,7 @@ export function LiveNodeCard({ card, selected, dragging, compact, extensions, br
     onPointerDown={onSelect} onDblClick={e => { if (open && !(e.target as Element).closest("button, input, iframe")) act("open"); }}>
     <div class="canvas-card-head" onPointerDown={e => { if (canPlace && !(e.target as Element).closest("button")) onGesture(e, "move"); }}>
       <div class="canvas-card-head-left"><Icon n={directory ? "folder" : doc ? "bookOpen" : card.kind === "branch" ? "gitBranch" : entry?.entry_type === "ext" ? "box" : "fileText"} s={14} /><span class="canvas-card-title truncate" title={title}>{title}</span></div>
-      {heads.length > 1 && <button class="btn-ghost btn-xs canvas-head-count" aria-label={zh ? "查看多个版本" : "View heads"} onClick={() => act(canMerge ? "merge" : "open")} disabled={!canMerge && !open}><Icon n="gitPr" s={12} />{heads.length} {zh ? "个头" : "heads"}</button>}
+      {heads.length > 1 && <button class="btn-ghost btn-xs canvas-head-count" aria-label={zh ? "查看多个版本" : "View heads"} onClick={() => act(canMerge ? "merge" : "open")} disabled={!canMerge && !open}><Icon n="gitPr" s={12} />{heads.length}{headsTruncated ? "+" : ""} {zh ? "个头" : "heads"}</button>}
       <ActionMenu items={menu} ariaLabel={t("Actions")} align="right" />
     </div>
     {!collapsed && !compact && <>

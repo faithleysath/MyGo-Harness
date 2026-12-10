@@ -1,6 +1,6 @@
 use crate::{
     App, Error, Query, Result,
-    id::{BranchId, MessageId},
+    id::{BranchId, HistoryId},
     store::{self, branch},
 };
 use axum::{
@@ -23,8 +23,8 @@ fn check_page_mode(has_after: bool, has_before: bool, tail: bool, limit: i64) ->
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HistoryPage {
-    after: Option<MessageId>,
-    before: Option<MessageId>,
+    after: Option<HistoryId>,
+    before: Option<HistoryId>,
     #[serde(default)]
     tail: bool,
     #[serde(default = "default_limit")]
@@ -68,7 +68,7 @@ pub(super) async fn history(
     {
         return Err(Error::bad("history filter exceeds its byte limit"));
     }
-    let parsed_ids: Option<Vec<MessageId>> = if let Some(ref raw) = page.ids {
+    let parsed_ids: Option<Vec<HistoryId>> = if let Some(ref raw) = page.ids {
         if page.after.is_some()
             || page.before.is_some()
             || page.tail
@@ -80,9 +80,9 @@ pub(super) async fn history(
         }
         let mut out = Vec::new();
         for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let id: MessageId = tok
+            let id: HistoryId = tok
                 .parse()
-                .map_err(|e: String| Error::bad(format!("invalid message id {tok}: {e}")))?;
+                .map_err(|e: String| Error::bad(format!("invalid history ID {tok}: {e}")))?;
             out.push(id);
             if out.len() > 200 {
                 return Err(Error::bad("at most 200 ids per request"));

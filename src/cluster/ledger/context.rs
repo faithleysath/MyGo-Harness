@@ -47,7 +47,7 @@ pub fn tombstone_branch(tx: &mut DbTx<'_>, bid: BranchId) -> Result<bool> {
                            local_status=NULL,local_error='' WHERE id=?1 AND deleted=0",
         )?
         .execute(params![bid, ts, crate::utc::now_ms()])?;
-        tx.record(crate::cluster::ops::Record::Branch, &[bid.as_str()])?;
+        tx.stage_graph();
         tx.invalidate_validation(bid);
         tx.stage_graph();
     }

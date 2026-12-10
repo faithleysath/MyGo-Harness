@@ -1185,7 +1185,7 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
                     move |s, outcome| {
                         let id = match outcome {
                             crate::store::Enqueued::Created(id) => {
-                                let ticket = crate::store::inbox_message_id(id);
+                                let ticket = crate::id::HistoryId::Inbox(id);
                                 s.item_saved(bid, ticket)?;
                                 if wake {
                                     s.wake_waiters(bid);

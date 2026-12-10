@@ -29,6 +29,10 @@ export function documentScope(): string { return location.origin + API_BASE; }
 const savers = new Map<string, DocumentSaver>();
 const keyFor = (scope: string, id: string) => `mygo:document:${scope}:${id}`;
 const sameHeads = (a: string[], b: string[]) => a.length === b.length && a.every(id => b.includes(id));
+function canWriteHeads(heads: string[], parents: string[]): boolean {
+  if (parents.length === 1) return sameHeads(heads, parents);
+  return parents.length >= 2 && parents.length <= 64 && new Set(parents).size === parents.length && parents.every(id => heads.includes(id));
+}
 function isReceipt(value: unknown): value is CommandReceipt {
   const r = value as Partial<CommandReceipt> | null;
   return !!r && typeof r.entry_id === "string" && typeof r.command_id === "string" &&
@@ -214,7 +218,7 @@ export class DocumentSaver {
       if (entry.entry_id !== this.id || entry.entry_type !== "file" || !entry.heads.length) {
         throw new Error("Document has no readable file revision");
       }
-      const keepBase = this.dirty || entry.heads.includes(this.baseRevision);
+      const keepBase = this.dirty || entry.heads.includes(this.baseRevision) || (entry.heads_truncated && this.baseText !== null);
       const revision = (keepBase && this.baseRevision) || entry.heads[0];
       // A restored draft may outlive the availability of its old base. Keep the
       // current heads available for a manual comparison against the saved draft.
@@ -237,7 +241,7 @@ export class DocumentSaver {
         this.baseText = source;
         if (!this.pending && this.text === source) this.ackSeq = this.editSeq;
       }
-      if (this.overlap && !sameHeads(this.overlap.heads, entry.heads)) this.overlap = null;
+      if (this.overlap && !canWriteHeads(entry.heads, this.overlap.heads)) this.overlap = null;
       if (!this.dirty && !this.conflict) this.saveError = "";
       if (cursor !== undefined) this.queriedCursor = Math.max(this.queriedCursor, cursor);
     } catch (error) {
@@ -289,7 +293,7 @@ export class DocumentSaver {
     let command = this.pending;
     if (!command) {
       if (!this.entry || !this.baseRevision || this.readError || (!this.dirty && !reviewedHeads)) return;
-      if (reviewedHeads ? !sameHeads(this.entry.heads, reviewedHeads) : this.conflict) return;
+      if (reviewedHeads ? !canWriteHeads(this.entry.heads, reviewedHeads) : this.conflict) return;
       command = { id: makeIdempotencyKey(), seq: this.editSeq, path: this.entry.path, mime: this.entry.mime_type,
         parents: reviewedHeads ? [...reviewedHeads] : [this.baseRevision], content: this.text };
       this.pending = command;
@@ -352,12 +356,11 @@ export class DocumentSaver {
     this.saveError = "";
     this.overlap = null;
     const heads = this.entry?.heads ?? [];
-    if (this.entry && newer && !this.verifyReceipt && receipt.commit_cursor >= this.changeCursor &&
+    if (this.entry && own.parents.length === 1 && newer && !this.verifyReceipt && receipt.commit_cursor >= this.changeCursor &&
         (sameHeads(heads, own.parents) || sameHeads(heads, [receipt.new_revision]))) {
-      this.entry = { ...this.entry, revision_id: receipt.new_revision, heads: [receipt.new_revision] };
+      this.entry = { ...this.entry, revision_id: receipt.new_revision, heads: [receipt.new_revision], heads_truncated: false };
     } else {
-      // A later remote commit was seen before our older HTTP receipt. Read current
-      // heads by stable identity and retain any edits made after this command.
+      // A merge may leave unseen siblings. A delayed receipt may also precede a newer commit.
       void this.refresh().then(() => {
         if (!this.flight && this.editSeq > this.ackSeq) this.schedule();
       });
@@ -380,7 +383,7 @@ export class DocumentSaver {
   }
 
   async mergeServerHeads(heads: string[]): Promise<void> {
-    if (this.pending || this.flight || this.merging || heads.length !== 2 || !this.entry || !sameHeads(this.entry.heads, heads)) return;
+    if (this.pending || this.flight || this.merging || heads.length !== 2 || !this.entry || !canWriteHeads(this.entry.heads, heads)) return;
     this.merging = true;
     this.saveError = "";
     this.notify();

@@ -569,11 +569,11 @@ async fn branch_diagnostics(
         let info = branch(&s.conn,bid)?;
         let model = s.conn.prepare_cached("SELECT p.protocol,m.provider_id,m.model_key FROM llm_models m JOIN llm_providers p ON p.id=m.provider_id WHERE m.id=?")?
             .query_row([info.model_id],|r| Ok((r.get::<_,Protocol>(0)?,r.get::<_,ProviderId>(1)?,r.get::<_,String>(2)?))).optional()?;
-        let pending_user: i64 = s.conn.prepare_cached("SELECT count(*) FROM inbox WHERE branch_id=? AND consumed_by_message_id IS NULL AND kind='user'")?
+        let pending_user: i64 = s.conn.prepare_cached("SELECT count(*) FROM inbox WHERE branch_id=? AND withdrawn=0 AND consumed_by_message_id IS NULL AND kind='user'")?
             .query_row([bid],|r|r.get(0))?;
         let events: Vec<Value> = s.conn.prepare_cached("SELECT id,created_at,json_extract(payload_json,'$.task_id'),
             json_extract(payload_json,'$.event'),json_extract(payload_json,'$.sequence') FROM inbox WHERE branch_id=? AND
-            consumed_by_message_id IS NULL AND kind='codemode_event' AND json_extract(payload_json,'$.notify')=1 ORDER BY created_at,id LIMIT 128")?
+            withdrawn=0 AND consumed_by_message_id IS NULL AND kind='codemode_event' AND json_extract(payload_json,'$.notify')=1 ORDER BY created_at,id LIMIT 128")?
             .query_map([bid],|r| Ok(json!({"inbox_id":r.get::<_,InboxId>(0)?,"created_at":r.get::<_,i64>(1)?,
                 "task_id":r.get::<_,String>(2)?,"event":r.get::<_,String>(3)?,"sequence":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<_>>()?;
         let needs_model = (info.heads.len()<=1).then(|| store::needs_model(&s.conn,bid)).transpose()?;

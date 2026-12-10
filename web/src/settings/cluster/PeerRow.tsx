@@ -201,7 +201,6 @@ export function ClusterPeerRow({
   const noData =
     !peer.acl.data.catalog_read && !peer.acl.data.secrets_read && !peer.acl.data.sessions_read;
   const canAdminManage = isSelfAdmin && !peer.is_admin;
-  const watermarks = Object.entries(peer.sync?.watermarks || {});
   const hasDetail = Boolean(conn || peer.net || peer.sync);
   const isHostPeer = Boolean(PROXIED_NODE_ID && hostClusterStatus?.self.node_id === peer.node_id);
   const canOpenWebui = !PROXIED_NODE_ID
@@ -354,26 +353,17 @@ export function ClusterPeerRow({
                   </span>
                 </Kv>
               )}
-              {peer.sync?.last_sync_at != null && (
-                <Kv label={t("Sync status")}>
+              {peer.sync && (
+                <Kv label={t("Last reconciliation")}>
                   <span>
-                    {formatRelTimeLoc(peer.sync.last_sync_at, locale)}
-                    {peer.sync.last_sync_duration_ms != null
-                      ? ` (${formatDuration(peer.sync.last_sync_duration_ms)})`
-                      : ""}
+                    {peer.sync.last_sync_at == null
+                      ? t("Awaiting reconciliation")
+                      : formatRelTimeLoc(peer.sync.last_sync_at, locale)}
+                    {peer.sync.last_sync_duration_ms != null && ` (${formatDuration(peer.sync.last_sync_duration_ms)})`}
                   </span>
                 </Kv>
               )}
             </div>
-            {peer.sync && <div class="obs-section" style="margin-top:8px">
-              <div class="muted xs">{locale === "zh" ? "已应用的同步水位" : "Applied sync watermarks"}</div>
-              {watermarks.length ? <table class="obs-table mono xs">
-                <thead><tr><th scope="col">{locale === "zh" ? "数据域" : "Scope"}</th><th scope="col">{locale === "zh" ? "代次" : "Epoch"}</th><th scope="col">{locale === "zh" ? "已应用序号" : "Applied sequence"}</th></tr></thead>
-                <tbody>{watermarks.map(([scope, mark]) => <tr key={scope}>
-                  <th scope="row">{scope}</th><td>{mark.epoch}</td><td>{mark.applied_seq}</td>
-                </tr>)}</tbody>
-              </table> : <div class="muted xs">{locale === "zh" ? "尚无已应用的水位" : "No applied watermarks yet"}</div>}
-            </div>}
             {conn && conn.paths.length > 0 && (
               <div class="obs-section" style="margin-top:8px">
                 <div class="muted xs">{t("Paths")} ({conn.paths.length})</div>

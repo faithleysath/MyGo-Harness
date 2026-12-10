@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
@@ -253,7 +253,7 @@ async fn append_message(
 async fn get_message(State(app): State<App>, Path(mid): Path<MessageId>) -> Result<Response> {
     let body: String = app.db.call(move |s| {
         Ok(s.conn.prepare_cached("SELECT json_object('id',id,'parent_id',parent_id,'depth',depth,
-            'branch_origin_id',branch_origin_id,'turn_id',turn_id,'run_id',run_id,'kind',kind,
+            'branch_origin_id',branch_origin_id,'inbox_id',inbox_id,'turn_id',turn_id,'run_id',run_id,'kind',kind,
             'payload',json(payload_json),'observations',json(observations_json),'source_origin_ids',json(source_origin_ids_json),
             'send_to_llm',json(CASE send_to_llm WHEN 1 THEN 'true' ELSE 'false' END),'created_at',created_at)
             FROM messages WHERE id=?")?.query_row([mid],|r| r.get(0))?)
@@ -271,7 +271,8 @@ struct QueueRequest {
 
 #[derive(Serialize)]
 struct TurnResponse {
-    message_id: MessageId,
+    inbox_id: InboxId,
+    message_id: Option<MessageId>,
     branch: store::Branch,
 }
 
@@ -308,7 +309,7 @@ fn existing_input(
         return Ok(None);
     };
     let existing: Option<(InboxId, Option<String>)> = conn.prepare_cached(
-        "SELECT id,json_extract(delegation_json,'$.request_hash') FROM inbox WHERE branch_id=? AND idempotency_key=?",
+        "SELECT id,CASE WHEN withdrawn=0 THEN json_extract(delegation_json,'$.request_hash') END FROM inbox WHERE branch_id=? AND idempotency_key=? ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1",
     )?.query_row((bid,key),|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     match existing {
         Some((id, Some(saved))) if Some(saved.as_str()) == digest => Ok(Some(id)),
@@ -329,27 +330,31 @@ struct UserInput {
 }
 
 impl UserInput {
-    fn insert(mut self, tx: &mut DbTx<'_>, new_turn: bool) -> Result<InboxId> {
+    fn insert(
+        mut self,
+        tx: &mut DbTx<'_>,
+        new_turn: bool,
+        target: Option<&str>,
+    ) -> Result<InboxId> {
         let observations =
             render_references(tx, &mut self.content, self.entry_ids, &self.principal)?;
         let payload = json!({"role":"user","content":self.content});
-        let saved = store::enqueue_input_as(
+        let saved = store::enqueue_user_as(
             tx,
             self.bid,
-            "user",
             &payload,
             &observations,
             self.key.as_deref(),
             &self.principal,
+            store::UserDelivery {
+                new_turn,
+                request_hash: self.digest.as_deref(),
+                target,
+            },
         )?;
         let Enqueued::Created(id) = saved else {
             return Err(Error::conflict("idempotency key is already in use"));
         };
-        if new_turn || self.digest.is_some() {
-            tx.prepare_cached(
-                "UPDATE inbox SET delegation_json=json_set(delegation_json,'$.request_hash',?2,'$.new_turn',?3) WHERE id=?1",
-            )?.execute(params![id, self.digest, new_turn])?;
-        }
         Ok(id)
     }
 }
@@ -380,12 +385,12 @@ pub(crate) async fn enqueue_user_local(
                 {
                     return Ok((false, id));
                 }
-                Ok((true, input.insert(tx, false)?))
+                Ok((true, input.insert(tx, false, None)?))
             },
             move |s, (created, id)| {
                 if created {
                     s.wake_waiters(bid);
-                    s.item_saved(bid, store::inbox_message_id(id))?;
+                    s.item_saved(bid, id)?;
                 }
                 Ok((created, id))
             },
@@ -462,46 +467,65 @@ async fn create_turn(
         digest,
         principal: principal.clone(),
     };
-    let (created, id, mut updated, start) = app
+    let target = req.node.clone();
+    let (created, inbox_id, mut message_id, mut updated) = app
         .db
         .write(
             move |tx| {
                 let current = branch(tx, bid)?;
-                if let Some(inbox_id) =
+                if let Some(id) =
                     existing_input(tx, bid, input.key.as_deref(), input.digest.as_deref())?
                 {
-                    let consumed: bool = tx
+                    let message = tx
                         .prepare_cached(
-                            "SELECT consumed_by_message_id IS NOT NULL FROM inbox WHERE id=?",
+                            "SELECT consumed_by_message_id FROM inbox WHERE id=? AND withdrawn=0",
                         )?
-                        .query_row([inbox_id], |row| row.get(0))?;
-                    return Ok((false, store::inbox_message_id(inbox_id), current, !consumed));
+                        .query_row([id], |r| r.get::<_, Option<MessageId>>(0))?;
+                    return Ok((false, id, message, current));
                 }
                 writable_head(tx, bid, req.parent_id)?;
-                let inbox_id = input.insert(tx, true)?;
-                if !req.auto_run {
-                    store::consume_inbox(tx, bid, &[inbox_id])?;
-                }
-                Ok((
+                let id = input.insert(
+                    tx,
                     true,
-                    store::inbox_message_id(inbox_id),
-                    branch(tx, bid)?,
-                    req.auto_run,
-                ))
+                    if req.auto_run {
+                        target.as_deref()
+                    } else {
+                        None
+                    },
+                )?;
+                let message = if req.auto_run {
+                    None
+                } else {
+                    store::consume_inbox(tx, bid, &[id])?.pop()
+                };
+                Ok((true, id, message, branch(tx, bid)?))
             },
-            move |s, (created, id, updated, pending)| {
+            move |s, (created, inbox, message, updated)| {
                 let branch = if created {
-                    s.item_saved(bid, id)?;
+                    s.item_saved(
+                        bid,
+                        message
+                            .map(crate::id::HistoryId::Message)
+                            .unwrap_or(crate::id::HistoryId::Inbox(inbox)),
+                    )?;
                     s.publish_branch_updated(bid, updated)
                 } else {
                     s.branch_view(updated)
                 };
-                Ok((created, id, branch, req.auto_run && pending))
+                Ok((created, inbox, message, branch))
             },
         )
         .await?;
-    if start {
+    if req.auto_run && message_id.is_none() {
         updated = crate::agent::start_branch_as(&app, bid, req.node, principal).await?;
+        message_id = app
+            .db
+            .call(move |s| {
+                Ok(s.conn
+                    .prepare_cached("SELECT consumed_by_message_id FROM inbox WHERE id=?")?
+                    .query_row([inbox_id], |r| r.get(0))?)
+            })
+            .await?;
     }
     Ok((
         if created {
@@ -510,7 +534,8 @@ async fn create_turn(
             StatusCode::OK
         },
         Json(TurnResponse {
-            message_id: id,
+            inbox_id,
+            message_id,
             branch: updated,
         }),
     ))
@@ -558,7 +583,7 @@ async fn external_event(
                     Enqueued::Created(id) => id,
                     Enqueued::Existing(id) => return Ok((false, id)),
                 };
-                let ticket = store::inbox_message_id(id);
+                let ticket = crate::id::HistoryId::Inbox(id);
                 s.item_saved(bid, ticket)?;
                 if wake {
                     s.wake_waiters(bid);

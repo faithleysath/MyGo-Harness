@@ -10,7 +10,7 @@ use super::{
 use crate::{
     Error, Result,
     graph::{self, Observation},
-    id::{BranchId, EntryId, InboxId, MessageId, RevisionId},
+    id::{BranchId, EntryId, HistoryId, InboxId, MessageId, RevisionId},
     media, resources,
     store::{self, DbTx, Enqueued},
     vfs,
@@ -24,16 +24,16 @@ fn receipt(
     conn: &Connection,
     bid: BranchId,
     origin: MessageId,
-) -> Result<Option<(MessageId, bool)>> {
+) -> Result<Option<(HistoryId, bool)>> {
     let staged = conn
         .prepare_cached(
-            "SELECT id, coalesce(json_extract(payload_json,'$.background'),0) FROM inbox
+            "SELECT coalesce(consumed_by_message_id,id), coalesce(json_extract(payload_json,'$.background'),0) FROM inbox
          WHERE branch_id=?1 AND idempotency_key=?2 AND kind='codemode_event'
            AND json_extract(payload_json,'$.type')='function_call_output'
-           AND json_extract(payload_json,'$.call_message_id')=?3",
+           AND json_extract(payload_json,'$.call_message_id')=?3 AND withdrawn=0 ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1",
         )?
         .query_row(params![bid, format!("tool:{origin}"), origin], |row| {
-            Ok((store::inbox_message_id(row.get(0)?), row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?))
         })
         .optional()?;
     if staged.is_some() {
@@ -45,18 +45,18 @@ fn receipt(
     )?.query_row((bid, origin), |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
 }
 
-pub fn tool_id(conn: &Connection, bid: BranchId, origin: MessageId) -> Result<Option<MessageId>> {
+pub fn tool_id(conn: &Connection, bid: BranchId, origin: MessageId) -> Result<Option<HistoryId>> {
     Ok(receipt(conn, bid, origin)?.map(|(id, _)| id))
 }
 
-fn completed_id(conn: &Connection, bid: BranchId, origin: MessageId) -> Result<Option<MessageId>> {
+fn completed_id(conn: &Connection, bid: BranchId, origin: MessageId) -> Result<Option<HistoryId>> {
     let task_id = origin.task_id();
-    let inbox: Option<InboxId> = conn.prepare_cached(
-        "SELECT id FROM inbox WHERE branch_id=?1 AND idempotency_key=?2 AND kind='codemode_event'
-           AND json_extract(payload_json,'$.event')='completed' AND json_extract(payload_json,'$.task_id')=?3",
+    let inbox: Option<HistoryId> = conn.prepare_cached(
+        "SELECT coalesce(consumed_by_message_id,id) FROM inbox WHERE branch_id=?1 AND idempotency_key=?2 AND kind='codemode_event'
+           AND json_extract(payload_json,'$.event')='completed' AND json_extract(payload_json,'$.task_id')=?3 AND withdrawn=0 ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1",
     )?.query_row(params![bid, completion_key(origin), task_id], |row| row.get(0)).optional()?;
     if let Some(id) = inbox {
-        return Ok(Some(store::inbox_message_id(id)));
+        return Ok(Some(id));
     }
     Ok(conn.prepare_cached(
         "SELECT id FROM messages WHERE branch_origin_id=?1 AND kind='external_event'
@@ -72,7 +72,7 @@ pub fn tool(
     call: &str,
     output: &Value,
     background: bool,
-) -> Result<MessageId> {
+) -> Result<HistoryId> {
     let call = Call {
         delegation: crate::delegation::current()?,
         bid,
@@ -88,7 +88,7 @@ pub(super) fn save_tool(
     output: &Value,
     background: bool,
     observations: &[Observation],
-) -> Result<MessageId> {
+) -> Result<HistoryId> {
     tx.savepoint("codemode_tool", |tx| {
         if let Some(id) = tool_id(tx, call.bid, call.id)? {
             return Ok(id);
@@ -109,17 +109,41 @@ pub(super) fn save_tool(
             }
         }
         store::stage_tool_result(tx, call.bid, call.id, &payload, observations, background)
+            .map(HistoryId::Inbox)
     })
 }
 
 pub fn invalidate(tx: &mut DbTx<'_>, bid: BranchId, origin: MessageId) -> Result<()> {
     // Pending warnings carry only text. Delivered warnings have an immutable message.
-    let removed = tx.prepare_cached(
-        "DELETE FROM inbox WHERE branch_id=?1 AND kind='codemode_event' AND consumed_by_message_id IS NULL
-           AND json_extract(payload_json,'$.task_id')=?2 AND json_extract(payload_json,'$.event')='lease_warning'",
-    )?.execute((bid, origin.task_id()))?;
-    if removed > 0 {
-        tx.stage_graph();
+    withdraw_warnings(tx, Some((bid, origin)))?;
+    Ok(())
+}
+
+fn withdraw_warnings(tx: &mut DbTx<'_>, task: Option<(BranchId, MessageId)>) -> Result<()> {
+    let sql = if task.is_some() {
+        "SELECT id FROM inbox WHERE origin_node_id=?1 AND kind='codemode_event' AND withdrawn=0 AND consumed_by_message_id IS NULL AND json_extract(payload_json,'$.event')='lease_warning' AND branch_id=?2 AND json_extract(payload_json,'$.task_id')=?3 LIMIT 32"
+    } else {
+        "SELECT id FROM inbox WHERE origin_node_id=?1 AND kind='codemode_event' AND withdrawn=0 AND consumed_by_message_id IS NULL AND json_extract(payload_json,'$.event')='lease_warning' LIMIT 32"
+    };
+    loop {
+        let ids = {
+            let mut stmt = tx.prepare_cached(sql)?;
+            let mut rows = match &task {
+                Some((bid, call)) => stmt.query(params![tx.node_id, bid, call.task_id()])?,
+                None => stmt.query([tx.node_id])?,
+            };
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next()? {
+                ids.push(row.get::<_, InboxId>(0)?);
+            }
+            ids
+        };
+        if ids.is_empty() {
+            break;
+        }
+        for id in ids {
+            store::withdraw_pending(tx, id)?;
+        }
     }
     Ok(())
 }
@@ -137,7 +161,7 @@ pub(super) fn message(
     origin: MessageId,
     parts: Parts<'_>,
     reads: &[Observation],
-) -> Result<MessageId> {
+) -> Result<HistoryId> {
     let (parts, observations) = materialize(tx, origin, parts, reads, 1024)?;
     event(
         tx,
@@ -158,7 +182,7 @@ pub(super) fn event(
     content: &Value,
     notify: bool,
     reads: &[Observation],
-) -> Result<MessageId> {
+) -> Result<HistoryId> {
     if (!notify && event != Event::Completed) || !content.is_array() {
         return Err(Error::internal("invalid codemode event"));
     }
@@ -191,7 +215,7 @@ pub(super) fn event(
         let key = (event == Event::Completed).then(|| completion_key(origin));
         let saved = store::enqueue_input_as(tx, bid, "codemode_event", &payload, reads, key.as_deref(), &media_principal(origin))?;
         let (Enqueued::Created(id) | Enqueued::Existing(id)) = saved;
-        Ok(store::inbox_message_id(id))
+        Ok(HistoryId::Inbox(id))
     })
 }
 
@@ -273,16 +297,16 @@ pub fn task_status(
             "SELECT CASE WHEN ?2 AND consumed_by_message_id IS NULL AND json_extract(payload_json,'$.notify')=1
                     THEN json_array(json_extract(payload_json,'$.content[0]')) ELSE json_extract(payload_json,'$.content') END,
                     (?2 AND consumed_by_message_id IS NULL AND json_extract(payload_json,'$.notify')=1)
-             FROM inbox WHERE id=?1
-             UNION ALL SELECT json_extract(payload_json,'$.content'),0 FROM messages WHERE id=?3 LIMIT 1",
-        )?.query_row(params![store::message_inbox_id(mid), fold_queued, mid], |row| Ok((row.get::<_, Value>(0)?, row.get::<_, bool>(1)?)))?
+             FROM inbox WHERE id=?1 AND withdrawn=0
+             UNION ALL SELECT json_extract(payload_json,'$.content'),0 FROM messages WHERE id=?1 LIMIT 1",
+        )?.query_row(params![mid.as_str(), fold_queued], |row| Ok((row.get::<_, Value>(0)?, row.get::<_, bool>(1)?)))?
     } else if let Some((mid, background)) = receipt(conn, bid, origin)? {
         if background {
             return Ok(json!({"id":id,"state":"running","delivery":"background"}));
         }
         let mut payload: Value = conn.prepare_cached(
-            "SELECT payload_json FROM inbox WHERE id=?1 UNION ALL SELECT payload_json FROM messages WHERE id=?2 LIMIT 1",
-        )?.query_row((store::message_inbox_id(mid), mid), |row| row.get(0))?;
+            "SELECT payload_json FROM inbox WHERE id=?1 AND withdrawn=0 UNION ALL SELECT payload_json FROM messages WHERE id=?1 LIMIT 1",
+        )?.query_row([mid.as_str()], |row| row.get(0))?;
         (payload["output"].take(), false)
     } else {
         return Ok(json!({"id":id,"state":"starting"}));
@@ -441,12 +465,12 @@ pub(super) fn materialize(
 }
 
 fn raw_observation(id: EntryId, rev: RevisionId) -> Result<Observation> {
-    serde_json::from_value(resources::file_read_observation(id, rev))
+    serde_json::from_value(resources::file_read_observation(id, rev, &[rev], false))
         .map_err(|e| Error::internal(e.to_string()))
 }
 
 pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
-    tx.prepare_cached("DELETE FROM inbox WHERE kind='codemode_event' AND consumed_by_message_id IS NULL AND json_extract(payload_json,'$.event')='lease_warning' AND json_extract(payload_json,'$.origin_node_id')=?")?.execute([tx.node_id])?;
+    withdraw_warnings(tx, None)?;
     // A committed detach receipt always has a durable inbox row, even after it is
     // promoted to a message. Iterate a bounded page while each completion removes
     // one candidate, so a restart cannot materialize an entire task history.
@@ -469,7 +493,7 @@ pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
     }
     loop {
         let branches = tx.prepare_cached("SELECT b.id FROM branches b WHERE b.deleted=0 AND coalesce(b.local_status,b.status)='idle'
-            AND EXISTS(SELECT 1 FROM inbox i WHERE i.branch_id=b.id AND i.kind='codemode_event' AND i.consumed_by_message_id IS NULL AND json_extract(i.payload_json,'$.notify')=1 AND json_extract(i.payload_json,'$.origin_node_id')=?) LIMIT 64")?
+            AND EXISTS(SELECT 1 FROM inbox i WHERE i.branch_id=b.id AND i.kind='codemode_event' AND i.withdrawn=0 AND i.consumed_by_message_id IS NULL AND json_extract(i.payload_json,'$.notify')=1 AND json_extract(i.payload_json,'$.origin_node_id')=?) LIMIT 64")?
             .query_map([tx.node_id],|r| r.get::<_,BranchId>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         if branches.is_empty() {
             break;

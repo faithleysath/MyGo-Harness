@@ -74,7 +74,10 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
   }, [entry.entry_type, entry.entry_id, entry.path, entry.revision_id, info.isTextPreferred, multiHead, locale]);
 
   if (error || listing.error) return <div class="err-inline small" role="status">{error || listing.error}</div>;
-  if (multiHead) return <p class="muted small">{locale === "zh" ? `有 ${entry.heads.length} 个版本头。打开文件可查看冲突。` : `This file has ${entry.heads.length} revision heads. Open it to review the conflict.`}</p>;
+  if (multiHead) {
+    const count = `${entry.heads.length}${entry.heads_truncated ? "+" : ""}`;
+    return <p class="muted small">{locale === "zh" ? `有 ${count} 个版本头。打开文件可查看冲突。` : `This file has ${count} revision heads. Open it to review the conflict.`}</p>;
+  }
   if (directory) {
     if (listing.loading) return <SkeletonLines rows={3} compact />;
     const children = listing.entries;

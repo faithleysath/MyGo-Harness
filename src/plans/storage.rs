@@ -77,7 +77,7 @@ pub(super) fn insert_plan(
         .ok_or_else(|| Error::internal("missing compiled segments"))?;
     let hash = blobs::store_prepared(tx, blob)?;
     tx.prepare_cached("INSERT INTO input_plans(id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,deps_fingerprint,est_input_tokens,state,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![frozen.id,bid,d.base.head,json!(d.base.inbox),d.settings.model_id,d.settings.protocol,VERSION,hash.as_slice(),d.fingerprint,d.wire.est_tokens() as i64,if expires.is_some(){"staged"}else{"committed"},expires,now])?;
-    tx.record(crate::cluster::ops::Record::Plan, &[frozen.id.as_str()])?;
+    tx.stage_graph();
     let root = blobs::ResolvedBlobRef {
         hash,
         byte_len: blob.len() as i64,
@@ -113,6 +113,9 @@ pub(crate) fn expire_staged(tx: &mut DbTx<'_>, now: i64, limit: usize) -> Result
         tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='plan' AND owner_id=?")?
             .execute([id])?;
     }
+    if !ids.is_empty() {
+        tx.stage_graph();
+    }
     Ok(ids.len())
 }
 
@@ -124,46 +127,38 @@ pub(super) fn input_authority(
 ) -> Result<(crate::delegation::DelegationContext, BTreeSet<String>)> {
     let mut ctx = (*crate::delegation::current()?).clone();
     let mut contributors = BTreeSet::new();
-    let mut stmt=conn.prepare_cached("SELECT json_extract(delegation_json,'$.principal'),json_extract(delegation_json,'$.context') FROM inbox WHERE branch_id=? AND id=?")?;
-    for inbox_id in &base.inbox {
-        let (who, proof): (Option<String>, Option<String>) =
-            stmt.query_row((bid, inbox_id), |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let proof = proof.ok_or_else(|| Error::forbidden("queued input lacks delegation"))?;
-        ctx.intersect(
-            &serde_json::from_str(&proof)
-                .map_err(|_| Error::forbidden("invalid queued delegation"))?,
-        )?;
-        if let Some(who) = who {
-            contributors.insert(who);
-        }
+    use crate::cluster::proofs::{self, Proof};
+    for inbox in &base.inbox {
+        if !conn.prepare_cached("SELECT 1 FROM inbox WHERE id=? AND branch_id=? AND withdrawn=0 AND consumed_by_message_id IS NULL")?.exists((inbox,bid))? { return Err(Error::conflict("queued input changed")); }
+        let (signed, who) = proofs::authority(conn, Proof::Inbox, inbox.as_str(), ceiling)?;
+        ctx.intersect(&signed)?;
+        contributors.insert(who);
     }
     if let Some(head) = base.head {
-        let writer: String = conn.query_row(
-            "SELECT replica_writer FROM messages WHERE id=?",
-            [head],
-            |r| r.get(0),
-        )?;
-        if !writer.is_empty() {
+        let author = Proof::Message.verify(conn, head.as_str(), ceiling)?;
+        if author != ctx.target_node_id {
             ctx.intersect(&crate::delegation::DelegationContext::remote(
                 conn,
-                &writer,
+                &author,
                 &ctx.target_node_id,
                 ceiling,
             )?)?;
         }
-    }
-    if base.inbox.is_empty()
-        && let Some(head) = base.head
-    {
-        let proof: Option<String> = conn.query_row("SELECT coalesce(json_extract(i.delegation_json,'$.context'),json_extract(r.delegation_json,'$.context')) FROM messages m LEFT JOIN inbox i ON i.id=?2 LEFT JOIN runs r ON r.id=m.run_id WHERE m.id=?1", (head,crate::store::message_inbox_id(head)),|r|r.get(0)).optional()?.flatten();
-        if let Some(raw) = proof {
-            ctx.intersect(
-                &serde_json::from_str(&raw)
-                    .map_err(|_| Error::forbidden("invalid prior step delegation"))?,
-            )?;
+        let (inbox, run): (Option<InboxId>, Option<RunId>) = conn
+            .prepare_cached("SELECT inbox_id,run_id FROM messages WHERE id=?")?
+            .query_row([head], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if let Some(id) = inbox {
+            ctx.intersect(&proofs::authority(conn, Proof::Inbox, id.as_str(), ceiling)?.0)?;
+        }
+        if let Some(id) = run {
+            ctx.intersect(&proofs::authority(conn, Proof::Run, id.as_str(), ceiling)?.0)?;
         }
     }
     ctx.refresh(conn, ceiling)?;
+    ctx.require_exec()?;
+    if !ctx.data_scopes.sessions_read || !ctx.data_scopes.sessions_write {
+        return Err(Error::forbidden("execution requires workspace access"));
+    }
     Ok((ctx, contributors))
 }
 
@@ -212,26 +207,17 @@ pub(crate) fn begin_attempt(
         if changed != 1 {
             return Err(Error::conflict("staged plan expired or was sent"));
         }
-        tx.record(crate::cluster::ops::Record::Plan, &[id.as_str()])?;
+        tx.stage_graph();
     } else {
         insert_plan(tx, bid, &frozen, &media, None, now)?;
     }
     let run = RunId::new()?;
     let (ctx, contributors) = input_authority(tx, bid, &doc.base, ceiling)?;
     ctx.require_exec()?;
-    crate::store::consume_inbox(tx, bid, &doc.base.inbox)?;
-    let mut saved = doc
-        .base
-        .inbox
-        .iter()
-        .copied()
-        .map(crate::store::inbox_message_id)
-        .collect::<Vec<_>>();
+    let mut saved = crate::store::consume_inbox(tx, bid, &doc.base.inbox)?;
     if let Some(delta) = &doc.delta {
         let parent = crate::graph::single_head(tx, bid)?;
-        let mid = doc
-            .actual_head(id)?
-            .ok_or_else(|| Error::internal("missing delta message id"))?;
+        let mid = MessageId::new()?;
         let mut body = delta.payload.clone();
         if let Some(parts) = body.get_mut("content") {
             crate::media::bind_message_parts(tx, mid, parts, crate::media::LOCAL_PRINCIPAL)?;
@@ -242,6 +228,7 @@ pub(crate) fn begin_attempt(
             parent,
             crate::graph::NewMessage {
                 id: mid,
+                inbox_id: None,
                 kind: "context_delta",
                 payload: &body,
                 observations: &delta.observations,
@@ -253,8 +240,10 @@ pub(crate) fn begin_attempt(
         )?;
         saved.push(mid);
     }
-    let delegation = json!({"context":ctx,"principal":principal,"executor_node_id":tx.node_id,"input_principals":contributors});
-    Ok((open(tx, bid, id, doc, run, 1, &delegation)?, saved))
+    let targets = crate::cluster::proofs::targets(tx, &ctx, None)?;
+    let delegation = json!({"context":ctx,"targets":targets,"principal":principal,"executor_node_id":tx.node_id,"input_principals":contributors});
+    let head = saved.last().copied().or(doc.base.head);
+    Ok((open(tx, bid, id, doc, run, 1, head, &delegation)?, saved))
 }
 
 pub(crate) async fn retry(
@@ -282,27 +271,30 @@ fn retry_with(
     principal: &str,
     ceiling: &LocalCapCeiling,
 ) -> Result<model::Input> {
-    let (no,outcome,mut delegation,executor):(i64,String,Value,String)=tx.prepare_cached("SELECT attempt_no,outcome,delegation_json,CASE WHEN replica_writer='' THEN origin_node_id ELSE '' END FROM runs WHERE branch_id=? AND plan_id=? ORDER BY attempt_no DESC LIMIT 1")?.query_row((bid,pid),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-    if executor != tx.node_id {
-        return Err(Error::conflict(
-            "retry the frozen run on its original executor",
-        ));
-    }
+    let (previous, no, outcome, mut delegation, head): (RunId, i64, String, Value, Option<MessageId>) = tx.prepare_cached(
+        "SELECT id,attempt_no,outcome,delegation_json,input_head_message_id FROM runs WHERE branch_id=? AND plan_id=? AND origin_node_id=? AND replica_writer='' ORDER BY attempt_no DESC LIMIT 1"
+    )?.query_row((bid, pid, tx.node_id), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?.ok_or_else(|| Error::conflict("retry the frozen run on its original executor"))?;
     if !matches!(outcome.as_str(), "unknown" | "error" | "cancelled") {
         return Err(Error::conflict("run is already running or completed"));
     }
-    if crate::graph::single_head(tx, bid)? != d.actual_head(pid)? {
+    if crate::graph::single_head(tx, bid)? != head {
         return Err(Error::conflict(
             "branch advanced after this attempt; retry would duplicate or overwrite its outputs",
         ));
     }
     let mut ctx = (*crate::delegation::current()?).clone();
     ctx.intersect(
-        &serde_json::from_value(delegation["context"].clone())
-            .map_err(|_| Error::forbidden("invalid original run delegation"))?,
+        &crate::cluster::proofs::authority(
+            tx,
+            crate::cluster::proofs::Proof::Run,
+            previous.as_str(),
+            ceiling,
+        )?
+        .0,
     )?;
     ctx.refresh(tx, ceiling)?;
     ctx.require_exec()?;
+    delegation["targets"] = json!(crate::cluster::proofs::targets(tx, &ctx, Some(tx.node_id))?);
     delegation["context"] = json!(ctx);
     if let Some(obj) = delegation.as_object_mut() {
         obj.insert("retried_by".into(), json!(principal));
@@ -315,9 +307,14 @@ fn retry_with(
         RunId::new()?,
         no.checked_add(1)
             .ok_or_else(|| Error::conflict("attempt counter overflow"))?,
+        head,
         &delegation,
     )
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "bind the frozen plan and its actual committed input head to each attempt"
+)]
 fn open(
     tx: &mut DbTx<'_>,
     bid: BranchId,
@@ -325,6 +322,7 @@ fn open(
     d: &Document,
     run: RunId,
     no: i64,
+    expected_head: Option<MessageId>,
     delegation: &Value,
 ) -> Result<model::Input> {
     let now = crate::utc::now_ms();
@@ -337,14 +335,15 @@ fn open(
     let (url,key,book):(String,Option<String>,_)=tx.prepare_cached("SELECT p.base_url,p.api_key,m.pricing FROM llm_providers p JOIN llm_models m ON m.provider_id=p.id WHERE p.id=? AND m.id=? AND p.protocol=? AND m.model_key=? AND m.archived_at IS NULL AND p.archived_at IS NULL")?.query_row(params![d.settings.provider_id,d.settings.model_id,d.settings.protocol,d.settings.model],|r|Ok((r.get(0)?,r.get(1)?,crate::pricing::compiled_book(r,2)?))).optional()?.ok_or_else(||Error::conflict("frozen plan provider or model is unavailable"))?;
     let pricing = book.as_ref().and_then(|b| crate::pricing::snapshot(b, now));
     let head = crate::graph::single_head(tx, bid)?;
-    if head != d.actual_head(pid)? {
+    if head != expected_head {
         return Err(Error::conflict(
             "inbox consumption did not produce the sealed input head",
         ));
     }
     let end = crate::store::max_context_position(tx, bid)?;
-    tx.prepare_cached("INSERT INTO runs(id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot) VALUES(?,?,?,?,?,?,?,'running',?,?,?,?,?)")?.execute(params![run,bid,pid,delegation,no,end,tx.node_id,d.settings.model_id,d.settings.effort,d.settings.cache_ttl,now,pricing])?;
-    tx.record(crate::cluster::ops::Record::Run, &[run.as_str()])?;
+    tx.prepare_cached("INSERT INTO runs(id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot) VALUES(?,?,?,?,?,?,?,?,'running',?,?,?,?,?)")?.execute(params![run,bid,pid,delegation,no,end,head,tx.node_id,d.settings.model_id,d.settings.effort,d.settings.cache_ttl,now,pricing])?;
+    crate::cluster::proofs::Proof::Run.sign(tx, run.as_str())?;
+    tx.stage_graph();
     Ok(model::Input {
         call_id: run,
         plan_id: pid,

@@ -70,8 +70,12 @@ export function mergeItems(prev: HistoryItem[], incoming: HistoryItem[], before 
   for (const item of before ? prev : incoming) add(item);
   const messages: HistoryItem[] = [];
   const inbox: HistoryItem[] = [];
-  for (const item of byId.values()) (item.inbox_id ? inbox : messages).push(item);
-  return messages.concat(inbox);
+  const consumed = new Set<string>();
+  for (const item of byId.values()) {
+    (item.inbox_id ? inbox : messages).push(item);
+    if (item.consumed_inbox_id) consumed.add(item.consumed_inbox_id);
+  }
+  return messages.concat(inbox.filter((item) => !consumed.has(item.inbox_id!)));
 }
 
 export function applyDraftStarted(prev: ActiveDraft | null, ev: DraftStartedEvent): ActiveDraft {

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{
     Error, Result,
-    id::{BranchId, MessageId, RunId},
+    id::{BranchId, InboxId, MessageId, RunId},
     store::DbTx,
 };
 
@@ -167,24 +167,63 @@ fn restore_projection(tx: &mut DbTx<'_>, bid: BranchId, ids: &[MessageId]) -> Re
     Ok(())
 }
 
-pub(crate) fn apply_head_change(
+fn add_head_tag(tx: &DbTx<'_>, bid: BranchId, id: MessageId, tag: &str) -> Result<bool> {
+    let key = (bid, id, tag);
+    if tx.prepare_cached(
+        "INSERT INTO branch_head_adds(branch_id,message_id,tag) VALUES(?,?,?) ON CONFLICT DO NOTHING",
+    )?.execute(key)? == 0 {
+        return Ok(false);
+    }
+    Ok(tx.prepare_cached(
+        "INSERT INTO branch_heads(branch_id,message_id,live_tags) SELECT ?1,?2,1
+         WHERE NOT EXISTS(SELECT 1 FROM branch_head_removals WHERE branch_id=?1 AND message_id=?2 AND tag=?3)
+         ON CONFLICT(branch_id,message_id) DO UPDATE SET live_tags=live_tags+1 RETURNING live_tags=1",
+    )?.query_row(key, |r| r.get(0)).optional()?.unwrap_or(false))
+}
+
+pub(crate) fn apply_head_tag(
     tx: &mut DbTx<'_>,
     bid: BranchId,
-    remove: Option<MessageId>,
-    add: Option<MessageId>,
+    id: MessageId,
+    tag: &str,
+    removed: bool,
 ) -> Result<()> {
-    if let Some(id) = remove {
-        tx.execute(
-            "DELETE FROM branch_heads WHERE branch_id=? AND message_id=?",
-            (bid, id),
-        )?;
+    let changed = if removed {
+        let had_tag = tx.prepare_cached(
+            "INSERT INTO branch_head_removals(branch_id,message_id,tag) VALUES(?1,?2,?3) ON CONFLICT DO NOTHING
+             RETURNING EXISTS(SELECT 1 FROM branch_head_adds WHERE branch_id=?1 AND message_id=?2 AND tag=?3)",
+        )?.query_row((bid, id, tag), |r| r.get::<_, bool>(0)).optional()?;
+        if had_tag != Some(true) {
+            return Ok(());
+        }
+        let last = tx
+            .prepare_cached(
+                "DELETE FROM branch_heads WHERE branch_id=? AND message_id=? AND live_tags=1",
+            )?
+            .execute((bid, id))?
+            != 0;
+        if !last {
+            tx.prepare_cached(
+                "UPDATE branch_heads SET live_tags=live_tags-1 WHERE branch_id=? AND message_id=?",
+            )?
+            .execute((bid, id))?;
+        }
+        last
+    } else {
+        add_head_tag(tx, bid, id, tag)?
+    };
+    if changed {
+        refresh_head_projection(tx, bid)?;
     }
-    if let Some(id) = add {
-        let ts = tx.tick_hlc()?;
-        tx.execute("INSERT INTO branch_heads(branch_id,message_id,hlc_ts) VALUES(?,?,?) ON CONFLICT(branch_id,message_id) DO NOTHING",(bid,id,ts))?;
-    }
-    let heads = crate::cluster::ledger::probe_heads(tx, bid)?;
-    if let [head] = heads.as_slice() {
+    Ok(())
+}
+
+fn refresh_head_projection(tx: &mut DbTx<'_>, bid: BranchId) -> Result<()> {
+    let head = tx.prepare_cached(
+        "SELECT min(message_id) FROM (SELECT message_id FROM branch_heads WHERE branch_id=? LIMIT 2)
+         HAVING count(*)=1",
+    )?.query_row([bid], |r| r.get::<_, MessageId>(0)).optional()?;
+    if let Some(head) = head {
         let latest:Option<MessageId>=tx.prepare_cached("SELECT message_id FROM branch_context WHERE branch_id=? ORDER BY position DESC LIMIT 1")?.query_row([bid],|r|r.get(0)).optional()?;
         let (parent, kind, obs): (Option<MessageId>, String, String) = tx.query_row(
             "SELECT parent_id,kind,observations_json FROM messages WHERE id=?",
@@ -196,8 +235,8 @@ pub(crate) fn apply_head_change(
             let obs: Vec<Observation> =
                 serde_json::from_str(&obs).map_err(|_| Error::bad("invalid observations"))?;
             fold_observations(tx, bid, &obs)?;
-        } else if latest != Some(*head) {
-            let ids = prefix(tx, *head)?;
+        } else if latest != Some(head) {
+            let ids = prefix(tx, head)?;
             restore_projection(tx, bid, &ids)?;
         }
     } else {
@@ -231,34 +270,30 @@ fn replace_head(
     head: Option<MessageId>,
 ) -> Result<()> {
     if let Some(old) = parent {
+        // Only tags visible to this writer can be retired. A concurrent re-add keeps its own tag.
+        tx.prepare_cached(
+            "INSERT INTO branch_head_removals(branch_id,message_id,tag)
+             SELECT branch_id,message_id,tag FROM branch_head_adds WHERE branch_id=? AND message_id=?
+             ON CONFLICT DO NOTHING",
+        )?.execute((bid, old))?;
         tx.prepare_cached("DELETE FROM branch_heads WHERE branch_id=? AND message_id=?")?
             .execute((bid, old))?;
     }
     if let Some(id) = head {
-        let ts = tx.tick_hlc()?;
-        tx.prepare_cached(
-            "INSERT INTO branch_heads(branch_id,message_id,hlc_ts) VALUES(?,?,?)
-             ON CONFLICT(branch_id,message_id) DO NOTHING",
-        )?
-        .execute((bid, id, ts))?;
+        let tag = tx.tick_hlc()?;
+        add_head_tag(tx, bid, id, &tag)?;
     }
     tx.prepare_cached(
         "UPDATE branches SET updated_at=max(updated_at,?2) WHERE id=?1 AND deleted=0",
     )?
     .execute((bid, crate::utc::now_ms()))?;
-    if tx.recording()? {
-        tx.append_op(
-            "workspace",
-            "branch.head_set",
-            &serde_json::json!({"branch_id":bid,"remove":parent,"add":head}),
-        )?;
-    }
     tx.stage_graph();
     Ok(())
 }
 
 pub(crate) struct NewMessage<'a> {
     pub id: MessageId,
+    pub inbox_id: Option<InboxId>,
     pub kind: &'a str,
     pub payload: &'a Value,
     pub observations: &'a [Observation],
@@ -293,8 +328,8 @@ pub(crate) fn append_prepared(
     let turn = msg.turn_id.or(inherited_turn).unwrap_or(msg.id);
     tx.prepare_cached(
         "INSERT INTO messages(id,parent_id,depth,branch_origin_id,kind,turn_id,run_id,payload_json,
-                              observations_json,source_origin_ids_json,send_to_llm,created_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                              observations_json,source_origin_ids_json,send_to_llm,created_at,inbox_id,origin_node_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
     )?
     .execute(params![
         msg.id,
@@ -309,8 +344,11 @@ pub(crate) fn append_prepared(
         origins,
         msg.send_to_llm,
         crate::utc::now_ms(),
+        msg.inbox_id,
+        tx.node_id,
     ])?;
-    tx.record(crate::cluster::ops::Record::Message, &[msg.id.as_str()])?;
+    crate::cluster::proofs::Proof::Message.sign(tx, msg.id.as_str())?;
+    tx.stage_graph();
     if msg.kind == "checkpoint" {
         reset_projection(tx, bid)?;
         tx.invalidate_validation(bid);
@@ -381,6 +419,7 @@ pub fn append_message_as(
         parent,
         NewMessage {
             id,
+            inbox_id: None,
             kind,
             payload: &payload,
             observations,
@@ -412,6 +451,7 @@ pub fn append_marker(
         parent,
         NewMessage {
             id: MessageId::new()?,
+            inbox_id: None,
             kind: "external_event",
             payload,
             observations: &[],

@@ -187,7 +187,7 @@ pub fn check_branch(
     let content = conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM branch_context WHERE branch_id=?1)
-        OR EXISTS(SELECT 1 FROM inbox WHERE branch_id=?1 AND consumed_by_message_id IS NULL)",
+        OR EXISTS(SELECT 1 FROM inbox WHERE branch_id=?1 AND withdrawn=0 AND consumed_by_message_id IS NULL)",
         )?
         .query_row([bid], |r| r.get::<_, bool>(0))?;
     if content {

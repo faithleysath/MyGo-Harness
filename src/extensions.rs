@@ -20,17 +20,18 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
-    App, Error, Json, Query, Result,
+    App, Error, Json, Query, Result, blobs,
     cluster::gov::GovAction,
-    id::BranchId,
+    id::{BranchId, EntryId},
     media::{LOCAL_PRINCIPAL, MediaPrincipal},
     store::{Db, branch},
+    vfs,
 };
 
 use registry::{
@@ -577,8 +578,17 @@ fn build_step_hook_context(
 // ─── HTTP Routes ───────────────────────────────────────────────────────────────
 
 pub fn routes() -> Router<App> {
+    // The action name is also a valid extension ID for GET, PATCH and DELETE.
+    let publish_id = || AxumPath("publish-from-vfs".to_owned());
     Router::new()
         .route("/extensions", get(http_list).post(http_install))
+        .route(
+            "/extensions/publish-from-vfs",
+            post(http_publish_from_vfs)
+                .get(move |app, reader| http_get(app, reader, publish_id()))
+                .patch(move |app, body| http_patch(app, publish_id(), body))
+                .delete(move |app, query| http_delete(app, publish_id(), query)),
+        )
         .route(
             "/extensions/{id}",
             get(http_get).patch(http_patch).delete(http_delete),
@@ -702,7 +712,6 @@ async fn http_put_files(
     }
     let scope = existing.scope.clone();
     let cur_pin = existing.pin_node_id.clone();
-    let cur_cfg_json = serde_json::to_string(&existing.config).unwrap_or_else(|_| "{}".into());
     let next_enabled = existing.enabled && package.hash == existing.actual_hash;
     let next_auto_attach = existing.auto_attach;
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
@@ -727,7 +736,7 @@ async fn http_put_files(
                     Some(next_enabled),
                     Some(next_auto_attach),
                     Some(&cur_pin),
-                    Some(&cur_cfg_json),
+                    None,
                 )?;
                 if package.hash != existing.actual_hash {
                     tx.execute("DELETE FROM local_ext_trust WHERE ext_id=?1", [&eid])?;
@@ -771,61 +780,213 @@ fn default_local_scope() -> String {
     "local".into()
 }
 
+fn canonical_manifest(value: &Value) -> Result<String> {
+    serde_json::to_string_pretty(value).map_err(|_| Error::bad("invalid extension manifest JSON"))
+}
+
 async fn http_install(
     State(app): State<App>,
     Json(req): Json<InstallExtReq>,
 ) -> Result<(StatusCode, Json<ExtensionSummary>)> {
-    let manifest_json = serde_json::to_string_pretty(&req.manifest)
-        .map_err(|e| Error::bad(format!("invalid manifest JSON: {e}")))?;
-    let package = files::Package::from_request(manifest_json, req.files).await?;
-    if req.config.is_some() && !crate::delegation::current()?.data_scopes.secrets_write {
-        return Err(Error::forbidden("extension config requires secrets_write"));
-    }
-    let cfg_json = req
-        .config
-        .map(|v| serde_json::to_string(&v))
-        .transpose()
-        .map_err(|e| Error::bad(format!("invalid config JSON: {e}")))?;
-    let ext_id = package.manifest.id.clone();
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let want_enabled = req.enabled.unwrap_or(false);
-    let want_auto_attach = req.auto_attach.unwrap_or(package.manifest.auto_attach);
+    let package =
+        files::Package::from_request(canonical_manifest(&req.manifest)?, req.files).await?;
+    let settings = ExtensionSettings {
+        enabled: req.enabled,
+        auto_attach: req.auto_attach,
+        pin_node_id: req.pin_node_id,
+        config: req.config,
+    };
+    install_package(app, req.scope, settings, move |_| Ok(package)).await
+}
 
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PublishFromVfsReq {
+    ById { entry_id: EntryId, scope: String },
+    ByPath { path: String, scope: String },
+}
+
+async fn http_publish_from_vfs(
+    State(app): State<App>,
+    principal: MediaPrincipal,
+    Json(req): Json<PublishFromVfsReq>,
+) -> Result<(StatusCode, Json<ExtensionSummary>)> {
+    let scope = match &req {
+        PublishFromVfsReq::ById { scope, .. } | PublishFromVfsReq::ByPath { scope, .. } => scope,
+    };
+    install_package(
+        app,
+        scope.clone(),
+        ExtensionSettings::default(),
+        move |conn| freeze_vfs_package(conn, &principal.0, req),
+    )
+    .await
+}
+
+// A projected conflict alias can be a perfectly legal literal filename elsewhere. Look up
+// the original name under its actual parent and require exactly one live owner.
+fn physical_child(conn: &Connection, parent: Option<EntryId>, name: &str) -> Result<EntryId> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM entries WHERE parent_id IS ?1 AND name=?2 AND deleted=0 LIMIT 2",
+    )?;
+    let mut rows = stmt.query(params![parent, name])?;
+    let id = rows
+        .next()?
+        .ok_or_else(|| Error::conflict("package source uses a projected VFS name"))?
+        .get(0)?;
+    if rows.next()?.is_some() {
+        return Err(Error::conflict("package source has colliding VFS names"));
+    }
+    Ok(id)
+}
+
+fn freeze_vfs_package(
+    conn: &Connection,
+    principal: &str,
+    req: PublishFromVfsReq,
+) -> Result<files::Package> {
+    blobs::require_workspace_read(conn, principal)?;
+    let root = match req {
+        PublishFromVfsReq::ById { entry_id, .. } => vfs::stat_by_id(conn, entry_id)?,
+        PublishFromVfsReq::ByPath { path, .. } => vfs::stat(conn, &path)?,
+    }
+    .ok_or_else(|| Error::not_found("VFS package directory not found"))?;
+    if root.path.split('/').nth(1) == Some("_recovered") {
+        return Err(Error::conflict(
+            "move the package source out of VFS recovery before publishing",
+        ));
+    }
+    let root_id = root
+        .entry_id
+        .filter(|_| root.entry_type == "dir")
+        .ok_or_else(|| Error::bad("package source must be a physical VFS directory"))?;
+    let mut parent = None;
+    for name in root.path.split('/').filter(|s| !s.is_empty()) {
+        parent = Some(physical_child(conn, parent, name)?);
+    }
+    if parent != Some(root_id) {
+        return Err(Error::conflict("VFS source directory identity mismatch"));
+    }
+
+    let prefix = format!("{}/", root.path);
+    let entries = vfs::list(conn, &root.path, true)?;
+    let mut dirs = HashMap::from([(root.path.as_str(), root_id)]);
+    let mut manifest = None;
+    let mut files = BTreeMap::new();
+    for e in &entries {
+        let rel = e
+            .path
+            .strip_prefix(&prefix)
+            .ok_or_else(|| Error::conflict("VFS entry outside the package directory"))?;
+        let parent = dirs
+            .get(e.parent_dir.as_str())
+            .copied()
+            .ok_or_else(|| Error::conflict("VFS entry outside the package directory"))?;
+        let id = physical_child(conn, Some(parent), &e.name)?;
+        if e.parent_id != Some(parent) || e.entry_id != Some(id) {
+            return Err(Error::conflict(
+                "VFS package entry has a different physical parent or name",
+            ));
+        }
+        if e.entry_type == "dir" {
+            dirs.insert(e.path.as_str(), id);
+            continue;
+        }
+        if e.entry_type != "file" {
+            return Err(Error::bad(
+                "a VFS package may contain only files and directories",
+            ));
+        }
+        let rev = e
+            .revision_id
+            .filter(|_| e.heads.len() == 1)
+            .ok_or_else(|| {
+                Error::conflict("each package file must have exactly one revision head")
+            })?;
+        if !e.local_present {
+            return Err(Error::conflict("package file bytes unavailable locally"));
+        }
+        let source = blobs::resolve_source(conn, &blobs::BlobSource::revision(rev), principal)?;
+        if rel == "manifest.json" {
+            manifest = Some(
+                blobs::read_exact_bounded(conn, &source.hash, files::MAX_MANIFEST_BYTES)?
+                    .ok_or_else(|| Error::conflict("package manifest bytes unavailable locally"))?,
+            );
+        } else {
+            if files.len() == files::MAX_FILES {
+                return Err(Error::bad("extension package exceeds its file limit"));
+            }
+            files.insert(
+                rel.to_owned(),
+                files::PackageFile::Local(files::FileMeta {
+                    hash: source.hash,
+                    len: source.byte_len as usize,
+                }),
+            );
+        }
+    }
+    let bytes =
+        manifest.ok_or_else(|| Error::bad("package directory requires a manifest.json file"))?;
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|_| Error::bad("invalid extension manifest JSON"))?;
+    files::Package::new(canonical_manifest(&value)?, files)
+}
+
+async fn install_package(
+    app: App,
+    scope: String,
+    settings: ExtensionSettings,
+    package: impl FnOnce(&Connection) -> Result<files::Package> + Send + 'static,
+) -> Result<(StatusCode, Json<ExtensionSummary>)> {
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let summary = app
         .db
         .write(
             move |tx| {
-                let mut config = cfg_json;
-                if let Some(previous) = load_extension(tx, &ext_id, &ceiling)? {
-                    if config.is_none() {
-                        config = Some(previous.config.to_string());
-                    }
-                    if previous.scope != req.scope {
-                        return Err(Error::conflict(
-                            "extension scope cannot change on reinstall",
-                        ));
-                    }
-                    if previous.actual_hash != package.hash {
-                        tx.execute("DELETE FROM local_ext_trust WHERE ext_id=?1", [&ext_id])?;
-                    }
+                let mut ctx = (*crate::delegation::current()?).clone();
+                ctx.refresh(tx, &ceiling)?;
+                if !ctx.data_scopes.catalog_write {
+                    return Err(Error::forbidden("extension install requires catalog_write"));
                 }
-                upsert_extension(
-                    tx,
-                    &package,
-                    &req.scope,
-                    Some(false),
-                    Some(want_auto_attach),
-                    req.pin_node_id.as_deref(),
-                    config.as_deref(),
-                )?;
-                let mut loaded = load_extension(tx, &ext_id, &ceiling)?
-                    .ok_or_else(|| Error::internal("installed extension missing"))?;
-                if want_enabled && loaded.is_trusted() {
-                    tx.execute("UPDATE extensions SET enabled=1 WHERE id=?1", [&ext_id])?;
-                    tx.record(crate::cluster::ops::Record::Extension, &[&ext_id])?;
-                    loaded.enabled = true;
+                if settings.config.is_some() && !ctx.data_scopes.secrets_write {
+                    return Err(Error::forbidden("extension config requires secrets_write"));
                 }
-                Ok(ExtensionSummary::from(&loaded))
+                crate::delegation::sync_with(Some(Arc::new(ctx)), || {
+                    if !matches!(scope.as_str(), "local" | "cluster") {
+                        return Err(Error::bad("scope must be 'local' or 'cluster'"));
+                    }
+                    check_package_scope(&scope)?;
+                    let package = package(tx)?;
+                    let ext_id = &package.manifest.id;
+                    let config = settings.config.map(|v| v.to_string());
+                    if let Some(previous) = load_extension(tx, ext_id, &ceiling)? {
+                        if previous.scope != scope {
+                            return Err(Error::conflict(
+                                "extension scope cannot change on reinstall",
+                            ));
+                        }
+                        if previous.actual_hash != package.hash {
+                            tx.execute("DELETE FROM local_ext_trust WHERE ext_id=?1", [ext_id])?;
+                        }
+                    }
+                    upsert_extension(
+                        tx,
+                        &package,
+                        &scope,
+                        Some(false),
+                        Some(settings.auto_attach.unwrap_or(package.manifest.auto_attach)),
+                        settings.pin_node_id.as_deref(),
+                        config.as_deref(),
+                    )?;
+                    let mut loaded = load_extension(tx, ext_id, &ceiling)?
+                        .ok_or_else(|| Error::internal("installed extension missing"))?;
+                    if settings.enabled == Some(true) && loaded.is_trusted() {
+                        tx.execute("UPDATE extensions SET enabled=1 WHERE id=?1", [ext_id])?;
+                        tx.stage_catalog();
+                        loaded.enabled = true;
+                    }
+                    Ok(ExtensionSummary::from(&loaded))
+                })
             },
             |s, summary| {
                 s.publish_global("extension.updated", json!({ "id": summary.id }));
@@ -838,9 +999,9 @@ async fn http_install(
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PatchExtReq {
+struct ExtensionSettings {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
@@ -854,7 +1015,7 @@ struct PatchExtReq {
 async fn http_patch(
     State(app): State<App>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<PatchExtReq>,
+    Json(req): Json<ExtensionSettings>,
 ) -> Result<Json<ExtensionSummary>> {
     validate_ext_id(&id)?;
     if req.config.is_some() && !crate::delegation::current()?.data_scopes.secrets_write {
@@ -887,6 +1048,7 @@ async fn http_patch(
                     .pin_node_id
                     .unwrap_or_else(|| loaded_pre.pin_node_id.clone());
                 let cur_cfg = serde_json::to_string(&loaded_pre.config).unwrap_or_else(|_| "{}".into());
+                let changes_config = req.config.is_some();
                 let next_cfg = match req.config {
                     Some(v) => serde_json::to_string(&v).unwrap_or(cur_cfg),
                     None => cur_cfg,
@@ -897,8 +1059,8 @@ async fn http_patch(
                 let ts = tx.tick_hlc()?;
                 check_package_scope(&scope)?;
                 tx.prepare_cached(
-                    "UPDATE extensions SET enabled=?2, auto_attach=?3, pin_node_id=?4, config_json=?5, hlc_ts=?6
-                     WHERE id=?1",
+                    "UPDATE extensions SET enabled=?2, auto_attach=?3, pin_node_id=?4, config_json=?5, hlc_ts=?6,
+                         config_ts=CASE WHEN ?7 THEN ?6 ELSE config_ts END WHERE id=?1",
                 )?
                 .execute(params![
                     eid,
@@ -907,12 +1069,11 @@ async fn http_patch(
                     next_pin,
                     next_cfg,
                     ts,
-
+                    changes_config,
                 ])?;
                 if scope == "cluster" {
                     tx.stage_catalog();
                 }
-                tx.record(crate::cluster::ops::Record::Extension,&[&eid])?;
                 let loaded = load_extension(tx, &eid, &ceiling)?
                     .ok_or_else(|| Error::internal("extension vanished"))?;
                 Ok(ExtensionSummary::from(&loaded))
@@ -973,11 +1134,9 @@ async fn http_enable(
         return http_patch(
             State(app),
             AxumPath(id),
-            Json(PatchExtReq {
+            Json(ExtensionSettings {
                 enabled: Some(true),
-                auto_attach: None,
-                pin_node_id: None,
-                config: None,
+                ..Default::default()
             }),
         )
         .await;
@@ -1049,7 +1208,6 @@ async fn http_enable(
                         let ts = tx.tick_hlc()?;
                         check_package_scope("cluster")?;
                         if tx.execute("UPDATE extensions SET enabled=1, hlc_ts=?2 WHERE id=?1 AND deleted=0 AND scope='cluster' AND hlc_ts=?3", params![eid2,ts,reviewed_version])? != 1 { return Err(Error::conflict("extension changed during approval")); }
-                        tx.record(crate::cluster::ops::Record::Extension,&[&eid2])?;
                         tx.stage_catalog();
                         Ok(())
                     },
@@ -1109,7 +1267,6 @@ async fn http_disable(
                 check_package_scope(&scope)?;
                 tx.prepare_cached("UPDATE extensions SET enabled=0, hlc_ts=?2 WHERE id=?1")?
                     .execute(params![eid, ts])?;
-                tx.record(crate::cluster::ops::Record::Extension, &[&eid])?;
                 if scope == "cluster" {
                     tx.stage_catalog();
                 }
@@ -1170,7 +1327,6 @@ async fn http_delete(
                 check_package_scope(&scope)?;
                 tx.prepare_cached("UPDATE extensions SET deleted=1, hlc_ts=?2 WHERE id=?1")?
                     .execute(params![eid, ts])?;
-                tx.record(crate::cluster::ops::Record::Extension, &[&eid])?;
                 files::replace_files(tx, &eid, &scope, &ts, &BTreeMap::new())?;
                 tx.prepare_cached("DELETE FROM local_ext_trust WHERE ext_id=?1")?
                     .execute([&eid])?;
@@ -1212,11 +1368,9 @@ async fn http_pin(
     http_patch(
         State(app),
         AxumPath(id),
-        Json(PatchExtReq {
-            enabled: None,
-            auto_attach: None,
+        Json(ExtensionSettings {
             pin_node_id: Some(req.pin_node_id),
-            config: None,
+            ..Default::default()
         }),
     )
     .await

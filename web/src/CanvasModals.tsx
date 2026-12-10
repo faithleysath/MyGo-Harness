@@ -131,7 +131,7 @@ export function CanvasActionDialog({ dialog, cards, data, extensions, persist, o
         if (dialog.card.kind === "branch") {
           await apiFetch(`/branches/${encodeURIComponent(dialog.card.target)}/merge`, { method: "POST", body: { target_head: targetHead, source_head: sourceHead } });
         } else {
-          await apiFetch(`/entries/${encodeURIComponent(dialog.card.target)}/merge`, { method: "POST", body: { parent_ids: dialog.card.heads } });
+          await apiFetch(`/entries/${encodeURIComponent(dialog.card.target)}/merge`, { method: "POST", body: { parent_ids: [targetHead, sourceHead] } });
         }
       }
       onChanged();
@@ -140,7 +140,7 @@ export function CanvasActionDialog({ dialog, cards, data, extensions, persist, o
     finally { lock.current = false; setBusy(false); }
   }
   const canSubmit = (!(["create", "rename"].includes(type)) || !!name.trim()) && (type !== "connect" || !!target) &&
-    (type !== "merge" || (card?.kind === "branch" ? sourceHead !== targetHead && !!sourceHead : card?.heads.length === 2));
+    (type !== "merge" || (!!sourceHead && !!targetHead && sourceHead !== targetHead));
   return <ModalDialog open onClose={() => { if (!lock.current) onClose(); }} ariaLabel={labels[type]} className="modal modal-compact">
     <div class="vfs-dialog-inner"><div class="vfs-dialog-head"><h2 class="modal-title">{labels[type]}</h2><button class="btn-icon btn-xs" disabled={busy} aria-label={t("Close")} onClick={onClose}><Icon n="x" s={14}/></button></div>
     <form onSubmit={e => { e.preventDefault(); if (type !== "comments" && canSubmit) void submit(); }} onKeyDown={e => { if (e.key === "Enter" && ime.isImeEnter(e)) e.preventDefault(); }}>
@@ -155,10 +155,11 @@ export function CanvasActionDialog({ dialog, cards, data, extensions, persist, o
         <label><input type="checkbox" checked={collapsed} onChange={e => setCollapsed(e.currentTarget.checked)}/> {t("Collapse")}</label></>}
       {type === "connect" && <label class="vfs-field"><span>{zh ? "目标卡片" : "Destination card"}</span><select value={target} onChange={e => setTarget(e.currentTarget.value)}>{cards.filter(c => c.key !== card?.key && (c.kind !== "entry" || c.entry?.entry_id || c.placement)).map(c => <option key={c.key} value={c.key}>{c.title}</option>)}</select></label>}
       {(type === "connect" || type === "link") && nameInput(zh ? "连线标签" : "Link label")}
-      {type === "merge" && card && (card.kind === "branch" ? <>
-        <label class="vfs-field"><span>{zh ? "保留这条主线" : "Continue this head"}</span><select value={targetHead} onChange={e => setTargetHead(e.currentTarget.value)}>{card.heads.map(h => <option key={h}>{h}</option>)}</select></label>
-        <label class="vfs-field"><span>{zh ? "导入这条分支的记录" : "Import records from this head"}</span><select value={sourceHead} onChange={e => setSourceHead(e.currentTarget.value)}>{card.heads.map(h => <option key={h}>{h}</option>)}</select></label>
-      </> : <>{card.heads.map(h => <div key={h} class="row gap-1"><code class="xs">{h}</code><button type="button" class="btn-icon btn-xs" aria-label={t("Download")} onClick={() => downloadAuthPath(entryRawPath(card.target, h), `${h}-${card.title}`).catch(e => setError(errorMessage(e)))}><Icon n="download" s={12}/></button></div>)}<button type="button" class="btn-ghost btn-sm" onClick={() => onOpenDoc(card.target)}>{zh ? "打开文档，比较并解决冲突" : "Compare and resolve in editor"}</button></>)}
+      {type === "merge" && card && (card.kind === "branch" || card.heads.length > 2) && <>
+        <label class="vfs-field"><span>{card.kind === "branch" ? (zh ? "保留这条主线" : "Continue this head") : (zh ? "第一个版本头" : "First revision")}</span><select value={targetHead} onChange={e => setTargetHead(e.currentTarget.value)}>{card.heads.map(h => <option key={h}>{h}</option>)}</select></label>
+        <label class="vfs-field"><span>{card.kind === "branch" ? (zh ? "导入这条分支的记录" : "Import records from this head") : (zh ? "第二个版本头" : "Second revision")}</span><select value={sourceHead} onChange={e => setSourceHead(e.currentTarget.value)}>{card.heads.map(h => <option key={h}>{h}</option>)}</select></label>
+      </>}
+      {type === "merge" && card && card.kind !== "branch" && <>{card.heads.map(h => <div key={h} class="row gap-1"><code class="xs">{h}</code><button type="button" class="btn-icon btn-xs" aria-label={t("Download")} onClick={() => downloadAuthPath(entryRawPath(card.target, h), `${h}-${card.title}`).catch(e => setError(errorMessage(e)))}><Icon n="download" s={12}/></button></div>)}<button type="button" class="btn-ghost btn-sm" onClick={() => onOpenDoc(card.target)}>{zh ? "打开文档，比较并解决冲突" : "Compare and resolve in editor"}</button></>}
       {type === "remove" && <p>{zh ? "移除这个摆放及关联连线。" : "Remove this placement and its links?"}</p>}
       {type === "delete" && <p>{card?.entry?.entry_type === "dir" ? t("This permanently deletes selected folders and all files inside them.") : t("This permanently removes the selected files from workspace storage.")} <strong>{card?.title}</strong></p>}
       {type === "comments" && card && <EntryComments card={card} />}

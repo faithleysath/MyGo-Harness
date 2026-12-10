@@ -118,7 +118,6 @@ pub async fn kv_set(db: &Db, ext_id: String, key: String, value: Value) -> Resul
             )?
             .execute(params![ext_id, key, encoded, ts])?;
             if is_cluster {
-                tx.record(crate::cluster::ops::Record::ExtKv, &[&ext_id, &key])?;
                 tx.stage_catalog();
             }
             Ok(())
@@ -148,7 +147,6 @@ pub async fn kv_delete(db: &Db, ext_id: String, key: String) -> Result<()> {
             )?
             .execute(params![ext_id, key, ts])?;
             if is_cluster {
-                tx.record(crate::cluster::ops::Record::ExtKv, &[&ext_id, &key])?;
                 tx.stage_catalog();
             }
             Ok(())

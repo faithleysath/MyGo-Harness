@@ -130,12 +130,7 @@ async fn set_archived<K: Prefix>(
                 if tx.execute(&sql, params![timestamp, ts, id])? == 0 {
                     return Err(rusqlite::Error::QueryReturnedNoRows.into());
                 }
-                let kind = if table == "llm_models" {
-                    crate::cluster::ops::Record::Model
-                } else {
-                    crate::cluster::ops::Record::Provider
-                };
-                tx.record(kind, &[id.as_str()])?;
+
                 tx.stage_catalog();
                 Ok(())
             },
@@ -476,6 +471,7 @@ fn save_provider(
            base_url=excluded.base_url,
            api_key=excluded.api_key,
            endpoint_ts=coalesce(?8, llm_providers.endpoint_ts),
+           key_known=CASE WHEN ?10 THEN 1 ELSE key_known END,
            protocol=excluded.protocol,
            protocol_ts=coalesce(?9, llm_providers.protocol_ts)
          RETURNING id",
@@ -489,11 +485,11 @@ fn save_provider(
 
             name_ts,
             endpoint_ts,
-            protocol_ts
+            protocol_ts,
+            has_api_key
         ],
         |r| r.get(0),
     )?;
-    tx.record(crate::cluster::ops::Record::Provider, &[id.as_str()])?;
     tx.stage_catalog();
     record(tx, PROVIDER, id, public_provider)
 }
@@ -853,7 +849,6 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
         ],
         |r| r.get(0),
     )?;
-    tx.record(crate::cluster::ops::Record::Model, &[id.as_str()])?;
     tx.stage_catalog();
     record(tx, MODEL, id, public_model)
 }

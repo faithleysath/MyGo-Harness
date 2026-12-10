@@ -74,15 +74,26 @@ impl Observations {
         state.entries.push((generation, read));
     }
 
-    fn reserve_file(&self, info: &vfs::VfsEntryInfo) -> Result<Option<ReservedRead>, HostError> {
+    fn reserve_file(
+        &self,
+        info: &vfs::VfsEntryInfo,
+        revision: Option<RevisionId>,
+    ) -> Result<Option<ReservedRead>, HostError> {
         info.entry_id
-            .zip(info.revision_id)
-            .map(|(id, rev)| self.reserve(resources::file_read_observation(id, rev)))
+            .zip(revision)
+            .map(|(id, rev)| {
+                self.reserve(resources::file_read_observation(
+                    id,
+                    rev,
+                    &info.heads,
+                    info.heads_truncated,
+                ))
+            })
             .transpose()
     }
 
     fn file(&self, info: &vfs::VfsEntryInfo) -> Result<(), HostError> {
-        if let Some(read) = self.reserve_file(info)? {
+        if let Some(read) = self.reserve_file(info, info.revision_id)? {
             self.record(read);
         }
         Ok(())
@@ -134,15 +145,16 @@ fn write_parents(args: &Value) -> Result<Vec<RevisionId>, HostError> {
     match (optional_str(args, "baseRevision")?, args.get("parentIds")) {
         (None, None) => Ok(Vec::new()),
         (Some(base), None) => Ok(vec![parse_id(base, "baseRevision")?]),
-        (None, Some(Value::Array(parents))) if !parents.is_empty() && parents.len() <= 64 => {
-            parents
+        (None, Some(Value::Array(parents))) if (2..=vfs::MAX_HEADS).contains(&parents.len()) => {
+            let ids = parents
                 .iter()
                 .map(|p| parse_id(p.as_str().unwrap_or(""), "parentIds"))
-                .collect()
+                .collect::<Result<_, _>>()?;
+            vfs::merge_parents(ids).map_err(api_error)
         }
         _ => Err(HostError::coded(
             "EINVAL",
-            "pass either baseRevision or a bounded nonempty parentIds array",
+            "pass either baseRevision or 2 to 64 distinct parentIds",
         )),
     }
 }
@@ -261,7 +273,7 @@ async fn dispatch(
                         if cancel.is_cancelled() {
                             return Err(crate::Error::conflict("task cancelled"));
                         }
-                        let info = vfs::write_prepared_as(
+                        let written = vfs::write_prepared_as(
                             tx,
                             &path,
                             &blob,
@@ -272,16 +284,16 @@ async fn dispatch(
                         // Reject quota exhaustion before COMMIT. The postcommit callback can
                         // acknowledge the written revision even if the caller disconnects.
                         let read = observations
-                            .reserve_file(&info)
+                            .reserve_file(&written.entry, Some(written.new_revision))
                             .map_err(|e| crate::Error::bad(e.message()))?;
-                        Ok((info, read, observations))
+                        Ok((written, read, observations))
                     },
-                    |s, (info, read, observations)| {
+                    |s, (written, read, observations)| {
                         if let Some(read) = read {
                             observations.record(read);
                         }
-                        changed(s, &info.path, "write");
-                        Ok(info)
+                        changed(s, &written.entry.path, "write");
+                        Ok(written)
                     },
                 )
                 .await

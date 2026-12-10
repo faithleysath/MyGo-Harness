@@ -791,7 +791,7 @@ impl ExecPlane {
         &self,
         app: &App,
         bid: BranchId,
-        ticket: MessageId,
+        ticket: crate::id::HistoryId,
     ) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
             match app.start_wake_checked(bid, ticket, true).await {
@@ -1269,7 +1269,7 @@ impl ExecPlane {
                 p.get("upload_id").is_some()
                     || matches!(
                         p.pointer("/source/owner_kind").and_then(Value::as_str),
-                        Some("temp_upload" | "in_flight")
+                        Some("temp_upload" | "inbox_part" | "in_flight")
                     )
             })
         }) {

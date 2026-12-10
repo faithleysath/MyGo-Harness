@@ -47,6 +47,8 @@ pub struct DelegationContext {
     ancestors: Vec<ActorKind>,
     #[serde(default)]
     additional_origins: Vec<String>,
+    #[serde(default)]
+    pub(crate) allowed_targets: Option<gov::NodeSelector>,
 }
 
 tokio::task_local! { static ACTIVE: std::cell::RefCell<Arc<DelegationContext>>; }
@@ -94,6 +96,7 @@ impl DelegationContext {
             can_exec_control: acl.exec.control,
             can_exec_run: acl.exec.run,
             can_approve_local_trust: true,
+            allowed_targets: None,
             recursion_depth: 0,
             deadline_ms: None,
             ancestors: Vec::new(),
@@ -128,6 +131,7 @@ impl DelegationContext {
             can_exec_control: caller_acl.exec.control,
             can_exec_run: target_acl.exec.run,
             can_approve_local_trust: false,
+            allowed_targets: None,
             recursion_depth: 0,
             deadline_ms: None,
             ancestors: Vec::new(),
@@ -155,6 +159,9 @@ impl DelegationContext {
     pub fn intersect(&mut self, other: &Self) -> Result<()> {
         if self.target_node_id != other.target_node_id {
             return Err(Error::forbidden("delegation target mismatch"));
+        }
+        if let Some(targets) = &other.allowed_targets {
+            self.restrict_targets(targets)?;
         }
         if let OriginPrincipal::RemoteNode { node_id } = &other.origin {
             if !self.is_remote() {
@@ -186,6 +193,39 @@ impl DelegationContext {
         self.can_approve_local_trust &= other.can_approve_local_trust;
         self.deadline_ms = self.deadline_ms.into_iter().chain(other.deadline_ms).min();
         self.recursion_depth = self.recursion_depth.max(other.recursion_depth);
+        Ok(())
+    }
+    pub(crate) fn restrict_targets(&mut self, targets: &gov::NodeSelector) -> Result<()> {
+        targets.validate()?;
+        self.allowed_targets = Some(match self.allowed_targets.take() {
+            None => targets.clone(),
+            Some(current) => current.intersect(targets),
+        });
+        Ok(())
+    }
+    pub(crate) fn check_origins(&self, conn: &Connection) -> Result<()> {
+        let origin = match &self.origin {
+            OriginPrincipal::LocalAdmin => None,
+            OriginPrincipal::RemoteNode { node_id } => Some(node_id),
+        };
+        if self.recursion_depth > 4
+            || self.ancestors.len() > 32
+            || self.additional_origins.len() > 32
+        {
+            return Err(Error::forbidden("invalid signed delegation chain"));
+        }
+        for id in origin.into_iter().chain(&self.additional_origins) {
+            if !gov::load_gov_node(conn, id)?.is_some_and(|n| {
+                n.is_active() && n.acl.data.sessions_read && n.acl.data.sessions_write
+            }) {
+                return Err(Error::forbidden(
+                    "delegating origin lacks workspace authority",
+                ));
+            }
+        }
+        if let Some(targets) = &self.allowed_targets {
+            targets.validate()?;
+        }
         Ok(())
     }
     pub fn is_remote(&self) -> bool {
@@ -233,12 +273,12 @@ impl DelegationContext {
             self.can_exec_control &= current.can_exec_control;
             self.can_exec_run &= current.can_exec_run;
         }
-        self.effective_caps = self.effective_caps.intersect(&ceiling.allowed_provide);
-        if ceiling.worker_mode {
-            self.data_scopes = DataScopes::none();
-            self.can_exec_control = false;
-            self.can_exec_run = false;
-            self.effective_caps.mygo_api = false;
+        let local = gov::self_effective_acl(conn, ceiling)?;
+        self.effective_caps = self.effective_caps.intersect(&local.cap.provide_primitives);
+        self.data_scopes = self.data_scopes.intersect(&local.data);
+        self.can_exec_run &= local.exec.run;
+        if !self.is_remote() || ceiling.worker_mode {
+            self.can_exec_control &= local.exec.control;
         }
         for actor in self.ancestors.iter().chain([&self.actor]) {
             let (ext_id, content_hash, perms): (_, _, &[String]) = match actor {
@@ -276,12 +316,18 @@ impl DelegationContext {
         Ok(())
     }
     pub async fn checked(&self, app: &App) -> Result<Self> {
-        if self.target_node_id != app.cluster.net.local_node_id() {
+        if self.target_node_id != app.cluster.net.local_node_id()
+            || self
+                .allowed_targets
+                .as_ref()
+                .is_some_and(|s| !s.matches(&self.target_node_id))
+        {
             return Err(Error::forbidden("delegation target mismatch"));
         }
         let mut ctx = self.clone();
         let ceiling = app.cluster.net.local_cap_ceiling().clone();
         if !ctx.is_remote()
+            && ctx.allowed_targets.is_none()
             && ctx.additional_origins.is_empty()
             && ctx.deadline_ms.is_none_or(|d| d > crate::utc::now_ms())
             && ctx

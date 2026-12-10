@@ -4,6 +4,7 @@ CREATE TABLE llm_providers (
     name_ts TEXT NOT NULL DEFAULT '',
     base_url TEXT NOT NULL,
     api_key TEXT,
+    key_known INTEGER NOT NULL DEFAULT 1 CHECK(key_known IN (0,1)),
     endpoint_ts TEXT NOT NULL DEFAULT '',
     protocol TEXT NOT NULL DEFAULT 'openai-responses' CHECK (protocol IN ('openai-responses','openai-chat','anthropic-messages')),
     protocol_ts TEXT NOT NULL DEFAULT '',
@@ -100,7 +101,7 @@ CREATE TABLE blobs (
 CREATE INDEX blobs_by_created_at ON blobs(created_at);
 
 CREATE TABLE blob_refs (
-    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('revision','message_part','plan','snapshot','epoch','epoch_source','op','ext_file','temp_upload','in_flight')),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('revision','message_part','inbox_part','plan','snapshot','ext_file','temp_upload','in_flight')),
     owner_id TEXT NOT NULL,
     slot TEXT NOT NULL,
     blob_hash BLOB NOT NULL CHECK (typeof(blob_hash)='blob' AND length(blob_hash)=32),
@@ -113,6 +114,29 @@ CREATE TABLE blob_refs (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (owner_kind,owner_id,slot)
 ) WITHOUT ROWID;
+-- Per-domain canonical state. Paths are BLAKE3 hashes of the typed object key.
+CREATE TABLE sync_digests (
+    scope TEXT NOT NULL,
+    path BLOB NOT NULL CHECK(length(path)=32),
+    item_key TEXT NOT NULL,
+    state_hash BLOB NOT NULL CHECK(length(state_hash)=32),
+    PRIMARY KEY(scope,path),
+    UNIQUE(scope,item_key)
+) WITHOUT ROWID;
+CREATE TABLE sync_excluded (
+    scope TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    PRIMARY KEY(scope,item_key)
+) WITHOUT ROWID;
+CREATE TABLE sync_prefixes (
+    scope TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    item_count INTEGER NOT NULL CHECK(item_count>0),
+    split INTEGER NOT NULL CHECK(split IN (0,1)),
+    fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
+    PRIMARY KEY(scope,prefix)
+) WITHOUT ROWID;
+
 CREATE TABLE pending_revision_bytes (
     revision_id TEXT PRIMARY KEY NOT NULL,
     source_node_id TEXT NOT NULL,
@@ -237,10 +261,23 @@ CREATE TABLE branches (
 );
 CREATE INDEX branches_by_dir ON branches(directory_id,id) WHERE deleted=0;
 CREATE INDEX branches_local_active ON branches(id) WHERE local_status IS NOT NULL;
+CREATE TABLE branch_head_adds (
+    branch_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (branch_id,message_id,tag)
+) WITHOUT ROWID;
+CREATE TABLE branch_head_removals (
+    branch_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (branch_id,message_id,tag)
+) WITHOUT ROWID;
+-- One visible row per message, counted so removing a tag needs no history scan.
 CREATE TABLE branch_heads (
     branch_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
-    hlc_ts TEXT NOT NULL,
+    live_tags INTEGER NOT NULL CHECK (live_tags>0),
     PRIMARY KEY (branch_id,message_id)
 ) WITHOUT ROWID;
 CREATE INDEX branch_heads_by_message ON branch_heads(message_id,branch_id);
@@ -252,7 +289,9 @@ CREATE TABLE messages (
     parent_id TEXT,
     depth INTEGER NOT NULL CHECK (depth>=0),
     branch_origin_id TEXT NOT NULL,
-    replica_writer TEXT NOT NULL DEFAULT '',
+    inbox_id TEXT,
+    origin_node_id TEXT NOT NULL,
+    origin_sig TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL CHECK (kind IN ('user','assistant','reasoning','tool_call','tool_result','external_event','context_delta','merge_import','checkpoint')),
     turn_id TEXT,
     run_id TEXT,
@@ -265,6 +304,7 @@ CREATE TABLE messages (
 CREATE INDEX messages_by_parent ON messages(parent_id);
 CREATE INDEX messages_by_branch ON messages(branch_origin_id,created_at DESC,id DESC);
 CREATE INDEX messages_by_run ON messages(run_id,id) WHERE run_id IS NOT NULL;
+CREATE INDEX messages_by_inbox ON messages(inbox_id,id) WHERE inbox_id IS NOT NULL;
 CREATE INDEX messages_by_turn ON messages(turn_id,id) WHERE turn_id IS NOT NULL;
 CREATE INDEX messages_by_tool_call ON messages(branch_origin_id,json_extract(payload_json,'$.call_message_id')) WHERE kind='tool_result';
 CREATE INDEX messages_by_completed_task ON messages(branch_origin_id,json_extract(payload_json,'$.task_id'))
@@ -276,14 +316,32 @@ CREATE TABLE inbox (
     idempotency_key TEXT,
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
     observations_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(observations_json)='array'),
-    delegation_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(delegation_json)='object'),
+    delegation_json TEXT NOT NULL CHECK (json_type(delegation_json)='object'),
     created_at INTEGER NOT NULL,
+    origin_node_id TEXT NOT NULL,
+    origin_sig TEXT NOT NULL DEFAULT '',
+    withdrawn INTEGER NOT NULL DEFAULT 0 CHECK (withdrawn IN (0,1)),
+    withdrawn_by TEXT,
+    withdrawal_sig TEXT,
+    terminal_reserved INTEGER NOT NULL DEFAULT 0 CHECK (terminal_reserved IN (0,1)),
     consumed_by_message_id TEXT
 );
-CREATE UNIQUE INDEX inbox_idempotency ON inbox(branch_id,idempotency_key) WHERE idempotency_key IS NOT NULL;
+-- A queued attachment is bound to an exact slot in the signed input. Once delivered,
+-- each resulting message has its own durable media reference.
+CREATE VIEW queued_media AS
+SELECT i.id AS inbox_id, i.branch_id, CAST(p.key AS TEXT) AS slot,
+       p.value->>'$.blob_hash' AS digest,p.value->>'$.byte_len' AS byte_len,
+       p.value->>'$.mime_type' AS mime_type,p.value->>'$.filename' AS filename
+FROM inbox i JOIN branches b ON b.id=i.branch_id,
+     json_each(i.payload_json, CASE WHEN i.kind='codemode_event' AND i.payload_json->>'$.type'='function_call_output' THEN '$.output' ELSE '$.content' END) p
+WHERE i.withdrawn=0 AND i.consumed_by_message_id IS NULL AND p.type='object'
+  AND p.value->>'$.type' IN ('image','audio','video','file')
+  AND p.value->>'$.source.owner_kind'='inbox_part' AND p.value->>'$.source.owner_id'=i.id
+  AND p.value->>'$.source.slot'=CAST(p.key AS TEXT);
+CREATE UNIQUE INDEX inbox_idempotency ON inbox(branch_id,idempotency_key,origin_node_id) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX inbox_by_branch ON inbox(branch_id,created_at,id);
-CREATE INDEX inbox_pending ON inbox(branch_id,created_at,id) WHERE consumed_by_message_id IS NULL;
-CREATE INDEX inbox_terminal_reservations ON inbox(branch_id) WHERE json_extract(delegation_json,'$.terminal_reserved')=1;
+CREATE INDEX inbox_pending ON inbox(branch_id,created_at,id) WHERE withdrawn=0 AND consumed_by_message_id IS NULL;
+CREATE INDEX inbox_terminal_reservations ON inbox(branch_id) WHERE terminal_reserved=1;
 CREATE INDEX inbox_by_task_sequence ON inbox(branch_id,json_extract(payload_json,'$.task_id'),json_extract(payload_json,'$.sequence')) WHERE kind='codemode_event';
 CREATE INDEX inbox_background_by_origin ON inbox(json_extract(payload_json,'$.origin_node_id'),branch_id)
     WHERE kind='codemode_event' AND json_extract(payload_json,'$.background')=1;
@@ -311,7 +369,9 @@ CREATE TABLE runs (
     delegation_json TEXT NOT NULL CHECK (json_type(delegation_json)='object'),
     attempt_no INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no>0),
     input_end_position INTEGER,
+    input_head_message_id TEXT,
     origin_node_id TEXT NOT NULL,
+    origin_sig TEXT NOT NULL DEFAULT '',
     replica_writer TEXT NOT NULL DEFAULT '',
     outcome TEXT NOT NULL CHECK (outcome IN ('running','ok','error','cancelled','unknown')),
     model_id TEXT NOT NULL,
@@ -381,6 +441,7 @@ CREATE TABLE extensions (
     auto_attach INTEGER NOT NULL DEFAULT 0 CHECK (auto_attach IN (0, 1)),
     pin_node_id TEXT NOT NULL DEFAULT '',
     config_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(config_json) = 'object'),
+    config_ts TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
     hlc_ts TEXT NOT NULL DEFAULT ''
 );
@@ -448,6 +509,7 @@ CREATE TABLE local_node (
     membership_gen INTEGER NOT NULL DEFAULT 1 CHECK (membership_gen > 0),
     gov_rev INTEGER NOT NULL DEFAULT 0 CHECK (gov_rev >= 0),
     effective_read_mask INTEGER NOT NULL DEFAULT 0 CHECK (effective_read_mask >= 0),
+    eager_seed INTEGER NOT NULL DEFAULT 0 CHECK (eager_seed IN (0,1)),
     hlc_high_water TEXT NOT NULL DEFAULT '',
     release_channel TEXT NOT NULL DEFAULT 'stable' CHECK (release_channel IN ('stable','prerelease')),
     release_source TEXT NOT NULL DEFAULT '',
@@ -526,62 +588,10 @@ CREATE TABLE cluster_peers (
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE ops (
-    scope TEXT NOT NULL CHECK (scope IN ('workspace','catalog','secrets','calls')),
-    epoch INTEGER NOT NULL DEFAULT 1 CHECK (epoch>0),
-    writer_id TEXT NOT NULL,
-    seq INTEGER NOT NULL CHECK (seq>0),
-    op_id TEXT NOT NULL,
-    op_type TEXT NOT NULL,
-    payload_json TEXT NOT NULL CHECK (json_type(payload_json)='object'),
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (scope,epoch,writer_id,seq)
-) WITHOUT ROWID;
-CREATE TABLE op_staging (
-    scope TEXT NOT NULL CHECK (scope IN ('workspace','catalog','secrets','calls')),
-    epoch INTEGER NOT NULL CHECK (epoch>0),
-    writer_id TEXT NOT NULL,
-    seq INTEGER NOT NULL CHECK (seq>0),
-    op_id TEXT NOT NULL,
-    op_type TEXT NOT NULL,
-    payload_json TEXT NOT NULL CHECK (json_type(payload_json)='object'),
-    received_at INTEGER NOT NULL,
-    PRIMARY KEY (scope,epoch,writer_id,seq)
-) WITHOUT ROWID;
-CREATE TABLE sync_watermarks (
-    scope TEXT NOT NULL CHECK (scope IN ('workspace','catalog','secrets','calls')),
-    epoch INTEGER NOT NULL CHECK (epoch>0),
-    writer_id TEXT NOT NULL,
-    applied_seq INTEGER NOT NULL CHECK (applied_seq>=0),
-    PRIMARY KEY (scope,epoch,writer_id)
-) WITHOUT ROWID;
--- Local-only recovery receipts for writes that missed a governance-authorized epoch switch.
-CREATE TABLE epoch_recovery (
-    cluster_id TEXT NOT NULL, scope TEXT NOT NULL, epoch INTEGER NOT NULL, writer_id TEXT NOT NULL,
-    seq INTEGER NOT NULL, op_id TEXT NOT NULL, op_type TEXT NOT NULL,
-    payload_json TEXT NOT NULL, created_at INTEGER NOT NULL,
-    PRIMARY KEY(cluster_id,scope,epoch,writer_id,seq)
-) WITHOUT ROWID;
-CREATE TABLE epoch_barriers (
-    scope TEXT PRIMARY KEY NOT NULL,
-    next_epoch INTEGER NOT NULL,
-    leader TEXT NOT NULL,
-    nonce TEXT NOT NULL
-) WITHOUT ROWID;
-CREATE TABLE sync_epochs (
-    scope TEXT NOT NULL CHECK (scope IN ('workspace','catalog','secrets','calls')),
-    epoch INTEGER NOT NULL CHECK (epoch>0),
-    snapshot_blob_hash BLOB NOT NULL CHECK (typeof(snapshot_blob_hash)='blob' AND length(snapshot_blob_hash)=32),
-    vector_json TEXT NOT NULL CHECK (json_type(vector_json)='object'),
-    cert_json TEXT NOT NULL CHECK (json_valid(cert_json)),
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (scope,epoch)
-) WITHOUT ROWID;
-
 CREATE TABLE peer_gov_cursors (
     peer_node_id TEXT PRIMARY KEY,
     remote_db_epoch TEXT NOT NULL,
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 10;
+PRAGMA user_version = 11;

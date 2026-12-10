@@ -26,6 +26,8 @@ pub struct EntryState {
     place_ts: String,
     meta_ts: String,
     heads: Vec<RevisionId>,
+    #[serde(default)]
+    heads_truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +47,8 @@ pub enum ResourceDependency {
     Heads {
         target_id: EntryId,
         heads: Vec<RevisionId>,
+        #[serde(default)]
+        heads_truncated: bool,
     },
     Directory {
         target_id: EntryId,
@@ -110,9 +114,14 @@ impl RenderedResource {
     }
 }
 
-pub fn file_read_observation(entry_id: EntryId, revision_id: RevisionId) -> Value {
+pub fn file_read_observation(
+    entry_id: EntryId,
+    revision_id: RevisionId,
+    heads: &[RevisionId],
+    heads_truncated: bool,
+) -> Value {
     json!({"target_kind":"entry","target_id":entry_id,"seen_revision_id":revision_id,
-           "deps_json":[ResourceDependency::Heads{target_id:entry_id,heads:vec![revision_id]}],"comments_hash":""})
+           "deps_json":[ResourceDependency::Heads{target_id:entry_id,heads:heads.to_vec(),heads_truncated}],"comments_hash":""})
 }
 
 fn entry_state(conn: &Connection, id: EntryId) -> Result<Option<EntryState>> {
@@ -125,13 +134,14 @@ fn entry_state(conn: &Connection, id: EntryId) -> Result<Option<EntryState>> {
                 place_ts: r.get(2)?,
                 meta_ts: r.get(3)?,
                 heads: vec![],
+                heads_truncated: false,
             })
         })
         .optional()?;
     state
         .map(|mut state| {
             if state.kind != "dir" {
-                state.heads = entry_heads(conn, id)?;
+                (state.heads, state.heads_truncated) = entry_heads(conn, id)?;
             }
             Ok(state)
         })
@@ -209,11 +219,17 @@ pub fn dependencies_changed(
             ResourceDependency::Entry { target_id, state } => {
                 entry_state(conn, *target_id)?.as_ref() != state.as_ref()
             }
-            ResourceDependency::Heads { target_id, heads } => {
-                !conn
-                    .prepare_cached("SELECT 1 FROM entries WHERE id=?1 AND deleted=0")?
-                    .exists([target_id])?
-                    || entry_heads(conn, *target_id)? != *heads
+            ResourceDependency::Heads {
+                target_id,
+                heads,
+                heads_truncated,
+            } => {
+                let (current, truncated) = entry_heads(conn, *target_id)?;
+                current != *heads
+                    || truncated != *heads_truncated
+                    || !conn
+                        .prepare_cached("SELECT 1 FROM entries WHERE id=?1 AND deleted=0")?
+                        .exists([target_id])?
             }
             ResourceDependency::Directory {
                 target_id,
@@ -266,13 +282,14 @@ fn is_text(name: &str, mime: &str) -> bool {
         )
 }
 
-fn head_summary(heads: &[RevisionId]) -> String {
-    match heads {
+fn head_summary(state: &EntryState) -> String {
+    match state.heads.as_slice() {
         [] => "no revision".into(),
         [one] => one.to_string(),
-        _ => format!(
-            "{} heads ({})",
+        heads => format!(
+            "{}{} heads ({})",
             heads.len(),
+            if state.heads_truncated { "+" } else { "" },
             heads
                 .iter()
                 .map(RevisionId::as_str)
@@ -379,7 +396,7 @@ fn render_links(
                 state.name,
                 state.kind,
                 id,
-                head_summary(&state.heads)
+                head_summary(state)
             );
             if state.kind == "file"
                 && let [rev] = state.heads.as_slice()
@@ -426,7 +443,7 @@ fn render_directory(conn: &Connection, out: &mut RenderedResource) -> Result<()>
             state.name,
             state.kind,
             id,
-            head_summary(&state.heads)
+            head_summary(&state)
         );
         out.record(ResourceDependency::Entry {
             target_id: id,
@@ -552,7 +569,11 @@ fn render(
         }
         Some(rev)
     } else {
-        Some(super::single_revision(id, &state.heads)?)
+        Some(super::single_revision(
+            id,
+            &state.heads,
+            state.heads_truncated,
+        )?)
     };
     let mut out = RenderedResource {
         entry_id: id,

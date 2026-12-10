@@ -636,7 +636,6 @@ fn save(
         )?;
     }
     if c.shared {
-        tx.record(crate::cluster::ops::Record::Mcp, &[id.as_str()])?;
         tx.stage_catalog();
     }
     let info = by_id(tx, id)?;
@@ -688,9 +687,9 @@ async fn patch_server(
             let mut staged = crate::cluster::ledger::StagedSignals::default();
             let res = {
                 let mut db_tx = crate::store::DbTx {
-                    journal: Some(&s.journal),
                     conn: &tx,
                     node_id: &s.local_node_id,
+                    ceiling: &s.ceiling,
                     hlc: &mut s.hlc,
                     staged: &mut staged,
                     validation_cache: &mut s.validation_cache,

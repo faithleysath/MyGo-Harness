@@ -84,6 +84,7 @@ export interface VfsEntryInfo {
   parent_id: string | null;
   revision_id: string | null;
   heads: string[];
+  heads_truncated: boolean;
   place_ts: string;
   meta_json: Record<string, unknown>;
   path: string;
@@ -119,6 +120,7 @@ export interface SkillFileDetail {
   entry_id: string;
   revision_id: string | null;
   heads: string[];
+  heads_truncated: boolean;
   content: string | null;
   truncated: boolean;
   content_hash: string | null;
@@ -375,7 +377,6 @@ export interface PeerSyncView {
   last_sync_at: number | null;
   last_sync_duration_ms: number | null;
   last_sync_error: string | null;
-  watermarks: Partial<Record<"workspace" | "catalog" | "secrets" | "calls", { epoch: number; applied_seq: number }>>;
 }
 
 export type AclPreset = "admin" | "member" | "worker" | "observer" | "custom";
@@ -440,6 +441,9 @@ export interface GovAdminRecord {
 
 export interface SelfNodeStatus {
   node_id: string;
+  eager_seed: boolean;
+  missing_blobs: number;
+  missing_bytes: number;
   iroh_endpoint_id: string;
   name: string;
   description: string;
@@ -790,6 +794,7 @@ export interface HistoryItem {
   payload: HistoryPayload;
   parent_id: string | null;
   inbox_id?: string;
+  consumed_inbox_id?: string | null;
   run_id: string | null;
   turn_id: string | null;
   created_at: number;

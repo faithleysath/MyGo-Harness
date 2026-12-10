@@ -73,6 +73,12 @@ fn first_named(conn: &Connection, dir: Location, name: &str) -> Result<Option<En
         .query_row(params![dir.id(), name, dir.cut], |r| r.get(0)).optional()?)
 }
 
+fn keeps_stored_name(conn: &Connection, dir: Location, id: EntryId, name: &str) -> Result<bool> {
+    Ok(dir.node != Node::Recovered
+        && !(dir.node == Node::Root && name == RECOVERED)
+        && first_named(conn, dir, name)? == Some(id))
+}
+
 // Only opening the recovery directory needs to discover disconnected components. Ordinary
 // path traversal uses the (parent_id,name,id) index and never scans unrelated directories.
 fn recovery_roots(conn: &Connection) -> Result<Vec<Edge>> {
@@ -266,7 +272,7 @@ pub(super) fn locate(conn: &Connection, path: &str) -> Result<Option<Location>> 
     Ok(Some(at))
 }
 
-pub(super) fn path_for_id(conn: &Connection, id: EntryId) -> Result<Option<(String, Location)>> {
+fn parent_chain(conn: &Connection, id: EntryId) -> Result<Option<(Vec<Edge>, bool)>> {
     let Some(first) = by_id(conn, id)? else {
         return Ok(None);
     };
@@ -294,6 +300,13 @@ pub(super) fn path_for_id(conn: &Connection, id: EntryId) -> Result<Option<(Stri
         positions.insert(parent, chain.len());
         chain.push(p);
     };
+    Ok(Some((chain, recovered)))
+}
+
+pub(super) fn path_for_id(conn: &Connection, id: EntryId) -> Result<Option<(String, Location)>> {
+    let Some((chain, recovered)) = parent_chain(conn, id)? else {
+        return Ok(None);
+    };
     let mut dir = Location::ROOT;
     let mut path = String::new();
     if recovered {
@@ -301,17 +314,8 @@ pub(super) fn path_for_id(conn: &Connection, id: EntryId) -> Result<Option<(Stri
         path.push_str("/_recovered");
     }
     for e in chain.into_iter().rev() {
-        let (name, next) = if dir.node != Node::Recovered
-            && !(dir.node == Node::Root && e.name == RECOVERED)
-            && first_named(conn, dir, &e.name)? == Some(e.id)
-        {
-            (
-                e.name,
-                Location {
-                    node: Node::Entry(e.id),
-                    cut: dir.cut,
-                },
-            )
+        let (name, next) = if keeps_stored_name(conn, dir, e.id, &e.name)? {
+            (e.name, dir.descend(e.id))
         } else {
             children(conn, dir, MAX_ENTRIES)?
                 .into_iter()
@@ -323,6 +327,54 @@ pub(super) fn path_for_id(conn: &Connection, id: EntryId) -> Result<Option<(Stri
         dir = next;
     }
     Ok(Some((path, dir)))
+}
+
+/// Page physical members by stable ID using the same names and cycle cut as VFS paths.
+pub(crate) fn directory_member_page(
+    conn: &Connection,
+    directory: Option<EntryId>,
+    after: Option<EntryId>,
+    take: usize,
+) -> Result<Vec<(EntryId, String, String)>> {
+    let dir = match directory {
+        None => Location::ROOT,
+        Some(id) => {
+            let (chain, recovered) =
+                parent_chain(conn, id)?.ok_or_else(|| Error::not_found("directory not found"))?;
+            if chain[0].kind != "dir" {
+                return Err(Error::bad("directory_id must identify a directory"));
+            }
+            Location {
+                node: Node::Entry(id),
+                cut: recovered.then(|| chain.last().unwrap().id),
+            }
+        }
+    };
+    let mut members = conn.prepare_cached(
+        "SELECT id,name,kind FROM entries WHERE parent_id IS ?1 AND deleted=0 AND id>coalesce(?2,'')
+         AND id IS NOT ?3 ORDER BY id LIMIT ?4",
+    )?.query_map(params![directory, after, dir.cut, take as i64], |r| {
+        Ok((r.get::<_, EntryId>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    // Ordinary pages only probe indexed names. A collision needs the whole directory's
+    // reserved names, including siblings on other pages. Resolve them once for this page.
+    let mut names = HashMap::new();
+    for (id, name, _) in &mut members {
+        if names.is_empty() {
+            if keeps_stored_name(conn, dir, *id, name)? {
+                continue;
+            }
+            names.extend(
+                children(conn, dir, MAX_ENTRIES)?
+                    .into_iter()
+                    .filter_map(|(name, loc)| loc.id().map(|id| (id, name))),
+            );
+        }
+        *name = names
+            .remove(id)
+            .ok_or_else(|| Error::conflict("entry missing from its projected directory"))?;
+    }
+    Ok(members)
 }
 
 pub fn resolve_entry_id(conn: &Connection, path: &str) -> Result<Option<EntryId>> {

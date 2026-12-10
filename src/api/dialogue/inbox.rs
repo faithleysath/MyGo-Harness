@@ -77,7 +77,7 @@ fn read_page(conn: &Connection, bid: BranchId, page: InboxPage) -> Result<Vec<u8
         Status::All => "",
     };
     let sql = format!(
-        "SELECT id,{ROW_JSON} FROM inbox WHERE branch_id=?1{filter}
+        "SELECT id,{ROW_JSON} FROM inbox WHERE branch_id=?1 AND withdrawn=0{filter}
         AND (created_at,id)>(?2,?3) ORDER BY created_at,id LIMIT ?4"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -132,7 +132,8 @@ pub(super) async fn get(
         .db
         .call(move |s| {
             branch(&s.conn, bid)?;
-            let sql = format!("SELECT {ROW_JSON} FROM inbox WHERE branch_id=? AND id=?");
+            let sql =
+                format!("SELECT {ROW_JSON} FROM inbox WHERE branch_id=? AND id=? AND withdrawn=0");
             Ok(s.conn
                 .prepare_cached(&sql)?
                 .query_row((bid, id), |r| r.get(0))?)
@@ -164,7 +165,7 @@ pub(crate) async fn withdraw_local(app: &App, bid: BranchId, id: InboxId) -> Res
                 s.streams.publish_branch(
                     bid,
                     "inbox.withdrawn",
-                    json!({"inbox_id":id,"id":store::inbox_message_id(id),"view":view}),
+                    json!({"inbox_id":id,"id":id,"view":view}),
                 );
                 Ok(())
             },

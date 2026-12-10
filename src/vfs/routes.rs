@@ -288,17 +288,14 @@ async fn write(
                     "command_id must contain 1..128 printable non-space ASCII characters",
                 ));
             }
-            let mut parents = match (req.base_revision, req.parent_ids) {
+            let parents = match (req.base_revision, req.parent_ids) {
                 (Some(rev), None) => vec![rev],
                 (None, None) => vec![],
-                (None, Some(ids)) if !ids.is_empty() && ids.len() <= MAX_HEADS => ids,
-                _ => {
-                    return Err(Error::bad(
-                        "supply base_revision or a bounded nonempty parent_ids",
-                    ));
+                (None, Some(ids)) => merge_parents(ids)?,
+                (Some(_), Some(_)) => {
+                    return Err(Error::bad("supply either base_revision or parent_ids"));
                 }
             };
-            parents.sort_unstable();
             Ok((
                 path,
                 req.entry_id,
@@ -519,14 +516,15 @@ async fn import_nodefs(
         .db
         .write(
             move |tx| {
-                write_prepared_as(
+                Ok(write_prepared_as(
                     tx,
                     &target,
                     &b,
                     Some(&mime),
                     req.base_revision.as_slice(),
                     &actor.0,
-                )
+                )?
+                .entry)
             },
             |s, e| {
                 changed(

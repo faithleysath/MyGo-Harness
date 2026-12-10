@@ -70,7 +70,7 @@ export function MessagePart({ block, onPreview }: { block: ContentBlock; onPrevi
     return () => { alive = false; release?.(); };
   }, [path, block.type, retry]);
   if (!path) return <div class="md-embed-card"><Icon n="paperclip" s={14} />
-    {title} · {src?.owner_kind === "in_flight" ? (zh ? "投递后可下载" : "Available after delivery") : (zh ? "来源不可用" : "Source unavailable")}</div>;
+    {title} · {src?.owner_kind === "inbox_part" ? (zh ? "投递后可下载" : "Available after delivery") : (zh ? "来源不可用" : "Source unavailable")}</div>;
   const ready = media?.path === path ? media : null;
   return <div class="blocks">
     {ready && block.type === "image" && ["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif", "image/bmp"].includes(ready.mimeType) &&

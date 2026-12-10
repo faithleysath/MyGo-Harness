@@ -1306,6 +1306,7 @@ async fn start_daemon_components(
             streams.clone(),
             signal.clone(),
             presence.clone(),
+            options.cap_ceiling.clone(),
         )?;
         let client = make_client()?;
         let stopping = CancellationToken::new();

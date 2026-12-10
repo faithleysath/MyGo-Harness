@@ -1240,18 +1240,18 @@
             "in": "query",
             "required": false,
             "schema": {
-              "$ref": "#/components/schemas/MessageId"
+              "$ref": "#/components/schemas/HistoryId"
             },
-            "description": "Exclusive message cursor."
+            "description": "Exclusive history cursor."
           },
           {
             "name": "before",
             "in": "query",
             "required": false,
             "schema": {
-              "$ref": "#/components/schemas/MessageId"
+              "$ref": "#/components/schemas/HistoryId"
             },
-            "description": "Exclusive upper message cursor."
+            "description": "Exclusive upper history cursor."
           },
           {
             "name": "tail",
@@ -1291,7 +1291,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Comma-separated message IDs in requested order, at most 200."
+            "description": "Comma-separated message or inbox IDs in requested order, at most 200."
           },
           {
             "name": "q",
@@ -2340,7 +2340,7 @@
             "$ref": "#/components/responses/Error403"
           }
         },
-        "description": "返回当前节点处于 standalone 单机态还是 cluster 集群态、本机后量子身份与有效 ACL、已知对等节点（含在线状态、权限档位与吊销标记）及全部 Admin 副章列表。 握手会拒绝线版本不同的节点。每个对端的 sync.watermarks 按当前可见域返回本机已提交的连续水位和代次。"
+        "description": "返回当前节点处于 standalone 单机态还是 cluster 集群态、本机后量子身份与有效 ACL、已知对等节点（含在线状态、权限档位与吊销标记）及全部 Admin 副章列表。 握手会拒绝线版本不同的节点。每个对端的 sync 返回最近一次记录对账的时间、耗时和错误。本机状态包含自动预取设置、可见域中待下载的对象数和字节数。"
       },
       "parameters": [
         {
@@ -2570,98 +2570,6 @@
           },
           "409": {
             "$ref": "#/components/responses/Error409"
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/cluster/compact-epoch": {
-      "post": {
-        "operationId": "compact_cluster_epoch",
-        "tags": [
-          "集群"
-        ],
-        "summary": "Seal an acknowledged epoch and truncate covered operations",
-        "description": "Requires the direct local administrator. Clustered operation also requires the Admin signing key and acknowledgements from every active governance writer at the same watermarks. An offline writer blocks the cut. Compaction retains live and pinned history and retires eligible orphan history. Physical blobs follow the ordinary grace period.",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "admin_passphrase": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "writeOnly": true
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "429": {
-            "description": "Concurrent operation or byte budget exhausted."
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "200": {
-            "description": "Committed epoch",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "epoch"
-                  ],
-                  "properties": {
-                    "epoch": {
-                      "type": "integer",
-                      "minimum": 1
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid request or snapshot exceeds the configured budget"
-          },
-          "403": {
-            "description": "Missing local administrator or valid cluster signing authority"
-          },
-          "409": {
-            "description": "Unacknowledged writer, unapplied operation or concurrent change during capture"
           }
         }
       },
@@ -3137,7 +3045,7 @@
         "tags": [
           "集群"
         ],
-        "summary": "更新本节点名称或描述",
+        "summary": "更新本节点名称、描述、域名或自动预取设置",
         "operationId": "patch_cluster_self",
         "requestBody": {
           "required": true,
@@ -3299,7 +3207,7 @@
             }
           }
         },
-        "description": "逐个在线对端同步治理记录及授权域内的操作。应用连续的操作后推进水位。对端基线、水位或依赖尚未追平时返回 409。请求带 branch_id 时会检查分支媒体是否就绪。"
+        "description": "与在线对端同步治理记录，并按键对账授权域内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
       },
       "parameters": [
         {
@@ -4757,6 +4665,52 @@
         {
           "$ref": "#/components/parameters/ExtensionHashHeader"
         }
+      ]
+    },
+    "/extensions/publish-from-vfs": {
+      "post": {
+        "tags": ["扩展"],
+        "summary": "从 VFS 目录发布扩展包",
+        "operationId": "publish_extension_from_vfs",
+        "description": "Select a physical workspace directory outside /_recovered by exactly one of entry_id or path. Its root manifest.json supplies the manifest. Other files retain their relative paths and exact bytes. Publishing requires sessions_read and catalog_write. A remote caller may target only cluster scope. Original names must be unambiguous along the source path and within the subtree. The subtree may contain only directories and regular files, each file with one revision head and all bytes present locally. The server freezes and installs the package in one transaction under the standard size limits and trust checks. The installed extension starts disabled.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope"],
+                "properties": {
+                  "entry_id": {"$ref": "#/components/schemas/VfsEntryId"},
+                  "path": {"$ref": "#/components/schemas/VfsInputPath"},
+                  "scope": {"type": "string", "enum": ["local", "cluster"]}
+                },
+                "oneOf": [{"required": ["entry_id"]}, {"required": ["path"]}]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Installed package and effective trust status",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExtensionSummary"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      },
+      "parameters": [
+        {"$ref": "#/components/parameters/ExtensionIdHeader"},
+        {"$ref": "#/components/parameters/ExtensionHashHeader"}
       ]
     },
     "/extensions/{id}": {
@@ -8986,10 +8940,10 @@
         ],
         "operationId": "writeVfsFile",
         "summary": "Create a file or commit a revision",
-        "description": "A path creates a file and its missing intermediate directories. An entry_id targets the same live file across moves and renames. The JSON input is limited to 68 MiB and decoded content to 50 MiB. On a new command the server checks the complete parent set and atomically commits the revision and its local receipt. Concurrent commands from the same base have one winner. A losing command receives 409 with entry_id and current heads. Retry an uncertain save on the same daemon, under the same principal, with the same command_id, target, parents, MIME selection and bytes. A matching retry returns the original acknowledgment, including after restart, without appending a revision or emitting a second event. Reusing the ID for a different command returns 409. For an intentional edit after a conflict, submit a new ID with the reviewed base or all current heads.",
+        "description": "A path creates a file and its missing intermediate directories. An entry_id targets the same live file across moves and renames. The JSON input is limited to 68 MiB and decoded content to 50 MiB. A new command atomically commits the revision and its local receipt. A base_revision must match the sole head. An explicit merge consumes 2 to 64 distinct current parent_ids and preserves every unselected head. If a selected parent has been consumed, the command receives 409 with entry_id, the first 64 current heads and heads_truncated. Retry an uncertain save on the same daemon, under the same principal, with the same command_id, target, parents, MIME selection and bytes. A matching retry returns the original acknowledgment, including after restart, without appending a revision or emitting a second event. Reusing the ID for a different command returns 409. For an intentional edit after a conflict, submit a new ID with the reviewed base or selected merge parents.",
         "responses": {
           "200": {
-            "description": "Committed file and acknowledgment. command_id is null for a write without a client ID.",
+            "description": "Committed file and acknowledgment. new_revision identifies the written revision. revision_id is null while multiple heads remain. command_id is null for a write without a client ID.",
             "content": {
               "application/json": {
                 "schema": {
@@ -12224,7 +12178,7 @@
         ],
         "summary": "读取目录画布",
         "operationId": "get_resource_canvas",
-        "description": "分别读取子条目、直属分支、摆放和连线。limit 对每个列表单独生效。端点已移除的连线会从当前页过滤，读取下一页时使用 next 中对应的游标。",
+        "description": "按 VFS 投影名称读取具有稳定 ID 的直属子条目，并分别读取直属分支、摆放和连线。条目和分支各返回按 ID 排序的前 64 个头，heads_truncated 表示还有更多。limit 对每个列表单独生效。端点已移除的连线会从当前页过滤，读取下一页时使用 next 中对应的游标。",
         "parameters": [
           {
             "name": "directory_id",
@@ -12358,7 +12312,7 @@
             }
           },
           "409": {
-            "description": "单条目或单分支超过 64 个活动头。",
+            "description": "目录成员的归属或名称投影不一致。",
             "content": {
               "application/json": {
                 "schema": {
@@ -13808,7 +13762,7 @@
             }
           },
           "409": {
-            "description": "没有唯一活动头时返回 heads 和 merge_hint。保存的版本属性无法读取时返回错误消息。",
+            "description": "没有唯一活动头时返回 heads、heads_truncated 和 merge_hint。保存的版本属性无法读取时返回错误消息。",
             "content": {
               "application/json": {
                 "schema": {
@@ -13828,7 +13782,8 @@
                     "rev_01jgfjjz00e028000000000004",
                     "rev_01jgfjjz00e02r000000000005"
                   ],
-                  "merge_hint": "Select a revision or merge all current heads."
+                  "heads_truncated": false,
+                  "merge_hint": "Select a revision or merge 2 to 64 current heads."
                 }
               }
             }
@@ -13955,7 +13910,7 @@
             }
           },
           "409": {
-            "description": "基版或合并父版本与全部活动头不匹配，或现有版本不可读。",
+            "description": "基版不是唯一活动头、所选父版本已失效，或现有版本不可读。",
             "content": {
               "application/json": {
                 "schema": {
@@ -14230,7 +14185,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Entry metadata with its current projected path and revision heads.",
+            "description": "Entry metadata with its projected path, the first 64 current revision heads in ascending ID order, and heads_truncated.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14333,7 +14288,7 @@
       "post": {
         "operationId": "merge_entry_text",
         "summary": "Merge two text revision heads",
-        "description": "Uses the unique nearest common ancestor. Distinct line edits are saved as a revision with both parents. Each UTF-8 input is limited to 1 MiB and 65535 lines. The returned conflict hunks use zero-based half-open base line intervals and preserve line endings.",
+        "description": "Uses the unique nearest common ancestor. Distinct line edits are saved as a revision with the two selected current heads as parents. Other heads remain available. Each UTF-8 input is limited to 1 MiB and 65535 lines. The returned conflict hunks use zero-based half-open base line intervals and preserve line endings.",
         "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"$ref": "#/components/schemas/EntryId"}}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["parent_ids"], "properties": {"parent_ids": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true, "items": {"$ref": "#/components/schemas/RevisionId"}}}}}}},
         "responses": {
@@ -14343,11 +14298,11 @@
           "422": {"$ref": "#/components/responses/Error422"},
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"},
-          "200": {"description": "New merged revision", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VfsEntryInfo"}}}},
+          "200": {"description": "Entry view after the merge. new_revision identifies the revision created from this pair.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VfsEntryInfo", "required": ["new_revision"]}}}},
           "400": {"description": "Invalid UTF-8, non-text file, invalid request, or merge budget exceeded"},
           "403": {"description": "Workspace read and write permission required"},
           "404": {"description": "File or revision unavailable"},
-          "409": {"description": "Heads changed, ancestry or bytes incomplete, or edits overlap. An overlap returns base_revision, heads, left and right alongside error."},
+          "409": {"description": "A selected head was consumed, ancestry or bytes are incomplete, or edits overlap. An overlap returns base_revision, heads, left and right alongside error."},
           "429": {"description": "VFS writer capacity exhausted"}
         }
       },
@@ -17811,7 +17766,7 @@
           "import_existing": {
             "type": "boolean",
             "default": false,
-            "description": "在新成员自己的日志中写入获准域的既有数据基线导入记录。"
+            "description": "入群时发布当前有权写入的数据域中的本机既有记录。"
           },
           "force": {
             "type": "boolean",
@@ -18248,6 +18203,10 @@
           "domain": {
             "type": "string",
             "description": "可选节点域名（留空清空）。"
+          },
+          "eager_seed": {
+            "type": "boolean",
+            "description": "开启后自动从有写权限的在线节点补齐本机可读的字节。该设置持久保存在本机，仅本机直接管理员可更改。"
           }
         },
         "additionalProperties": false,
@@ -18332,11 +18291,11 @@
           "catalog_rows_updated": {
             "type": "integer",
             "minimum": 0,
-            "description": "Catalog and secrets operations applied over the authorized peers in this pull."
+            "description": "Catalog and secrets records applied during reconciliation with authorized peers."
           },
           "graph_updated": {
             "type": "boolean",
-            "description": "At least one workspace operation was applied during this pull."
+            "description": "At least one workspace record was applied during reconciliation."
           }
         }
       },
@@ -18656,14 +18615,19 @@
       "CreateTurnResponse": {
         "type": "object",
         "properties": {
+          "inbox_id": {
+            "$ref": "#/components/schemas/InboxId"
+          },
           "message_id": {
-            "$ref": "#/components/schemas/MessageId"
+            "anyOf": [{ "$ref": "#/components/schemas/MessageId" }, { "type": "null" }],
+            "description": "Committed delivery message visible on this node, or null while the input is queued."
           },
           "branch": {
             "$ref": "#/components/schemas/Branch"
           }
         },
         "required": [
+          "inbox_id",
           "message_id",
           "branch"
         ],
@@ -18917,6 +18881,9 @@
           }
         }
       },
+      "HistoryId": {
+        "oneOf": [{ "$ref": "#/components/schemas/MessageId" }, { "$ref": "#/components/schemas/InboxId" }]
+      },
       "HistoryItem": {
         "type": "object",
         "properties": {
@@ -18970,10 +18937,13 @@
           },
           "payload": {},
           "id": {
-            "$ref": "#/components/schemas/MessageId"
+            "$ref": "#/components/schemas/HistoryId"
           },
           "branch_id": {
             "$ref": "#/components/schemas/BranchId"
+          },
+          "consumed_inbox_id": {
+            "anyOf": [{ "$ref": "#/components/schemas/InboxId" }, { "type": "null" }]
           },
           "inbox_id": {
             "$ref": "#/components/schemas/InboxId"
@@ -20326,8 +20296,7 @@
         "required": [
           "last_sync_at",
           "last_sync_duration_ms",
-          "last_sync_error",
-          "watermarks"
+          "last_sync_error"
         ],
         "properties": {
           "last_sync_at": {
@@ -20362,18 +20331,9 @@
                 "type": "null"
               }
             ]
-          },
-          "watermarks": {
-            "type": "object",
-            "propertyNames": {"enum": ["workspace", "catalog", "secrets", "calls"]},
-            "additionalProperties": {
-              "type": "object", "required": ["epoch", "applied_seq"],
-              "properties": {"epoch": {"type": "integer", "minimum": 1}, "applied_seq": {"type": "integer", "minimum": 0}}
-            },
-            "description": "按域持久化的远端已应用水位。空对象表示尚无可见记录。"
           }
         },
-        "description": "本机最近一次从该节点拉取业务操作的结果。时间和耗时以毫秒计。手动同步的工作区结果由 POST /cluster/sync 返回。"
+        "description": "本机最近一次与该节点对账的结果。时间戳和耗时以毫秒计。"
       },
       "PeerWorkload": {
         "type": "object",
@@ -21856,6 +21816,9 @@
       "SelfNodeStatus": {
         "type": "object",
         "required": [
+          "eager_seed",
+          "missing_blobs",
+          "missing_bytes",
           "node_id",
           "iroh_endpoint_id",
           "name",
@@ -21905,6 +21868,21 @@
           },
           "local_only": {
             "type": "boolean"
+          },
+          "eager_seed": {
+            "type": "boolean",
+            "description": "本机已启用后台字节预取。默认关闭。"
+          },
+          "missing_blobs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "当前可见域里尚待获取或验证的不同内容哈希数。"
+          },
+          "missing_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "上述内容按哈希去重后的待获取字节总数。"
           },
           "hlc_drift_ms": {
             "type": "integer",
@@ -23664,6 +23642,7 @@
       "SavedMediaFile": {
         "type": "object",
         "required": [
+          "heads_truncated",
           "entry_id",
           "parent_id",
           "path",
@@ -23747,6 +23726,7 @@
             },
             "description": "Contains the newly written revision."
           },
+          "heads_truncated": { "const": false },
           "content_hash": {
             "type": "string",
             "minLength": 64,
@@ -23807,6 +23787,7 @@
       "MediaRevisionConflict": {
         "type": "object",
         "required": [
+          "heads_truncated",
           "error",
           "entry_id",
           "heads",
@@ -23842,7 +23823,8 @@
           },
           "merge_hint": {
             "type": "string"
-          }
+          },
+          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" }
         },
         "additionalProperties": false
       },
@@ -23965,6 +23947,7 @@
       "ResourceRevisionConflict": {
         "type": "object",
         "properties": {
+          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "error": {
             "type": "string"
           },
@@ -23987,7 +23970,8 @@
           "error",
           "entry_id",
           "heads",
-          "merge_hint"
+          "merge_hint",
+          "heads_truncated"
         ],
         "additionalProperties": false
       },
@@ -24423,6 +24407,7 @@
       "ResourceCanvasEntry": {
         "type": "object",
         "properties": {
+          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "id": {
             "$ref": "#/components/schemas/ResourceDirectoryEntryId"
           },
@@ -24450,13 +24435,15 @@
           "id",
           "name",
           "kind",
-          "heads"
+          "heads",
+          "heads_truncated"
         ],
         "additionalProperties": false
       },
       "ResourceCanvasBranch": {
         "type": "object",
         "properties": {
+          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "id": {
             "$ref": "#/components/schemas/ResourceBranchId"
           },
@@ -24475,7 +24462,8 @@
         "required": [
           "id",
           "title",
-          "heads"
+          "heads",
+          "heads_truncated"
         ],
         "additionalProperties": false
       },
@@ -25038,7 +25026,7 @@
                 "items": {
                   "$ref": "#/components/schemas/ResourceRevisionId"
                 },
-                "minItems": 1,
+                "minItems": 2,
                 "maxItems": 64,
                 "uniqueItems": true
               },
@@ -25046,7 +25034,7 @@
                 "type": "null"
               }
             ],
-            "description": "省略或传 null 时只消费 base_revision。显式合并时必须包含 base_revision 及该条目的全部活动头。"
+            "description": "省略或传 null 时，base_revision 必须是唯一活动头。显式合并选择 2 至 64 个不同的当前头，须包含 base_revision。未选择的头继续保留。"
           },
           "title": {
             "anyOf": [
@@ -25169,8 +25157,13 @@
           "ext"
         ]
       },
+      "HeadsTruncated": {
+        "type": "boolean",
+        "description": "True when more than 64 current heads exist. The heads array contains the first 64 in ascending ID order."
+      },
       "VfsHeads": {
         "type": "array",
+        "description": "Current revision IDs in ascending order, capped at 64.",
         "items": {
           "$ref": "#/components/schemas/VfsRevisionId"
         },
@@ -25192,6 +25185,7 @@
       "VfsRevisionConflict": {
         "type": "object",
         "properties": {
+          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "error": {
             "type": "string"
           },
@@ -25216,7 +25210,8 @@
           "error",
           "entry_id",
           "heads",
-          "merge_hint"
+          "merge_hint",
+          "heads_truncated"
         ],
         "additionalProperties": false
       },
@@ -25233,6 +25228,8 @@
       "VfsEntryInfo": {
         "type": "object",
         "properties": {
+          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
+          "new_revision": { "$ref": "#/components/schemas/VfsRevisionId", "description": "Returned by a text merge to identify the newly written revision." },
           "entry_id": {
             "anyOf": [
               {
@@ -25331,7 +25328,8 @@
           "local_present",
           "place_ts",
           "meta_json",
-          "updated_at"
+          "updated_at",
+          "heads_truncated"
         ],
         "additionalProperties": false
       },
@@ -25431,7 +25429,7 @@
                 "items": {
                   "$ref": "#/components/schemas/VfsRevisionId"
                 },
-                "minItems": 1,
+                "minItems": 2,
                 "maxItems": 64,
                 "uniqueItems": true
               },
@@ -25516,7 +25514,7 @@
             }
           }
         },
-        "description": "Supply UTF-8 text or standard base64 bytes. Send entry_id to edit a specific file, and path to create a file. Existing files require base_revision or every current head in parent_ids. A path accompanying entry_id is a non-authoritative hint.",
+        "description": "Supply UTF-8 text or standard base64 bytes. Send entry_id to edit a specific file, and path to create a file. Existing files require either the sole current base_revision or 2 to 64 distinct current heads in parent_ids. Unselected heads remain available. A path accompanying entry_id is a non-authoritative hint.",
         "anyOf": [
           {
             "required": [
@@ -26137,7 +26135,7 @@
           },
           "content_hash": {
             "$ref": "#/components/schemas/VfsContentHash",
-            "description": "Fingerprint of relative filenames and their revision heads."
+            "description": "Fingerprint of relative filenames, their visible revision heads and whether more heads exist."
           },
           "skill_md_hash": {
             "$ref": "#/components/schemas/VfsContentHash",
@@ -26189,6 +26187,7 @@
       "VfsSkillFile": {
         "type": "object",
         "properties": {
+          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "path": {
             "$ref": "#/components/schemas/VfsAbsolutePath"
           },
@@ -26246,7 +26245,8 @@
           "truncated",
           "content_hash",
           "byte_len",
-          "mime_type"
+          "mime_type",
+          "heads_truncated"
         ],
         "additionalProperties": false
       },
@@ -27585,6 +27585,10 @@
       "DialogueMessageMediaPart": {
         "type": "object",
         "properties": {
+          "blob_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "byte_len": { "type": "integer", "minimum": 0 },
+          "mime_type": { "type": "string" },
+          "filename": { "type": "string" },
           "type": {
             "type": "string",
             "enum": [
@@ -27619,7 +27623,11 @@
         },
         "required": [
           "type",
-          "source"
+          "source",
+          "blob_hash",
+          "byte_len",
+          "mime_type",
+          "filename"
         ],
         "additionalProperties": false
       },
@@ -27638,6 +27646,9 @@
       "DialogueMessageRecord": {
         "type": "object",
         "properties": {
+          "inbox_id": {
+            "anyOf": [{ "$ref": "#/components/schemas/InboxId" }, { "type": "null" }]
+          },
           "parent_id": {
             "anyOf": [
               {
@@ -27711,6 +27722,7 @@
           "payload",
           "id",
           "branch_origin_id",
+          "inbox_id",
           "depth",
           "observations",
           "source_origin_ids",
@@ -28074,6 +28086,10 @@
       "DialoguePendingMediaPart": {
         "type": "object",
         "properties": {
+          "blob_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "byte_len": { "type": "integer", "minimum": 0 },
+          "mime_type": { "type": "string" },
+          "filename": { "type": "string" },
           "type": {
             "type": "string",
             "enum": [
@@ -28087,7 +28103,7 @@
             "type": "object",
             "properties": {
               "owner_kind": {
-                "const": "in_flight"
+                "const": "inbox_part"
               },
               "owner_id": {
                 "$ref": "#/components/schemas/InboxId"
@@ -28108,7 +28124,11 @@
         },
         "required": [
           "type",
-          "source"
+          "source",
+          "blob_hash",
+          "byte_len",
+          "mime_type",
+          "filename"
         ],
         "additionalProperties": false
       },
@@ -28362,8 +28382,10 @@
                       "meta_ts": {
                         "type": "string"
                       },
+                      "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
                       "heads": {
                         "type": "array",
+                        "maxItems": 64,
                         "items": {
                           "$ref": "#/components/schemas/RevisionId"
                         }
@@ -28400,8 +28422,10 @@
               "target_id": {
                 "$ref": "#/components/schemas/EntryId"
               },
+              "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
               "heads": {
                 "type": "array",
+                "maxItems": 64,
                 "items": {
                   "$ref": "#/components/schemas/RevisionId"
                 }
@@ -28658,6 +28682,10 @@
       "DialogueStoredMediaPart": {
         "type": "object",
         "properties": {
+          "blob_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "byte_len": { "type": "integer", "minimum": 0 },
+          "mime_type": { "type": "string" },
+          "filename": { "type": "string" },
           "type": {
             "type": "string",
             "enum": [
@@ -28695,7 +28723,7 @@
                 "type": "object",
                 "properties": {
                   "owner_kind": {
-                    "const": "in_flight"
+                    "const": "inbox_part"
                   },
                   "owner_id": {
                     "$ref": "#/components/schemas/InboxId"
@@ -28718,7 +28746,11 @@
         },
         "required": [
           "type",
-          "source"
+          "source",
+          "blob_hash",
+          "byte_len",
+          "mime_type",
+          "filename"
         ],
         "additionalProperties": false
       },
@@ -29181,16 +29213,10 @@
             "type": "string"
           },
           "revision_id": {
-            "$ref": "#/components/schemas/VfsRevisionId"
+            "anyOf": [{ "$ref": "#/components/schemas/VfsRevisionId" }, { "type": "null" }]
           },
-          "heads": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/VfsRevisionId"
-            },
-            "minItems": 1,
-            "maxItems": 1
-          },
+          "heads": { "$ref": "#/components/schemas/VfsHeads", "minItems": 1 },
+          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "content_hash": {
             "anyOf": [
               {
@@ -29207,7 +29233,7 @@
             "format": "int64"
           },
           "local_present": {
-            "const": true
+            "type": "boolean"
           },
           "place_ts": {
             "type": "string",
@@ -29258,6 +29284,7 @@
           "place_ts",
           "meta_json",
           "updated_at",
+          "heads_truncated",
           "directory_id",
           "command_id",
           "new_revision",
@@ -29269,6 +29296,7 @@
       "VfsEntryQuery": {
         "type": "object",
         "properties": {
+          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "entry_id": {
             "anyOf": [
               {
@@ -29371,7 +29399,8 @@
           "place_ts",
           "meta_json",
           "updated_at",
-          "commit_cursor"
+          "commit_cursor",
+          "heads_truncated"
         ],
         "additionalProperties": false
       },

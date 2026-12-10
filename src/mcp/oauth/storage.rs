@@ -66,7 +66,6 @@ pub(super) fn touch_shared_mcp_oauth(
             "UPDATE mcp_servers SET oauth_epoch_ts=auth_config_ts, oauth_ts=?2 WHERE id=?1",
         )?
         .execute(params![id, ts])?;
-        tx.record(crate::cluster::ops::Record::Mcp, &[id.as_str()])?;
         tx.stage_catalog();
     }
     Ok(())

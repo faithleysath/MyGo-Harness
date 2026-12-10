@@ -116,7 +116,10 @@ async fn get_node(
             }
             let revision = match q.rev {
                 Some(rev) => rev,
-                None => super::single_revision(id, &entry_heads(&s.conn, id)?)?,
+                None => {
+                    let (heads, truncated) = entry_heads(&s.conn, id)?;
+                    super::single_revision(id, &heads, truncated)?
+                }
             };
             node_at(&s.conn, id, revision)
         })
@@ -163,8 +166,7 @@ fn append_revision(
         .execute(params![id, rev])?;
     tx.prepare_cached("UPDATE entries SET updated_at=max(updated_at,?2) WHERE id=?1")?
         .execute(params![id, now])?;
-    tx.record(crate::cluster::ops::Record::Revision, &[rev.as_str()])?;
-    tx.stage_catalog();
+    tx.stage_graph();
     node_at(tx.conn, id, rev)
 }
 
@@ -172,7 +174,7 @@ fn check_base(conn: &Connection, id: EntryId, parents: &[RevisionId]) -> Result<
     if entry_kind(conn, id)? != "ext" {
         return Err(Error::bad("expected an extension entry"));
     }
-    vfs::check_parents(Some(id), &entry_heads(conn, id)?, parents)
+    vfs::check_parents(conn, Some(id), parents)
 }
 
 fn publish_node(s: &mut Store, node: ExtNode) -> Result<ExtNode> {
@@ -210,7 +212,7 @@ async fn create_node(
             "INSERT INTO entries(id,kind,parent_id,name,place_ts,mime_type,meta_json,meta_ts,created_at,updated_at)
              VALUES(?1,'ext',?2,?3,?4,'application/json',?5,?4,?6,?6)",
         )?.execute(params![id, input.parent_id, input.name, ts, json!({"ext_kind":input.ext_kind}), now])?;
-        tx.record(crate::cluster::ops::Record::Entry,&[id.as_str()])?;
+        tx.stage_graph();
         append_revision(tx, id, &[], &raw, &principal)
     }, publish_node).await?;
     Ok((StatusCode::CREATED, Json(node)))
@@ -231,15 +233,16 @@ async fn put_node(
     MediaPrincipal(principal): MediaPrincipal,
     Json(input): Json<PutNode>,
 ) -> Result<Json<ExtNode>> {
-    let mut parents = input
-        .parent_ids
-        .unwrap_or_else(|| vec![input.base_revision]);
-    if parents.len() > 64 || !parents.contains(&input.base_revision) {
-        return Err(Error::bad(
-            "parent_ids must include base_revision and contain at most 64 revisions",
-        ));
-    }
-    parents.sort_unstable();
+    let parents = match input.parent_ids {
+        Some(ids) => {
+            let ids = vfs::merge_parents(ids)?;
+            if !ids.contains(&input.base_revision) {
+                return Err(Error::bad("parent_ids must include base_revision"));
+            }
+            ids
+        }
+        None => vec![input.base_revision],
+    };
     let node = app
         .db
         .write(

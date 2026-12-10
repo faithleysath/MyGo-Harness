@@ -101,17 +101,19 @@ async fn sync_and_evaluate_oauth(
 
 pub(crate) async fn handle_refresh_rpc(
     sync: &SyncEngine,
-    conn_gen: i64,
+    source: (&str, i64),
     server_id: McpServerId,
     generation: String,
     caller_server: Option<McpServerWire>,
     rejected_token_hash: Option<[u8; 32]>,
     hops_left: u8,
 ) -> Result<OAuthRefreshOutcome> {
+    let (peer, conn_gen) = source;
     let lock = sync.mcp_lock(server_id);
     let _guard = lock.lock().await;
+    sync.check_oauth_peer(peer, conn_gen, server_id).await?;
     if let Some(caller_wire) = caller_server {
-        sync.merge_mcp_wire(server_id, conn_gen, caller_wire, true)
+        sync.merge_mcp_wire(peer, server_id, conn_gen, caller_wire, true)
             .await?;
     }
     if hops_left > 0 {
@@ -130,7 +132,7 @@ pub(crate) async fn handle_refresh_rpc(
                 .await?;
             let res = sync
                 .send_oauth_refresh_rpc(
-                    &next_coord,
+                    (&next_coord, conn_gen),
                     server_id,
                     generation,
                     local_wire,
@@ -143,7 +145,7 @@ pub(crate) async fn handle_refresh_rpc(
                 let notify = res.status == OAuthRefreshStatus::Refreshed
                     || res.status == OAuthRefreshStatus::ReauthRequired;
                 let changed = sync
-                    .merge_mcp_wire(server_id, conn_gen, w.clone(), notify)
+                    .merge_mcp_wire(&next_coord, server_id, conn_gen, w.clone(), notify)
                     .await?;
                 if !changed && notify {
                     sync.signal().notify_changes(true, false);
@@ -354,7 +356,7 @@ pub(crate) async fn coordinate_refresh(
 
     let rpc_res = sync
         .send_oauth_refresh_rpc(
-            &coordinator,
+            (&coordinator, mgen),
             server_id,
             gen_owned.clone(),
             caller_server,
@@ -368,7 +370,8 @@ pub(crate) async fn coordinate_refresh(
             if let Some(w) = res.server {
                 let lock = sync.mcp_lock(server_id);
                 let _guard = lock.lock().await;
-                sync.merge_mcp_wire(server_id, mgen, w, false).await?;
+                sync.merge_mcp_wire(&coordinator, server_id, mgen, w, false)
+                    .await?;
             }
             if res.status == OAuthRefreshStatus::ReauthRequired {
                 sync.db()

@@ -23,9 +23,9 @@ export function useHeadHistory(head: string | null) {
     let next: string | null = from;
     try {
       for (let i = 0; i < 16 && next; i++) {
-        const row: HistoryItem = await apiFetch(`/messages/${encodeURIComponent(next)}`, { signal: ctrl.signal });
+        const { inbox_id, ...row } = await apiFetch<HistoryItem>(`/messages/${encodeURIComponent(next)}`, { signal: ctrl.signal });
         if (ctrl.signal.aborted) return;
-        rows.push(row);
+        rows.push({ ...row, consumed_inbox_id: inbox_id });
         next = row.parent_id;
       }
     } catch (e) { if (!ctrl.signal.aborted) setError(errorMessage(e)); }

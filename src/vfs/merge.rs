@@ -179,7 +179,7 @@ pub(super) async fn merge(
     Path(id): Path<EntryId>,
     principal: MediaPrincipal,
     Json(req): Json<MergeRequest>,
-) -> Result<Json<VfsEntryInfo>> {
+) -> Result<Json<WrittenFile>> {
     let _permit = super::routes::WRITERS.try_acquire().map_err(|_| {
         Error::new(
             axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -187,19 +187,29 @@ pub(super) async fn merge(
         )
     })?;
     let tips = req.parent_ids;
+    if tips[0] == tips[1] {
+        return Err(Error::bad("merge parents must be distinct"));
+    }
     let actor = principal.0.clone();
-    let base = app
+    let (base, mime) = app
         .db
         .call(move |s| {
             blobs::require_workspace_read(&s.conn, &actor)?;
             let entry = stat_by_id(&s.conn, id)?
                 .filter(|e| e.entry_type == "file")
                 .ok_or_else(|| Error::not_found("file not found"))?;
-            if !entry.mime_type.starts_with("text/") && !entry.name.ends_with(".md") {
+            check_parents(&s.conn, Some(id), &tips)?;
+            // Select the MIME of the first head in this pair's stable order.
+            let mime: String = s
+                .conn
+                .prepare_cached(
+                    "SELECT mime_type FROM entry_revisions WHERE entry_id=?1 AND id=?2",
+                )?
+                .query_row(params![id, tips[0].min(tips[1])], |r| r.get(0))?;
+            if !mime.starts_with("text/") && !entry.name.ends_with(".md") {
                 return Err(Error::bad("expected a text file"));
             }
-            check_parents(Some(id), &entry.heads, &tips)?;
-            common_base(&s.conn, id, tips)
+            Ok((common_base(&s.conn, id, tips)?, mime))
         })
         .await?;
     let mut inputs = [Bytes::new(), Bytes::new(), Bytes::new()];
@@ -245,10 +255,16 @@ pub(super) async fn merge(
         .await
         .map_err(|e| Error::internal(e.to_string()))??;
     let blob = prepare_file(bytes).await?;
-    let e=app.db.write(move|tx|{
-        let entry=stat_by_id(tx,id)?.ok_or_else(||Error::not_found("file no longer exists"))?;
-        check_parents(Some(id),&entry.heads,&tips)?;
-        write_prepared_as(tx,&entry.path,&blob,Some(&entry.mime_type),&tips,&principal.0)
-    },|s,e|{s.publish_global("vfs.updated",json!({"path":e.path,"entry_id":e.entry_id,"revision_id":e.revision_id,"op":"merge"}));Ok(e)}).await?;
-    Ok(Json(e))
+    let written = app.db.write(
+        move |tx| {
+            let (path, _) = projection::path_for_id(tx, id)?
+                .ok_or_else(|| Error::not_found("file no longer exists"))?;
+            write_prepared_as(tx, &path, &blob, Some(&mime), &tips, &principal.0)
+        },
+        |s, written| {
+            s.publish_global("vfs.updated", json!({"path":written.entry.path,"entry_id":written.entry.entry_id,"revision_id":written.new_revision,"op":"merge"}));
+            Ok(written)
+        },
+    ).await?;
+    Ok(Json(written))
 }

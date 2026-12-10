@@ -189,8 +189,7 @@ pub(super) async fn create_as(
                 blobs::put_ref(tx,"snapshot",id.as_str(),&slot(e.revision_id.unwrap()),&b,"workspace")?;
             }
         }
-        tx.record(crate::cluster::ops::Record::Snapshot,&[id.as_str()])?;
-        tx.stage_catalog();
+        tx.stage_graph();
         Ok(VfsSnapshotView{id,root_entry_id:entries[0].entry_id,root_path,root_kind:entries[0].kind.clone(),branch_id,label,file_count:count,created_at:now,entries:Some(entries)})
     },|s,snap|{s.publish_global("vfs.updated",json!({"path":snap.root_path,"op":"snapshot","snapshot_id":snap.id}));Ok(snap)}).await
 }
@@ -381,12 +380,7 @@ pub(super) fn apply(
         if !retire.is_empty() {
             let ts = tx.tick_hlc()?;
             tx.prepare_cached("UPDATE entries SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3) WHERE id IN (SELECT value FROM json_each(?1)) AND deleted=0")?.execute(params![json!(retire),ts,crate::utc::now_ms()])?;
-            if tx.recording()? {
-                for id in &retire {
-                    tx.record(crate::cluster::ops::Record::Entry, &[id.as_str()])?;
-                }
-            }
-            tx.stage_catalog();
+            tx.stage_graph();
         }
     }
     let mut created = HashMap::new();
@@ -425,8 +419,7 @@ pub(super) fn apply(
         if old.as_ref().is_some_and(|o| o.meta_json != e.meta_json) {
             let ts = tx.tick_hlc()?;
             tx.prepare_cached("UPDATE entries SET meta_json=?1,meta_ts=?2,updated_at=max(updated_at,?3) WHERE id=?4")?.execute(params![e.meta_json,ts,crate::utc::now_ms(),id])?;
-            tx.record(crate::cluster::ops::Record::Entry, &[id.as_str()])?;
-            tx.stage_catalog();
+            tx.stage_graph();
         }
         if e.kind != "dir" {
             if let Some(o) = old.as_ref() {

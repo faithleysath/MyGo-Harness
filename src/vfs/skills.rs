@@ -85,7 +85,7 @@ fn summarize(
         return Ok(None);
     };
     let Some(hex) = md.content_hash.as_ref() else {
-        return Err(conflict(md.entry_id, &md.heads));
+        return Err(conflict(md.entry_id, &md.heads, md.heads_truncated));
     };
     let path_prefix = format!("{root}/");
     let name = base_name(root);
@@ -100,6 +100,9 @@ fn summarize(
         hash.update(b"\0");
         for rev in &e.heads {
             hash.update(rev.as_str().as_bytes());
+        }
+        if e.heads_truncated {
+            hash.update(b"+");
         }
     }
     let max = usize::try_from(md.byte_len)
@@ -263,7 +266,7 @@ async fn get_skill(
             } else {(None,true)};
             files.insert(&e.path[root.len()+1..],json!({
                 "path": e.path, "entry_id": e.entry_id, "revision_id": e.revision_id, "heads": e.heads,
-                "content": text, "truncated": truncated, "content_hash": e.content_hash,
+                "heads_truncated": e.heads_truncated, "content": text, "truncated": truncated, "content_hash": e.content_hash,
                 "byte_len": e.byte_len, "mime_type": e.mime_type,
             }));
         }
@@ -376,8 +379,8 @@ async fn put_files(
                         let rel = &e.path[root.len() + 1..];
                         if !files.contains_key(rel) {
                             check_parents(
+                                tx,
                                 e.entry_id,
-                                &e.heads,
                                 req.base_revisions.get(rel).copied().as_slice(),
                             )?;
                             remove(tx, &e.path, false)?;

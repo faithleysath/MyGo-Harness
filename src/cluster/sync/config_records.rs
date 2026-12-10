@@ -31,7 +31,13 @@ pub(super) struct ExtConfig {
     id: String,
     content_hash: String,
     config_json: String,
-    hlc_ts: String,
+    config_ts: String,
+}
+
+fn shared_extension(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM extensions WHERE id=? AND scope='cluster'")?
+        .exists([id])?)
 }
 
 impl ConfigRecord {
@@ -51,7 +57,7 @@ impl ConfigRecord {
                 {
                     return Err(Error::bad("invalid provider destination"));
                 }
-                ledger::merge_provider_wire_with_secret_policy(tx, &p, true)?;
+                ledger::merge_public_provider(tx, &p)?;
             }
             Self::ProviderKey(p) => {
                 let state: Option<(String, String)> = tx
@@ -66,7 +72,7 @@ impl ConfigRecord {
                 }
                 if ts == p.endpoint_ts && url == p.base_url {
                     tx.execute(
-                        "UPDATE llm_providers SET api_key=? WHERE id=?",
+                        "UPDATE llm_providers SET api_key=?,key_known=1 WHERE id=?",
                         (p.api_key, p.id),
                     )?;
                 }
@@ -88,29 +94,38 @@ impl ConfigRecord {
             }
             Self::Config(c) => {
                 let state: Option<(String, String, String)> = tx
-                    .prepare_cached("SELECT scope,content_hash,hlc_ts FROM extensions WHERE id=?")?
+                    .prepare_cached(
+                        "SELECT scope,content_hash,config_ts FROM extensions WHERE id=?",
+                    )?
                     .query_row([&c.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .optional()?;
                 let Some((scope, hash, ts)) = state else {
                     return Ok(false);
                 };
-                if scope == "cluster" && ts < c.hlc_ts {
+                if scope != "cluster" || hash != c.content_hash {
                     return Ok(false);
                 }
-                if scope == "cluster" && ts == c.hlc_ts && hash == c.content_hash {
+                tx.observe_hlc(&c.config_ts)?;
+                if ts < c.config_ts {
                     if !serde_json::from_str::<Value>(&c.config_json).is_ok_and(|v| v.is_object()) {
                         return Err(Error::bad("invalid extension config"));
                     }
                     tx.execute(
-                        "UPDATE extensions SET config_json=? WHERE id=?",
-                        (c.config_json, c.id),
+                        "UPDATE extensions SET config_json=?,config_ts=? WHERE id=?",
+                        (c.config_json, c.config_ts, c.id),
                     )?;
                 }
             }
             Self::File(f, verified) => {
+                if !shared_extension(tx, &f.ext_id)? {
+                    return Ok(false);
+                }
                 ledger::merge_extension_file_wire(tx, &f, verified.as_ref())?;
             }
             Self::Kv(k) => {
+                if !shared_extension(tx, &k.ext_id)? {
+                    return Ok(false);
+                }
                 ledger::merge_ext_kv_wire(tx, &k)?;
             }
         }
@@ -190,6 +205,14 @@ impl ConfigRecord {
                 )?;
                 map.insert("content_hash".into(), json!(hash));
                 let f: ExtensionFileWire = serde_json::from_value(value).map_err(invalid)?;
+                let ext_id = f.ext_id.clone();
+                if !engine
+                    .db
+                    .call(move |s| shared_extension(&s.conn, &ext_id))
+                    .await?
+                {
+                    return Ok(None);
+                }
                 let blob = if f.deleted {
                     None
                 } else {

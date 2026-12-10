@@ -465,16 +465,22 @@ fn apply_scan(
             && let Some(base) = old.revision
             && let Some(live) = stat_by_id(tx.conn, old.id)?.filter(|e| in_tree(&path, &e.path))
         {
-            if live.heads.len() >= MAX_HEADS && !live.heads.contains(&base) {
-                return Err(Error::conflict(
-                    "too many competing revisions for mount write-back",
-                ));
-            }
             if live.heads.as_slice() != [base] {
                 out.conflicts += 1;
             }
             let exists:bool=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM entry_heads h JOIN entry_revisions r ON r.id=h.revision_id WHERE h.entry_id=?1 AND r.parent_ids_json=?2 AND r.blob_hash=?3)")?.query_row(params![old.id,json!([base]),fresh.hash],|r|r.get(0))?;
             if !exists {
+                if live.heads.len() == MAX_HEADS
+                    && !tx
+                        .prepare_cached(
+                            "SELECT 1 FROM entry_heads WHERE entry_id=?1 AND revision_id=?2",
+                        )?
+                        .exists(params![old.id, base])?
+                {
+                    return Err(Error::conflict(
+                        "too many competing revisions for mount write-back",
+                    ));
+                }
                 fresh.mime_type = old.mime.clone();
                 fresh.filename.clone_from(&live.name);
                 append_revision(
@@ -561,6 +567,7 @@ pub async fn sync_back_mount(
                         "local",
                         Some(expires),
                         &owner,
+                        None,
                     )?;
                     Ok(source)
                 },

@@ -1,6 +1,6 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { PROXIED_NODE_ID, apiFetch, errorMessage } from "../api.ts";
+import { PROXIED_NODE_ID, apiFetch, errorMessage, formatBytesCompact } from "../api.ts";
 import { useI18n } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
 import type { ClusterStatus, ClusterSyncSummary } from "../types.ts";
@@ -14,7 +14,6 @@ import {
 } from "./cluster/EnrollAndJoin.tsx";
 import { ClusterGovernancePanel } from "./cluster/GovernancePanel.tsx";
 import { ClusterPeerRow } from "./cluster/PeerRow.tsx";
-import { EpochMaintenance } from "./cluster/EpochMaintenance.tsx";
 import { listenWorkspace } from "../useVfsListing.ts";
 import {
   HelpTip,
@@ -43,12 +42,18 @@ function SelfEditForm({
   onClose: () => void;
 }) {
   const { t } = useI18n();
-  const [name, setName] = useState(self.name);
-  const [desc, setDesc] = useState(self.description);
-  const [domain, setDomain] = useState(self.domain || "");
-
-  const dirty =
-    name !== self.name || desc !== self.description || domain.trim() !== (self.domain || "");
+  const original = useRef(self).current;
+  const [name, setName] = useState(original.name);
+  const [desc, setDesc] = useState(original.description);
+  const [domain, setDomain] = useState(original.domain || "");
+  const [eagerSeed, setEagerSeed] = useState(original.eager_seed);
+  const patch = {
+    ...(name !== original.name && { name }),
+    ...(desc !== original.description && { description: desc }),
+    ...(domain.trim() !== (original.domain || "") && { domain: domain.trim() }),
+    ...(!PROXIED_NODE_ID && eagerSeed !== original.eager_seed && { eager_seed: eagerSeed }),
+  };
+  const dirty = Object.keys(patch).length > 0;
 
   const saveSelf = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -58,7 +63,7 @@ function SelfEditForm({
       async () => {
         await apiFetch("/cluster/self", {
           method: "PATCH",
-          body: { name, description: desc, domain: domain.trim() },
+          body: patch,
         });
         onClose();
       },
@@ -93,6 +98,13 @@ function SelfEditForm({
           onInput={(e) => setDomain(e.currentTarget.value)}
         />
       </label>
+      {!PROXIED_NODE_ID && (
+        <label class="row gap-1">
+          <input type="checkbox" checked={eagerSeed} disabled={busy}
+            onChange={(e) => setEagerSeed(e.currentTarget.checked)} />
+          <span>{t("Automatically download missing content from cluster peers")}</span>
+        </label>
+      )}
       <div class="row gap-1">
         <button type="submit" class="btn-primary btn-xs" disabled={!dirty || busy}>
           {busy ? t("Saving…") : t("Save")}
@@ -187,6 +199,12 @@ function SelfDevicePanel({
             </span>
           </>
         )}
+      </div>
+
+      <div class="meta-inline xs muted">
+        <span>{status.self.eager_seed ? t("Automatic downloads") : t("On-demand downloads")}</span>
+        <span class="meta-div" aria-hidden="true" />
+        <span>{t("Missing content")} · {status.self.missing_blobs} {t("blobs")} ({formatBytesCompact(status.self.missing_bytes)})</span>
       </div>
 
       {editingSelf && (
@@ -371,8 +389,8 @@ export function ClusterTab({
       const res = await apiFetch<ClusterSyncSummary>("/cluster/sync", { method: "POST", body: {} });
       onToast?.(
         locale === "zh"
-          ? `已与 ${res.peers_queried} 个节点同步，应用了 ${res.catalog_rows_updated} 条操作。`
-          : `Synced with ${res.peers_queried} peers and applied ${res.catalog_rows_updated} operations.`,
+          ? `已与 ${res.peers_queried} 个节点对账，更新了 ${res.catalog_rows_updated} 条目录及密钥记录。`
+          : `Reconciled with ${res.peers_queried} peers and updated ${res.catalog_rows_updated} catalog and secrets records.`,
         "ok"
       );
     });
@@ -457,10 +475,6 @@ export function ClusterTab({
           onNotice={setNotice}
           onCopyMyIdentity={() => void copyMyIdentity()}
         />
-      )}
-
-      {status && !PROXIED_NODE_ID && !status.self.revoked && (!isClustered || status.self.is_active_admin) && (
-        <EpochMaintenance key={status.cluster_id} clustered={isClustered} busy={busyKey !== null} runBusy={runBusy} onNotice={setNotice} />
       )}
 
       {status && isClustered && (

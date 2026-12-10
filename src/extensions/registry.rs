@@ -451,16 +451,16 @@ pub(super) fn write_builtin(tx: &mut DbTx<'_>, package: &Package, reset: bool) -
     let ts = tx.tick_hlc()?;
     check_package_scope(&scope)?;
     tx.prepare_cached(
-        "INSERT INTO extensions(id,scope,content_hash,manifest_json,enabled,auto_attach,pin_node_id,config_json,deleted,hlc_ts)
-         VALUES(?1,?2,?3,?4,?5,?6,'','{}',0,?7) ON CONFLICT(id) DO UPDATE SET
+        "INSERT INTO extensions(id,scope,content_hash,manifest_json,enabled,auto_attach,pin_node_id,config_json,deleted,hlc_ts,config_ts)
+         VALUES(?1,?2,?3,?4,?5,?6,'','{}',0,?7,?7) ON CONFLICT(id) DO UPDATE SET
            content_hash=excluded.content_hash,manifest_json=excluded.manifest_json,
            enabled=CASE WHEN ?8 THEN excluded.enabled ELSE extensions.enabled END,
            auto_attach=CASE WHEN ?8 THEN excluded.auto_attach ELSE extensions.auto_attach END,
            pin_node_id=CASE WHEN ?8 THEN '' ELSE extensions.pin_node_id END,
            config_json=CASE WHEN ?8 THEN '{}' ELSE extensions.config_json END,
+           config_ts=CASE WHEN ?8 OR content_hash<>excluded.content_hash THEN excluded.config_ts ELSE config_ts END,
            deleted=0,hlc_ts=excluded.hlc_ts",
     )?.execute(params![manifest.id,scope,package.hash,package.manifest_json,manifest.enabled,manifest.auto_attach,ts,reset])?;
-    tx.record(crate::cluster::ops::Record::Extension, &[&manifest.id])?;
     replace_files(tx, &manifest.id, &scope, &ts, &package.files)?;
     if scope == "cluster" {
         tx.stage_catalog();
@@ -751,16 +751,16 @@ pub(super) fn upsert_extension(
     let enabled = enabled_opt.unwrap_or(manifest.enabled);
     let auto_attach = auto_attach_opt.unwrap_or(manifest.auto_attach);
     let pin = pin_node_id.unwrap_or("");
-    let cfg = config_json.unwrap_or("{}");
-    if cfg.len() > MAX_MANIFEST_BYTES
-        || !serde_json::from_str::<Value>(cfg).is_ok_and(|v| v.is_object())
+    if let Some(cfg) = config_json
+        && (cfg.len() > MAX_MANIFEST_BYTES
+            || !serde_json::from_str::<Value>(cfg).is_ok_and(|v| v.is_object()))
     {
         return Err(Error::bad("config_json must be valid JSON object"));
     }
 
     tx.prepare_cached(
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)
+        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, config_ts)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, coalesce(?8,'{}'), 0, ?9, CASE WHEN ?8 IS NULL THEN '' ELSE ?9 END)
          ON CONFLICT(id) DO UPDATE SET
            scope=excluded.scope,
            content_hash=excluded.content_hash,
@@ -768,7 +768,10 @@ pub(super) fn upsert_extension(
            enabled=excluded.enabled,
            auto_attach=excluded.auto_attach,
            pin_node_id=CASE WHEN excluded.pin_node_id != '' THEN excluded.pin_node_id ELSE extensions.pin_node_id END,
-           config_json=excluded.config_json,
+           config_json=CASE WHEN ?8 IS NULL AND extensions.deleted=0 AND extensions.scope=excluded.scope
+                            THEN extensions.config_json ELSE excluded.config_json END,
+           config_ts=CASE WHEN ?8 IS NULL AND extensions.deleted=0 AND extensions.scope=excluded.scope
+                          THEN extensions.config_ts ELSE excluded.config_ts END,
            deleted=0,
            hlc_ts=excluded.hlc_ts",
     )?
@@ -780,12 +783,11 @@ pub(super) fn upsert_extension(
         i64::from(enabled),
         i64::from(auto_attach),
         pin,
-        cfg,
+        config_json,
         ts,
 
     ])?;
 
-    tx.record(crate::cluster::ops::Record::Extension, &[&manifest.id])?;
     replace_files(tx, &manifest.id, scope, &ts, &package.files)?;
 
     if scope == "cluster" {

@@ -23,7 +23,7 @@ use crate::{
             LocalNode, current_arch, current_os, encode_endpoint_addrs, list_peers,
             load_local_node, update_self_meta,
         },
-        sync::SyncSummary,
+        sync::{SyncEngine, SyncSummary},
     },
     id::BranchId,
 };
@@ -45,7 +45,6 @@ pub fn routes() -> Router<App> {
         .route("/cluster/root/revoke-admin", post(root_revoke_admin))
         .route("/cluster/root/override-node", post(root_override_node))
         .route("/cluster/sync", post(sync_now))
-        .route("/cluster/compact-epoch", post(compact_epoch))
 }
 
 fn no_store_json<T: Serialize>(status: StatusCode, body: T) -> Response {
@@ -60,6 +59,8 @@ struct SelfGovernanceSummary {
     has_admin_vault: bool,
     local_admin_key_id: Option<String>,
     is_active_admin: bool,
+    missing_blobs: i64,
+    missing_bytes: i64,
 }
 
 fn build_self_node_status(
@@ -82,6 +83,9 @@ fn build_self_node_status(
         "name": local.name,
         "description": local.description,
         "domain": local.domain,
+        "eager_seed": local.eager_seed,
+        "missing_blobs": gov_summary.missing_blobs,
+        "missing_bytes": gov_summary.missing_bytes,
         "os": current_os(),
         "arch": current_arch(),
         "meta_seq": local.meta_seq,
@@ -124,42 +128,50 @@ fn load_self_gov_summary(
             a.admin_key_id == aid && !a.revoked && a.expires_at.is_none_or(|exp| now_ms < exp)
         })
     });
-    if !local.is_clustered() {
+    let (preset, acl, expires_at, revoked) = if local.is_clustered() {
+        let (preset, expires_at, revoked) = self_gov
+            .map(|n| (n.preset, n.expires_at, n.revoked))
+            .unwrap_or((AclPreset::Custom, None, false));
+        (
+            preset,
+            gov::self_effective_acl(conn, ceiling)?,
+            expires_at,
+            revoked,
+        )
+    } else {
         let preset = if ceiling.worker_mode {
             AclPreset::Worker
         } else {
             AclPreset::Admin
         };
-        return Ok(SelfGovernanceSummary {
+        (
             preset,
-            acl: ceiling.apply_to_self_acl(&NodeAcl::full_member()),
-            expires_at: None,
-            revoked: false,
-            has_admin_vault: false,
-            local_admin_key_id: None,
-            is_active_admin: false,
-        });
-    }
-    let effective_acl = gov::self_effective_acl(conn, ceiling)?;
-    let (preset, expires_at, revoked) = match self_gov {
-        Some(n) => (n.preset, n.expires_at, n.revoked),
-        None => (AclPreset::Custom, None, false),
+            ceiling.apply_to_self_acl(&NodeAcl::full_member()),
+            None,
+            false,
+        )
     };
+    let visible = crate::delegation::current()?
+        .data_scopes
+        .intersect(&acl.data);
+    let (missing_blobs, missing_bytes) = SyncEngine::missing_blob_counts(conn, &visible)?;
     Ok(SelfGovernanceSummary {
         preset,
-        acl: effective_acl,
+        acl,
         expires_at,
         revoked,
         has_admin_vault: vault.is_some(),
         local_admin_key_id,
         is_active_admin,
+        missing_blobs,
+        missing_bytes,
     })
 }
 
 async fn load_cluster_status(app: &App) -> Result<Value> {
     let online_set: HashSet<String> = app.cluster.net.online_peer_ids().into_iter().collect();
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let (local, gov_rev, peers, gov_nodes, admins, self_gov_summary, hlc_drift_ms,watermarks) = app
+    let (local, gov_rev, peers, gov_nodes, admins, self_gov_summary, hlc_drift_ms) = app
         .db
         .call(move |s| {
             let local = load_local_node(&s.conn)?;
@@ -175,14 +187,6 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             let self_gov_summary =
                 load_self_gov_summary(&s.conn, &local, &ceiling, &admins, self_gov)?;
             let drift = s.hlc_drift_ms();
-            let rights=crate::delegation::current()?.data_scopes.intersect(&self_gov_summary.acl.data);
-            let mut watermarks=HashMap::<String,BTreeMap<String,Value>>::new();
-            let mut stmt=s.conn.prepare_cached("SELECT writer_id,scope,epoch,applied_seq FROM sync_watermarks w WHERE epoch=coalesce((SELECT max(epoch) FROM sync_epochs e WHERE e.scope=w.scope),1)")?;
-            let mut rows=stmt.query([])?;
-            while let Some(row)=rows.next()? {
-                let scope:String=row.get(1)?;
-                if match scope.as_str() {"catalog"=>rights.catalog_read,"secrets"=>rights.secrets_read,"workspace"|"calls"=>rights.sessions_read,_=>false} {watermarks.entry(row.get(0)?).or_default().insert(scope,json!({"epoch":row.get::<_,i64>(2)?,"applied_seq":row.get::<_,i64>(3)?}));}
-            }
             Ok((
                 local,
                 gov_rev,
@@ -190,7 +194,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                 gov_nodes,
                 admins,
                 self_gov_summary,
-                drift,watermarks,
+                drift,
             ))
         })
         .await?;
@@ -239,13 +243,11 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         let connection = online
             .then(|| app.cluster.net.peer_connection_info(&p.node_id))
             .flatten();
-        let st = app.cluster.sync.peer_sync_stats(&p.node_id);
-        let sync = json!({
-            "last_sync_at": st.as_ref().and_then(|v| v.last_sync_at),
-            "last_sync_duration_ms": st.as_ref().and_then(|v| v.last_sync_duration_ms),
-            "last_sync_error": st.and_then(|v| v.last_sync_error),
-            "watermarks": watermarks.get(&p.node_id).cloned().unwrap_or_default(),
-        });
+        let sync = app
+            .cluster
+            .sync
+            .peer_sync_stats(&p.node_id)
+            .unwrap_or_default();
         let (iroh_endpoint_id, preset, acl, expires_at, revoked) = match gov_rec {
             Some(g) => (
                 if p.iroh_endpoint_id.is_empty() {
@@ -344,12 +346,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                     "net": null,
                     "connection": null,
                     "workload": PeerWorkload::default(),
-                    "sync": {
-                        "last_sync_at": null,
-                        "last_sync_duration_ms": null,
-                        "last_sync_error": null,
-                        "watermarks": {},
-                    },
+                    "sync": app.cluster.sync.peer_sync_stats(&nid).unwrap_or_default(),
                 }),
             ),
         );
@@ -380,20 +377,39 @@ struct PatchSelf {
     name: Option<String>,
     description: Option<String>,
     domain: Option<String>,
+    eager_seed: Option<bool>,
 }
 
 async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Result<Json<Value>> {
-    if body.name.is_none() && body.description.is_none() && body.domain.is_none() {
-        return Err(Error::bad("expected name, description, or domain"));
+    let public_meta = body.name.is_some() || body.description.is_some() || body.domain.is_some();
+    let eager_seed = body.eager_seed;
+    if !public_meta && eager_seed.is_none() {
+        return Err(Error::bad(
+            "expected name, description, domain, or eager_seed",
+        ));
+    }
+    if eager_seed.is_some() {
+        crate::delegation::current()?.require_local_admin()?;
     }
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let (local, hlc_drift_ms, gov_summary) = app
         .db
         .write(
-            move |conn| update_self_meta(conn, body.name, body.description, body.domain),
+            move |tx| {
+                if let Some(enabled) = eager_seed {
+                    tx.execute("UPDATE local_node SET eager_seed=?1 WHERE id=1", [enabled])?;
+                }
+                if public_meta {
+                    update_self_meta(tx, body.name, body.description, body.domain)
+                } else {
+                    load_local_node(tx)
+                }
+            },
             move |s, updated| {
-                s.presence.set_local_node_name(updated.name.clone());
-                s.sync_tx.notify_self_meta();
+                if public_meta {
+                    s.presence.set_local_node_name(updated.name.clone());
+                    s.sync_tx.notify_self_meta();
+                }
                 let admins = gov::list_gov_admins(&s.conn)?;
                 let self_gov = gov::load_gov_node(&s.conn, &updated.node_id)?;
                 let summary =
@@ -402,6 +418,9 @@ async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Resu
             },
         )
         .await?;
+    if eager_seed.is_some() {
+        app.cluster.sync.wake_eager_seed();
+    }
     Ok(Json(build_self_node_status(
         &app,
         local,
@@ -721,26 +740,6 @@ async fn root_override_node(
         .root_override_node(mnemonic, body.node_id, state)
         .await?;
     Ok(Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct CompactBody {
-    admin_passphrase: Option<String>,
-}
-
-async fn compact_epoch(
-    _: crate::delegation::DirectAdmin,
-    State(app): State<App>,
-    body: Option<Json<CompactBody>>,
-) -> Result<Json<Value>> {
-    let pass = body.and_then(|b| b.0.admin_passphrase).map(Zeroizing::new);
-    let epoch = app
-        .workers
-        .spawn(async move { app.cluster.compact_epoch(pass).await })
-        .await
-        .map_err(|_| Error::internal("epoch coordinator stopped"))??;
-    Ok(Json(json!({"epoch":epoch})))
 }
 
 #[derive(Deserialize, Default)]

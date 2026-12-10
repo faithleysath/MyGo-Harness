@@ -65,8 +65,10 @@ function DiffLines({ diff, label, zh }: { diff: ReturnType<typeof lineChanges>; 
 
 function RevisionReview({ doc, zh, heads }: { doc: DocumentSaver; zh: boolean; heads: string[] }) {
   const [selected, setSelected] = useState(heads.find(id => id !== doc.baseRevision) ?? heads[0]);
+  const [otherHead, setOtherHead] = useState(heads.find(id => id !== selected) ?? "");
   const originalDraft = useRef(doc.text);
-  const baseId = doc.overlap?.base_revision ?? doc.baseRevision;
+  const overlap = doc.overlap?.heads.includes(selected) && (heads.length === 2 || (otherHead !== selected && doc.overlap.heads.includes(otherHead))) ? doc.overlap : null;
+  const baseId = overlap?.base_revision ?? doc.baseRevision;
   const base = useRevision(doc, baseId);
   const remote = useRevision(doc, selected);
   const mine = useMemo(() => base.text === undefined ? null : lineChanges(base.text, doc.text), [base.text, doc.text]);
@@ -81,8 +83,15 @@ function RevisionReview({ doc, zh, heads }: { doc: DocumentSaver; zh: boolean; h
         {heads.map((id, i) => <option key={id} value={id}>{heads.length > 1 ? `${i + 1} · ` : ""}{id}</option>)}
       </select>
     </label>
-    {doc.overlap && <div class="small" role="status">{zh ? "服务器报告重叠的基版行范围" : "Overlapping base line ranges reported by the server"}{" "}
-      <code>[{doc.overlap.left.start}, {doc.overlap.left.end})</code> / <code>[{doc.overlap.right.start}, {doc.overlap.right.end})</code></div>}
+    {heads.length > 2 && <div class="row gap-2" style="flex-wrap:wrap">
+      <label class="small">{zh ? "与此版本合并" : "Merge with"}{" "}<select value={otherHead} onChange={e => setOtherHead(e.currentTarget.value)}>
+        {heads.map(id => <option key={id} value={id}>{id}</option>)}
+      </select></label>
+      <button type="button" class="doc-bar-btn" disabled={locked || selected === otherHead}
+        onClick={() => void doc.mergeServerHeads([selected, otherHead])}>{zh ? "合并这两个版本头" : "Merge these two heads"}</button>
+    </div>}
+    {overlap && <div class="small" role="status">{zh ? "服务器报告重叠的基版行范围" : "Overlapping base line ranges reported by the server"}{" "}
+      <code>[{overlap.left.start}, {overlap.left.end})</code> / <code>[{overlap.right.start}, {overlap.right.end})</code></div>}
     {(base.error || remote.error) && <div class="err-box" role="alert">{base.error || remote.error}{" "}
       <button type="button" class="doc-bar-btn" onClick={() => { base.retry(); remote.retry(); }}>{zh ? "重试读取" : "Retry read"}</button></div>}
     {(base.text === undefined || remote.text === undefined) && !(base.error || remote.error) && <Spinner />}
@@ -107,7 +116,7 @@ function RevisionReview({ doc, zh, heads }: { doc: DocumentSaver; zh: boolean; h
         onClick={() => {
           if (heads.length === 1 && doc.text === remote.text) doc.adoptHead(selected, remote.text);
           else void doc.save(heads);
-        }}>{heads.length > 1 ? (zh ? `用编辑器内容解决全部 ${heads.length} 个版本头` : `Resolve all ${heads.length} heads with editor text`)
+        }}>{heads.length > 1 ? (zh ? `用编辑器内容合并这 ${heads.length} 个版本头` : `Merge these ${heads.length} heads with editor text`)
           : (zh ? "确认使用编辑器内容" : "Resolve with editor text")}</button>
     </div>
   </div>;
@@ -115,10 +124,11 @@ function RevisionReview({ doc, zh, heads }: { doc: DocumentSaver; zh: boolean; h
 
 function ConflictPanel({ doc, zh, showSource }: { doc: DocumentSaver; zh: boolean; showSource: () => void }) {
   const [open, setOpen] = useState(false);
-  const heads = doc.entry!.heads;
+  const { heads, heads_truncated } = doc.entry!;
+  const count = `${heads.length}${heads_truncated ? "+" : ""}`;
   return <section class="wb-comment-card" aria-label={zh ? "版本冲突" : "Revision conflict"}>
     <div class="row gap-2" style="flex-wrap:wrap">
-      <strong class="small">{heads.length > 1 ? (zh ? `此文档有 ${heads.length} 个版本头` : `${heads.length} document heads`)
+      <strong class="small">{heads.length > 1 ? (zh ? `此文档有 ${count} 个版本头` : `${count} document heads`)
         : (zh ? "草稿的基版已过期" : "Draft is based on an older revision")}</strong>
       <button type="button" class="doc-bar-btn" aria-expanded={open} onClick={() => { if (!open) showSource(); setOpen(!open); }}>
         {open ? (zh ? "收起差异" : "Hide differences") : (zh ? "比较并解决" : "Compare and resolve")}</button>

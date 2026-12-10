@@ -101,13 +101,14 @@ impl Report {
         tx.savepoint("finish_call", |tx| {
             let Some(snapshot) = tx
                 .prepare_cached(
-                    "SELECT pricing_snapshot FROM runs WHERE id=? AND outcome='running'",
+                    "SELECT pricing_snapshot FROM runs WHERE id=? AND outcome='running' AND replica_writer='' AND origin_node_id=(SELECT node_id FROM local_node WHERE id=1)",
                 )?
                 .query_row([id], |r| r.get::<_, Option<Value>>(0))
                 .optional()?
             else {
                 return Ok(());
             };
+            let bound = crate::cluster::proofs::local_run_binding(tx,id)?;
             let full_usage = self.usage.as_ref().filter(|v| v.is_object());
             let bill = pricing::settle(
                 self.protocol,
@@ -158,7 +159,8 @@ impl Report {
                 stored_metrics,
                 id
             ])?;
-            tx.record(crate::cluster::ops::Record::Run,&[id.as_str()])?;
+            crate::cluster::proofs::Proof::Run.sign_bound(tx, id.as_str(), Some(&bound))?;
+            tx.stage_graph();
             Ok(())
         })
     }

@@ -872,8 +872,9 @@ function startActiveBranch(bid: string | null): void {
           inboxVersion++;
           patchState({ queuedIds: new Set([...state.queuedIds, item.inbox_id]) });
         } else {
-          const queued = state.itemsState.list.find((row) => row.id === item.id)?.inbox_id;
+          const queued = item.consumed_inbox_id;
           if (queued) {
+            sync.onWithdrawal(queued);
             inboxVersion++;
             const remaining = new Set(state.queuedIds);
             remaining.delete(queued);

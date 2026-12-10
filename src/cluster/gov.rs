@@ -135,10 +135,6 @@ impl DataScopes {
         }
         mask
     }
-
-    pub fn any_read(&self) -> bool {
-        self.catalog_read || self.secrets_read || self.sessions_read
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +274,22 @@ impl NodeSelector {
         }
     }
 
+    pub(crate) fn intersect(&self, other: &Self) -> Self {
+        match (self.mode, other.mode) {
+            (NodeSelectorMode::None, _) | (_, NodeSelectorMode::None) => Self::none(),
+            (NodeSelectorMode::Any, _) => other.clone(),
+            (_, NodeSelectorMode::Any) => self.clone(),
+            (NodeSelectorMode::Nodes, NodeSelectorMode::Nodes) => Self {
+                mode: NodeSelectorMode::Nodes,
+                nodes: self
+                    .nodes
+                    .iter()
+                    .filter(|n| other.matches(n))
+                    .cloned()
+                    .collect(),
+            },
+        }
+    }
     pub fn matches(&self, node_id: &str) -> bool {
         match self.mode {
             NodeSelectorMode::None => false,

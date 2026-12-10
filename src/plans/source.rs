@@ -39,7 +39,7 @@ pub(super) fn baseline(
     ceiling: &LocalCapCeiling,
 ) -> Result<Baseline> {
     let head = crate::graph::single_head(conn, bid)?;
-    let inbox = crate::store::pending_ids(conn, bid)?;
+    let inbox = crate::store::eligible_ids(conn, bid, ceiling)?;
     let end = crate::store::max_context_position(conn, bid)?;
     if inbox.len() > 128 || end < 0 || end as usize + inbox.len() > MAX_ROWS {
         return Err(Error::bad(
@@ -318,7 +318,7 @@ pub(super) fn resources(
     }
     // The inbox is folded into the preview in delivery order. This prevents a pending tool
     // observation from rewinding a newer watermark when consumption finally commits.
-    let mut read=conn.prepare_cached("SELECT observations_json FROM inbox WHERE branch_id=? AND id=? AND consumed_by_message_id IS NULL")?;
+    let mut read=conn.prepare_cached("SELECT observations_json FROM inbox WHERE branch_id=? AND id=? AND withdrawn=0 AND consumed_by_message_id IS NULL")?;
     let mut muted=conn.prepare_cached("SELECT 1 FROM branch_subscriptions WHERE branch_id=? AND target_kind='entry' AND target_id=? AND muted=1")?;
     if let Some(head) = baseline.base.head {
         let observed:Option<String>=conn.prepare_cached("SELECT observations_json FROM messages WHERE id=? AND kind IN ('user','tool_result')")?.query_row([head],|r|r.get(0)).optional()?;
@@ -522,7 +522,7 @@ pub(super) async fn history(
 }
 
 pub(super) fn pending(conn: &Connection, bid: BranchId, ids: &[InboxId]) -> Result<Vec<SourceRow>> {
-    let mut read=conn.prepare_cached("SELECT kind,payload_json FROM inbox WHERE branch_id=? AND id=? AND consumed_by_message_id IS NULL")?;
+    let mut read=conn.prepare_cached("SELECT kind,payload_json FROM inbox WHERE branch_id=? AND id=? AND withdrawn=0 AND consumed_by_message_id IS NULL")?;
     let mut total = 0;
     let mut raw = Vec::new();
     for id in ids {

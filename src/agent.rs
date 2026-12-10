@@ -1,6 +1,6 @@
 use crate::{
     App, Error, Json, Query, Result, calls,
-    id::{BranchId, MessageId},
+    id::{BranchId, HistoryId, MessageId},
     model::{self, Failure},
     store::{self, Branch, BranchStatus, Store, branch},
 };
@@ -152,7 +152,7 @@ pub async fn start(
 }
 
 impl App {
-    pub fn wake(&self, bid: BranchId, ticket: MessageId) {
+    pub fn wake(&self, bid: BranchId, ticket: HistoryId) {
         let app = self.clone();
         self.workers.spawn(crate::delegation::inherit(async move {
             loop {
@@ -171,12 +171,13 @@ impl App {
                         let can_sync_pause = !matches!(
                             e.0,
                             axum::http::StatusCode::SERVICE_UNAVAILABLE
+                                | axum::http::StatusCode::FORBIDDEN
                                 | axum::http::StatusCode::GATEWAY_TIMEOUT
                                 | axum::http::StatusCode::CONFLICT
                         );
                         if !s.closing
                             && branch(&s.conn, bid)?.status == BranchStatus::Idle
-                            && store::has_pending(&s.conn, bid)?
+                            && store::has_pending(&s.conn, bid, &s.ceiling)?
                         {
                             let msg = crate::calls::truncate_utf8(
                                 &e.to_string(),
@@ -186,7 +187,7 @@ impl App {
                                 s.status(bid, "paused", &msg)?;
                             } else if s.presence.remote_owner(bid).is_none() {
                                 let now = crate::utc::now_ms();
-                                let _ = s.transaction(|tx|tx.set_branch_local_status(bid, "paused", &msg, now));
+                                let _ = s.transaction(|tx|tx.set_branch_local_status(bid, "paused", &msg));
                                 s.refresh_local_presence_with(
                                     bid,
                                     BranchStatus::Paused,
@@ -215,7 +216,7 @@ impl App {
     pub(crate) async fn start_wake_checked(
         &self,
         bid: BranchId,
-        ticket: MessageId,
+        ticket: HistoryId,
         verify_standalone: bool,
     ) -> Result<Branch> {
         self.start_worker_inner(bid, Some(ticket), verify_standalone)
@@ -225,7 +226,7 @@ impl App {
     async fn start_worker_inner(
         &self,
         bid: BranchId,
-        ticket: Option<MessageId>,
+        ticket: Option<HistoryId>,
         verify_standalone: bool,
     ) -> Result<Branch> {
         crate::delegation::current()?
@@ -300,7 +301,7 @@ impl App {
                     if automatic
                         && (active
                             || current.status != BranchStatus::Idle
-                            || !store::has_pending(conn, bid)?)
+                            || !store::has_pending(conn, bid, conn.ceiling)?)
                     {
                         return Ok((current, StartEffect::None));
                     }
@@ -322,7 +323,7 @@ impl App {
                     }
                     let unfinished = store::needs_model(conn, bid)?;
                     let now = crate::utc::now_ms();
-                    if !unfinished && !store::has_pending(conn, bid)? {
+                    if !unfinished && !store::has_pending(conn, bid, conn.ceiling)? {
                         if let Some(plan) = &prepared {
                             plan.verify_for_start(conn, bid, &ceiling)?;
                             return Err(Error::conflict("branch has no pending model input"));
@@ -347,7 +348,7 @@ impl App {
                     } else {
                         None
                     };
-                    conn.set_branch_local_status(bid, "running", "", now)?;
+                    conn.set_branch_local_status(bid, "running", "")?;
                     Ok((branch(conn, bid)?, StartEffect::Worker(saved, now, first)))
                 },
                 move |s, (current, effect)| {
@@ -509,10 +510,9 @@ fn persist_step_state(
              WHERE id=?1",
         )?
         .execute((bid, state, now, status_ts, err_override))?;
-        conn.record(crate::cluster::ops::Record::Branch, &[bid.as_str()])?;
-        conn.stage_catalog();
+        conn.stage_graph();
     } else {
-        conn.set_branch_local_status(bid, "running", "", now)?;
+        conn.set_branch_local_status(bid, "running", "")?;
     }
     Ok(now)
 }
@@ -575,6 +575,12 @@ fn pause_failed_run(s: &mut Store, bid: BranchId, control: &Control, problem: Er
     } else {
         problem.1
     };
+    if problem.0 == axum::http::StatusCode::FORBIDDEN && !control.soft.is_cancelled() {
+        s.transaction(|tx| tx.set_branch_local_status(bid, "paused", &reason))?;
+        s.refresh_local_presence(bid);
+        s.notify_status(bid, "paused", &reason, crate::utc::now_ms());
+        return Ok(());
+    }
     s.status(bid, "paused", &reason)
 }
 
@@ -775,7 +781,9 @@ impl App {
                                 return Err(Error::conflict("paused"));
                             }
                             ensure_not_deleted(tx, bid)?;
-                            if store::needs_model(tx, bid)? || store::has_pending(tx, bid)? {
+                            if store::needs_model(tx, bid)?
+                                || store::has_pending(tx, bid, tx.ceiling)?
+                            {
                                 return Ok(None);
                             }
                             let now = crate::utc::now_ms();
@@ -838,19 +846,18 @@ impl App {
             let input_head = input.head;
             attempt += 1;
             let call_id = input.call_id;
+            let ceiling = self.cluster.net.local_cap_ceiling().clone();
             let context = self
                 .db
                 .call(move |s| {
-                    let raw: String = s.conn.query_row(
-                        "SELECT json_extract(delegation_json,'$.context') FROM runs WHERE id=?",
-                        [call_id],
-                        |r| r.get(0),
-                    )?;
-                    serde_json::from_str::<crate::delegation::DelegationContext>(&raw)
-                        .map_err(|_| Error::forbidden("invalid run delegation"))
+                    crate::cluster::proofs::authority(
+                        &s.conn,
+                        crate::cluster::proofs::Proof::Run,
+                        call_id.as_str(),
+                        &ceiling,
+                    )
+                    .map(|(ctx, _)| ctx)
                 })
-                .await?
-                .checked(self)
                 .await?;
             context.require_exec()?;
             crate::delegation::restrict_worker(context)?;
@@ -1057,11 +1064,11 @@ impl App {
                             step_head = next_head;
                             saved.push(id);
                         }
-                        let has_pending = store::has_pending(conn, bid)?;
+                        let has_pending = store::has_pending(conn, bid, conn.ceiling)?;
                         if will_settle && !has_pending {
                             // Hold status as running while `before_settle` hooks execute outside DB lock.
                             let now = crate::utc::now_ms();
-                            conn.set_branch_local_status(bid, "running", "", now)?;
+                            conn.set_branch_local_status(bid, "running", "")?;
                             return Ok((saved, "settling", now));
                         }
                         let loop_guard_reason = if tools && !soft.is_cancelled() {
@@ -1152,7 +1159,7 @@ impl App {
                                 "paused"
                             } else if handoff_target.is_some() {
                                 "idle"
-                            } else if continue_req || store::has_pending(conn, bid)? {
+                            } else if continue_req || store::has_pending(conn, bid, conn.ceiling)? {
                                 "running"
                             } else {
                                 "idle"

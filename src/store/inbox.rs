@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use super::DbTx;
 use crate::{
     Error, Result,
+    cluster::proofs::{self, Proof},
     graph::{self, NewMessage, Observation},
     id::{BranchId, InboxId, MessageId, ModelId, RunId},
     media,
@@ -15,7 +16,7 @@ const TERMINAL_SLOTS_PER_BRANCH: i64 = 32;
 const TERMINAL_SLOTS_PER_NODE: i64 = 256;
 const PAYLOAD_LIMIT: usize = 8 * 1024 * 1024;
 macro_rules! pending_sql {
-    ($query:literal, $tail:literal) => { concat!($query," consumed_by_message_id IS NULL AND (kind='user' OR json_extract(payload_json,'$.notify')=1) ", $tail) };
+    ($query:literal, $tail:literal) => { concat!($query," withdrawn=0 AND consumed_by_message_id IS NULL AND (kind='user' OR json_extract(payload_json,'$.notify')=1) ", $tail) };
 }
 
 pub enum Enqueued {
@@ -23,29 +24,51 @@ pub enum Enqueued {
     Existing(InboxId),
 }
 
-pub fn inbox_message_id(id: InboxId) -> MessageId {
-    format!("msg_{}", id.suffix())
-        .parse()
-        .expect("validated inbox suffix")
-}
-pub fn message_inbox_id(id: MessageId) -> InboxId {
-    format!("inb_{}", id.suffix())
-        .parse()
-        .expect("validated message suffix")
+// A remote start anchor names the shared queue; a local executor selects from that queue under
+// its own current permissions. A temporarily ineligible row is reconsidered on every attempt.
+pub fn pending_ids(conn: &Connection, bid: BranchId) -> Result<Vec<InboxId>> {
+    pending_batch(conn, bid, None, PENDING_LIMIT).map(|batch| batch.0)
 }
 
-pub fn pending_ids(conn: &Connection, bid: BranchId) -> Result<Vec<InboxId>> {
+pub fn eligible_ids(
+    conn: &Connection,
+    bid: BranchId,
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
+) -> Result<Vec<InboxId>> {
+    pending_batch(conn, bid, Some(ceiling), PENDING_LIMIT).map(|batch| batch.0)
+}
+
+fn pending_batch(
+    conn: &Connection,
+    bid: BranchId,
+    ceiling: Option<&crate::cluster::gov::LocalCapCeiling>,
+    limit: usize,
+) -> Result<(Vec<InboxId>, Option<&'static str>)> {
     let mut stmt = conn.prepare_cached(pending_sql!(
-        "SELECT id,coalesce(json_extract(delegation_json,'$.payload_bytes'),length(CAST(payload_json AS BLOB)))
-         FROM inbox WHERE branch_id=?1 AND",
-        "ORDER BY created_at,id LIMIT ?2"
+        "SELECT id,kind,json_extract(delegation_json,'$.payload_bytes'),origin_node_id,delegation_json,substr(origin_sig,1,instr(origin_sig,'.')-1)=(SELECT cluster_id FROM local_node WHERE id=1) FROM inbox WHERE branch_id=? AND",
+        "ORDER BY created_at,id"
     ))?;
-    let mut rows = stmt.query((bid, PENDING_LIMIT as i64))?;
+    let mut rows = stmt.query([bid])?;
     let mut ids = Vec::new();
+    let mut reason = None;
     let mut remaining = crate::plans::MAX_INPUT_BYTES as i64;
     while let Some(row) = rows.next()? {
-        let bytes: i64 = row.get(1)?;
-        // Plans charge each serialized source row for its body and 128 bytes of metadata.
+        if let Some(ceiling) = ceiling {
+            if !row.get::<_, bool>(5)? {
+                continue;
+            }
+            let author = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
+            let metadata: Value = row.get(4)?;
+            let media = metadata["media_parts"].as_i64().unwrap_or(0);
+            if media > 0 && !conn.prepare_cached("SELECT count(*)=?2 FROM blob_refs WHERE owner_kind='inbox_part' AND owner_id=?1")?.query_row((row.get::<_,InboxId>(0)?,media), |r| r.get::<_,bool>(0))? { continue; }
+            match proofs::effective_authority(conn, &metadata, author, ceiling) {
+                Err(e) if e.0 == axum::http::StatusCode::FORBIDDEN => continue,
+                result => {
+                    result?;
+                }
+            }
+        }
+        let bytes: i64 = row.get(2)?;
         if !(0..=PAYLOAD_LIMIT as i64).contains(&bytes) {
             return Err(Error::conflict("invalid stored inbox payload size"));
         }
@@ -54,39 +77,38 @@ pub fn pending_ids(conn: &Connection, bid: BranchId) -> Result<Vec<InboxId>> {
             break;
         }
         remaining -= cost;
+        let kind = match row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)? {
+            "user" => "user_message",
+            "codemode_event" => "task_event",
+            _ => "external_event",
+        };
+        reason = Some(if reason.is_none_or(|previous| previous == kind) {
+            kind
+        } else {
+            "pending_input"
+        });
         ids.push(row.get(0)?);
+        if ids.len() == limit {
+            break;
+        }
     }
-    Ok(ids)
+    Ok((ids, reason))
 }
 
-pub fn has_pending(conn: &Connection, bid: BranchId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(pending_sql!(
-            "SELECT 1 FROM inbox WHERE branch_id=? AND",
-            "LIMIT 1"
-        ))?
-        .exists([bid])?)
+pub fn has_pending(
+    conn: &Connection,
+    bid: BranchId,
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
+) -> Result<bool> {
+    Ok(!pending_batch(conn, bid, Some(ceiling), 1)?.0.is_empty())
 }
 
-pub fn pending_reason(conn: &Connection, bid: BranchId) -> Result<Option<&'static str>> {
-    let mut stmt = conn.prepare_cached(pending_sql!(
-        "SELECT DISTINCT kind FROM inbox WHERE branch_id=? AND",
-        "LIMIT 2"
-    ))?;
-    let mut rows = stmt.query([bid])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let reason = match row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)? {
-        "user" => "user_message",
-        "codemode_event" => "task_event",
-        _ => "external_event",
-    };
-    Ok(Some(if rows.next()?.is_some() {
-        "pending_input"
-    } else {
-        reason
-    }))
+pub fn pending_reason(
+    conn: &Connection,
+    bid: BranchId,
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
+) -> Result<Option<&'static str>> {
+    Ok(pending_batch(conn, bid, Some(ceiling), PENDING_LIMIT)?.1)
 }
 
 pub fn enqueue_input_as(
@@ -120,11 +142,6 @@ pub fn enqueue_input_as(
         }
         Delivery::Completion(call)
     } else {
-        if key.is_some_and(|k| k.starts_with("tool:") || k.starts_with("cm:")) {
-            return Err(Error::bad(
-                "idempotency key uses a reserved tool receipt namespace",
-            ));
-        }
         Delivery::Ordinary
     };
     insert_input(
@@ -138,6 +155,39 @@ pub fn enqueue_input_as(
             key,
             principal,
             delivery,
+            turn: None,
+        },
+    )
+}
+
+pub struct UserDelivery<'a> {
+    pub new_turn: bool,
+    pub request_hash: Option<&'a str>,
+    pub target: Option<&'a str>,
+}
+
+pub fn enqueue_user_as(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    payload: &Value,
+    observations: &[Observation],
+    key: Option<&str>,
+    principal: &str,
+    turn: UserDelivery<'_>,
+) -> Result<Enqueued> {
+    graph::validate_message("user", payload)?;
+    insert_input(
+        tx,
+        Input {
+            bid,
+            kind: "user",
+            message_kind: "user",
+            payload,
+            observations,
+            key,
+            principal,
+            delivery: Delivery::Ordinary,
+            turn: Some(turn),
         },
     )
 }
@@ -158,6 +208,7 @@ struct Input<'a> {
     key: Option<&'a str>,
     principal: &'a str,
     delivery: Delivery,
+    turn: Option<UserDelivery<'a>>,
 }
 
 fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
@@ -170,7 +221,16 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
         key,
         principal,
         delivery,
+        turn,
     } = input;
+    if matches!(delivery, Delivery::Ordinary)
+        && message_kind != "tool_result"
+        && key.is_some_and(|k| k.starts_with("tool:") || k.starts_with("cm:"))
+    {
+        return Err(Error::bad(
+            "idempotency key uses a reserved tool receipt namespace",
+        ));
+    }
     if principal.is_empty()
         || principal.len() > 1024
         || key.is_some_and(|s| s.is_empty() || s.len() > 256 || s.contains('\0'))
@@ -182,7 +242,7 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
         serde_json::to_writer(&mut hash, &(principal, kind, payload))
             .map_err(|e| Error::bad(e.to_string()))?;
         let digest = hash.finalize().to_hex().to_string();
-        let existing: Option<(InboxId,Option<String>)> = tx.prepare_cached("SELECT id,json_extract(delegation_json,'$.payload_hash') FROM inbox WHERE branch_id=? AND idempotency_key=?")?.query_row((bid,key),|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let existing: Option<(InboxId,Option<String>)> = tx.prepare_cached("SELECT id,CASE WHEN withdrawn=0 THEN json_extract(delegation_json,'$.payload_hash') END FROM inbox WHERE branch_id=? AND idempotency_key=? ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1")?.query_row((bid,key),|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((id, saved)) = existing {
             if saved.as_ref() != Some(&digest) {
                 return Err(Error::conflict(
@@ -202,8 +262,8 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     let reserve = match delivery {
         Delivery::Detach => {
             let (branch_full, node_full): (bool, bool) = tx.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM inbox WHERE branch_id=?1 AND json_extract(delegation_json,'$.terminal_reserved')=1 LIMIT 1 OFFSET ?2),
-                        EXISTS(SELECT 1 FROM inbox WHERE json_extract(delegation_json,'$.terminal_reserved')=1 LIMIT 1 OFFSET ?3)",
+                "SELECT EXISTS(SELECT 1 FROM inbox WHERE branch_id=?1 AND terminal_reserved=1 LIMIT 1 OFFSET ?2),
+                        EXISTS(SELECT 1 FROM inbox WHERE terminal_reserved=1 LIMIT 1 OFFSET ?3)",
             )?.query_row((bid, TERMINAL_SLOTS_PER_BRANCH - 1, TERMINAL_SLOTS_PER_NODE - 1), |r| Ok((r.get(0)?,r.get(1)?)))?;
             if branch_full {
                 return Err(Error::conflict(
@@ -213,8 +273,8 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
             // A deleted branch can never drain its inbox. Reuse one of its outstanding credits
             // only when the node is full. The live-credit index bounds this lookup to 256 rows.
             if node_full && tx.prepare_cached(
-                "UPDATE inbox SET delegation_json=json_remove(delegation_json,'$.terminal_reserved')
-                 WHERE id=(SELECT i.id FROM inbox i WHERE json_extract(i.delegation_json,'$.terminal_reserved')=1
+                "UPDATE inbox SET terminal_reserved=0
+                 WHERE id=(SELECT i.id FROM inbox i WHERE i.terminal_reserved=1
                            AND NOT EXISTS(SELECT 1 FROM branches b WHERE b.id=i.branch_id AND b.deleted=0) LIMIT 1)",
             )?.execute([])? == 0 { return Err(Error::conflict("node background completion slots are full")); }
             true
@@ -223,8 +283,8 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
             // A local detach receipt survives publication of its tool result. Normal completion
             // and restart recovery must claim the very same receipt, including for quiet kills.
             let changed = tx.prepare_cached(
-                "UPDATE inbox SET delegation_json=json_remove(delegation_json,'$.terminal_reserved')
-                 WHERE branch_id=?1 AND idempotency_key=?2 AND kind='codemode_event'
+                "UPDATE inbox SET terminal_reserved=0
+                 WHERE branch_id=?1 AND idempotency_key=?2 AND kind='codemode_event' AND origin_node_id=?4 AND withdrawn=0
                    AND json_extract(payload_json,'$.type')='function_call_output'
                    AND json_extract(payload_json,'$.background')=1
                    AND json_extract(payload_json,'$.call_message_id')=?3
@@ -239,10 +299,12 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
         }
         Delivery::Ordinary => {
             if kind == "user" || notify {
-                let full = tx.prepare_cached(pending_sql!(
-                    "SELECT 1 FROM inbox WHERE branch_id=?1 AND",
-                    "AND json_extract(delegation_json,'$.terminal_reserved') IS NOT 1 LIMIT 1 OFFSET ?2"
-                ))?.exists((bid, PENDING_LIMIT as i64 - 1))?;
+                let full = tx
+                    .prepare_cached(pending_sql!(
+                        "SELECT 1 FROM inbox WHERE branch_id=?1 AND",
+                        "AND terminal_reserved=0 LIMIT 1 OFFSET ?2"
+                    ))?
+                    .exists((bid, PENDING_LIMIT as i64 - 1))?;
                 if full {
                     return Err(Error::conflict("branch inbox is full"));
                 }
@@ -258,56 +320,93 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     if let Some(parts) = graph::message_parts_mut(message_kind, &mut payload) {
         media::bind_inbox_parts(tx, id, parts, principal)?;
     }
+    let media_parts = graph::message_parts_mut(message_kind, &mut payload)
+        .and_then(|v| v.as_array())
+        .map_or(0, |parts| {
+            parts
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p["type"].as_str(),
+                        Some("image" | "video" | "audio" | "file")
+                    )
+                })
+                .count()
+        });
     let body = serde_json::to_string(&payload).map_err(|e| Error::bad(e.to_string()))?;
     if body.len() > PAYLOAD_LIMIT {
         return Err(Error::bad("inbox payload exceeds storage budget"));
     }
-    let mut delegation =
-        json!({"principal":principal,"payload_hash":digest,"payload_bytes":body.len()});
-    if kind == "codemode_event"
-        && let Some(id) = principal.strip_prefix("codemode:")
+    let mut delegation = json!({"principal":principal,"payload_hash":digest,"payload_bytes":body.len(),"media_parts":media_parts});
+    let (ctx, issuing_targets, origin_cluster) = if kind == "codemode_event"
+        && let Some(call) = principal.strip_prefix("codemode:")
     {
-        // A result resumes the model run that issued the tool, even after daemon restart.
-        let raw: Option<String> = tx.query_row("SELECT json_extract(r.delegation_json,'$.context') FROM messages m JOIN runs r ON r.id=m.run_id WHERE m.id=?1 AND m.branch_origin_id=?2 AND m.kind='tool_call'", (id,bid), |row|row.get(0)).optional()?.flatten();
-        if let Some(raw) = raw {
-            delegation["context"] = serde_json::from_str(&raw)
-                .map_err(|_| Error::forbidden("invalid issuing run delegation"))?;
+        // Only the original executor can issue a receipt for its task, including on restart.
+        let (run, saved): (RunId,Value) = tx.prepare_cached("SELECT r.id,r.delegation_json FROM messages m JOIN runs r ON r.id=m.run_id WHERE m.id=?1 AND m.branch_origin_id=?2 AND m.kind='tool_call' AND m.origin_node_id=?3 AND r.origin_node_id=?3 AND r.replica_writer=''")?.query_row((call,bid,tx.node_id), |r| Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(|| Error::conflict("tool receipt requires its original executor"))?;
+        let bound = proofs::local_run_binding(tx, run)?;
+        if let Ok(active) = crate::delegation::current() {
+            delegation["task_context"] = json!(&*active);
         }
-        if let Ok(ctx) = crate::delegation::current() {
-            delegation["task_context"] = json!(&*ctx);
-        }
-    } else if let Ok(ctx) = crate::delegation::current() {
-        delegation["context"] = json!(&*ctx);
+        let ctx = serde_json::from_value(saved["context"].clone())
+            .map_err(|_| Error::forbidden("invalid issuing run delegation"))?;
+        let targets = serde_json::from_value(saved["targets"].clone())
+            .map_err(|_| Error::forbidden("invalid issuing run targets"))?;
+        (ctx, Some(targets), Some(bound))
+    } else {
+        ((*crate::delegation::current()?).clone(), None, None)
+    };
+    if ctx.target_node_id != tx.node_id {
+        return Err(Error::forbidden(
+            "queued delegation targets another executor",
+        ));
     }
-    if reserve {
-        delegation["terminal_reserved"] = Value::Bool(true);
+    let targets = proofs::targets(tx, &ctx, turn.as_ref().and_then(|t| t.target))?;
+    delegation["targets"] = json!(
+        issuing_targets
+            .as_ref()
+            .map_or_else(|| targets.clone(), |t| targets.intersect(t))
+    );
+    delegation["context"] = json!(ctx);
+    if let Some(turn) = turn {
+        delegation["request_hash"] = json!(turn.request_hash);
+        delegation["new_turn"] = json!(turn.new_turn);
+    }
+    if serde_json::to_vec(&delegation)
+        .map_err(|_| Error::bad("invalid inbox delegation"))?
+        .len()
+        > 65536
+    {
+        return Err(Error::bad("inbox delegation exceeds storage budget"));
     }
     let now = crate::utc::now_ms();
     // Preserve FIFO if the wall clock steps backwards. Locally allocated IDs break ties.
     tx.prepare_cached(
-        "INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,max(?8,coalesce((SELECT max(created_at) FROM inbox WHERE branch_id=?2),?8)))",
-    )?.execute(params![id,bid,kind,key,body,observations,delegation,now])?;
+        "INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id,terminal_reserved)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,max(?8,coalesce((SELECT max(created_at) FROM inbox WHERE branch_id=?2),?8)),?9,?10)",
+    )?.execute(params![id,bid,kind,key,body,observations,delegation,now,tx.node_id,reserve])?;
+    Proof::Inbox.sign_bound(tx, id.as_str(), origin_cluster.as_deref())?;
     tx.prepare_cached("UPDATE branches SET updated_at=max(updated_at,?2) WHERE id=?1")?
         .execute((bid, now))?;
-    tx.record(crate::cluster::ops::Record::Inbox, &[id.as_str()])?;
     tx.stage_graph();
     Ok(Enqueued::Created(id))
 }
 
-pub fn consume_inbox(tx: &mut DbTx<'_>, bid: BranchId, ids: &[InboxId]) -> Result<()> {
+pub fn consume_inbox(tx: &mut DbTx<'_>, bid: BranchId, ids: &[InboxId]) -> Result<Vec<MessageId>> {
     if ids.len() > PENDING_LIMIT {
         return Err(Error::bad("inbox batch exceeds delivery limit"));
     }
     if ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     tx.savepoint("consume_inbox", |tx| {
         let mut head = graph::single_head(tx, bid)?;
+        let mut saved = Vec::with_capacity(ids.len());
         for &id in ids {
-            head = Some(consume_one(tx, bid, id, head, None)?);
+            let mid = consume_one(tx, bid, id, head, None)?;
+            saved.push(mid);
+            head = Some(mid);
         }
-        Ok(())
+        Ok(saved)
     })
 }
 
@@ -320,9 +419,13 @@ pub(super) fn consume_one(
 ) -> Result<MessageId> {
     let (inbox_kind, mut payload, raw, new_turn): (String, Value, String, bool) = tx.prepare_cached(
         "SELECT kind,payload_json,observations_json,json_extract(delegation_json,'$.new_turn') IS 1
-         FROM inbox WHERE id=?1 AND branch_id=?2 AND consumed_by_message_id IS NULL",
+         FROM inbox WHERE id=?1 AND branch_id=?2 AND withdrawn=0 AND consumed_by_message_id IS NULL",
     )?.query_row((id,bid),|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
         .optional()?.ok_or_else(|| Error::conflict("input was withdrawn or already consumed"))?;
+    // A tool receipt may be published through restart recovery before the next plan opens.
+    if tool_run.is_some() {
+        proofs::authority(tx, Proof::Inbox, id.as_str(), tx.ceiling)?;
+    }
     let kind = if tool_run.is_some() {
         if inbox_kind != "codemode_event" || payload["type"] != "function_call_output" {
             return Err(Error::conflict("expected pending tool result"));
@@ -340,7 +443,7 @@ pub(super) fn consume_one(
     if kind != "tool_result" {
         crate::graph::validate_transition(tx, parent, kind, &payload)?;
     }
-    let mid = inbox_message_id(id);
+    let mid = MessageId::new()?;
     if let Some(parts) = graph::message_parts_mut(kind, &mut payload) {
         media::consume_inbox_parts(tx, id, mid, parts)?;
     }
@@ -350,6 +453,7 @@ pub(super) fn consume_one(
         parent,
         NewMessage {
             id: mid,
+            inbox_id: Some(id),
             kind,
             payload: &payload,
             observations: &observations,
@@ -360,8 +464,7 @@ pub(super) fn consume_one(
         },
     )?;
     tx.prepare_cached(
-        "UPDATE inbox SET consumed_by_message_id=?2,delegation_json=CASE WHEN ?3
-           THEN json_remove(delegation_json,'$.terminal_reserved') ELSE delegation_json END
+        "UPDATE inbox SET consumed_by_message_id=?2,terminal_reserved=CASE WHEN ?3 THEN 0 ELSE terminal_reserved END
          WHERE id=?1 AND consumed_by_message_id IS NULL",
     )?
     .execute((
@@ -369,29 +472,26 @@ pub(super) fn consume_one(
         mid,
         kind == "external_event" && payload["event"] == "completed",
     ))?;
-    if tx.recording()? {
-        tx.append_op(
-            "workspace",
-            "inbox.consume",
-            &json!({"id":id,"branch_id":bid,"message_id":mid}),
-        )?;
-    }
     Ok(mid)
 }
 
 pub fn withdraw_input(tx: &mut DbTx<'_>, bid: BranchId, id: InboxId) -> Result<()> {
-    let changed = tx.prepare_cached("DELETE FROM inbox WHERE id=?1 AND branch_id=?2 AND consumed_by_message_id IS NULL AND kind='user'")?.execute((id,bid))?;
-    if changed == 0 {
+    if !tx
+        .prepare_cached("SELECT 1 FROM inbox WHERE branch_id=? AND id=? AND kind='user'")?
+        .exists((bid, id))?
+    {
         return Err(Error::conflict("only pending user input can be withdrawn"));
     }
-    media::release_inbox_parts(tx, id)?;
-    if tx.recording()? {
-        tx.append_op(
-            "workspace",
-            "inbox.withdraw",
-            &json!({"id":id,"branch_id":bid}),
-        )?;
+    withdraw_pending(tx, id)
+}
+
+pub(crate) fn withdraw_pending(tx: &mut DbTx<'_>, id: InboxId) -> Result<()> {
+    let changed = tx.prepare_cached("UPDATE inbox SET withdrawn=1,withdrawn_by=?2,terminal_reserved=0 WHERE id=?1 AND withdrawn=0 AND consumed_by_message_id IS NULL")?.execute((id,tx.node_id))?;
+    if changed != 1 {
+        return Err(Error::conflict("input was withdrawn or already consumed"));
     }
+    Proof::Withdrawal.sign(tx, id.as_str())?;
+    media::release_inbox_parts(tx, id)?;
     tx.stage_graph();
     Ok(())
 }
@@ -404,7 +504,7 @@ pub fn stage_tool_result(
     payload: &Value,
     observations: &[Observation],
     background: bool,
-) -> Result<MessageId> {
+) -> Result<InboxId> {
     let call: String = tx.prepare_cached("SELECT json_extract(payload_json,'$.call_id') FROM messages WHERE id=? AND branch_origin_id=? AND kind='tool_call'")?.query_row((call_message_id,bid),|r| r.get(0))?;
     graph::validate_prepared_message("tool_result", payload)?;
     if payload["call_id"].as_str() != Some(&call) {
@@ -429,6 +529,7 @@ pub fn stage_tool_result(
             observations,
             key: Some(&key),
             principal: &principal,
+            turn: None,
             delivery: if background {
                 Delivery::Detach
             } else {
@@ -437,7 +538,7 @@ pub fn stage_tool_result(
         },
     )?;
     let (Enqueued::Created(id) | Enqueued::Existing(id)) = saved;
-    Ok(inbox_message_id(id))
+    Ok(id)
 }
 
 #[derive(Clone)]

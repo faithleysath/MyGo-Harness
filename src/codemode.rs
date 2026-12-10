@@ -36,7 +36,7 @@ const DEFAULT_NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
 use crate::utc;
 use crate::{
     App, Error, Result,
-    id::{BranchId, MessageId},
+    id::{BranchId, HistoryId, MessageId},
     store::{BranchStatus, Store, branch, pending_reason},
     tools::Script,
 };
@@ -303,7 +303,7 @@ impl Host {
         }
         io::execute(self, &op, args, data).await
     }
-    pub async fn emit(&self, blocks: Blocks) -> std::result::Result<MessageId, String> {
+    pub async fn emit(&self, blocks: Blocks) -> std::result::Result<HistoryId, String> {
         if self.trigger {
             return Err("branch.emit is not available in trigger_code; return from trigger_code to finish waiting".into());
         }
@@ -425,7 +425,7 @@ impl Call {
         output: &Value,
         background: bool,
         observations: &[crate::graph::Observation],
-    ) -> Result<MessageId> {
+    ) -> Result<HistoryId> {
         ledger::save_tool(tx, self, output, background, observations)
     }
     pub fn reply(&self, store: &mut Store, body: Value) -> Result<()> {
@@ -441,7 +441,7 @@ fn emit_task_event(
     bid: BranchId,
     origin: MessageId,
     blocks: &Blocks,
-) -> Result<MessageId> {
+) -> Result<HistoryId> {
     let task = &s.tasks[&origin];
     let now = Instant::now();
     // Burst of eight events; regain one token every second.
@@ -483,13 +483,13 @@ fn notify_if_idle(s: &Store, bid: BranchId) {
     }
 }
 
-fn notice(s: &mut Store, bid: BranchId, id: MessageId) {
+fn notice(s: &mut Store, bid: BranchId, id: HistoryId) {
     s.wake_waiters(bid);
     if let Err(e) = s.item_saved(bid, id) {
         tracing::warn!(%bid, %id, error=%e, "item notification failed after commit");
     }
 }
-fn event_saved(s: &mut Store, app: &App, bid: BranchId, id: MessageId, notify: bool) {
+fn event_saved(s: &mut Store, app: &App, bid: BranchId, id: HistoryId, notify: bool) {
     notice(s, bid, id);
     if notify
         && !s.closing
@@ -763,7 +763,7 @@ impl Wait {
             .get(&bid)
             .filter(|c| !s.closing && !c.soft.is_cancelled());
         let reply = if let Some(control) = control {
-            if let Some(reason) = pending_reason(&s.conn, bid)? {
+            if let Some(reason) = pending_reason(&s.conn, bid, &s.ceiling)? {
                 let message = match reason {
                     "task_event" => "Queued task event(s) will be delivered in the next step.",
                     "user_message" => "Queued user message(s) will be delivered in the next step.",

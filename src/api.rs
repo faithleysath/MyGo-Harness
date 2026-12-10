@@ -331,7 +331,6 @@ async fn create_branch(
                          status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,attached_extensions_json,attached_extensions_ts)
                      VALUES(?1,?2,?3,?4,?3,?5,?5,?3,?6,?7,?8,?3,?9,?3)",
                 )?.execute(params![id, directory, ts, title, now, model, next.reasoning_effort, next.cache_ttl, json!(extensions)])?;
-                tx.record(crate::cluster::ops::Record::Branch,&[id.as_str()])?;
                 if head.is_some() {
                     crate::graph::set_head(tx, id, head)?;
                     let end = store::max_context_position(tx, id)?;
@@ -435,7 +434,6 @@ pub(crate) async fn patch_branch_local(
                          directory_id=coalesce(?9,directory_id), directory_ts=CASE WHEN ?9 IS NULL THEN directory_ts ELSE ?6 END,
                          updated_at=max(updated_at,?10) WHERE id=?1 AND deleted=0",
                 )?.execute(params![bid, model, next.reasoning_effort, next.cache_ttl, has_selection, ts, title, extensions, directory, now])?;
-                tx.record(crate::cluster::ops::Record::Branch,&[bid.as_str()])?;
                 tx.stage_graph();
                 Ok((branch(tx, bid)?, switched))
             },
