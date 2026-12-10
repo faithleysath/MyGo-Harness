@@ -1498,7 +1498,12 @@ fn try_parse_block<'js>(
                             .is_some_and(|s| super::output::valid_mime(&kind, s)))
                     || (part.contains_key("filename")? && filename.is_none())
                 {
-                    return reject("invalid blob reference metadata");
+                    // This shape names an actual byte source. Invalid metadata must fail
+                    // here, including for a normal return, before the generic JSON fallback.
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "invalid blob reference metadata",
+                    ));
                 }
                 let source = crate::blobs::BlobSource {
                     owner_kind,

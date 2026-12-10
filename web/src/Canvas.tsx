@@ -18,7 +18,7 @@ export interface CanvasViewProps {
   canvasId: string | null;
   branches: BranchInfo[];
   theme: Theme;
-  extensions?: ExtensionSummary[];
+  extensions: ExtensionSummary[];
   activeBranch?: BranchInfo | null;
   focusTarget?: { id: string; nonce: number } | null;
   onEnterCanvas: (directoryId: string | null) => void;
@@ -55,7 +55,6 @@ function DirectoryCanvas({ canvasId, branches, theme, extensions, activeBranch, 
   const [listFile, setListFile] = useState<VfsEntryInfo | null>(null);
   const [data, setData] = useState<CanvasData | null>(null);
   const [error, setError] = useState("");
-  const [localExtensions, setLocalExtensions] = useState<ExtensionSummary[]>([]);
   const [dialog, setDialog] = useState<CanvasDialog | null>(null);
   const [runPlan, setRunPlan] = useState<unknown>(null);
   const [selected, setSelected] = useState("");
@@ -117,20 +116,6 @@ function DirectoryCanvas({ canvasId, branches, theme, extensions, activeBranch, 
     });
     return () => { off(); request.current?.abort(); life.current.abort(); cancelAnimationFrame(frame.current); };
   }, [canvasId, reload]);
-  useEffect(() => {
-    if (extensions) return;
-    let ac: AbortController | undefined;
-    function read() {
-      ac?.abort();
-      const next = new AbortController();
-      ac = next;
-      void apiFetch<ExtensionSummary[]>("/extensions", { signal: next.signal }).then(items => { if (!next.signal.aborted) setLocalExtensions(items); })
-        .catch(() => { if (!next.signal.aborted) setLocalExtensions([]); });
-    }
-    read();
-    const off = listenWorkspace(name => { if (name === "extension.updated" || name === "extension.deleted" || name === "ready" || name === "resync") { setLocalExtensions([]); read(); } });
-    return () => { off(); ac?.abort(); };
-  }, [extensions]);
 
   // Reattach whenever the board DOM is mounted, including a return from the file manager.
   useLayoutEffect(() => {
@@ -171,7 +156,8 @@ function DirectoryCanvas({ canvasId, branches, theme, extensions, activeBranch, 
         : await apiFetch<Placement>("/placements", { method: "POST", body: { directory_id: canvasId, target_kind: card.kind, target_id: card.target, x: card.x, y: card.y, w: card.w, h: card.h, ...patch } });
       if (!life.current.signal.aborted) {
         if (!card.placement) materialized.current.set(card.key, placement);
-        setData(current => current ? { ...current, placements: [...current.placements.filter(p => p.id !== placement.id), placement] } : current);
+        // The SSE reload can already include a newer remote move or deletion.
+        // Publish only authoritative pages to the board; keep this receipt for queued local writes.
       }
       return placement;
     })();
@@ -294,11 +280,11 @@ function DirectoryCanvas({ canvasId, branches, theme, extensions, activeBranch, 
           {wire && <path class="canvas-edge canvas-edge-preview" d={`M${wire.from.x + wire.from.w / 2},${wire.from.y + wire.from.h} L${wire.x},${wire.y}`}/>}
         </svg>
         {visible.map(card => <LiveNodeCard key={card.key} card={card} selected={selected === card.key} dragging={preview?.key === card.key}
-          compact={camera.scale < .32} extensions={extensions || localExtensions} branchId={activeBranch?.id || null} theme={theme} canReference={!!onReferenceEntry}
+          compact={camera.scale < .32} extensions={extensions} branchId={activeBranch?.id || null} theme={theme} canReference={!!onReferenceEntry}
           onSelect={() => setSelected(card.key)} onGesture={(event, mode) => start(event, mode, card)} onAction={act} onToast={onToast} />)}
       </div>
     </div>
-    {dialog && data && <CanvasActionDialog dialog={dialog} cards={cards} data={data} extensions={extensions || localExtensions} persist={persist} onOpenDoc={onOpenDoc} onChanged={reload} onClose={() => setDialog(null)} />}
+    {dialog && data && <CanvasActionDialog dialog={dialog} cards={cards} data={data} extensions={extensions} persist={persist} onOpenDoc={onOpenDoc} onChanged={reload} onClose={() => setDialog(null)} />}
     {runPlan && <ModalDialog open ariaLabel={zh ? "执行计划" : "Run plan"} onClose={() => setRunPlan(null)} className="modal"><div class="modal-body"><pre>{JSON.stringify(runPlan, null, 2)}</pre><button class="btn-ghost btn-sm" onClick={() => setRunPlan(null)}>{t("Close")}</button></div></ModalDialog>}
   </div>;
 }

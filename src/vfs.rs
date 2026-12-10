@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use axum::body::Bytes;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -524,9 +524,21 @@ fn directory_page(
     after: Option<EntryId>,
 ) -> Result<(Vec<VfsEntryInfo>, Option<EntryId>)> {
     const PAGE: usize = 128;
-    let mut stmt = conn.prepare_cached("SELECT id FROM entries INDEXED BY entries_by_kind WHERE kind='dir' AND deleted=0 AND id>coalesce(?1,'') ORDER BY id LIMIT ?2")?;
+    // SQLite's partial kind index orders each kind by local rowid. Seek in that
+    // range using the previous directory's stable ID as the public cursor.
+    let start = match after {
+        None => 0,
+        Some(id) => conn
+            .prepare_cached("SELECT rowid FROM entries WHERE id=? AND kind='dir'")?
+            .query_row([id], |row| row.get::<_, i64>(0))
+            .optional()?
+            .ok_or_else(|| {
+                Error::conflict("directory cursor expired; restart the directory listing")
+            })?,
+    };
+    let mut stmt = conn.prepare_cached("SELECT id FROM entries INDEXED BY entries_by_kind WHERE kind='dir' AND deleted=0 AND rowid>?1 ORDER BY rowid LIMIT ?2")?;
     let mut ids = stmt
-        .query_map(params![after, PAGE as i64 + 1], |row| {
+        .query_map(params![start, PAGE as i64 + 1], |row| {
             row.get::<_, EntryId>(0)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -5,7 +5,7 @@ mod stream;
 mod validation;
 pub(crate) mod wire;
 
-pub(crate) use routes::{MediaPrincipal, download_source, routes, upload_pool_stats};
+pub(crate) use routes::{MediaPrincipal, download_source, routes, source_id, upload_pool_stats};
 pub(super) use stream::MediaBlob;
 pub(crate) use validation::{ValidationCache, check_branch, check_call_input};
 pub(crate) use wire::RequestBodyStats;

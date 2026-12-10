@@ -8740,7 +8740,7 @@
             "name": "directory_index",
             "in": "query",
             "required": false,
-            "description": "List live physical directories across the workspace by ascending entry ID, up to 128 per page. Omit path, directory_id, recursive=true and glob.",
+            "description": "List live physical directories in node-local cursor order, up to 128 per page. Omit path, directory_id, recursive=true and glob.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -8750,7 +8750,7 @@
             "name": "after",
             "in": "query",
             "required": false,
-            "description": "Exclusive entry ID for the next directory_index page. Only accepted with directory_index=true.",
+            "description": "Use the next cursor returned by this node for directory_index=true. A missing or invalidated directory cursor returns 409; restart from the first page.",
             "schema": {
               "$ref": "#/components/schemas/VfsEntryId"
             }
@@ -11643,7 +11643,7 @@
             }
           },
           "403": {
-            "description": "The caller no longer has active membership.",
+            "description": "The caller lacks active membership, or supplied a bare digest in place of an upload source handle.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11979,7 +11979,7 @@
             }
           },
           "403": {
-            "description": "Current peer or local governance denies workspace reads, or the source proof changed during retrieval.",
+            "description": "The request supplied a bare digest in place of a message source, governance denies workspace reads, or the source proof changed during retrieval.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14367,7 +14367,7 @@
         ],
         "operationId": "downloadVfsRevision",
         "summary": "Download the bytes of a file revision",
-        "description": "The entry must be a live file. The response uses the MIME essence recorded for the authorized revision. Source access is rechecked during streaming.",
+        "description": "The entry must be a live file. A bare digest in place of an entry ID returns 403. The response uses the MIME essence recorded for the authorized revision. Source access is rechecked during streaming.",
         "parameters": [
           {
             "name": "id",

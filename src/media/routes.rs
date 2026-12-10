@@ -15,7 +15,7 @@ use super::{LOCAL_PRINCIPAL, MAX_ATTACHMENT_BYTES, MediaBlob, any_concrete_mime,
 use crate::{
     App, Error, Json, Query, Result,
     blobs::{self, BlobSource},
-    id::{MessageId, RevisionId, UploadId},
+    id::RevisionId,
 };
 
 /// Populated by trusted internal dispatch. IPC and the authenticated HTTP listener represent the local user.
@@ -179,18 +179,23 @@ async fn upload(
 
 async fn upload_raw(
     State(app): State<App>,
-    Path(id): Path<UploadId>,
+    Path(id): Path<String>,
     principal: MediaPrincipal,
 ) -> Result<Response> {
-    download_source(&app, &BlobSource::upload(id), &principal.0).await
+    download_source(&app, &BlobSource::upload(source_id(&id)?), &principal.0).await
 }
 
 async fn message_raw(
     State(app): State<App>,
-    Path((id, idx)): Path<(MessageId, usize)>,
+    Path((id, idx)): Path<(String, usize)>,
     principal: MediaPrincipal,
 ) -> Result<Response> {
-    download_source(&app, &BlobSource::message_part(id, idx), &principal.0).await
+    download_source(
+        &app,
+        &BlobSource::message_part(source_id(&id)?, idx),
+        &principal.0,
+    )
+    .await
 }
 
 pub async fn download_source(app: &App, source: &BlobSource, principal: &str) -> Result<Response> {
@@ -312,13 +317,13 @@ struct Save {
     base_revision: Option<RevisionId>,
 }
 
-fn reject_digest(id: &str) -> Result<()> {
+pub(crate) fn source_id<K: crate::id::Prefix>(id: &str) -> Result<crate::id::Id<K>> {
     if blobs::hex_decode_32(id).is_ok() {
         return Err(Error::forbidden(
             "a digest does not grant access to a media source",
         ));
     }
-    Ok(())
+    id.parse().map_err(Error::bad)
 }
 
 async fn save_upload(
@@ -327,8 +332,7 @@ async fn save_upload(
     principal: MediaPrincipal,
     Json(input): Json<Save>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    reject_digest(&id)?;
-    let source = BlobSource::upload(id.parse().map_err(Error::bad)?);
+    let source = BlobSource::upload(source_id(&id)?);
     save(app, source, principal, input).await
 }
 
@@ -338,8 +342,7 @@ async fn save_message_part(
     principal: MediaPrincipal,
     Json(input): Json<Save>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    reject_digest(&id)?;
-    let source = BlobSource::message_part(id.parse().map_err(Error::bad)?, idx);
+    let source = BlobSource::message_part(source_id(&id)?, idx);
     save(app, source, principal, input).await
 }
 

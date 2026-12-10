@@ -107,10 +107,11 @@ struct RawQuery {
 }
 async fn raw(
     State(app): State<App>,
-    Path(id): Path<EntryId>,
+    Path(id): Path<String>,
     Query(q): Query<RawQuery>,
     principal: MediaPrincipal,
 ) -> Result<Response> {
+    let id: EntryId = crate::media::source_id(&id)?;
     let reader = principal.0.clone();
     let rev=app.db.call(move|s|{
         blobs::require_workspace_read(&s.conn,&reader)?;

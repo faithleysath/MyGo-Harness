@@ -891,6 +891,7 @@ function App() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(readRightDrawerOpen);
   const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readRightDrawerWidth);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const docReturnRoute = useRef<WorkspaceRoute>("canvas");
   const [xray, setXRay] = useState<{ branchId: string; runId?: string } | null>(null);
   const openLiveXRay = () => { if (store.activeId) setXRay({ branchId: store.activeId }); };
   const [highlightItem, setHighlightItem] = useState<{ id: string; nonce: number } | null>(null);
@@ -1243,14 +1244,21 @@ function App() {
     void apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(id)}`).then((entry) => {
       if (entry.entry_type === "dir") return handleSelectCanvas(id);
       if (/\.md$/i.test(entry.name)) {
-        navigateRoute("doc", () => { storeSelectCanvas(entry.parent_id); setActiveDocId(id); });
+        navigateRoute("doc", () => {
+          if (route !== "doc") docReturnRoute.current = route;
+          storeSelectCanvas(entry.parent_id);
+          setActiveDocId(id);
+        });
       } else {
         navigateRoute("library", () => { setLibraryTab("vfs"); setLibraryVfsJumpPath(entry.path); });
       }
     }).catch((e) => showToast(errorMessage(e), "danger"));
-  }, [handleSelectCanvas, navigateRoute, setLibraryTab]);
+  }, [route, handleSelectCanvas, navigateRoute, setLibraryTab]);
 
-  const openDoc = useCallback((id: string) => navigateRoute("doc", () => setActiveDocId(id)), [navigateRoute]);
+  const openDoc = useCallback((id: string) => navigateRoute("doc", () => {
+    if (route !== "doc") docReturnRoute.current = route;
+    setActiveDocId(id);
+  }), [route, navigateRoute]);
   const openVfsPath = useCallback((path: string) => {
     navigateRoute("library", () => { setLibraryTab("vfs"); setLibraryVfsJumpPath(path); });
   }, [navigateRoute, setLibraryTab]);
@@ -2006,6 +2014,12 @@ function App() {
                         <CanvasView
                           canvasId={store.activeCanvasId}
                           branches={store.branches}
+                          extensions={store.extensions}
+                          activeBranch={activeBranch}
+                          onCreateBranch={handleCreateBranch}
+                          onReferenceEntry={activeBranch ? entry => {
+                            if (entry.entry_id) handleReferenceNode({ id: entry.entry_id, title: entry.name, kind: entry.entry_type });
+                          } : undefined}
                           theme={resolvedTheme}
                           focusTarget={canvasFocusTarget}
                           onEnterCanvas={handleSelectCanvas}
@@ -2019,7 +2033,7 @@ function App() {
                         <DocPageView
                           key={activeDocId}
                           docId={activeDocId}
-                          onBackToCanvas={() => navigateRoute("canvas")}
+                          onBackToCanvas={() => navigateRoute(docReturnRoute.current)}
                           onReferenceBlock={(blk) => {
                             handleReferenceNode({
                               id: blk.id,
