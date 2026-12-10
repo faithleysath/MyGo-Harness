@@ -2,8 +2,8 @@ use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 
-use super::{INSTRUCTIONS, Input, Protocol};
-use crate::{Error, Result, id::BranchId, media, store::Db, tools};
+use super::{INSTRUCTIONS, Protocol};
+use crate::{Error, Result, plans::Settings, tools};
 
 fn tools_prefix(protocol: Protocol) -> &'static [u8] {
     static CHAT_TOOLS: OnceLock<Vec<u8>> = OnceLock::new();
@@ -123,13 +123,7 @@ pub(super) fn thinking_budget(effort: &str) -> Option<u32> {
     }
 }
 
-pub(super) async fn body(
-    db: Db,
-    bid: BranchId,
-    input: &Input,
-    origin: std::time::Instant,
-    stats: std::sync::Arc<media::RequestBodyStats>,
-) -> Result<media::BuiltBody> {
+pub(super) fn prefix(input: &Settings) -> Result<Vec<u8>> {
     let protocol = input.protocol;
     let mut fields = json!({"model":input.model});
     let effort = input.effort.as_deref();
@@ -179,24 +173,5 @@ pub(super) async fn body(
             &input.system_prompt,
         );
     }
-    media::messages_input(
-        db,
-        media::WireRequest {
-            bid,
-            end: input.end,
-            head: input.wire_head,
-            system_hash: input.system_hash,
-            modalities: input.modalities.clone(),
-            ephemeral_tail: input.ephemeral_tail.clone(),
-            prefix,
-            protocol,
-            provider_id: input.provider_id,
-            model_key: input.model.clone(),
-            cache_ttl: input.cache_ttl.clone(),
-            prev_cache_end: input.prev_cache_end,
-            origin,
-            stats,
-        },
-    )
-    .await
+    Ok(prefix)
 }

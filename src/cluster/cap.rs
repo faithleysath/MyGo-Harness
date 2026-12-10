@@ -26,7 +26,7 @@ use crate::{
         HostError, McpGuard, RemoteCommandProgress, Reply, Stream, StreamResource, files,
         io::{self as cm_io, BODY_LIMIT},
     },
-    id::{BranchId, ItemId},
+    id::{BranchId, MessageId},
 };
 
 const CAP_REQ_HEADER_MAX: usize = 512 * 1024;
@@ -181,8 +181,6 @@ enum CapServerMsg {
         stdout_len: usize,
         stderr_len: usize,
         truncated: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        vfs_sync: Option<Value>,
     },
     Reply {
         value: Value,
@@ -675,6 +673,7 @@ impl CapServer {
                 stream_response,
             } => {
                 self.handle_http_stream(
+                    super::peer_media_principal(&from_peer),
                     method,
                     args,
                     (has_data && !has_upload).then_some(req_body),
@@ -737,9 +736,7 @@ impl CapServer {
             self.handle_proc_call(
                 args,
                 data,
-                from_peer,
-                caller_sessions_r,
-                caller_sessions_w,
+                (caller_sessions_r, caller_sessions_w),
                 send,
                 recv,
                 call_cancel,
@@ -776,7 +773,7 @@ impl CapServer {
                     let prep = if method == "http.request" {
                         cm_io::execute_http_prepared(self.app.codemode.client(), &args, None, data_vec, false).await?
                     } else {
-                        cm_io::execute_mygo_prepared(&self.app, &args, None, data_vec, false).await?
+                        cm_io::execute_mygo_prepared(&self.app, super::peer_media_principal(&from_peer), &args, None, data_vec, false).await?
                     };
                     cm_io::collect_http_body(&method, prep).await
                 } => res,
@@ -799,20 +796,17 @@ impl CapServer {
         Self::send_reply(&mut send, reply).await;
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_proc_call(
         &self,
         args: Value,
         stdin: Option<PermittedBytes>,
-        from_peer: String,
-        caller_sessions_r: bool,
-        caller_sessions_w: bool,
+        (caller_sessions_r, caller_sessions_w): (bool, bool),
         mut send: SendStream,
         mut recv: RecvStream,
         call_cancel: CancellationToken,
     ) {
         let (stdin_vec, _stdin_permit) = unzip_permitted(stdin);
-        let (program, argv, mut cwd) = match cm_io::validate_command(&self.app, &args) {
+        let (program, argv, cwd) = match cm_io::validate_command(&self.app, &args) {
             Ok(validated) => validated,
             Err(e) => {
                 Self::send_err(&mut send, HostError::from(e)).await;
@@ -830,10 +824,9 @@ impl CapServer {
                 return;
             }
             let wants_sync_back = match args.get("vfsMount") {
-                Some(Value::Object(obj)) => obj
-                    .get("syncBack")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
+                Some(Value::Object(obj)) => {
+                    obj.get("syncBack").and_then(Value::as_bool).unwrap_or(true)
+                }
                 _ => true,
             };
             if !caller_sessions_r || (wants_sync_back && !caller_sessions_w) {
@@ -847,18 +840,13 @@ impl CapServer {
                 .await;
                 return;
             }
-            // Pull latest VFS catalog from the calling peer before mounting so recent writes are visible.
-            let _ = self.app.cluster.sync.sync_with_peers(Some(&from_peer)).await;
+            Self::send_err(
+                &mut send,
+                HostError::coded("ENOTSUP", "remote vfsMount requires workspace replication"),
+            )
+            .await;
+            return;
         }
-        let mut effective_args = args.clone();
-        let mount_ctx =
-            match cm_io::prepare_vfs_mount(&self.app, &args, &mut cwd, &mut effective_args).await {
-                Ok(m) => m,
-                Err(e) => {
-                    Self::send_err(&mut send, HostError::from(e)).await;
-                    return;
-                }
-            };
         let cwd_str = cwd.to_string_lossy().into_owned();
         if write_cap_frame(
             &mut send,
@@ -893,13 +881,7 @@ impl CapServer {
         let mut cmd_handle = self.app.workers.spawn(async move {
             let preview = CommandPreview::Remote(&cmd_progress);
             cm_io::execute_command_validated(
-                &program,
-                &argv,
-                &cwd,
-                &effective_args,
-                stdin_vec,
-                cmd_cancel,
-                &preview,
+                &program, &argv, &cwd, &args, stdin_vec, cmd_cancel, &preview,
             )
             .await
         });
@@ -944,18 +926,11 @@ impl CapServer {
             }
         };
 
-        let mut result = match cmd_res {
+        let result = match cmd_res {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(e)) => Err(HostError::from(e)),
             Err(e) => Err(HostError::from(format!("proc.exec worker panicked: {e}"))),
         };
-        if let Ok(ref mut val) = result {
-            if let Err(e) = cm_io::finalize_vfs_mount(&self.app, mount_ctx, val, None).await {
-                result = Err(HostError::from(e));
-            }
-        } else {
-            drop(mount_ctx);
-        }
         match result {
             Ok(val) => {
                 let stdout_bytes = val
@@ -987,7 +962,6 @@ impl CapServer {
                         .get("truncated")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
-                    vfs_sync: val.get("vfs_sync").cloned(),
                 };
                 if write_cap_frame(&mut send, &msg, Some(body.into()))
                     .await
@@ -1016,7 +990,7 @@ impl CapServer {
             .ok_or_else(|| HostError::from("missing branch id for mcp operation"))?
             .parse()
             .map_err(|_| HostError::from("invalid branch id for mcp operation"))?;
-        let origin: ItemId = origin
+        let origin: MessageId = origin
             .as_deref()
             .ok_or_else(|| HostError::from("missing origin id for mcp operation"))?
             .parse()
@@ -1204,6 +1178,7 @@ impl CapServer {
     )]
     async fn handle_http_stream(
         &self,
+        principal: crate::media::MediaPrincipal,
         method: String,
         args: Value,
         data: Option<PermittedBytes>,
@@ -1318,6 +1293,7 @@ impl CapServer {
                 } else {
                     cm_io::execute_mygo_prepared(
                         &self.app,
+                        principal,
                         &args,
                         upload,
                         data_vec,
@@ -1811,7 +1787,6 @@ async fn execute_remote_proc(
                             stdout_len,
                             stderr_len,
                             truncated,
-                            vfs_sync,
                         },
                         body,
                     )) => {
@@ -1829,24 +1804,9 @@ async fn execute_remote_proc(
                         let stdout = String::from_utf8_lossy(&bytes[..stdout_len]).into_owned();
                         let stderr =
                             String::from_utf8_lossy(&bytes[stdout_len..expected_total]).into_owned();
-                        let mut out_val = cm_io::command_output(
+                        let out_val = cm_io::command_output(
                             exit_code, signal, timed_out, stdout, stderr, truncated,
                         );
-                        if let Some(vs) = vfs_sync {
-                            let changed = vs.get("written").and_then(Value::as_u64).unwrap_or(0) > 0
-                                || vs.get("deleted").and_then(Value::as_u64).unwrap_or(0) > 0;
-                            if changed {
-                                let _ = host
-                                    .app
-                                    .cluster
-                                    .sync
-                                    .sync_with_peers(Some(&peer.node_id))
-                                    .await;
-                            }
-                            if let Some(obj) = out_val.as_object_mut() {
-                                obj.insert("vfs_sync".into(), vs);
-                            }
-                        }
                         return Ok(Reply::value(out_val));
                     }
                     Ok((CapServerMsg::Reply { value, has_data }, body)) => {

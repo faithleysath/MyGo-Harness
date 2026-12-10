@@ -581,13 +581,13 @@ impl Model {
     fn check_update(&self, conn: &Connection, id: ModelId, old: &Self) -> Result<()> {
         if (self.provider_id != old.provider_id || self.model_key != old.model_key)
             && conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM llm_calls WHERE model_id=?)",
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE model_id=?)",
                 [id],
                 |r| r.get::<_, bool>(0),
             )?
         {
             return Err(Error::conflict(
-                "provider_id and model_key are fixed after the first call",
+                "provider_id and model_key are fixed after the first run",
             ));
         }
         let fewer_efforts = old
@@ -631,7 +631,7 @@ impl Model {
             if fewer_modalities {
                 if !crate::cluster::ledger::branch_complete(conn, bid)? {
                     return Err(Error::conflict(format!(
-                        "branch {bid} commit history is incomplete locally; sync before removing model input modalities"
+                        "branch {bid} message history is incomplete locally; sync before removing model input modalities"
                     )));
                 }
                 media::check_branch(conn, bid, protocol, &modalities)?;

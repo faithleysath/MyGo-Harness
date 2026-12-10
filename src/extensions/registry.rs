@@ -12,7 +12,14 @@ use crate::{
     store::DbTx,
 };
 
-use super::builtin::{BUILTIN_EXTENSIONS, BuiltinExtension, find_builtin};
+pub(crate) use super::files::sync_file_refs;
+use super::{
+    builtin::find_builtin,
+    files::{
+        FileMeta, MAX_MANIFEST_BYTES, Package, builtin_hash, package_hash, read_metadata,
+        replace_files,
+    },
+};
 
 pub const KNOWN_PERMISSIONS: &[&str] = &[
     "codemode.module",
@@ -149,7 +156,7 @@ pub fn validate_file_path(path: &str) -> Result<()> {
         || path.len() > 256
         || path.starts_with('/')
         || path.contains('\\')
-        || path.contains('\0')
+        || path.chars().any(char::is_control)
         || path
             .split('/')
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
@@ -215,32 +222,6 @@ pub fn validate_manifest(m: &ExtensionManifest) -> Result<()> {
     Ok(())
 }
 
-/// Deterministic content-addressed BLAKE3 hash over canonical `manifest_json` + lexicographically
-/// sorted `(path, content)` entries.
-pub fn compute_content_hash(manifest_json: &str, files: &BTreeMap<String, Vec<u8>>) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"mygo-ext-v1\0manifest\0");
-    hasher.update(&(manifest_json.len() as u64).to_le_bytes());
-    hasher.update(manifest_json.as_bytes());
-    for (path, bytes) in files {
-        hasher.update(b"\0file\0");
-        hasher.update(&(path.len() as u64).to_le_bytes());
-        hasher.update(path.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-    }
-    hasher.finalize().to_hex().to_string()
-}
-
-pub fn builtin_content_hash(b: &BuiltinExtension) -> String {
-    let mut map = BTreeMap::new();
-    for f in b.files {
-        map.insert(f.path.to_owned(), f.content().to_vec());
-    }
-    compute_content_hash(b.manifest_json(), &map)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustStatus {
@@ -258,13 +239,14 @@ pub struct LoadedExtension {
     pub scope: String,
     pub content_hash: String,
     pub actual_hash: String,
+    pub(super) hlc_ts: String,
     pub manifest: ExtensionManifest,
     pub manifest_json: String,
     pub enabled: bool,
     pub auto_attach: bool,
     pub pin_node_id: String,
     pub config: Value,
-    pub files: BTreeMap<String, Vec<u8>>,
+    pub files: BTreeMap<String, FileMeta>,
     pub is_builtin: bool,
     pub trust_status: TrustStatus,
     pub effective_perms: HashSet<String>,
@@ -280,12 +262,6 @@ impl LoadedExtension {
 
     pub fn has_perm(&self, perm: &str) -> bool {
         self.is_trusted() && self.effective_perms.contains(perm)
-    }
-
-    pub fn file_utf8(&self, path: &str) -> Option<String> {
-        self.files
-            .get(path)
-            .and_then(|b| std::str::from_utf8(b).ok().map(str::to_owned))
     }
 }
 
@@ -375,30 +351,6 @@ pub(super) fn encode_file_value(bytes: &[u8]) -> Value {
     }
 }
 
-pub(super) fn decode_file_map(
-    files: &BTreeMap<String, Value>,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
-    for (path, v) in files {
-        validate_file_path(path)?;
-        let bytes = match v {
-            Value::String(s) => s.as_bytes().to_vec(),
-            Value::Object(map) if map.get("base64").and_then(Value::as_str).is_some() => {
-                BASE64_STANDARD
-                    .decode(map["base64"].as_str().unwrap())
-                    .map_err(|e| Error::bad(format!("invalid base64 for {path}: {e}")))?
-            }
-            _ => {
-                return Err(Error::bad(format!(
-                    "file {path} must be a UTF-8 string or {{ base64 }}"
-                )));
-            }
-        };
-        out.insert(path.clone(), bytes);
-    }
-    Ok(out)
-}
-
 pub(super) fn scope_sync_rev(conn: &Connection, scope: &str) -> Result<i64> {
     if scope == "cluster" {
         next_catalog_rev(conn)
@@ -440,9 +392,7 @@ pub fn resolve_trust(
     let requested: HashSet<String> = manifest.permissions.iter().cloned().collect();
 
     // 2. Check exact match against compile-time builtin package.
-    if let Some(b) = find_builtin(ext_id)
-        && builtin_content_hash(b) == actual_hash
-    {
+    if builtin_hash(ext_id) == Some(actual_hash) {
         let mut eff = requested;
         apply_local_ceiling(&mut eff, ceiling);
         return Ok((TrustStatus::Builtin, eff, true));
@@ -490,56 +440,28 @@ pub fn resolve_trust(
     Ok((TrustStatus::PendingApproval, HashSet::new(), false))
 }
 
-fn write_builtin(
-    tx: &mut DbTx<'_>,
-    b: &BuiltinExtension,
-    manifest: &ExtensionManifest,
-    manifest_json: &str,
-    hash: &str,
-    reset: bool,
-) -> Result<()> {
+pub(super) fn write_builtin(tx: &mut DbTx<'_>, package: &Package, reset: bool) -> Result<()> {
+    let manifest = &package.manifest;
+    let scope: String = tx
+        .prepare_cached("SELECT scope FROM extensions WHERE id=?1")?
+        .query_row([&manifest.id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_else(|| "local".into());
     let ts = tx.tick_hlc()?;
-    let upsert_sql = if reset {
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
-         VALUES(?1, 'local', ?2, ?3, ?4, ?5, '', '{}', 0, ?6, 0)
-         ON CONFLICT(id) DO UPDATE SET
-           scope='local',
-           content_hash=excluded.content_hash,
-           manifest_json=excluded.manifest_json,
-           enabled=excluded.enabled,
-           auto_attach=excluded.auto_attach,
-           config_json='{}',
-           deleted=0,
-           hlc_ts=excluded.hlc_ts,
-           sync_rev=0"
-    } else {
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
-         VALUES(?1, 'local', ?2, ?3, ?4, ?5, '', '{}', 0, ?6, 0)
-         ON CONFLICT(id) DO UPDATE SET
-           content_hash=excluded.content_hash,
-           manifest_json=excluded.manifest_json,
-           deleted=0,
-           hlc_ts=excluded.hlc_ts"
-    };
-    tx.prepare_cached(upsert_sql)?.execute(params![
-        b.id,
-        hash,
-        manifest_json,
-        i64::from(manifest.enabled),
-        i64::from(manifest.auto_attach),
-        ts
-    ])?;
-
-    tx.prepare_cached("DELETE FROM extension_files WHERE ext_id=?1")?
-        .execute([b.id])?;
-    for f in b.files {
-        let bytes = f.content();
-        let file_hash = crate::blobs::store_bytes(tx, bytes)?;
-        tx.prepare_cached(
-            "INSERT INTO extension_files(ext_id, path, content_hash, byte_len, local_present, deleted, hlc_ts, sync_rev)
-             VALUES(?1, ?2, ?3, ?4, 1, 0, ?5, 0)",
-        )?
-        .execute(params![b.id, f.path, file_hash.as_slice(), bytes.len() as i64, ts])?;
+    let rev = scope_sync_rev(tx, &scope)?;
+    tx.prepare_cached(
+        "INSERT INTO extensions(id,scope,content_hash,manifest_json,enabled,auto_attach,pin_node_id,config_json,deleted,hlc_ts,sync_rev)
+         VALUES(?1,?2,?3,?4,?5,?6,'','{}',0,?7,?8) ON CONFLICT(id) DO UPDATE SET
+           content_hash=excluded.content_hash,manifest_json=excluded.manifest_json,
+           enabled=CASE WHEN ?9 THEN excluded.enabled ELSE extensions.enabled END,
+           auto_attach=CASE WHEN ?9 THEN excluded.auto_attach ELSE extensions.auto_attach END,
+           pin_node_id=CASE WHEN ?9 THEN '' ELSE extensions.pin_node_id END,
+           config_json=CASE WHEN ?9 THEN '{}' ELSE extensions.config_json END,
+           deleted=0,hlc_ts=excluded.hlc_ts,sync_rev=excluded.sync_rev",
+    )?.execute(params![manifest.id,scope,package.hash,package.manifest_json,manifest.enabled,manifest.auto_attach,ts,rev,reset])?;
+    replace_files(tx, &manifest.id, &scope, &ts, &package.files)?;
+    if scope == "cluster" {
+        tx.stage_catalog();
     }
 
     let perms_json = serde_json::to_string(&manifest.permissions).unwrap_or_else(|_| "[]".into());
@@ -553,23 +475,18 @@ fn write_builtin(
            approved_at=excluded.approved_at,
            approved_by='builtin'",
     )?
-    .execute(params![b.id, hash, perms_json, now])?;
+    .execute(params![manifest.id, package.hash, perms_json, now])?;
     Ok(())
 }
 
 /// Seeds built-in JS extensions on daemon startup (or upgrades untouched builtins when binary updates).
 /// If a user has overridden or explicitly deleted a builtin extension, their choice is preserved.
-pub fn ensure_builtins_seeded(tx: &mut DbTx<'_>) -> Result<()> {
-    for b in BUILTIN_EXTENSIONS {
-        let hash = builtin_content_hash(b);
-        let manifest_json = b.manifest_json();
-        let manifest: ExtensionManifest = serde_json::from_str(manifest_json)
-            .map_err(|e| Error::internal(format!("invalid builtin manifest {}: {e}", b.id)))?;
-        validate_manifest(&manifest)?;
-
+pub(super) fn ensure_builtins_seeded(tx: &mut DbTx<'_>, packages: &[Package]) -> Result<()> {
+    for package in packages {
+        let id = &package.manifest.id;
         let existing: Option<(String, i64)> = tx
             .prepare_cached("SELECT content_hash, deleted FROM extensions WHERE id=?1")?
-            .query_row([b.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
 
         let should_seed = match existing {
@@ -579,29 +496,17 @@ pub fn ensure_builtins_seeded(tx: &mut DbTx<'_>) -> Result<()> {
                 // Only auto-refresh if previously marked builtin in local_ext_trust and hash changed.
                 let prev_builtin: Option<String> = tx
                     .prepare_cached("SELECT approved_by FROM local_ext_trust WHERE ext_id=?1")?
-                    .query_row([b.id], |r| r.get(0))
+                    .query_row([id], |r| r.get(0))
                     .optional()?;
-                prev_builtin.as_deref() == Some("builtin") && old_hash != hash
+                prev_builtin.as_deref() == Some("builtin") && old_hash != package.hash
             }
         };
 
         if should_seed {
-            write_builtin(tx, b, &manifest, manifest_json, &hash, false)?;
+            write_builtin(tx, package, false)?;
         }
     }
     Ok(())
-}
-
-/// Restores a built-in extension back to its embedded factory copy.
-pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
-    let b = find_builtin(ext_id)
-        .ok_or_else(|| Error::bad(format!("{ext_id} is not a built-in extension")))?;
-    let hash = builtin_content_hash(b);
-    let manifest_json = b.manifest_json();
-    let manifest: ExtensionManifest = serde_json::from_str(manifest_json)
-        .map_err(|e| Error::internal(format!("invalid builtin manifest: {e}")))?;
-    write_builtin(tx, b, &manifest, manifest_json, &hash, true)?;
-    Ok(hash)
 }
 
 pub fn load_extension(
@@ -609,51 +514,55 @@ pub fn load_extension(
     ext_id: &str,
     ceiling: &LocalCapCeiling,
 ) -> Result<Option<LoadedExtension>> {
-    let row: Option<(String, String, String, i64, i64, String, String)> = conn
+    let row = conn
         .prepare_cached(
-            "SELECT scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json
+            "SELECT scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, hlc_ts
              FROM extensions WHERE id=?1 AND deleted=0",
         )?
         .query_row([ext_id], |r| {
             Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, bool>(4)?,
                 r.get(5)?,
-                r.get(6)?,
+                r.get::<_, String>(6)?,
+                r.get(7)?,
             ))
         })
         .optional()?;
-    let Some((scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json)) =
-        row
+    let Some((
+        scope,
+        content_hash,
+        manifest_json,
+        enabled,
+        auto_attach,
+        pin_node_id,
+        config_json,
+        hlc_ts,
+    )) = row
     else {
         return Ok(None);
     };
 
+    if manifest_json.len() > MAX_MANIFEST_BYTES || config_json.len() > MAX_MANIFEST_BYTES {
+        return Err(Error::bad("extension manifest or config exceeds 64 KiB"));
+    }
     let manifest: ExtensionManifest = serde_json::from_str(&manifest_json)
         .map_err(|e| Error::internal(format!("corrupt manifest for {ext_id}: {e}")))?;
 
-    let mut files = BTreeMap::new();
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT f.path, b.data
-             FROM extension_files f
-             LEFT JOIN blobs b ON b.content_hash = f.content_hash
-             WHERE f.ext_id=?1 AND f.deleted=0
-             ORDER BY f.path",
-        )?;
-        let mut rows = stmt.query([ext_id])?;
-        while let Some(r) = rows.next()? {
-            let path: String = r.get(0)?;
-            if let Some(bytes) = r.get::<_, Option<Vec<u8>>>(1)? {
-                files.insert(path, bytes);
-            }
-        }
+    validate_manifest(&manifest)?;
+    if manifest.id != ext_id {
+        return Err(Error::conflict(
+            "extension identity differs from its manifest",
+        ));
     }
-
-    let actual_hash = compute_content_hash(&manifest_json, &files);
+    let files = read_metadata(conn, ext_id, &scope, manifest_json.len())?;
+    let actual_hash = package_hash(
+        &manifest_json,
+        files.iter().map(|(path, file)| (path.as_str(), *file)),
+    );
     let (trust_status, effective_perms, is_builtin) = resolve_trust(
         conn,
         ext_id,
@@ -671,10 +580,11 @@ pub fn load_extension(
         scope,
         content_hash,
         actual_hash,
+        hlc_ts,
         manifest,
         manifest_json,
-        enabled: enabled != 0,
-        auto_attach: auto_attach != 0,
+        enabled,
+        auto_attach,
         pin_node_id,
         config,
         files,
@@ -688,14 +598,21 @@ pub fn list_extensions(
     conn: &Connection,
     ceiling: &LocalCapCeiling,
 ) -> Result<Vec<LoadedExtension>> {
-    let mut ids = Vec::new();
-    {
-        let mut stmt =
-            conn.prepare_cached("SELECT id FROM extensions WHERE deleted=0 ORDER BY id ASC")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            ids.push(r.get::<_, String>(0)?);
-        }
+    list_packages(conn, ceiling, false)
+}
+
+pub(super) fn list_packages(
+    conn: &Connection,
+    ceiling: &LocalCapCeiling,
+    catalog_only: bool,
+) -> Result<Vec<LoadedExtension>> {
+    const MAX_PACKAGES: usize = 256;
+    let ids = conn
+        .prepare_cached("SELECT id FROM extensions WHERE deleted=0 AND (NOT ?2 OR scope='cluster') ORDER BY id LIMIT ?1")?
+        .query_map(params![MAX_PACKAGES as i64 + 1,catalog_only], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if ids.len() > MAX_PACKAGES {
+        return Err(Error::bad("extension catalog exceeds 256 packages"));
     }
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
@@ -792,44 +709,50 @@ pub fn resolve_optional_branch_extensions(
     Ok(active)
 }
 
-/// Inserts or updates an extension package in DB (computes deterministic BLAKE3 content_hash,
-/// writes file bytes into unified `blobs`). Does NOT auto-approve; caller must approve separately
-/// via local trust or Admin governance.
+/// Installs a verified package and its complete file set in the same transaction.
 #[allow(
     clippy::too_many_arguments,
     reason = "atomic extension upsert writes manifest, flags, pin, config, files, and HLC state together"
 )]
-pub fn upsert_extension(
+pub(super) fn upsert_extension(
     tx: &mut DbTx<'_>,
-    manifest: &ExtensionManifest,
-    manifest_json: &str,
-    files: &BTreeMap<String, Vec<u8>>,
+    package: &Package,
     scope: &str,
     enabled_opt: Option<bool>,
     auto_attach_opt: Option<bool>,
     pin_node_id: Option<&str>,
     config_json: Option<&str>,
-) -> Result<String> {
-    validate_manifest(manifest)?;
+) -> Result<()> {
+    let manifest = &package.manifest;
     if !matches!(scope, "local" | "cluster") {
         return Err(Error::bad("scope must be 'local' or 'cluster'"));
     }
-    for (p, bytes) in files {
-        validate_file_path(p)?;
-        if bytes.len() > 2 * 1024 * 1024 {
-            return Err(Error::bad(format!(
-                "extension file {p} exceeds 2 MiB limit"
-            )));
+    let previous: Option<String> = tx
+        .prepare_cached("SELECT scope FROM extensions WHERE id=?1")?
+        .query_row([&manifest.id], |r| r.get(0))
+        .optional()?;
+    match (previous.as_deref(), scope) {
+        (Some("cluster"), "local") => {
+            return Err(Error::conflict(
+                "a catalog extension retains its identity; choose a new id for the local copy",
+            ));
         }
+        (Some("local"), "cluster") => {
+            // Only explicitly supplied files become public to catalog peers, including their names.
+            tx.prepare_cached("DELETE FROM extension_files WHERE ext_id=?1")?
+                .execute([&manifest.id])?;
+        }
+        _ => (),
     }
-    let content_hash = compute_content_hash(manifest_json, files);
     let ts = tx.tick_hlc()?;
     let rev = scope_sync_rev(tx, scope)?;
     let enabled = enabled_opt.unwrap_or(manifest.enabled);
     let auto_attach = auto_attach_opt.unwrap_or(manifest.auto_attach);
     let pin = pin_node_id.unwrap_or("");
     let cfg = config_json.unwrap_or("{}");
-    if serde_json::from_str::<Value>(cfg).is_err_and(|_| true) {
+    if cfg.len() > MAX_MANIFEST_BYTES
+        || !serde_json::from_str::<Value>(cfg).is_ok_and(|v| v.is_object())
+    {
         return Err(Error::bad("config_json must be valid JSON object"));
     }
 
@@ -851,8 +774,8 @@ pub fn upsert_extension(
     .execute(params![
         manifest.id,
         scope,
-        content_hash,
-        manifest_json,
+        package.hash,
+        package.manifest_json,
         i64::from(enabled),
         i64::from(auto_attach),
         pin,
@@ -861,54 +784,10 @@ pub fn upsert_extension(
         rev
     ])?;
 
-    // Mark removed files deleted (preserving tombstone sync for cluster scope) and upsert current files.
-    let mut existing_paths = Vec::new();
-    {
-        let mut stmt =
-            tx.prepare_cached("SELECT path FROM extension_files WHERE ext_id=?1 AND deleted=0")?;
-        let mut rows = stmt.query([&manifest.id])?;
-        while let Some(r) = rows.next()? {
-            existing_paths.push(r.get::<_, String>(0)?);
-        }
-    }
-    let empty_hash = *blake3::hash(b"").as_bytes();
-    for old_path in existing_paths {
-        if !files.contains_key(&old_path) {
-            let frev = scope_sync_rev(tx, scope)?;
-            tx.prepare_cached(
-                "UPDATE extension_files SET deleted=1, content_hash=?3, byte_len=0, local_present=1, hlc_ts=?4, sync_rev=?5
-                 WHERE ext_id=?1 AND path=?2",
-            )?
-            .execute(params![manifest.id, old_path, empty_hash.as_slice(), ts, frev])?;
-        }
-    }
-
-    for (path, bytes) in files {
-        let file_hash = crate::blobs::store_bytes(tx, bytes)?;
-        let frev = scope_sync_rev(tx, scope)?;
-        tx.prepare_cached(
-            "INSERT INTO extension_files(ext_id, path, content_hash, byte_len, local_present, deleted, hlc_ts, sync_rev)
-             VALUES(?1, ?2, ?3, ?4, 1, 0, ?5, ?6)
-             ON CONFLICT(ext_id, path) DO UPDATE SET
-               content_hash=excluded.content_hash,
-               byte_len=excluded.byte_len,
-               local_present=1,
-               deleted=0,
-               hlc_ts=excluded.hlc_ts,
-               sync_rev=excluded.sync_rev",
-        )?
-        .execute(params![
-            manifest.id,
-            path,
-            file_hash.as_slice(),
-            bytes.len() as i64,
-            ts,
-            frev
-        ])?;
-    }
+    replace_files(tx, &manifest.id, scope, &ts, &package.files)?;
 
     if scope == "cluster" {
         tx.stage_catalog();
     }
-    Ok(content_hash)
+    Ok(())
 }

@@ -1,0 +1,296 @@
+use super::*;
+use rusqlite::params;
+
+pub(super) async fn load(app: &App, pid: PlanId) -> Result<Frozen> {
+    let _permit = DOCUMENT_READERS
+        .acquire()
+        .await
+        .map_err(|_| Error::internal("plan reader stopped"))?;
+    let (hash,state,bytes,owner,model,protocol,fp)=app.db.call(move|s|{
+        let (hash,state,expires,version,owner,model,protocol,fp)=s.conn.prepare_cached(
+            "SELECT segments_blob_hash,state,expires_at,renderer_version,branch_id,model_id,protocol,deps_fingerprint FROM input_plans WHERE id=?",
+        )?.query_row([pid],|r|Ok((r.get::<_,[u8;32]>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,i64>(3)?,r.get::<_,BranchId>(4)?,r.get::<_,ModelId>(5)?,r.get::<_,Protocol>(6)?,r.get::<_,String>(7)?)))?;
+        if state=="expired" || (state=="staged" && expires.is_some_and(|t|t<=crate::utc::now_ms())){return Err(Error::conflict("staged plan expired"));}
+        if version!=VERSION {return Err(Error::conflict("unsupported frozen plan renderer version"));}
+        let root=blobs::lookup_ref(&s.conn,"plan",pid.as_str(),"segments")?.ok_or_else(||Error::conflict("plan segment root is missing"))?;
+        if root.hash!=hash || root.byte_len<0 || root.byte_len as usize>MAX_DOCUMENT_BYTES{return Err(Error::conflict("invalid plan segment root"));}
+        Ok((hash,state,root.byte_len as usize,owner,model,protocol,fp))
+    }).await?;
+    let mut buf = Vec::with_capacity(bytes);
+    while buf.len() < bytes {
+        let offset = buf.len();
+        let chunk = app
+            .db
+            .call(move |s| {
+                blobs::read_slice(&s.conn, &hash, offset, (bytes - offset).min(256 * 1024))
+            })
+            .await?;
+        if chunk.is_empty() {
+            return Err(Error::conflict("truncated plan segment blob"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let doc = blocking(move || {
+        if blake3::hash(&buf).as_bytes() != &hash {
+            return Err(Error::conflict("corrupt plan segment blob"));
+        }
+        let doc: Document = serde_json::from_slice(&buf).map_err(invalid_json)?;
+        doc.wire.validate()?;
+        if doc.branch_id != owner
+            || doc.settings.model_id != model
+            || doc.settings.protocol != protocol
+            || doc.fingerprint != fp
+        {
+            return Err(Error::conflict("frozen plan metadata mismatch"));
+        }
+        if doc.base.inbox.len() > 128
+            || doc.media_sources.len() > MAX_MEDIA
+            || doc.dependencies.len() > 256
+            || doc.base.end < 0
+            || doc.base.end as usize > MAX_ROWS
+        {
+            return Err(Error::conflict("invalid plan source metadata"));
+        }
+        Ok(Arc::new(doc))
+    })
+    .await?;
+    Ok(Frozen {
+        id: pid,
+        doc,
+        blob: None,
+        state: Some(state),
+    })
+}
+
+pub(super) fn insert_plan(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    frozen: &Frozen,
+    media: &MediaInputs,
+    expires: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    let d = &frozen.doc;
+    let blob = frozen
+        .blob
+        .as_ref()
+        .ok_or_else(|| Error::internal("missing compiled segments"))?;
+    let hash = blobs::store_prepared(tx, blob)?;
+    tx.prepare_cached("INSERT INTO input_plans(id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,deps_fingerprint,est_input_tokens,state,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![frozen.id,bid,d.base.head,json!(d.base.inbox),d.settings.model_id,d.settings.protocol,VERSION,hash.as_slice(),d.fingerprint,d.wire.est_tokens() as i64,if expires.is_some(){"staged"}else{"committed"},expires,now])?;
+    let root = blobs::ResolvedBlobRef {
+        hash,
+        byte_len: blob.len() as i64,
+        mime_type: "application/json".into(),
+        filename: "segments.json".into(),
+    };
+    blobs::put_ref(
+        tx,
+        "plan",
+        frozen.id.as_str(),
+        "segments",
+        &root,
+        "workspace",
+    )?;
+    for (i, r) in d.wire.media.iter().enumerate() {
+        blobs::put_ref(
+            tx,
+            "plan",
+            frozen.id.as_str(),
+            &format!("media:{i}"),
+            media.root(r)?,
+            "workspace",
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn expire_staged(tx: &mut DbTx<'_>, now: i64, limit: usize) -> Result<usize> {
+    let ids=tx.prepare_cached("SELECT id FROM input_plans WHERE state='staged' AND expires_at<=? ORDER BY expires_at LIMIT ?")?.query_map((now,limit.min(128) as i64),|r|r.get::<_,PlanId>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &ids {
+        tx.prepare_cached("UPDATE input_plans SET state='expired' WHERE id=? AND state='staged'")?
+            .execute([id])?;
+        tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='plan' AND owner_id=?")?
+            .execute([id])?;
+    }
+    Ok(ids.len())
+}
+
+pub(crate) fn begin_attempt(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    frozen: Frozen,
+    ceiling: &LocalCapCeiling,
+    principal: &str,
+) -> Result<(model::Input, Vec<MessageId>)> {
+    let now = crate::utc::now_ms();
+    let id = frozen.id;
+    let doc = &frozen.doc;
+    let existing = if frozen.state.is_some() {
+        Some(
+            tx.prepare_cached("SELECT branch_id,state,expires_at FROM input_plans WHERE id=?")?
+                .query_row([id], |r| {
+                    Ok((
+                        r.get::<_, BranchId>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
+    if let Some((owner, state, expires)) = &existing {
+        if *owner != bid {
+            return Err(Error::not_found("plan not found for this branch"));
+        }
+        if state == "expired" || (state == "staged" && expires.is_some_and(|t| t <= now)) {
+            return Err(Error::conflict("staged plan expired"));
+        }
+        if state == "committed" {
+            if frozen.state.as_deref() != Some("committed") {
+                return Err(Error::conflict("staged plan was already sent"));
+            }
+            return retry_with(tx, bid, id, doc, principal).map(|input| (input, Vec::new()));
+        }
+    }
+    let media = doc.verify(tx, bid, ceiling)?;
+    if existing.is_some() {
+        let changed=tx.prepare_cached("UPDATE input_plans SET state='committed',expires_at=NULL WHERE id=? AND state='staged' AND expires_at>?")?.execute((id,now))?;
+        if changed != 1 {
+            return Err(Error::conflict("staged plan expired or was sent"));
+        }
+    } else {
+        insert_plan(tx, bid, &frozen, &media, None, now)?;
+    }
+    let run = RunId::new()?;
+    let mut contributors = BTreeSet::new();
+    for inbox_id in &doc.base.inbox {
+        let p:Option<String>=tx.prepare_cached("SELECT json_extract(delegation_json,'$.principal') FROM inbox WHERE branch_id=? AND id=?")?.query_row((bid,inbox_id),|r|r.get(0))?;
+        if let Some(p) = p {
+            contributors.insert(p);
+        }
+    }
+    crate::store::consume_inbox(tx, bid, &doc.base.inbox)?;
+    let mut saved = doc
+        .base
+        .inbox
+        .iter()
+        .copied()
+        .map(crate::store::inbox_message_id)
+        .collect::<Vec<_>>();
+    if let Some(delta) = &doc.delta {
+        let parent = crate::graph::single_head(tx, bid)?;
+        let mid = doc
+            .actual_head(id)?
+            .ok_or_else(|| Error::internal("missing delta message id"))?;
+        let mut body = delta.payload.clone();
+        if let Some(parts) = body.get_mut("content") {
+            crate::media::bind_message_parts(tx, mid, parts, crate::media::LOCAL_PRINCIPAL)?;
+        }
+        crate::graph::append_prepared(
+            tx,
+            bid,
+            parent,
+            crate::graph::NewMessage {
+                id: mid,
+                kind: "context_delta",
+                payload: &body,
+                observations: &delta.observations,
+                origins: &[],
+                run_id: Some(run),
+                turn_id: None,
+                send_to_llm: true,
+            },
+        )?;
+        saved.push(mid);
+    }
+    let delegation = json!({"principal":principal,"executor_node_id":tx.node_id,"input_principals":contributors});
+    Ok((open(tx, bid, id, doc, run, 1, &delegation)?, saved))
+}
+
+pub(crate) async fn retry(
+    app: &App,
+    bid: BranchId,
+    pid: PlanId,
+    generation: u64,
+) -> Result<model::Input> {
+    let frozen = load(app, pid).await?;
+    app.db
+        .write_for_run(
+            bid,
+            generation,
+            move |tx| retry_with(tx, bid, pid, &frozen.doc, "automatic_retry"),
+            |_, v| Ok(v),
+        )
+        .await
+}
+fn retry_with(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    pid: PlanId,
+    d: &Document,
+    principal: &str,
+) -> Result<model::Input> {
+    let (no,outcome,mut delegation):(i64,String,Value)=tx.prepare_cached("SELECT attempt_no,outcome,delegation_json FROM runs WHERE branch_id=? AND plan_id=? ORDER BY attempt_no DESC LIMIT 1")?.query_row((bid,pid),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    if !matches!(outcome.as_str(), "unknown" | "error" | "cancelled") {
+        return Err(Error::conflict("run is already running or completed"));
+    }
+    if crate::graph::single_head(tx, bid)? != d.actual_head(pid)? {
+        return Err(Error::conflict(
+            "branch advanced after this attempt; retry would duplicate or overwrite its outputs",
+        ));
+    }
+    if let Some(obj) = delegation.as_object_mut() {
+        obj.insert("retried_by".into(), json!(principal));
+    }
+    open(
+        tx,
+        bid,
+        pid,
+        d,
+        RunId::new()?,
+        no.checked_add(1)
+            .ok_or_else(|| Error::conflict("attempt counter overflow"))?,
+        &delegation,
+    )
+}
+fn open(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    pid: PlanId,
+    d: &Document,
+    run: RunId,
+    no: i64,
+    delegation: &Value,
+) -> Result<model::Input> {
+    let now = crate::utc::now_ms();
+    let (endpoint, model) = source::transport_fingerprints(tx, d.settings.model_id)?;
+    if endpoint != d.settings.endpoint_fingerprint || model != d.settings.model_fingerprint {
+        return Err(Error::conflict(
+            "frozen provider endpoint or model capabilities changed; compile a new plan",
+        ));
+    }
+    let (url,key,book):(String,Option<String>,_)=tx.prepare_cached("SELECT p.base_url,p.api_key,m.pricing FROM llm_providers p JOIN llm_models m ON m.provider_id=p.id WHERE p.id=? AND m.id=? AND p.protocol=? AND m.model_key=? AND m.archived_at IS NULL AND p.archived_at IS NULL")?.query_row(params![d.settings.provider_id,d.settings.model_id,d.settings.protocol,d.settings.model],|r|Ok((r.get(0)?,r.get(1)?,crate::pricing::compiled_book(r,2)?))).optional()?.ok_or_else(||Error::conflict("frozen plan provider or model is unavailable"))?;
+    let pricing = book.as_ref().and_then(|b| crate::pricing::snapshot(b, now));
+    let head = crate::graph::single_head(tx, bid)?;
+    if head != d.actual_head(pid)? {
+        return Err(Error::conflict(
+            "inbox consumption did not produce the sealed input head",
+        ));
+    }
+    let end = crate::store::max_context_position(tx, bid)?;
+    tx.prepare_cached("INSERT INTO runs(id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot) VALUES(?,?,?,?,?,?,?,'running',?,?,?,?,?)")?.execute(params![run,bid,pid,delegation,no,end,tx.node_id,d.settings.model_id,d.settings.effort,d.settings.cache_ttl,now,pricing])?;
+    Ok(model::Input {
+        call_id: run,
+        plan_id: pid,
+        head,
+        model: d.settings.model.clone(),
+        provider_id: d.settings.provider_id,
+        protocol: d.settings.protocol,
+        cache_ttl: d.settings.cache_ttl.clone(),
+        base_url: url,
+        api_key: key,
+        wire: d.wire.clone(),
+        prefix_bytes: d.local_prefix_bytes,
+    })
+}

@@ -67,7 +67,7 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 11;
+pub const CLUSTER_WIRE_VERSION: u16 = 12;
 const MAX_WITNESS_SESSIONS: usize = 4;
 const MAX_JOIN_PROXY_SESSIONS: usize = 4;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
@@ -2317,7 +2317,7 @@ impl ClusterNet {
                             }
                             Err(e) => {
                                 conn.close(1u32.into(), b"stream open failed");
-                                last_err = Some(Error(
+                                last_err = Some(Error::new(
                                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                                     format!("join stream open failed: {e}"),
                                 ));
@@ -2327,14 +2327,14 @@ impl ClusterNet {
                 }
                 Ok(Err(e)) => {
                     self.dns.invalidate(&issuer_stub.domain);
-                    last_err = Some(Error(
+                    last_err = Some(Error::new(
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         format!("ticket issuer unreachable: {e}"),
                     ));
                 }
                 Err(_) => {
                     self.dns.invalidate(&issuer_stub.domain);
-                    last_err = Some(Error(
+                    last_err = Some(Error::new(
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         "timed out reaching ticket issuer".into(),
                     ));
@@ -2372,7 +2372,7 @@ impl ClusterNet {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => {
                     self.dns.invalidate(&bp.domain);
-                    last_err = Some(Error(
+                    last_err = Some(Error::new(
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         format!("bootstrap peer unreachable: {e}"),
                     ));
@@ -2380,7 +2380,7 @@ impl ClusterNet {
                 }
                 Err(_) => {
                     self.dns.invalidate(&bp.domain);
-                    last_err = Some(Error(
+                    last_err = Some(Error::new(
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         "timed out reaching bootstrap peer".into(),
                     ));
@@ -2441,7 +2441,7 @@ impl ClusterNet {
         }
 
         Err(last_err.unwrap_or_else(|| {
-            Error(
+            Error::new(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "ticket issuer and all bootstrap peers unreachable".into(),
             )
@@ -2483,7 +2483,7 @@ impl ClusterNet {
         let challenge = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_auth(recv))
             .await
             .map_err(|_| {
-                Error(
+                Error::new(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     "join handshake timed out".into(),
                 )
@@ -2515,7 +2515,7 @@ impl ClusterNet {
                 conn.close(1u32.into(), b"join rejected");
                 let msg = reason.unwrap_or_else(|| "ticket rejected by issuer".into());
                 if msg.starts_with("proxy:") {
-                    return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg));
+                    return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg));
                 }
                 return Err(Error::conflict(msg));
             }
@@ -2608,16 +2608,16 @@ impl ClusterNet {
                     "ticket issuer could not admit this peer".into()
                 })))
             }
-            Ok(Ok(_)) => Err(Error(
+            Ok(Ok(_)) => Err(Error::new(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "unexpected admission response".into(),
             )),
             Ok(Err(e)) => Err(if e.0 == axum::http::StatusCode::BAD_REQUEST {
                 Error::conflict(e.1)
             } else {
-                Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, e.1)
+                Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, e.1)
             }),
-            Err(_) => Err(Error(
+            Err(_) => Err(Error::new(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "cluster admission timed out".into(),
             )),

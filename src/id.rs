@@ -39,90 +39,26 @@ pub trait Prefix: 'static {
     const LABEL: &'static str;
 }
 
-pub enum Provider {}
-impl Prefix for Provider {
-    const PREFIX: &'static [u8; 3] = b"prv";
-    const LABEL: &'static str = "prv";
+macro_rules! define_ids {
+    ($(($kind:ident, $alias:ident, $prefix:literal)),+ $(,)?) => {$(
+        pub enum $kind {}
+        impl Prefix for $kind {
+            const PREFIX: &'static [u8; 3] = $prefix.as_bytes().first_chunk().unwrap();
+            const LABEL: &'static str = $prefix;
+        }
+        pub type $alias = Id<$kind>;
+    )+};
 }
 
-pub enum Model {}
-impl Prefix for Model {
-    const PREFIX: &'static [u8; 3] = b"mdl";
-    const LABEL: &'static str = "mdl";
+define_ids! {
+    (Provider, ProviderId, "prv"), (Model, ModelId, "mdl"),
+    (McpServer, McpServerId, "mcp"), (Branch, BranchId, "brn"),
+    (Entry, EntryId, "ent"), (Revision, RevisionId, "rev"),
+    (Snapshot, SnapshotId, "snp"), (Placement, PlacementId, "plc"),
+    (Comment, CommentId, "cmt"), (Link, LinkId, "lnk"),
+    (Message, MessageId, "msg"), (Inbox, InboxId, "inb"),
+    (Plan, PlanId, "pln"), (Run, RunId, "run"), (Upload, UploadId, "upl"),
 }
-
-pub enum McpServer {}
-impl Prefix for McpServer {
-    const PREFIX: &'static [u8; 3] = b"mcp";
-    const LABEL: &'static str = "mcp";
-}
-
-pub enum Branch {}
-impl Prefix for Branch {
-    const PREFIX: &'static [u8; 3] = b"brn";
-    const LABEL: &'static str = "brn";
-}
-
-pub enum Call {}
-impl Prefix for Call {
-    const PREFIX: &'static [u8; 3] = b"cal";
-    const LABEL: &'static str = "cal";
-}
-
-pub enum Attachment {}
-impl Prefix for Attachment {
-    const PREFIX: &'static [u8; 3] = b"att";
-    const LABEL: &'static str = "att";
-}
-
-pub enum Item {}
-impl Prefix for Item {
-    const PREFIX: &'static [u8; 3] = b"itm";
-    const LABEL: &'static str = "itm";
-}
-
-pub enum Commit {}
-impl Prefix for Commit {
-    const PREFIX: &'static [u8; 3] = b"cmt";
-    const LABEL: &'static str = "cmt";
-}
-
-pub enum Block {}
-impl Prefix for Block {
-    const PREFIX: &'static [u8; 3] = b"blk";
-    const LABEL: &'static str = "blk";
-}
-
-pub enum BlockComment {}
-impl Prefix for BlockComment {
-    const PREFIX: &'static [u8; 3] = b"bcm";
-    const LABEL: &'static str = "bcm";
-}
-
-pub enum VfsSnapshot {}
-impl Prefix for VfsSnapshot {
-    const PREFIX: &'static [u8; 3] = b"vsn";
-    const LABEL: &'static str = "vsn";
-}
-
-pub enum Pointer {}
-impl Prefix for Pointer {
-    const PREFIX: &'static [u8; 3] = b"ptr";
-    const LABEL: &'static str = "ptr";
-}
-
-pub type ProviderId = Id<Provider>;
-pub type ModelId = Id<Model>;
-pub type McpServerId = Id<McpServer>;
-pub type BranchId = Id<Branch>;
-pub type CallId = Id<Call>;
-pub type AttachmentId = Id<Attachment>;
-pub type ItemId = Id<Item>;
-pub type CommitId = Id<Commit>;
-pub type BlockId = Id<Block>;
-pub type BlockCommentId = Id<BlockComment>;
-pub type VfsSnapshotId = Id<VfsSnapshot>;
-pub type PointerId = Id<Pointer>;
 
 pub struct Id<K: Prefix> {
     bytes: [u8; 30],
@@ -248,19 +184,22 @@ pub(crate) fn observe_id<K: Prefix>(id: Id<K>) {
 
 /// Advances the monotonic UUIDv7 generator past all TypeIDs and cursors already committed in SQLite.
 pub fn seed_from_db(conn: &Connection) -> Result<()> {
-    const QUERIES: [&str; 12] = [
+    const QUERIES: &[&str] = &[
         "SELECT max(id) FROM llm_providers",
         "SELECT max(id) FROM llm_models",
         "SELECT max(id) FROM mcp_servers",
         "SELECT max(id) FROM branches",
-        "SELECT max(id) FROM llm_calls",
-        "SELECT max(id) FROM attachments",
-        "SELECT max(id) FROM items",
-        "SELECT max(id) FROM commits",
-        "SELECT max(id) FROM blocks",
-        "SELECT max(id) FROM block_comments",
-        "SELECT max(id) FROM vfs_snapshots",
-        "SELECT max(id) FROM context_pointers",
+        "SELECT max(id) FROM runs",
+        "SELECT max(id) FROM input_plans",
+        "SELECT max(id) FROM inbox",
+        "SELECT max(id) FROM messages",
+        "SELECT max(id) FROM entries",
+        "SELECT max(id) FROM entry_revisions",
+        "SELECT max(id) FROM snapshots",
+        "SELECT max(id) FROM placements",
+        "SELECT max(id) FROM canvas_links",
+        "SELECT max(id) FROM comments",
+        "SELECT max(owner_id) FROM blob_refs WHERE owner_kind='temp_upload'",
     ];
     for sql in QUERIES {
         let max_id: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;
@@ -289,19 +228,12 @@ impl<K: Prefix> Id<K> {
         unsafe { std::str::from_utf8_unchecked(&self.bytes) }
     }
 
-    pub fn timestamp_ms(&self) -> i64 {
-        // The first ten validated digits contain two padding bits and the 48-bit timestamp.
-        self.bytes[4..14]
-            .iter()
-            .fold(0, |ms, &b| (ms << 5) | i64::from(DECODE[b as usize]))
-    }
-
     pub fn suffix(&self) -> &str {
         &self.as_str()[4..]
     }
 }
 
-impl ItemId {
+impl MessageId {
     pub fn task_id(self) -> String {
         format!("cm_{}", self.suffix())
     }
@@ -312,7 +244,7 @@ impl ItemId {
             return Err("expected a cm_ task ID".to_owned());
         }
         let mut bytes = [0u8; 30];
-        bytes[..4].copy_from_slice(b"itm_");
+        bytes[..4].copy_from_slice(b"msg_");
         bytes[4..].copy_from_slice(&b[3..]);
         Ok(Self {
             bytes,

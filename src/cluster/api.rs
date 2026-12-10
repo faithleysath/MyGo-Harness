@@ -158,7 +158,7 @@ fn load_self_gov_summary(
 async fn load_cluster_status(app: &App) -> Result<Value> {
     let online_set: HashSet<String> = app.cluster.net.online_peer_ids().into_iter().collect();
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let (local, gov_rev, peers, gov_nodes, admins, self_gov_summary, hlc_drift_ms, cursors) = app
+    let (local, gov_rev, peers, gov_nodes, admins, self_gov_summary, hlc_drift_ms) = app
         .db
         .call(move |s| {
             let local = load_local_node(&s.conn)?;
@@ -174,12 +174,6 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             let self_gov_summary =
                 load_self_gov_summary(&s.conn, &local, &ceiling, &admins, self_gov)?;
             let drift = s.hlc_drift_ms();
-            let mut stmt = s
-                .conn
-                .prepare_cached("SELECT peer_node_id, last_remote_rev FROM peer_catalog_cursors")?;
-            let cursors: HashMap<String, i64> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
             Ok((
                 local,
                 gov_rev,
@@ -188,7 +182,6 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                 admins,
                 self_gov_summary,
                 drift,
-                cursors,
             ))
         })
         .await?;
@@ -242,7 +235,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             "last_sync_at": st.as_ref().and_then(|v| v.last_sync_at),
             "last_sync_duration_ms": st.as_ref().and_then(|v| v.last_sync_duration_ms),
             "last_sync_error": st.and_then(|v| v.last_sync_error),
-            "catalog_rev_cursor": cursors.get(&p.node_id).copied(),
+            "catalog_rev_cursor": gov_rec.as_ref().filter(|g| g.is_active()).and_then(|g|
+                app.cluster.sync.catalog_cursor_rev(&p.node_id, local.membership_gen, &self_gov_summary.acl.data, &g.acl.data)),
         });
         let (iroh_endpoint_id, preset, acl, expires_at, revoked) = match gov_rec {
             Some(g) => (
@@ -823,7 +817,7 @@ async fn proxy_node_api(
                 .into_iter()
                 .find(|p| p.node_id == target_id)
             else {
-                return Err(Error(StatusCode::NOT_FOUND, "node not found".into()));
+                return Err(Error::new(StatusCode::NOT_FOUND, "node not found".into()));
             };
             let Some(target_gov) = gov::load_gov_node(&s.conn, &target_id)? else {
                 return Err(Error::forbidden(
@@ -879,7 +873,7 @@ async fn proxy_node_api(
             Some("ETIMEDOUT") => StatusCode::GATEWAY_TIMEOUT,
             _ => StatusCode::BAD_GATEWAY,
         };
-        Error(status, err.message().to_owned())
+        Error::new(status, err.message().to_owned())
     })?;
 
     // Never allow a remote node to forge HTTP 401 and wipe the host browser session.

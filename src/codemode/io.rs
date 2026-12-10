@@ -96,7 +96,7 @@ pub async fn execute(
         | "stream.next" | "stream.write" | "stream.finish" | "sleep" => {
             return execute_orchestration(host, op, &args, data).await;
         }
-        _ if op.starts_with("vfs.") || op.starts_with("blocks.") => {
+        _ if op.starts_with("vfs.") => {
             return super::vfs_ops::execute(host, op, args, data).await;
         }
         _ => {}
@@ -160,7 +160,7 @@ async fn execute_orchestration(
             match op {
                 "task.list" | "task.status" => {
                     let id = match op {
-                        "task.status" => Some(crate::id::ItemId::from_task_id(string(args, "id")?)?),
+                        "task.status" => Some(crate::id::MessageId::from_task_id(string(args, "id")?)?),
                         _ => None,
                     };
                     let mut last = host.last_task_query.lock().await;
@@ -183,11 +183,11 @@ async fn execute_orchestration(
                     }
                 }
                 "task.kill" => {
-                    let id = crate::id::ItemId::from_task_id(string(args, "id")?)?;
+                    let id = crate::id::MessageId::from_task_id(string(args, "id")?)?;
                     super::kill_from_host(host, id).await.map(Reply::value)
                 }
                 "task.renew" => {
-                    let id = crate::id::ItemId::from_task_id(string(args, "id")?)?;
+                    let id = crate::id::MessageId::from_task_id(string(args, "id")?)?;
                     let raw = args
                         .get("durationSeconds")
                         .and_then(Value::as_u64)
@@ -496,7 +496,15 @@ async fn local_request(
     let prep = if op == "http.request" {
         execute_http_prepared(&host.client, args, upload, data, stream_mode).await?
     } else {
-        execute_mygo_prepared(&host.app, args, upload, data, stream_mode).await?
+        execute_mygo_prepared(
+            &host.app,
+            crate::media::MediaPrincipal(super::media_principal(host.origin)),
+            args,
+            upload,
+            data,
+            stream_mode,
+        )
+        .await?
     };
     deliver_prepared_http(op, prep, slot).await
 }
@@ -667,6 +675,7 @@ pub(crate) async fn execute_http_prepared(
 
 pub(crate) async fn execute_mygo_prepared(
     app: &crate::App,
+    principal: crate::media::MediaPrincipal,
     args: &Value,
     upload: Option<(BoxUploadStream, Option<CancellationToken>)>,
     data: Option<Vec<u8>>,
@@ -688,7 +697,10 @@ pub(crate) async fn execute_mygo_prepared(
     }
     let target = sanitize_mygo_path(path);
     let ctx = HttpCtx::new("mygo.request", Some(&target));
-    let mut builder = Request::builder().method(parse_method(&ctx, args)?).uri(uri);
+    let mut builder = Request::builder()
+        .extension(principal)
+        .method(parse_method(&ctx, args)?)
+        .uri(uri);
     for (name, value) in parse_req_headers(&ctx, args)? {
         builder = builder.header(name, value);
     }
@@ -1127,10 +1139,12 @@ pub(crate) async fn execute_command_validated(
     execute(program, argv, cwd, args, stdin, cancel, preview).await
 }
 
-struct TempDirCleanup(PathBuf);
+struct TempDirCleanup(Option<tempfile::TempDir>);
 impl Drop for TempDirCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(dir) = self.0.take() {
+            tokio::task::spawn_blocking(move || drop(dir));
+        }
     }
 }
 
@@ -1138,7 +1152,7 @@ pub(crate) struct VfsMountGuard {
     vfs_path: String,
     sync_back: bool,
     cleanup: TempDirCleanup,
-    baseline: std::collections::BTreeMap<String, [u8; 32]>,
+    baseline: crate::vfs::MountBaseline,
 }
 
 /// Optional `vfsMount`: checks out a distributed VFS subtree to a temp directory, sets `MYGO_VFS_MOUNT`,
@@ -1148,6 +1162,7 @@ pub(crate) async fn prepare_vfs_mount(
     args: &Value,
     cwd: &mut PathBuf,
     effective_args: &mut Value,
+    cancel: &CancellationToken,
 ) -> Result<Option<VfsMountGuard>, String> {
     let vfs_mount = match args.get("vfsMount") {
         Some(Value::String(p)) if !p.trim().is_empty() => Some((p.trim().to_owned(), true)),
@@ -1169,28 +1184,28 @@ pub(crate) async fn prepare_vfs_mount(
         return Ok(None);
     };
     let norm = crate::vfs::normalize_path(&vfs_path).map_err(|e| e.to_string())?;
-    crate::vfs::ensure_subtree_blobs(app, &norm)
-        .await
-        .map_err(|e| e.to_string())?;
-    let uniq = crate::id::ItemId::new().map_err(|e| e.to_string())?;
-    let tmp_dir = std::env::temp_dir().join(format!("mygo-vfsmount-{uniq}"));
-    let cleanup = TempDirCleanup(tmp_dir.clone());
-    let export_path = norm.clone();
-    let exported = app
-        .db
-        .call(move |s| crate::vfs::collect_tree_for_export(&s.conn, &export_path))
-        .await
-        .map_err(|e| e.to_string())?;
-    let export_dir = tmp_dir.clone();
-    let dirs = exported.dirs;
-    let files = exported.files;
-    let baseline = exported.baseline;
-    tokio::task::spawn_blocking(move || {
-        crate::vfs::write_exported_tree_to_dir(&export_dir, &dirs, &files)
-    })
-    .await
-    .map_err(|e| format!("vfsMount checkout task failed: {e}"))?
-    .map_err(|e| e.to_string())?;
+    // The worker owns cleanup even if the caller drops this future during creation.
+    let create = tokio::task::spawn_blocking(|| {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("mygo-vfsmount-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder.tempdir().map(|dir| TempDirCleanup(Some(dir)))
+    });
+    let cleanup = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("vfsMount cancelled".into()),
+        result = create => result.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?,
+    };
+    let tmp_dir = cleanup.0.as_ref().unwrap().path().to_path_buf();
+    let baseline = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("vfsMount cancelled".into()),
+        result = crate::vfs::export_mount(app, &norm, &tmp_dir) => result.map_err(|e| e.to_string())?,
+    };
     if args
         .get("cwd")
         .and_then(Value::as_str)
@@ -1220,7 +1235,7 @@ pub(crate) async fn finalize_vfs_mount(
     app: &crate::App,
     mount_ctx: Option<VfsMountGuard>,
     out: &mut Value,
-    host_bid: Option<crate::id::BranchId>,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     let Some(VfsMountGuard {
         vfs_path,
@@ -1244,72 +1259,24 @@ pub(crate) async fn finalize_vfs_mount(
             );
         }
     } else if sync_back {
-        let sync_dir = cleanup.0.clone();
-        let scan = tokio::task::spawn_blocking(move || {
-            crate::vfs::scan_local_dir_for_sync(&sync_dir, &baseline)
-        })
-        .await
-        .map_err(|e| format!("vfsMount sync-back scan failed: {e}"))?
-        .map_err(|e| e.to_string())?;
-        let art_id = crate::vfs::artifact_block_id_for_path(&vfs_path);
-        let vp_evt = vfs_path.clone();
-        let report = app
-            .db
-            .write(
-                move |tx| {
-                    let rep = crate::vfs::apply_scanned_sync_back(tx, &vfs_path, scan)?;
-                    if (rep.written > 0 || rep.deleted > 0)
-                        && let Some(bid) = host_bid
-                    {
-                        if let Some(blk_id) = art_id
-                            && let Ok(blk) = crate::blocks::get_block(tx.conn, blk_id)
-                        {
-                            let chash = crate::blocks::list_comments(tx.conn, blk_id, Some("open"))
-                                .map(|c| crate::blocks::comments_fingerprint(&c))
-                                .unwrap_or_default();
-                            let _ = crate::codemode::vfs_ops::record_observation(
-                                tx,
-                                bid,
-                                "block",
-                                blk_id.as_str(),
-                                &blk.content_hash,
-                                &chash,
-                            );
-                        }
-                        if vfs_path.starts_with("/skills")
-                            && let Ok(skills) = crate::vfs::list_skills(tx.conn)
-                        {
-                            let fp = crate::vfs::skills_catalog_fingerprint(&skills);
-                            let _ = crate::codemode::vfs_ops::record_observation(
-                                tx,
-                                bid,
-                                "skills_catalog",
-                                "",
-                                &fp,
-                                "",
-                            );
-                        }
+        let dir = cleanup.0.as_ref().unwrap().path();
+        let report = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("vfsMount sync-back cancelled".into()),
+            report = crate::vfs::sync_back_mount(app, &vfs_path, dir, baseline) => report.map_err(|e| e.to_string())?,
+        };
+        if report.written > 0 || report.deleted > 0 || report.conflicts > 0 {
+            app.db
+                .call(move |s| {
+                    s.publish_global("vfs.updated", json!({"path": &vfs_path, "op":"sync_back"}));
+                    if vfs_path == "/skills" || vfs_path.starts_with("/skills/") {
+                        s.publish_global("skills.updated", json!({"path":vfs_path}));
                     }
-                    Ok(rep)
-                },
-                move |s, rep| {
-                    if rep.written > 0 || rep.deleted > 0 {
-                        s.publish_global(
-                            "vfs.updated",
-                            json!({ "path": &vp_evt, "op": "sync_back", "written": rep.written, "deleted": rep.deleted }),
-                        );
-                        if let Some(bid_art) = art_id {
-                            s.publish_global("block.updated", json!({ "block_id": bid_art }));
-                        }
-                        if vp_evt.starts_with("/skills") {
-                            s.publish_global("skills.updated", json!({ "path": &vp_evt }));
-                        }
-                    }
-                    Ok(rep)
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(obj) = out.as_object_mut() {
             obj.insert(
                 "vfs_sync".into(),
@@ -1329,7 +1296,8 @@ async fn command_local(
 ) -> Result<Value, String> {
     let (program, argv, mut cwd) = validate_command(&host.app, args)?;
     let mut effective_args = args.clone();
-    let mount_ctx = prepare_vfs_mount(&host.app, args, &mut cwd, &mut effective_args).await?;
+    let mount_ctx =
+        prepare_vfs_mount(&host.app, args, &mut cwd, &mut effective_args, &host.cancel).await?;
 
     let guard = CommandGuard::start(&host.live, node_name, &program, cwd.to_str());
     let preview = CommandPreview::Local(&guard);
@@ -1344,7 +1312,7 @@ async fn command_local(
     )
     .await?;
 
-    finalize_vfs_mount(&host.app, mount_ctx, &mut out, Some(host.bid)).await?;
+    finalize_vfs_mount(&host.app, mount_ctx, &mut out, &host.cancel).await?;
     Ok(out)
 }
 

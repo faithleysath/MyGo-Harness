@@ -820,7 +820,6 @@ fn clear_cluster_state_tables(conn: &Connection) -> Result<()> {
         "gov_consumed_tickets",
         "gov_ext_approvals",
         "cluster_peers",
-        "peer_catalog_cursors",
         "peer_gov_cursors",
     ] {
         conn.execute(&format!("DELETE FROM {table}"), [])?;
@@ -1424,10 +1423,6 @@ pub fn purge_peer_local_records(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool
     let changed = tx
         .conn
         .execute("DELETE FROM cluster_peers WHERE node_id=?", [node_id])?;
-    tx.conn.execute(
-        "DELETE FROM peer_catalog_cursors WHERE peer_node_id=?",
-        [node_id],
-    )?;
     tx.conn.execute(
         "DELETE FROM peer_gov_cursors WHERE peer_node_id=?",
         [node_id],

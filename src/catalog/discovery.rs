@@ -39,7 +39,7 @@ pub(super) fn routes() -> Router<App> {
 }
 
 fn upstream(source: &str, reason: &str) -> Error {
-    Error(StatusCode::BAD_GATEWAY, format!("{source}: {reason}"))
+    Error::new(StatusCode::BAD_GATEWAY, format!("{source}: {reason}"))
 }
 
 async fn fetch(request: RequestBuilder, limit: usize, source: &'static str) -> Result<Vec<u8>> {
@@ -331,7 +331,7 @@ struct Candidate<'a> {
 
 async fn remote_models(State(app): State<App>, Path(id): Path<ProviderId>) -> Result<Response> {
     let _permit = app.discovery.remote_requests.try_acquire().map_err(|_| {
-        Error(
+        Error::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many concurrent model list requests".into(),
         )

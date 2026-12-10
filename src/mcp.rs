@@ -12,7 +12,7 @@ pub use config::routes;
 use crate::{
     App, Error, Result,
     codemode::Reply,
-    id::{BranchId, ItemId, McpServerId},
+    id::{BranchId, McpServerId, MessageId},
     store::Db,
 };
 use capabilities::AttemptError;
@@ -572,7 +572,7 @@ async fn discover(
 pub async fn execute(
     app: &App,
     bid: BranchId,
-    origin: ItemId,
+    origin: MessageId,
     op: &str,
     args: Value,
     stage: impl Fn(&'static str) + Send + Sync,

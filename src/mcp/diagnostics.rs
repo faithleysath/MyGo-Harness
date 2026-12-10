@@ -104,7 +104,7 @@ async fn test_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Res
         .await?;
     let endpoint_revision = endpoint.revision;
     let _permit = app.mcp_probes.try_acquire().map_err(|_| {
-        crate::Error(
+        crate::Error::new(
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "MCP probe concurrency limit reached".into(),
         )

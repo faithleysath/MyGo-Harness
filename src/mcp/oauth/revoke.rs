@@ -49,7 +49,7 @@ fn take(
 }
 
 fn incomplete(reason: &str) -> Error {
-    Error(
+    Error::new(
         StatusCode::BAD_GATEWAY,
         format!(
             "Local OAuth credentials cleared. {reason}. Revoke the grant at the authorization server."

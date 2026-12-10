@@ -1,6 +1,6 @@
 use crate::{
     App, Error, Result,
-    id::{BranchId, CallId, ItemId},
+    id::{BranchId, MessageId, RunId},
     store::branch,
 };
 use axum::{
@@ -38,7 +38,7 @@ pub struct Notice {
     seq: u64,
     name_len: usize,
     remote: bool,
-    item_id: Option<ItemId>,
+    message_id: Option<MessageId>,
     frame: Bytes,
 }
 
@@ -46,7 +46,7 @@ impl Notice {
     fn json(
         seq: u64,
         name: &'static str,
-        item_id: Option<ItemId>,
+        message_id: Option<MessageId>,
         value: &impl Serialize,
     ) -> serde_json::Result<Self> {
         let mut frame = Vec::new();
@@ -59,7 +59,7 @@ impl Notice {
             seq,
             name_len: name.len(),
             remote: false,
-            item_id,
+            message_id,
             frame: frame.into(),
         })
     }
@@ -69,8 +69,8 @@ impl Notice {
         std::str::from_utf8(&self.frame[start..start + self.name_len]).expect("SSE event name")
     }
 
-    pub fn item_id(&self) -> Option<ItemId> {
-        self.item_id
+    pub fn message_id(&self) -> Option<MessageId> {
+        self.message_id
     }
 
     // Only compact JSON produced by json() enters a Notice.
@@ -163,15 +163,15 @@ impl DraftItem {
 }
 
 struct ActiveDraft {
-    llm_call_id: CallId,
+    run_id: RunId,
     items: BTreeMap<u32, DraftItem>,
     bytes: usize,
     metadata_bytes: usize,
 }
 impl ActiveDraft {
-    fn new(llm_call_id: CallId) -> Self {
+    fn new(run_id: RunId) -> Self {
         Self {
-            llm_call_id,
+            run_id,
             items: BTreeMap::new(),
             bytes: 0,
             metadata_bytes: 0,
@@ -182,14 +182,14 @@ impl ActiveDraft {
 #[derive(Default)]
 struct DraftState {
     draft: Option<ActiveDraft>,
-    last_cleared: Option<CallId>,
+    last_cleared: Option<RunId>,
     snapshot: Option<Notice>,
 }
 
 impl DraftState {
-    fn draft_for(&mut self, call: CallId) -> &mut ActiveDraft {
+    fn draft_for(&mut self, call: RunId) -> &mut ActiveDraft {
         self.snapshot = None;
-        if self.draft.as_ref().is_none_or(|d| d.llm_call_id != call) {
+        if self.draft.as_ref().is_none_or(|d| d.run_id != call) {
             self.draft = Some(ActiveDraft::new(call));
         }
         self.draft.as_mut().unwrap()
@@ -199,7 +199,7 @@ impl DraftState {
         self.draft.as_ref().map_or(0, |d| d.bytes)
     }
 
-    fn insert(&mut self, call: CallId, item: DraftItem) {
+    fn insert(&mut self, call: RunId, item: DraftItem) {
         let draft = self.draft_for(call);
         draft.bytes += item.bytes();
         draft.metadata_bytes += item.metadata_bytes();
@@ -209,8 +209,8 @@ impl DraftState {
         }
     }
 
-    fn append(&mut self, llm_call_id: CallId, output_index: u32, field: &str, delta: &str) {
-        let draft = self.draft_for(llm_call_id);
+    fn append(&mut self, run_id: RunId, output_index: u32, field: &str, delta: &str) {
+        let draft = self.draft_for(run_id);
         let item = draft.items.entry(output_index).or_insert_with(|| {
             let kind = match field {
                 "arguments" => "function_call",
@@ -232,9 +232,9 @@ impl DraftState {
         }
     }
 
-    fn finish(&mut self, call: CallId, index: u32) -> bool {
+    fn finish(&mut self, call: RunId, index: u32) -> bool {
         if let Some(draft) = &mut self.draft
-            && draft.llm_call_id == call
+            && draft.run_id == call
             && let Some(item) = draft.items.remove(&index)
         {
             draft.bytes -= item.bytes();
@@ -246,8 +246,8 @@ impl DraftState {
         }
     }
 
-    fn clear(&mut self, call: CallId) -> Option<bool> {
-        if self.draft.as_ref()?.llm_call_id != call {
+    fn clear(&mut self, call: RunId) -> Option<bool> {
+        if self.draft.as_ref()?.run_id != call {
             return None;
         }
         let draft = self.draft.take()?;
@@ -262,7 +262,7 @@ impl DraftState {
                 #[derive(Serialize)]
                 struct Snapshot<'a> {
                     items: Items<'a>,
-                    llm_call_id: CallId,
+                    run_id: RunId,
                 }
                 struct Items<'a>(&'a BTreeMap<u32, DraftItem>);
                 impl Serialize for Items<'_> {
@@ -279,13 +279,13 @@ impl DraftState {
                     None,
                     &Snapshot {
                         items: Items(&draft.items),
-                        llm_call_id: draft.llm_call_id,
+                        run_id: draft.run_id,
                     },
                 )
                 .ok()
             } else {
                 self.last_cleared.and_then(|id| {
-                    Notice::json(0, "stream.clear", None, &json!({"llm_call_id":id})).ok()
+                    Notice::json(0, "stream.clear", None, &json!({"run_id":id})).ok()
                 })
             };
         }
@@ -295,17 +295,17 @@ impl DraftState {
 
 #[derive(Deserialize)]
 struct DraftPosition {
-    llm_call_id: CallId,
+    run_id: RunId,
     output_index: u32,
 }
 
 enum RelayUpdate {
     Snapshot {
-        call: CallId,
+        call: RunId,
         items: Vec<DraftItem>,
     },
     Start {
-        call: CallId,
+        call: RunId,
         item: DraftItem,
     },
     Delta {
@@ -314,7 +314,7 @@ enum RelayUpdate {
         delta: String,
     },
     Finish(DraftPosition),
-    Clear(CallId),
+    Clear(RunId),
     Reset,
     None,
 }
@@ -323,7 +323,7 @@ impl RelayUpdate {
     fn parse(event: &str, data: &str) -> serde_json::Result<Self> {
         #[derive(Deserialize)]
         struct Snapshot {
-            llm_call_id: CallId,
+            run_id: RunId,
             items: Vec<DraftItem>,
         }
         #[derive(Deserialize)]
@@ -343,17 +343,17 @@ impl RelayUpdate {
         }
         #[derive(Deserialize)]
         struct Clear {
-            llm_call_id: CallId,
+            run_id: RunId,
         }
         Ok(match event {
             "stream.snapshot" => {
-                let Snapshot { llm_call_id, items } = serde_json::from_str(data)?;
+                let Snapshot { run_id, items } = serde_json::from_str(data)?;
                 Self::Snapshot {
-                    call: llm_call_id,
+                    call: run_id,
                     items,
                 }
             }
-            "item.started" => {
+            "message.started" => {
                 let Start {
                     pos,
                     kind,
@@ -362,17 +362,17 @@ impl RelayUpdate {
                 } = serde_json::from_str(data)?;
                 let item = DraftItem::new(pos.output_index, kind, name, call_id);
                 Self::Start {
-                    call: pos.llm_call_id,
+                    call: pos.run_id,
                     item,
                 }
             }
-            "item.delta" => {
+            "message.delta" => {
                 let Delta { pos, field, delta } = serde_json::from_str(data)?;
                 Self::Delta { pos, field, delta }
             }
             "draft.finished" => Self::Finish(serde_json::from_str(data)?),
             "stream.clear" | "draft.cleared" => {
-                Self::Clear(serde_json::from_str::<Clear>(data)?.llm_call_id)
+                Self::Clear(serde_json::from_str::<Clear>(data)?.run_id)
             }
             "attempt.retry" => Self::Reset,
             _ => Self::None,
@@ -396,10 +396,10 @@ impl RelayUpdate {
             }
             Self::Start { call, item } => state.insert(call, item),
             Self::Delta { pos, field, delta } => {
-                state.append(pos.llm_call_id, pos.output_index, &field, &delta)
+                state.append(pos.run_id, pos.output_index, &field, &delta)
             }
             Self::Finish(pos) => {
-                state.finish(pos.llm_call_id, pos.output_index);
+                state.finish(pos.run_id, pos.output_index);
             }
             Self::Clear(call) => {
                 if state.draft.is_none() {
@@ -411,7 +411,7 @@ impl RelayUpdate {
             }
             Self::Reset => {
                 if let Some(draft) = &state.draft {
-                    state.clear(draft.llm_call_id);
+                    state.clear(draft.run_id);
                 }
             }
             Self::None => return Ok(()),
@@ -457,10 +457,10 @@ impl BranchStream {
             .map_or(0, |tx| tx.receiver_count())
     }
 
-    fn send(&mut self, name: &'static str, item_id: Option<ItemId>, data: &impl Serialize) {
+    fn send(&mut self, name: &'static str, message_id: Option<MessageId>, data: &impl Serialize) {
         if let Some(tx) = self.tx.as_ref().and_then(|w| w.upgrade())
             && tx.receiver_count() > 0
-            && let Ok(notice) = Notice::json(self.next_seq, name, item_id, data)
+            && let Ok(notice) = Notice::json(self.next_seq, name, message_id, data)
         {
             self.next_seq = self.next_seq.wrapping_add(1);
             let _ = tx.send(notice);
@@ -482,7 +482,7 @@ impl BranchStream {
         };
         // A transport gap can resume the same call. A stream.clear would permanently close it in browsers.
         if let Some(draft) = &mut relay.shadow.draft {
-            *draft = ActiveDraft::new(draft.llm_call_id);
+            *draft = ActiveDraft::new(draft.run_id);
             relay.shadow.snapshot = None;
         }
         let fallback = relay.shadow.snapshot();
@@ -699,10 +699,10 @@ impl Hub {
         &self,
         bid: BranchId,
         name: &'static str,
-        item_id: Option<ItemId>,
+        message_id: Option<MessageId>,
         data: &T,
     ) {
-        self.with_branch(bid, false, |s| s.send(name, item_id, data));
+        self.with_branch(bid, false, |s| s.send(name, message_id, data));
     }
 
     fn subscribe_branch(
@@ -762,7 +762,7 @@ impl Hub {
         cancel: &CancellationToken,
         name: &str,
         data: &str,
-        item_id: Option<ItemId>,
+        message_id: Option<MessageId>,
     ) -> Result<()> {
         if name.is_empty() || name.contains(['\r', '\n']) {
             return Err(Error::bad("invalid remote SSE event name"));
@@ -774,7 +774,7 @@ impl Hub {
                 seq: 0,
                 name_len: name.len(),
                 remote: true,
-                item_id,
+                message_id,
                 frame: text_frame(name, data),
             });
         self.with_branch(bid, false, |s| {
@@ -827,17 +827,17 @@ impl Hub {
         .unwrap_or_else(|| (self.view(0), None, 0))
     }
 
-    pub fn start_call(&self, bid: BranchId, llm_call_id: CallId) {
+    pub fn start_call(&self, bid: BranchId, run_id: RunId) {
         self.with_branch(bid, true, |entry| {
             entry.local.snapshot = None;
-            entry.local.draft = Some(ActiveDraft::new(llm_call_id));
+            entry.local.draft = Some(ActiveDraft::new(run_id));
         });
     }
 
     pub fn item_started(
         &self,
         bid: BranchId,
-        llm_call_id: CallId,
+        run_id: RunId,
         output_index: u32,
         kind: String,
         name: Option<String>,
@@ -849,33 +849,32 @@ impl Hub {
                 struct Started<'a> {
                     call_id: &'a Option<String>,
                     kind: &'a str,
-                    llm_call_id: CallId,
+                    run_id: RunId,
                     name: &'a Option<String>,
                     output_index: u32,
                 }
                 entry.send(
-                    "item.started",
+                    "message.started",
                     None,
                     &Started {
                         call_id: &call_id,
                         kind: &kind,
-                        llm_call_id,
+                        run_id,
                         name: &name,
                         output_index,
                     },
                 );
             }
-            entry.local.insert(
-                llm_call_id,
-                DraftItem::new(output_index, kind, name, call_id),
-            );
+            entry
+                .local
+                .insert(run_id, DraftItem::new(output_index, kind, name, call_id));
         });
     }
 
     pub fn append_delta(
         &self,
         bid: BranchId,
-        llm_call_id: CallId,
+        run_id: RunId,
         output_index: u32,
         field: &'static str,
         delta: &str,
@@ -884,47 +883,47 @@ impl Hub {
             return;
         }
         self.with_branch(bid, true, |entry| {
-            entry.local.append(llm_call_id, output_index, field, delta);
+            entry.local.append(run_id, output_index, field, delta);
             #[derive(Serialize)]
             struct Delta<'a> {
                 delta: &'a str,
                 field: &'a str,
-                llm_call_id: CallId,
+                run_id: RunId,
                 output_index: u32,
             }
             entry.send(
-                "item.delta",
+                "message.delta",
                 None,
                 &Delta {
                     delta,
                     field,
-                    llm_call_id,
+                    run_id,
                     output_index,
                 },
             );
         });
     }
 
-    pub fn finish_item(&self, bid: BranchId, llm_call_id: CallId, output_index: u32) {
+    pub fn finish_item(&self, bid: BranchId, run_id: RunId, output_index: u32) {
         self.with_branch(bid, false, |entry| {
-            if entry.local.finish(llm_call_id, output_index) && entry.upstreams > 0 {
+            if entry.local.finish(run_id, output_index) && entry.upstreams > 0 {
                 // Saved history has no output index. Mirror the runner's exact removal on QUIC.
                 entry.send(
                     "draft.finished",
                     None,
-                    &json!({"llm_call_id":llm_call_id,"output_index":output_index}),
+                    &json!({"run_id":run_id,"output_index":output_index}),
                 );
             }
         });
     }
 
-    pub fn clear_call(&self, bid: BranchId, llm_call_id: CallId, emit_clear: bool) {
+    pub fn clear_call(&self, bid: BranchId, run_id: RunId, emit_clear: bool) {
         self.with_branch(bid, false, |entry| {
-            if let Some(had_items) = entry.local.clear(llm_call_id) {
+            if let Some(had_items) = entry.local.clear(run_id) {
                 if had_items && emit_clear {
-                    entry.send("stream.clear", None, &json!({"llm_call_id":llm_call_id}));
+                    entry.send("stream.clear", None, &json!({"run_id":run_id}));
                 } else if entry.upstreams > 0 {
-                    entry.send("draft.cleared", None, &json!({"llm_call_id":llm_call_id}));
+                    entry.send("draft.cleared", None, &json!({"run_id":run_id}));
                 }
             }
         });
@@ -1177,12 +1176,12 @@ impl BranchEventStream {
     }
 }
 
-struct SeenSavedItems {
-    order: VecDeque<ItemId>,
-    set: HashSet<ItemId>,
+struct SeenSavedMessages {
+    order: VecDeque<MessageId>,
+    set: HashSet<MessageId>,
 }
 
-impl SeenSavedItems {
+impl SeenSavedMessages {
     fn new() -> Self {
         Self {
             order: VecDeque::new(),
@@ -1190,7 +1189,7 @@ impl SeenSavedItems {
         }
     }
 
-    fn insert(&mut self, id: ItemId) -> bool {
+    fn insert(&mut self, id: MessageId) -> bool {
         if !self.set.insert(id) {
             return false;
         }
@@ -1204,48 +1203,26 @@ impl SeenSavedItems {
     }
 
     fn accept(&mut self, n: &Notice) -> bool {
-        n.name() != "item.saved" || n.item_id().is_none_or(|id| self.insert(id))
+        n.name() != "message.saved" || n.message_id().is_none_or(|id| self.insert(id))
     }
 }
 
 pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Result<Response> {
-    let multi_node = app.exec.presence().known_peer_count() > 0;
-    // Keep interest registered across the initial pull and installation of the live snapshot.
-    let initial_subscription = if multi_node {
-        let subscription = app
-            .db
-            .call(move |s| {
-                Ok(BranchEventStream::listen(
-                    &s.streams,
-                    bid,
-                    String::new(),
-                    false,
-                    None,
-                ))
-            })
-            .await?;
-        app.cluster.sync_graph_on_demand().await?;
-        Some(subscription)
-    } else {
-        None
-    };
     let local = BranchEventStream::open(&app, bid, false)
         .await?
         .ok_or_else(|| Error::from(rusqlite::Error::QueryReturnedNoRows))?;
-    drop(initial_subscription);
     let initial_view = local.initial_view().to_owned();
     let cluster_rx = app.exec.presence().subscribe_cluster_active();
     enum BranchSsePhase {
         SendReady,
         Solo(tokio::sync::watch::Receiver<bool>),
         ActivateCluster,
-        Cluster(SeenSavedItems),
+        Cluster(SeenSavedMessages),
         Done,
     }
     struct BranchSseState {
         phase: BranchSsePhase,
         app: App,
-        multi_node: bool,
         local: BranchEventStream,
         cluster_rx: Option<tokio::sync::watch::Receiver<bool>>,
     }
@@ -1253,7 +1230,6 @@ pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Res
         BranchSseState {
             phase: BranchSsePhase::SendReady,
             app,
-            multi_node,
             local,
             cluster_rx: Some(cluster_rx),
         },
@@ -1263,7 +1239,7 @@ pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Res
                     BranchSsePhase::SendReady => {
                         let frame = text_frame("ready", st.local.initial_payload());
                         let mut crx = st.cluster_rx.take().unwrap();
-                        if st.local.relay.is_none() && !st.multi_node && !*crx.borrow_and_update() {
+                        if st.local.relay.is_none() && !*crx.borrow_and_update() {
                             st.phase = BranchSsePhase::Solo(crx);
                         } else {
                             drop(crx);
@@ -1289,14 +1265,11 @@ pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Res
                         }
                     }
                     BranchSsePhase::ActivateCluster => {
-                        if !st.multi_node {
-                            let _ = st.app.cluster.sync_graph_on_demand().await;
-                        }
                         if st.local.relay.is_none() {
                             st.local.enable_relay(&st.app);
                         }
                         let snap = st.local.take_initial_snapshot();
-                        st.phase = BranchSsePhase::Cluster(SeenSavedItems::new());
+                        st.phase = BranchSsePhase::Cluster(SeenSavedMessages::new());
                         if let Some(snap) = snap {
                             return Some((snap.frame, st));
                         }

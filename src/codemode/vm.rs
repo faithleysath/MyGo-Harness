@@ -1,5 +1,5 @@
 use super::{Blocks, Host, HostError, Job, Outcome, Reply};
-use crate::id::{AttachmentId, BlockId};
+use crate::id::{EntryId, MessageId, RevisionId, UploadId};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rquickjs::{
     Array, AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Object, Persistent,
@@ -354,6 +354,17 @@ async fn run(job: Job, stop: CancellationToken) {
         }
     }
     drop(scope); // Release unread file and HTTP bodies before reporting completion.
+    if let Err(e) = output.prepare_text_on_worker() {
+        output = Blocks::default();
+        let message = format!("Could not preserve the full codemode output: {e}");
+        match &mut error {
+            Some(error) => {
+                error.push('\n');
+                error.push_str(&message);
+            }
+            None => error = Some(message),
+        }
+    }
     let _ = job.done.send(Outcome { error, output });
 }
 
@@ -781,7 +792,10 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
         let resolvers = Rc::downgrade(resolvers);
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
             scope.admit(&ctx)?;
-            let blocks = blocks(&ctx, value, false)?;
+            let mut blocks = blocks(&ctx, value, false)?;
+            blocks
+                .prepare_text_on_worker()
+                .map_err(|e| Exception::throw_message(&ctx, &e))?;
             let host = scope.host.clone();
             scope.dispatch(&ctx, &resolvers, None, None, async move {
                 let id = host.emit(blocks).await?;
@@ -797,11 +811,14 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
         let resolvers = Rc::downgrade(resolvers);
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
             scope.admit(&ctx)?;
-            let blocks = if value.is_undefined() {
+            let mut blocks = if value.is_undefined() {
                 Blocks::default()
             } else {
                 blocks(&ctx, value, true)?
             };
+            blocks
+                .prepare_text_on_worker()
+                .map_err(|e| Exception::throw_message(&ctx, &e))?;
             let host = scope.host.clone();
             scope.dispatch(&ctx, &resolvers, None, None, async move {
                 let value = host.detach(blocks).await?;
@@ -879,7 +896,7 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
     bridge.set("decode", decode)?;
     bridge.set("log", log)?;
     bridge.set("branchId", scope.host.bid.as_str())?;
-    bridge.set("canvasId", scope.host.canvas_id.as_str())?;
+    bridge.set("directoryId", scope.host.directory_id.as_str())?;
     bridge.set("taskId", task_id)?;
     init.call((bridge,))
 }
@@ -1399,48 +1416,93 @@ fn try_parse_block<'js>(
             blocks.push_text(text)
         }
         "image" | "audio" | "video" | "file" => {
-            let att_val: Value = part.get("attachment_id")?;
-            let vfs_val: Value = part.get("vfs_path")?;
-            let blk_val: Value = part.get("block_id")?;
-            let blob_val: Value = part.get("blob_hash")?;
-            if !att_val.is_undefined() && !att_val.is_null() {
-                let Some(att_js) = att_val.as_string() else {
-                    return reject("expected a valid attachment_id or media data");
+            if has_exact_keys(part, &["type", "upload_id"])? {
+                let Some(id) =
+                    string_field(part, "upload_id")?.and_then(|s| s.parse::<UploadId>().ok())
+                else {
+                    return reject("expected a valid upload_id");
                 };
-                let id = att_js.to_string()?.parse::<AttachmentId>().map_err(|_| {
-                    Exception::throw_type(ctx, "expected a valid attachment_id or media data")
-                })?;
-                blocks.push_attachment(kind, id)
-            } else if !vfs_val.is_undefined() && !vfs_val.is_null() {
-                let Some(s) = vfs_val.as_string() else {
-                    return reject("expected string vfs_path");
+                blocks.push_upload(kind, id)
+            } else if has_exact_keys(part, &["type", "vfs_path"])? {
+                let Some(path) = string_field(part, "vfs_path")?.filter(|s| !s.trim().is_empty())
+                else {
+                    return reject("expected nonempty string vfs_path");
                 };
-                blocks.push_vfs_ref(kind, s.to_string()?)
-            } else if !blk_val.is_undefined() && !blk_val.is_null() {
-                let Some(s) = blk_val.as_string() else {
-                    return reject("expected string block_id");
+                blocks.push_vfs_ref(kind, path)
+            } else if has_block_keys(part, &["type", "entry_id"], &["revision_id"])? {
+                let Some(id) =
+                    string_field(part, "entry_id")?.and_then(|s| s.parse::<EntryId>().ok())
+                else {
+                    return reject("expected a valid entry_id");
                 };
-                let id = s
-                    .to_string()?
-                    .parse::<BlockId>()
-                    .map_err(|_| Exception::throw_type(ctx, "expected a valid blk_ block_id"))?;
-                blocks.push_block_ref(kind, id)
-            } else if !blob_val.is_undefined() && !blob_val.is_null() {
-                let Some(s) = blob_val.as_string() else {
-                    return reject("expected string blob_hash");
+                let rev = if part.contains_key("revision_id")? {
+                    let Some(rev) = string_field(part, "revision_id")?
+                        .and_then(|s| s.parse::<RevisionId>().ok())
+                    else {
+                        return reject("expected a valid revision_id");
+                    };
+                    Some(rev)
+                } else {
+                    None
                 };
-                let mime_opt = part
-                    .get::<_, Value>("mime_type")?
-                    .as_string()
-                    .and_then(|v| v.to_string().ok());
-                let fname_opt = part
-                    .get::<_, Value>("filename")?
-                    .as_string()
-                    .and_then(|v| v.to_string().ok());
-                blocks.push_blob_ref(kind, s.to_string()?, mime_opt, fname_opt)
+                blocks.push_entry_ref(kind, id, rev)
+            } else if has_block_keys(
+                part,
+                &["type", "source"],
+                &["blob_hash", "mime_type", "filename"],
+            )? {
+                let source: Value = part.get("source")?;
+                let Some(source) = source.as_object() else {
+                    return reject("expected a blob source handle");
+                };
+                if !has_exact_keys(source, &["owner_kind", "owner_id", "slot"])? {
+                    return reject("expected owner_kind, owner_id and slot in source");
+                }
+                let (Some(owner_kind), Some(owner_id), Some(slot)) = (
+                    string_field(source, "owner_kind")?,
+                    string_field(source, "owner_id")?,
+                    string_field(source, "slot")?,
+                ) else {
+                    return reject("invalid blob source handle");
+                };
+                let valid = match owner_kind.as_str() {
+                    "revision" => owner_id.parse::<RevisionId>().is_ok() && slot.is_empty(),
+                    "temp_upload" => owner_id.parse::<UploadId>().is_ok() && slot.is_empty(),
+                    "message_part" => {
+                        owner_id.parse::<MessageId>().is_ok()
+                            && slot.parse::<usize>().is_ok_and(|n| n.to_string() == slot)
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return reject("invalid blob source handle");
+                }
+                let hash = string_field(part, "blob_hash")?;
+                let mime = string_field(part, "mime_type")?;
+                let filename = string_field(part, "filename")?;
+                if (part.contains_key("blob_hash")?
+                    && !hash
+                        .as_deref()
+                        .is_some_and(|s| crate::blobs::hex_decode_32(s).is_ok()))
+                    || (part.contains_key("mime_type")?
+                        && !mime
+                            .as_deref()
+                            .is_some_and(|s| super::output::valid_mime(&kind, s)))
+                    || (part.contains_key("filename")? && filename.is_none())
+                {
+                    return reject("invalid blob reference metadata");
+                }
+                let source = crate::blobs::BlobSource {
+                    owner_kind,
+                    owner_id,
+                    slot,
+                };
+                blocks.push_blob_ref(kind, source, hash, mime, filename)
             } else {
                 if !has_exact_keys(part, &["type", "mime_type", "data"])? {
-                    return reject("expected block fields type, mime_type, data (or vfs_path / block_id / blob_hash / attachment_id)");
+                    return reject(
+                        "expected media bytes, a VFS path, an entry, an upload or a source handle",
+                    );
                 }
                 let mime_val: Value = part.get("mime_type")?;
                 let data_val: Value = part.get("data")?;
@@ -1474,15 +1536,26 @@ fn try_parse_block<'js>(
     Ok(BlockMatch::Matched)
 }
 
+fn string_field(part: &Object<'_>, key: &str) -> JsResult<Option<String>> {
+    let value: Value = part.get(key)?;
+    value.as_string().map(|v| v.to_string()).transpose()
+}
+
 fn has_exact_keys(part: &Object<'_>, expected: &[&str]) -> JsResult<bool> {
-    let mut count = 0;
+    has_block_keys(part, expected, &[])
+}
+
+fn has_block_keys(part: &Object<'_>, required: &[&str], optional: &[&str]) -> JsResult<bool> {
+    let mut found = 0;
     for key in part.keys::<JsString>() {
-        if !expected.contains(&key?.to_string()?.as_str()) {
+        let key = key?.to_string()?;
+        if required.contains(&key.as_str()) {
+            found += 1;
+        } else if !optional.contains(&key.as_str()) {
             return Ok(false);
         }
-        count += 1;
     }
-    Ok(count == expected.len())
+    Ok(found == required.len())
 }
 
 pub(crate) fn describe(ctx: &Ctx<'_>, error: Error) -> String {

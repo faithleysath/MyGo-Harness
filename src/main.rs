@@ -3,7 +3,6 @@
 mod agent;
 mod api;
 mod blobs;
-mod blocks;
 mod calls;
 mod catalog;
 mod cluster;
@@ -32,7 +31,9 @@ mod mcp;
 mod media;
 mod model;
 mod observability;
+mod plans;
 mod pricing;
+mod resources;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod service;
 #[cfg(unix)]
@@ -78,22 +79,39 @@ const DEFAULT_PORT_ATTEMPTS: u16 = 100;
 
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Debug)]
-struct Error(StatusCode, String);
+struct Error(
+    StatusCode,
+    String,
+    Option<Box<serde_json::Map<String, serde_json::Value>>>,
+);
 impl Error {
+    fn new(status: StatusCode, message: String) -> Self {
+        Self(status, message, None)
+    }
+    fn conflict_details(
+        message: &str,
+        details: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        Self(
+            StatusCode::CONFLICT,
+            message.to_owned(),
+            Some(Box::new(details)),
+        )
+    }
     fn bad(message: impl Into<String>) -> Self {
-        Self(StatusCode::BAD_REQUEST, message.into())
+        Self::new(StatusCode::BAD_REQUEST, message.into())
     }
     fn not_found(message: impl Into<String>) -> Self {
-        Self(StatusCode::NOT_FOUND, message.into())
+        Self::new(StatusCode::NOT_FOUND, message.into())
     }
     fn forbidden(message: impl Into<String>) -> Self {
-        Self(StatusCode::FORBIDDEN, message.into())
+        Self::new(StatusCode::FORBIDDEN, message.into())
     }
     fn conflict(message: impl Into<String>) -> Self {
-        Self(StatusCode::CONFLICT, message.into())
+        Self::new(StatusCode::CONFLICT, message.into())
     }
     fn internal(message: impl Into<String>) -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, message.into())
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message.into())
     }
 }
 impl fmt::Display for Error {
@@ -105,7 +123,7 @@ impl std::error::Error for Error {}
 impl From<rusqlite::Error> for Error {
     fn from(err: rusqlite::Error) -> Self {
         if matches!(err, rusqlite::Error::QueryReturnedNoRows) {
-            Self(StatusCode::NOT_FOUND, "not found".into())
+            Self::not_found("not found")
         } else {
             Self::internal(err.to_string())
         }
@@ -203,7 +221,7 @@ pub(crate) fn decompress_asset_str(src: &[u8]) -> String {
 async fn read_json_body(req: Request) -> std::result::Result<Bytes, Box<Response>> {
     if !is_json_content_type(req.headers()) {
         return Err(Box::new(
-            Error(
+            Error::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "Expected request with `Content-Type: application/json`".into(),
             )
@@ -234,7 +252,7 @@ fn json_decode_err(err: serde_json::Error) -> Box<Response> {
         StatusCode::BAD_REQUEST
     };
     Box::new(
-        Error(
+        Error::new(
             status,
             format!("Failed to deserialize the JSON body: {err}"),
         )
@@ -470,6 +488,10 @@ struct ErrorBody {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        if let Some(mut details) = self.2 {
+            details.insert("error".into(), self.1.into());
+            return (self.0, Json(details)).into_response();
+        }
         (self.0, Json(ErrorBody { error: self.1 })).into_response()
     }
 }
@@ -1268,7 +1290,7 @@ async fn start_daemon_components(
     let app = {
         let make_client = || {
             reqwest::Client::builder()
-                // Each retry gets its own llm_calls row in the worker loop.
+                // Record each attempt against the frozen input plan.
                 .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
@@ -1347,7 +1369,7 @@ async fn start_daemon_components(
     let (app, routes, _internal_router, _cap_server, _exec_server) = app;
     app.workers
         .spawn(mcp::reap_idle(app.db.clone(), app.stopping.clone()));
-    app.workers.spawn(media::reap_orphan_attachments(
+    app.workers.spawn(media::reap_orphan_blobs(
         app.db.clone(),
         app.stopping.clone(),
     ));

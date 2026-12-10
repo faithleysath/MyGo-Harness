@@ -1,4 +1,4 @@
-(({ io, emit, detach, close, decode, log, branchId, canvasId, taskId }) => {
+(({ io, emit, detach, close, decode, log, branchId, directoryId, taskId }) => {
     const stringify = JSON.stringify;
     const parse = JSON.parse;
     const objectTag = Object.prototype.toString;
@@ -28,6 +28,11 @@
             throw new TypeError(`${op} options must be an object`);
         }
         return opts;
+    }
+
+    function stringArg(value, name) {
+        if (typeof value !== 'string') throw new TypeError(name + ' must be a string');
+        return value;
     }
 
     function formatValue(value) {
@@ -335,99 +340,39 @@
     Object.assign(globalThis, {
         vfs: Object.freeze({
             async read(path, opts) {
-                const normalized = typeof opts === 'string'
-                    ? { encoding: opts }
-                    : expectOpts(opts, 'vfs.read');
-                return call('vfs.read', { path: String(path), encoding: normalized.encoding });
+                const { encoding } = typeof opts === 'string' ? { encoding: opts } : expectOpts(opts, 'vfs.read');
+                return call('vfs.read', { path: stringArg(path, 'path'), encoding });
             },
             async readText(path) {
-                return call('vfs.read', { path: String(path), encoding: 'utf8' });
+                return call('vfs.read', { path: stringArg(path, 'path'), encoding: 'utf8' });
             },
             async write(path, data, opts) {
-                const { mimeType } = expectOpts(opts, 'vfs.write');
-                if (typeof data === 'string') {
-                    return call('vfs.write', { path: String(path), mimeType, text: data });
+                const { mimeType, baseRevision, parentIds } = expectOpts(opts, 'vfs.write');
+                if (typeof data !== 'string' && !(data instanceof Uint8Array)) {
+                    throw new TypeError('vfs.write data must be a string or Uint8Array');
                 }
-                if (data instanceof Uint8Array) {
-                    return call('vfs.write', { path: String(path), mimeType }, data);
-                }
-                throw new TypeError('vfs.write data must be a string or Uint8Array');
+                return call('vfs.write', { path: stringArg(path, 'path'), mimeType, baseRevision, parentIds }, data);
             },
             async list(path = '/', opts) {
                 const { recursive = false } = expectOpts(opts, 'vfs.list');
-                return call('vfs.list', { path: String(path), recursive });
+                return call('vfs.list', { path: stringArg(path, 'path'), recursive });
             },
-            async glob(pattern) { return call('vfs.glob', { pattern: String(pattern) }); },
-            async stat(path) { return call('vfs.stat', { path: String(path) }); },
-            async mkdir(path) { return call('vfs.mkdir', { path: String(path) }); },
+            async glob(pattern) { return call('vfs.glob', { pattern: stringArg(pattern, 'pattern') }); },
+            async stat(path) { return call('vfs.stat', { path: stringArg(path, 'path') }); },
+            async mkdir(path) { return call('vfs.mkdir', { path: stringArg(path, 'path') }); },
             async remove(path, opts) {
                 const { recursive = false } = expectOpts(opts, 'vfs.remove');
-                return call('vfs.remove', { path: String(path), recursive });
+                return call('vfs.remove', { path: stringArg(path, 'path'), recursive });
             },
-            async copy(from, to) { return call('vfs.copy', { from: String(from), to: String(to) }); },
-            async move(from, to) { return call('vfs.move', { from: String(from), to: String(to) }); },
-            async snapshots(path = '/') { return call('vfs.snapshots', { path: String(path) }); },
-            async snapshot(path, label) { return call('vfs.snapshot', { path: String(path), label }); },
-            async restore(snapshotId) { return call('vfs.restore', { snapshotId: String(snapshotId) }); },
+            async copy(from, to) { return call('vfs.copy', { from: stringArg(from, 'from'), to: stringArg(to, 'to') }); },
+            async move(from, to) { return call('vfs.move', { from: stringArg(from, 'from'), to: stringArg(to, 'to') }); },
+            async render(entryId, revisionId) { return call('vfs.render', { entryId: stringArg(entryId, 'entryId'), revisionId }); },
+            async snapshots(path = '/') { return call('vfs.snapshots', { path: stringArg(path, 'path') }); },
+            async snapshot(path, label) { return call('vfs.snapshot', { path: stringArg(path, 'path'), label }); },
+            async restore(snapshotId) { return call('vfs.restore', { snapshotId: stringArg(snapshotId, 'snapshotId') }); },
             async fork(snapshotId, destPath) {
-                return call('vfs.fork', { snapshotId: String(snapshotId), destPath: String(destPath) });
+                return call('vfs.fork', { snapshotId: stringArg(snapshotId, 'snapshotId'), destPath: stringArg(destPath, 'destPath') });
             },
-        }),
-        blocks: Object.freeze({
-            async kinds() { return call('blocks.kinds', {}); },
-            async list(opts) {
-                const { parentId, kind, query, includeSubBlocks } = expectOpts(opts, 'blocks.list');
-                return call('blocks.list', { parentId, kind, query, includeSubBlocks });
-            },
-            async get(id) { return call('blocks.get', { id: String(id) }); },
-            async readFile(id, opts) {
-                const normalized = typeof opts === 'string'
-                    ? { encoding: opts }
-                    : expectOpts(opts, 'blocks.readFile');
-                return call('blocks.readFile', { id: String(id), encoding: normalized.encoding });
-            },
-            async create(spec) {
-                const obj = expectOpts(spec, 'blocks.create');
-                if (obj.data instanceof Uint8Array) {
-                    const { data, ...rest } = obj;
-                    return call('blocks.create', rest, data);
-                }
-                return call('blocks.create', obj);
-            },
-            async update(id, patch) {
-                const obj = expectOpts(patch, 'blocks.update');
-                if (obj.data instanceof Uint8Array) {
-                    const { data, ...rest } = obj;
-                    return call('blocks.update', { ...rest, id: String(id) }, data);
-                }
-                return call('blocks.update', { ...obj, id: String(id) });
-            },
-            async move(id, opts) { return call('blocks.move', { ...expectOpts(opts, 'blocks.move'), id: String(id) }); },
-            async remove(id) { return call('blocks.remove', { id: String(id) }); },
-            async fork(id, opts) { return call('blocks.fork', { ...expectOpts(opts, 'blocks.fork'), id: String(id) }); },
-            async appendMarkdown(id, markdown, opts) {
-                const { afterId } = expectOpts(opts, 'blocks.appendMarkdown');
-                return call('blocks.appendMarkdown', { id: String(id), markdown: String(markdown), afterId });
-            },
-            async place(id, opts) {
-                return call('blocks.place', { ...expectOpts(opts, 'blocks.place'), id: String(id) });
-            },
-            async link(fromId, toId, opts) {
-                const { canvasId: cid, label } = expectOpts(opts, 'blocks.link');
-                return call('blocks.link', { fromId: String(fromId), toId: String(toId), canvasId: cid, label });
-            },
-            async unlink(fromId, toId, opts) {
-                const { canvasId: cid } = expectOpts(opts, 'blocks.unlink');
-                return call('blocks.unlink', { fromId: String(fromId), toId: String(toId), canvasId: cid });
-            },
-            async comments(id, opts) {
-                const { status } = expectOpts(opts, 'blocks.comments');
-                return call('blocks.comments', { id: String(id), status });
-            },
-            async addComment(id, opts) { return call('blocks.addComment', { ...expectOpts(opts, 'blocks.addComment'), id: String(id) }); },
-            async resolveComment(commentId, reply) { return call('blocks.resolveComment', { commentId: String(commentId), reply }); },
-            async refresh(id) { return call('blocks.refresh', { id: String(id) }); },
-            async action(id, action, args) { return call('blocks.action', { id: String(id), action: String(action), args }); },
         }),
         cluster: Object.freeze({
             async nodes() { return call('cluster.nodes', {}); },
@@ -435,7 +380,7 @@
         }),
         branch: Object.freeze({
             id: branchId,
-            canvasId: canvasId || null,
+            directoryId: directoryId || null,
             async emit(value) { return emit(value); },
         }),
         task: Object.freeze({

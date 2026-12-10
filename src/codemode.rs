@@ -36,7 +36,7 @@ const DEFAULT_NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
 use crate::utc;
 use crate::{
     App, Error, Result,
-    id::{BranchId, ItemId},
+    id::{BranchId, MessageId},
     store::{BranchStatus, Store, branch, pending_reason},
     tools::Script,
 };
@@ -62,6 +62,7 @@ use tokio::{
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
+use vfs_ops::Observations;
 
 const FRONT_WAIT: Duration = Duration::from_secs(90);
 const WAIT_LIMIT: Duration = Duration::from_secs(3600);
@@ -72,6 +73,10 @@ const MAX_TASKS: usize = 256;
 const MAX_BRANCH_TASKS: usize = 32;
 const FOREGROUND_RESERVE_BRANCH: usize = 2;
 const FOREGROUND_RESERVE_GLOBAL: usize = 16;
+
+pub(crate) fn media_principal(call: MessageId) -> String {
+    format!("codemode:{call}")
+}
 
 pub struct Engine {
     pool: vm::Pool,
@@ -248,8 +253,9 @@ pub struct Host {
     pub(crate) live: Arc<Mutex<LiveState>>,
     pub(crate) app: App,
     pub(crate) bid: BranchId,
-    pub(crate) canvas_id: String,
-    pub(crate) origin: ItemId,
+    pub(crate) directory_id: String,
+    pub(crate) origin: MessageId,
+    observations: Observations,
     trigger: bool,
     last_task_query: Arc<tokio::sync::Mutex<Option<Instant>>>,
     deadline: watch::Receiver<Instant>,
@@ -262,18 +268,20 @@ impl Host {
     fn new(
         app: &App,
         call: &Call,
-        canvas_id: String,
+        directory_id: String,
         deadline: watch::Receiver<Instant>,
         cancel: CancellationToken,
         trigger: bool,
+        observations: Observations,
     ) -> Self {
         Self {
             live: Arc::default(),
             app: app.clone(),
             client: app.codemode.client.clone(),
             bid: call.bid,
-            canvas_id,
+            directory_id,
             origin: call.id,
+            observations,
             trigger,
             last_task_query: Arc::default(),
             cancel,
@@ -293,12 +301,9 @@ impl Host {
         }
         io::execute(self, &op, args, data).await
     }
-    pub async fn emit(&self, blocks: Blocks) -> std::result::Result<ItemId, String> {
+    pub async fn emit(&self, blocks: Blocks) -> std::result::Result<MessageId, String> {
         if self.trigger {
             return Err("branch.emit is not available in trigger_code; return from trigger_code to finish waiting".into());
-        }
-        if blocks.text_bytes() > output::MAX_TEXT_BYTES {
-            return Err("event text exceeds 256 KiB limit".into());
         }
         let bid = self.bid;
         let origin = self.origin;
@@ -327,9 +332,6 @@ impl Host {
     pub async fn detach(&self, blocks: Blocks) -> std::result::Result<Value, String> {
         if self.trigger {
             return Err("task.detach is not available in trigger_code".into());
-        }
-        if blocks.text_bytes() > output::MAX_TEXT_BYTES {
-            return Err("detach value text exceeds 256 KiB limit".into());
         }
         let bid = self.bid;
         let origin = self.origin;
@@ -370,20 +372,26 @@ impl Host {
                 }
                 let receipt_summary = task.receipt_summary();
                 let origin_call = task.origin.clone();
-                let saved = s.transaction(|tx| {
+                let saved = task.observations.clone().deliver(s, |tx, reads| {
                     if ledger::tool_id(tx, bid, origin)?.is_some() {
                         return Err(Error::conflict("task call already settled"));
                     }
-                    let output = if blocks.is_empty() {
-                        Value::String(receipt_summary.to_string())
-                    } else {
-                        let materialized = ledger::materialize(tx, bid, blocks.view())?;
-                        let Value::Array(parts) = materialized else {
-                            return Err(Error::internal("expected codemode result blocks"));
-                        };
-                        pack_output(receipt_summary, parts)
-                    };
-                    origin_call.save(tx, &output, true)
+                    if blocks.is_empty() {
+                        return origin_call.save(
+                            tx,
+                            &Value::String(receipt_summary.to_string()),
+                            true,
+                            reads,
+                        );
+                    }
+                    let (parts, observations) =
+                        ledger::materialize(tx, origin, blocks.with_preview_text(), reads, 1023)?;
+                    origin_call.save(
+                        tx,
+                        &pack_output(receipt_summary, parts),
+                        true,
+                        &observations,
+                    )
                 })?;
                 let task = s.tasks.get_mut(&origin).expect("task checked above");
                 task.background = true;
@@ -404,7 +412,7 @@ impl Host {
 #[derive(Clone)]
 pub struct Call {
     pub bid: BranchId,
-    pub id: ItemId,
+    pub id: MessageId,
     pub call: String,
 }
 impl Call {
@@ -413,11 +421,13 @@ impl Call {
         tx: &mut crate::store::DbTx<'_>,
         output: &Value,
         background: bool,
-    ) -> Result<ItemId> {
-        ledger::tool(tx, self.bid, self.id, &self.call, output, background)
+        observations: &[crate::graph::Observation],
+    ) -> Result<MessageId> {
+        ledger::save_tool(tx, self, output, background, observations)
     }
     pub fn reply(&self, store: &mut Store, body: Value) -> Result<()> {
-        let id = self.save(&mut store.tx(), &Value::String(body.to_string()), false)?;
+        let id =
+            store.transaction(|tx| self.save(tx, &Value::String(body.to_string()), false, &[]))?;
         notice(store, self.bid, id);
         Ok(())
     }
@@ -426,9 +436,9 @@ fn emit_task_event(
     s: &mut Store,
     worker: &App,
     bid: BranchId,
-    origin: ItemId,
+    origin: MessageId,
     blocks: &Blocks,
-) -> Result<ItemId> {
+) -> Result<MessageId> {
     let task = &s.tasks[&origin];
     let now = Instant::now();
     // Burst of eight events; regain one token every second.
@@ -438,7 +448,9 @@ fn emit_task_event(
             "backpressure: event rate or branch queue limit reached",
         ));
     }
-    let id = s.transaction(|tx| ledger::message(tx, bid, origin, blocks.view()))?;
+    let id = task.observations.clone().deliver(s, |tx, reads| {
+        ledger::message(tx, bid, origin, blocks.view(), reads)
+    })?;
     let task = s.tasks.get_mut(&origin).expect("task checked above");
     task.tokens = tokens - 1.0;
     task.refilled = now;
@@ -468,13 +480,13 @@ fn notify_if_idle(s: &Store, bid: BranchId) {
     }
 }
 
-fn notice(s: &mut Store, bid: BranchId, id: ItemId) {
+fn notice(s: &mut Store, bid: BranchId, id: MessageId) {
     s.wake_waiters(bid);
     if let Err(e) = s.item_saved(bid, id) {
         tracing::warn!(%bid, %id, error=%e, "item notification failed after commit");
     }
 }
-fn event_saved(s: &mut Store, app: &App, bid: BranchId, id: ItemId, notify: bool) {
+fn event_saved(s: &mut Store, app: &App, bid: BranchId, id: MessageId, notify: bool) {
     notice(s, bid, id);
     if notify
         && !s.closing
@@ -503,6 +515,7 @@ pub struct Task {
     last_status_fingerprint: Option<ProgressFingerprint>,
     live: Arc<Mutex<LiveState>>,
     origin: Call,
+    observations: Observations,
     branch_reset_gen: u64,
     label: String,
     created: Instant,
@@ -618,7 +631,7 @@ pub fn branch_tasks_snapshot(s: &Store, bid: BranchId, include_output: bool) -> 
     )
 }
 
-pub fn get_task_status(s: &Store, bid: BranchId, id: ItemId) -> Result<Option<Value>> {
+pub fn get_task_status(s: &Store, bid: BranchId, id: MessageId) -> Result<Option<Value>> {
     let val = full_status(s, bid, id)?;
     if val.get("status").and_then(Value::as_str) == Some("not_found") {
         Ok(None)
@@ -627,7 +640,7 @@ pub fn get_task_status(s: &Store, bid: BranchId, id: ItemId) -> Result<Option<Va
     }
 }
 
-pub fn stop_task(s: &mut Store, bid: BranchId, id: ItemId) -> Option<Value> {
+pub fn stop_task(s: &mut Store, bid: BranchId, id: MessageId) -> Option<Value> {
     let task = s.tasks.get_mut(&id).filter(|t| t.origin.bid == bid)?;
     task.stop(if task.expired() { "expired" } else { "killed" });
     Some(json!({"id": id.task_id(), "status": "stopping"}))
@@ -655,7 +668,7 @@ fn task_list(s: &Store, bid: BranchId) -> Value {
     branch_tasks_snapshot(s, bid, false)
 }
 
-fn full_status(s: &Store, bid: BranchId, id: ItemId) -> Result<Value> {
+fn full_status(s: &Store, bid: BranchId, id: MessageId) -> Result<Value> {
     if let Some(task) = owned(s, bid, id) {
         let mut info = task.info();
         let snapshot = task.live.lock().unwrap().snapshot();
@@ -666,13 +679,13 @@ fn full_status(s: &Store, bid: BranchId, id: ItemId) -> Result<Value> {
     }
 }
 
-fn owned(s: &Store, bid: BranchId, id: ItemId) -> Option<&Task> {
+fn owned(s: &Store, bid: BranchId, id: MessageId) -> Option<&Task> {
     s.tasks.get(&id).filter(|t| t.origin.bid == bid)
 }
 
 pub(super) async fn status_from_host(
     host: &Host,
-    id: ItemId,
+    id: MessageId,
 ) -> std::result::Result<Value, HostError> {
     let bid = host.bid;
     let trigger = host.trigger;
@@ -714,6 +727,7 @@ struct Wait {
     call: Call,
     start: Instant,
     has_trigger: bool,
+    observations: Observations,
     hard: CancellationToken,
 }
 
@@ -794,7 +808,7 @@ impl Wait {
     fn save_trigger(&self, s: &mut Store, outcome: Outcome) -> Result<()> {
         let bid = self.call.bid;
         let waited_ms = self.start.elapsed().as_millis();
-        let id = s.transaction(|tx| {
+        let id = self.observations.deliver(s, |tx, reads| {
             let too_large =
                 outcome.error.is_none() && outcome.output.text_bytes() > output::MAX_TEXT_BYTES;
             let parts_in = if too_large {
@@ -802,10 +816,9 @@ impl Wait {
             } else {
                 outcome.output.view()
             };
-            let (parts, error) = match ledger::materialize(tx, bid, parts_in) {
-                Ok(Value::Array(parts)) => (parts, outcome.error),
-                Ok(_) => return Err(Error::internal("expected codemode result blocks")),
-                Err(e) if e.0.is_client_error() => (Vec::new(), Some(e.1)),
+            let (parts, observations, error) = match ledger::materialize(tx, self.call.id, parts_in, reads, 1023) {
+                Ok((parts, observations)) => (parts, observations, outcome.error),
+                Err(e) if e.0.is_client_error() => (Vec::new(), reads.to_vec(), Some(e.1)),
                 Err(e) => return Err(e),
             };
             let summary = match error {
@@ -817,14 +830,14 @@ impl Wait {
                     "reason": "trigger",
                     "waited_ms": waited_ms,
                     "message": format!(
-                        "Trigger succeeded, but text output ({} bytes) exceeded the 256 KiB limit; showing a 4 KiB head+tail preview only. Filter, slice, or summarize inside codemode if you need more of the output.",
+                        "Trigger succeeded. Text output ({} bytes) exceeded 256 KiB. The inline preview shows the head and tail. The full text is attached as codemode-output.txt.",
                         outcome.output.text_bytes()
                     ),
                 }),
                 None => json!({"status":"woke", "reason":"trigger", "waited_ms":waited_ms}),
             };
             let content = pack_output(summary, parts);
-            self.call.save(tx, &content, false)
+            self.call.save(tx, &content, false, &observations)
         })?;
         notice(s, bid, id);
         Ok(())
@@ -833,13 +846,21 @@ impl Wait {
     fn submit_trigger(
         &self,
         app: &App,
-        canvas_id: String,
+        directory_id: String,
         code: String,
         cancel: CancellationToken,
     ) -> std::result::Result<oneshot::Receiver<Outcome>, String> {
         let (_, lease) = watch::channel(self.start + WAIT_LIMIT);
         let slot = VmSlot::reserve(app, self.call.bid)?;
-        let host = Host::new(app, &self.call, canvas_id, lease, cancel.clone(), true);
+        let host = Host::new(
+            app,
+            &self.call,
+            directory_id,
+            lease,
+            cancel.clone(),
+            true,
+            self.observations.clone(),
+        );
         let (done, finish) = oneshot::channel();
         app.codemode.pool.submit(Job {
             _slot: slot,
@@ -862,6 +883,7 @@ pub async fn wait(
         call,
         start: Instant::now(),
         has_trigger: code.is_some(),
+        observations: Observations::default(),
         hard: hard.clone(),
     });
     let deadline = wait.start + WAIT_LIMIT;
@@ -909,17 +931,17 @@ pub async fn wait(
         };
         if let Some(code) = code.take() {
             let bid_c = wait.call.bid;
-            let canvas_id = app
+            let directory_id = app
                 .db
                 .call(move |s| {
                     Ok(s.conn
-                        .prepare_cached("SELECT canvas_id FROM branches WHERE id=?1")?
+                        .prepare_cached("SELECT directory_id FROM branches WHERE id=?1")?
                         .query_row([bid_c], |r| r.get::<_, String>(0))
                         .unwrap_or_default())
                 })
                 .await
                 .unwrap_or_default();
-            match wait.submit_trigger(&app, canvas_id, code, cancel.clone()) {
+            match wait.submit_trigger(&app, directory_id, code, cancel.clone()) {
                 Ok(rx) => finish = Some(rx),
                 Err(error) => {
                     outcome = Some(Outcome::failed(error));
@@ -948,7 +970,7 @@ pub async fn wait(
 
 pub(super) async fn renew_from_host(
     host: &Host,
-    id: ItemId,
+    id: MessageId,
     seconds: u32,
 ) -> std::result::Result<Value, HostError> {
     if host.trigger {
@@ -992,7 +1014,7 @@ pub(super) async fn renew_from_host(
 
 pub(super) async fn kill_from_host(
     host: &Host,
-    id: ItemId,
+    id: MessageId,
 ) -> std::result::Result<Value, HostError> {
     if host.trigger {
         return Err("task.kill is not available in trigger_code".into());
@@ -1046,10 +1068,12 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         if s.closing {
             return call.reply(s, json!({"status":"error","error":"daemon closing"}));
         }
-        let (deleted, canvas_id): (bool, String) = s
+        let (deleted, directory_id): (bool, String) = s
             .conn
-            .prepare_cached("SELECT deleted, canvas_id FROM branches WHERE id=?")?
-            .query_row([call.bid], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)))
+            .prepare_cached("SELECT deleted, directory_id FROM branches WHERE id=?")?
+            .query_row([call.bid], |r| {
+                Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?))
+            })
             .unwrap_or((true, String::new()));
         if deleted {
             return call.reply(
@@ -1068,11 +1092,20 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             Ok(slot) => slot,
             Err(error) => return call.reply(s, json!({"status":"error","error":error})),
         };
-        let host = Host::new(&app, &call, canvas_id, lease, cancel.clone(), false);
+        let host = Host::new(
+            &app,
+            &call,
+            directory_id,
+            lease,
+            cancel.clone(),
+            false,
+            Observations::default(),
+        );
         let task = Task {
             last_status_fingerprint: None,
             live: host.live.clone(),
             origin: call,
+            observations: host.observations.clone(),
             branch_reset_gen,
             label: script.label,
             created: now,
@@ -1118,12 +1151,12 @@ fn task_superseded(conn: &Connection, reset_gen: u64, task: &Task) -> Result<boo
         return Ok(true);
     }
     let deleted: bool = conn
-        .prepare_cached("SELECT coalesce((SELECT deleted FROM branches WHERE id=?), 1)")?
+        .prepare_cached("SELECT coalesce((SELECT deleted FROM branches WHERE id=?1), 1) OR EXISTS(SELECT 1 FROM branch_heads WHERE branch_id=?1 LIMIT 1 OFFSET 1)")?
         .query_row([task.origin.bid], |r| r.get(0))?;
     Ok(deleted)
 }
 
-fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
+fn tick(s: &mut Store, app: &App, id: MessageId) -> Result<Option<Instant>> {
     let bid = s.tasks[&id].origin.bid;
     let cur_gen = s.reset_gen(bid);
     if task_superseded(&s.conn, cur_gen, &s.tasks[&id])? {
@@ -1154,7 +1187,10 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
         }
         let receipt = s.tasks[&id].receipt();
         let origin = s.tasks[&id].origin.clone();
-        let saved = origin.save(&mut s.tx(), &receipt, true)?;
+        let saved = s.tasks[&id]
+            .observations
+            .clone()
+            .deliver(s, |tx, reads| origin.save(tx, &receipt, true, reads))?;
         let task = s.tasks.get_mut(&id).unwrap();
         task.background = true;
         task.delivered();
@@ -1186,6 +1222,7 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
             ledger::Event::LeaseWarning,
             &content,
             true,
+            &[],
         )?;
         s.tasks.get_mut(&id).unwrap().warning += crossed;
         event_saved(s, app, bid, saved, true);
@@ -1195,7 +1232,7 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
 
 async fn supervise(
     app: App,
-    id: ItemId,
+    id: MessageId,
     changed: Arc<Notify>,
     mut finish: oneshot::Receiver<Outcome>,
     submitted: std::result::Result<(), String>,
@@ -1246,12 +1283,21 @@ async fn supervise(
     }
 }
 
-fn pack_output(summary: Value, mut parts: Vec<Value>) -> Value {
+fn pack_output(mut summary: Value, mut parts: Vec<Value>) -> Value {
+    // An archive can occupy the last protocol slot. Its inline preview then
+    // shares the summary's text part, keeping every file and its real index.
+    if parts.len() == 1024 {
+        let preview = parts
+            .iter()
+            .position(|part| part["type"] == "text")
+            .expect("archived output has a text preview");
+        summary["output"] = parts.remove(preview)["text"].take();
+    }
     parts.insert(0, json!({"type": "text", "text": summary.to_string()}));
     Value::Array(parts)
 }
 
-fn remove_task(s: &mut Store, id: ItemId) -> Task {
+fn remove_task(s: &mut Store, id: MessageId) -> Task {
     let task = s.tasks.remove(&id).unwrap();
     let bid = task.origin.bid;
     let count = s.task_counts.get_mut(&bid).expect("registered task count");
@@ -1262,7 +1308,7 @@ fn remove_task(s: &mut Store, id: ItemId) -> Task {
     task
 }
 
-fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()> {
+fn complete(s: &mut Store, app: &App, id: MessageId, result: &Outcome) -> Result<()> {
     let (bid, cur_gen) = {
         let task = &s.tasks[&id];
         (task.origin.bid, s.reset_gen(task.origin.bid))
@@ -1305,13 +1351,13 @@ fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()
             if err_msg.is_some() {
                 result.output.with_preview_text()
             } else if background {
-                result.output.with_truncated_text()
+                result.output.view()
             } else {
                 if task.reason.is_none() {
                     status = "output_too_large";
                 }
                 output_notice = Some(format!(
-                    "Script succeeded, but text output ({} bytes) exceeded the 256 KiB limit; showing a 4 KiB head+tail preview only. Do not repeat side effects—filter, slice, or summarize inside codemode if you need more of the output.",
+                    "Script succeeded. Text output ({} bytes) exceeded 256 KiB. The inline preview shows the head and tail. The full text is attached as codemode-output.txt.",
                     result.output.text_bytes()
                 ));
                 result.output.with_preview_text()
@@ -1319,7 +1365,7 @@ fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()
         } else {
             result.output.view()
         };
-        s.transaction(|tx| {
+        task.observations.clone().deliver(s, |tx, reads| {
             // A hard pause can settle the original call while the VM is still being reclaimed.
             let original_pending = !background && ledger::tool_id(tx, bid, id)?.is_none();
             let mut summary = json!({
@@ -1336,19 +1382,18 @@ fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()
             let materialized = if !result.output.is_empty()
                 && (background || original_pending || has_kill)
             {
-                ledger::materialize(tx, bid, parts)
+                ledger::materialize(tx, id, parts, reads, 1023)
             } else {
-                Ok(Value::Array(Vec::new()))
+                Ok((Vec::new(), reads.to_vec()))
             };
-            let parts = match materialized {
-                Ok(Value::Array(parts)) => parts,
-                Ok(_) => return Err(Error::internal("expected codemode result blocks")),
+            let (parts, observations) = match materialized {
+                Ok(result) => result,
                 Err(e) if e.0.is_client_error() => {
                     if matches!(status, "succeeded" | "output_too_large") {
                         summary["status"] = json!("failed");
                     }
                     summary["error"] = json!(e.1);
-                    Vec::new()
+                    (Vec::new(), reads.to_vec())
                 }
                 Err(e) => return Err(e),
             };
@@ -1366,10 +1411,10 @@ fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()
             let content = pack_output(summary, parts);
             if background {
                 let notify = !has_kill;
-                let completed = ledger::event(tx, bid, id, ledger::Event::Completed, &content, notify)?;
+                let completed = ledger::event(tx, bid, id, ledger::Event::Completed, &content, notify, &observations)?;
                 saved.push((completed, notify));
             } else if original_pending {
-                saved.push((ledger::finish_pending(tx, &origin, &content)?, false));
+                saved.push((origin.save(tx, &content, false, &observations)?, false));
             } else {
                 ledger::invalidate(tx, bid, id)?;
             }

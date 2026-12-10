@@ -1,5 +1,7 @@
 pub mod builtin;
+mod files;
 pub mod fullstack;
+mod history;
 pub mod registry;
 pub mod runtime;
 pub mod service;
@@ -27,13 +29,14 @@ use crate::{
     App, Error, Json, Query, Result,
     cluster::gov::GovAction,
     id::BranchId,
+    media::{LOCAL_PRINCIPAL, MediaPrincipal},
     store::{Db, branch},
 };
 
 use registry::{
-    ExtensionManifest, ExtensionSummary, LoadedExtension, decode_file_map, encode_file_value,
-    list_extensions, load_extension, resolve_branch_extensions, resolve_optional_branch_extensions,
-    scope_sync_rev, upsert_extension, validate_ext_id,
+    ExtensionSummary, LoadedExtension, encode_file_value, list_extensions, load_extension,
+    resolve_branch_extensions, resolve_optional_branch_extensions, scope_sync_rev,
+    upsert_extension, validate_ext_id,
 };
 use runtime::{DEFAULT_HOOK_TIMEOUT, ExtRunner};
 use service::{ServiceManager, StartServiceSpec};
@@ -65,58 +68,48 @@ impl ExtensionManager {
     }
 
     pub async fn init(&self, db: &Db) -> Result<()> {
-        db.write(registry::ensure_builtins_seeded, |_, ()| Ok(()))
-            .await
+        let packages = files::prepare_builtins().await?;
+        db.write(
+            move |tx| registry::ensure_builtins_seeded(tx, &packages),
+            |_, ()| Ok(()),
+        )
+        .await
     }
 
     pub fn shutdown(&self) {
         self.services.shutdown_all();
     }
 
-    /// Invokes a plugin block handler (`refresh_node`, `handle_action`, or `format_context`)
-    /// for an enabled & trusted extension declaring `nodes.kind`.
+    /// Returns the node handler's result and the exact extension version that produced it.
     #[allow(
         clippy::too_many_arguments,
-        reason = "plugin block handler dispatch forwards sub-kind, block view, action name, and args explicitly"
+        reason = "node actions carry a kind, revision, action and arguments"
     )]
-    pub async fn run_block_handler(
+    pub async fn run_node_handler(
         &self,
         app: &App,
         ext_id: &str,
         export_name: &str,
         sub_kind: &str,
-        block: &crate::blocks::BlockView,
+        node: &(impl serde::Serialize + Sync),
         action: Option<&str>,
         action_args: Value,
-    ) -> Result<Value> {
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
-        let eid = ext_id.to_owned();
-        let ext = app
-            .db
-            .call(move |s| load_extension(&s.conn, &eid, &ceiling))
-            .await?
-            .ok_or_else(|| Error::not_found(format!("extension not found: {ext_id}")))?;
-        if !ext.enabled || !ext.is_trusted() {
-            return Err(Error::forbidden(format!(
-                "extension {ext_id} is disabled or not trusted"
-            )));
+    ) -> Result<(Value, String)> {
+        let ext = load_trusted_ext(app, ext_id, "nodes.kind").await?;
+        if !ext
+            .manifest
+            .node_kinds
+            .iter()
+            .any(|kind| kind.kind == sub_kind)
+        {
+            return Err(Error::bad("unknown extension node kind"));
         }
-        let ctx_arg = json!({
-            "kind": sub_kind,
-            "block": block,
-            "node": block,
-            "action": action,
-            "args": action_args,
-        });
-        self.runner
-            .call_node_handler(
-                app,
-                &ext,
-                export_name,
-                vec![ctx_arg],
-                Duration::from_secs(20),
-            )
-            .await
+        let arg = json!({"kind":sub_kind, "node":node, "action":action, "args":action_args});
+        let value = self
+            .runner
+            .call_node_handler(app, &ext, export_name, vec![arg], Duration::from_secs(20))
+            .await?;
+        Ok((value, ext.actual_hash))
     }
 
     /// Starts the lightweight background cron & managed-service reconciliation loop
@@ -194,10 +187,7 @@ impl ExtensionManager {
         };
         let now = Instant::now();
         for ext in exts {
-            if !ext.enabled
-                || !ext.has_perm("cron.schedule")
-                || ext.manifest.crons.is_empty()
-            {
+            if !ext.enabled || !ext.has_perm("cron.schedule") || ext.manifest.crons.is_empty() {
                 continue;
             }
             if ext.scope == "cluster" && ext.pin_node_id != local_node_id {
@@ -321,7 +311,7 @@ impl ExtensionManager {
         exts.into_iter()
             .find(|e| e.id == ext_id || e.id == alt)
             .ok_or_else(|| {
-                Error(
+                Error::new(
                     StatusCode::NOT_FOUND,
                     format!("extension '{ext_id}' is not enabled on this node"),
                 )
@@ -334,7 +324,7 @@ impl ExtensionManager {
         &self,
         app: &App,
         bid: BranchId,
-        perm: &str,
+        perm: &'static str,
         hook: &str,
         extra: Option<(&str, Value)>,
     ) -> Result<Vec<Value>> {
@@ -342,8 +332,13 @@ impl ExtensionManager {
         let (exts, mut hook_ctx) = app
             .db
             .call(move |s| {
-                let exts = resolve_branch_extensions(&s.conn, bid, &ceiling)?;
-                let ctx = build_step_hook_context(&s.conn, bid)?;
+                let mut exts = resolve_branch_extensions(&s.conn, bid, &ceiling)?;
+                exts.retain(|ext| ext.has_perm(perm) && ext.manifest.entry.hooks.is_some());
+                let ctx = if exts.is_empty() {
+                    Value::Null
+                } else {
+                    build_step_hook_context(&s.conn, bid, s.has_octet_length)?
+                };
                 Ok((exts, ctx))
             })
             .await?;
@@ -352,9 +347,6 @@ impl ExtensionManager {
         }
         let mut results = Vec::new();
         for ext in exts {
-            if !ext.has_perm(perm) || ext.manifest.entry.hooks.is_none() {
-                continue;
-            }
             if let Some(res) = self
                 .runner
                 .call_hook(
@@ -492,60 +484,63 @@ impl ExtensionManager {
     }
 }
 
-pub(super) async fn load_ext_or_404(app: &App, ext_id: &str) -> Result<LoadedExtension> {
-    let eid_pull = ext_id.to_owned();
-    let missing: Vec<([u8; 32], i64)> = app
-        .db
-        .call(move |s| {
-            let mut stmt = s.conn.prepare_cached(
-                "SELECT content_hash, byte_len FROM extension_files
-                 WHERE ext_id=?1 AND deleted=0 AND local_present=0",
-            )?;
-            let mut rows = stmt.query([&eid_pull])?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                let raw: Vec<u8> = r.get(0)?;
-                let len: i64 = r.get(1)?;
-                if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
-                    out.push((arr, len));
-                }
-            }
-            Ok(out)
-        })
-        .await?;
-    for (hash, len) in missing {
-        let _ = app.cluster.ensure_blob_data(hash, Some(len)).await;
-    }
-
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let eid = ext_id.to_owned();
-    app.db
-        .call(move |s| load_extension(&s.conn, &eid, &ceiling))
-        .await?
-        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))
+async fn load_ext_or_404(app: &App, id: &str) -> Result<LoadedExtension> {
+    load_ext_for_reader(app, id, LOCAL_PRINCIPAL).await
 }
 
-pub(super) async fn load_trusted_ext(
+pub(super) async fn load_ext_for_reader(
     app: &App,
     ext_id: &str,
-    perm: &str,
+    principal: &str,
 ) -> Result<LoadedExtension> {
-    let ext = load_ext_or_404(app, ext_id).await?;
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let id = ext_id.to_owned();
+    let principal = principal.to_owned();
+    app.db
+        .call(move |s| {
+            if principal.starts_with("peer:") {
+                crate::blobs::require_catalog_read(&s.conn, &principal)?;
+                let scope: String = s
+                    .conn
+                    .prepare_cached("SELECT scope FROM extensions WHERE id=?1 AND deleted=0")?
+                    .query_row([&id], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| Error::not_found("extension not found"))?;
+                if scope != "cluster" {
+                    return Err(Error::forbidden("extension files are local to this node"));
+                }
+            }
+            load_extension(&s.conn, &id, &ceiling)?
+                .ok_or_else(|| Error::not_found("extension not found"))
+        })
+        .await
+}
+
+async fn load_trusted_ext(app: &App, ext_id: &str, perm: &str) -> Result<LoadedExtension> {
+    trusted_ext(load_ext_or_404(app, ext_id).await?, perm)
+}
+
+fn trusted_ext(ext: LoadedExtension, perm: &str) -> Result<LoadedExtension> {
     if !ext.enabled || !ext.is_trusted() {
         return Err(Error::forbidden(format!(
-            "extension {ext_id} is disabled or not trusted ({:?})",
-            ext.trust_status
+            "extension {} is disabled or not trusted ({:?})",
+            ext.id, ext.trust_status
         )));
     }
     if !ext.has_perm(perm) {
         return Err(Error::forbidden(format!(
-            "extension {ext_id} lacks {perm} permission"
+            "extension {} lacks {perm} permission",
+            ext.id
         )));
     }
     Ok(ext)
 }
 
-fn build_step_hook_context(conn: &rusqlite::Connection, bid: BranchId) -> Result<Value> {
+fn build_step_hook_context(
+    conn: &rusqlite::Connection,
+    bid: BranchId,
+    has_octet_length: bool,
+) -> Result<Value> {
     let br = branch(conn, bid)?;
     let (node_id, node_name): (String, String) =
         conn.query_row("SELECT node_id, name FROM local_node WHERE id=1", [], |r| {
@@ -556,40 +551,45 @@ fn build_step_hook_context(conn: &rusqlite::Connection, bid: BranchId) -> Result
         .query_row([br.model_id], |r| r.get(0))
         .optional()?
         .flatten();
-    let last_input_tokens: Option<i64> = conn
+    let (last_input_tokens, baseline_head, baseline_tokens): (Option<i64>, Option<crate::id::MessageId>, i64) = conn
         .prepare_cached(
-            "SELECT coalesce(input_uncached_tokens,0)+coalesce(cache_read_tokens,0)+coalesce(cache_write_tokens,0)
-             FROM llm_calls WHERE branch_id=?1 AND status='succeeded' ORDER BY id DESC LIMIT 1",
+            "SELECT coalesce(r.input_uncached_tokens,0)+coalesce(r.cache_read_tokens,0)+coalesce(r.cache_write_tokens,0),
+                    p.head_message_id, p.est_input_tokens
+             FROM runs r JOIN input_plans p ON p.id=r.plan_id WHERE r.branch_id=?1 AND r.outcome='ok'
+             ORDER BY r.started_at DESC, r.id DESC LIMIT 1",
         )?
-        .query_row([bid], |r| r.get(0))
-        .optional()?;
-    let active_chars: i64 = conn
-        .prepare_cached(
-            "SELECT coalesce(sum(
-                CASE bc.kind
-                  WHEN 'message_item' THEN coalesce(length(i.payload), 0)
-                  ELSE coalesce(length(c.payload), 0)
-                END
-             ), 0)
-             FROM branch_context bc
-             LEFT JOIN items i ON i.id = bc.item_id
-             LEFT JOIN commits c ON c.id = bc.commit_id
-             WHERE bc.branch_id = ?1",
-        )?
-        .query_row([bid], |r| r.get(0))?;
+        .query_row([bid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.unwrap_or_default();
     let active_count: i64 = conn
-        .prepare_cached("SELECT count(*) FROM branch_context WHERE branch_id=?1")?
+        .prepare_cached("SELECT coalesce(max(position),0) FROM branch_context WHERE branch_id=?1")?
         .query_row([bid], |r| r.get(0))?;
-
+    let baseline: Option<i64> = conn
+        .prepare_cached("SELECT position FROM branch_context WHERE branch_id=?1 AND message_id=?2")?
+        .query_row(params![bid, baseline_head], |r| r.get(0))
+        .optional()?;
+    let (sample, sql) = if has_octet_length {
+        (128, "SELECT coalesce(sum(octet_length(m.payload_json)),0) FROM branch_context bc
+            JOIN messages m ON m.id=bc.message_id WHERE bc.branch_id=?1 AND bc.position>?2 AND m.send_to_llm=1")
+    } else {
+        (2, "SELECT coalesce(sum(length(CAST(m.payload_json AS BLOB))),0) FROM branch_context bc
+            JOIN messages m ON m.id=bc.message_id WHERE bc.branch_id=?1 AND bc.position>?2 AND m.send_to_llm=1")
+    };
+    let from = baseline
+        .unwrap_or(0)
+        .max(active_count.saturating_sub(sample));
+    let new_bytes: i64 = conn
+        .prepare_cached(sql)?
+        .query_row(params![bid, from], |r| r.get(0))?;
+    let estimated_tokens = baseline.map(|_| baseline_tokens).unwrap_or(0) + (new_bytes + 3) / 4;
     Ok(json!({
         "branch": {
             "id": br.id,
             "title": br.title,
             "status": br.status,
             "model_id": br.model_id,
-            "head_commit_id": br.head_commit_id,
+            "heads": br.heads,
+            "head_message_id": br.head_message_id,
         },
-        "head_commit_id": br.head_commit_id,
+        "head_message_id": br.head_message_id,
         "execution_node": {
             "node_id": node_id,
             "name": node_name,
@@ -598,7 +598,8 @@ fn build_step_hook_context(conn: &rusqlite::Connection, bid: BranchId) -> Result
         },
         "context_pressure": {
             "last_input_tokens": last_input_tokens,
-            "estimated_tokens": (active_chars + 3) / 4,
+            "estimated_tokens": estimated_tokens,
+            "partial_estimate": from > baseline.unwrap_or(0),
             "active_entries": active_count,
             "context_window_tokens": ctx_window,
         },
@@ -636,26 +637,31 @@ pub fn routes() -> Router<App> {
         .merge(fullstack::routes())
 }
 
-async fn http_list(State(app): State<App>) -> Result<Json<Vec<ExtensionSummary>>> {
+async fn http_list(
+    State(app): State<App>,
+    principal: MediaPrincipal,
+) -> Result<Json<Vec<ExtensionSummary>>> {
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let list = app
         .db
         .call(move |s| {
-            let exts = list_extensions(&s.conn, &ceiling)?;
+            crate::blobs::require_catalog_read(&s.conn, &principal.0)?;
+            let exts =
+                registry::list_packages(&s.conn, &ceiling, principal.0.starts_with("peer:"))?;
             Ok(exts.iter().map(ExtensionSummary::from).collect())
         })
         .await?;
     Ok(Json(list))
 }
 
-async fn http_get(State(app): State<App>, AxumPath(id): AxumPath<String>) -> Result<Json<Value>> {
+async fn http_get(
+    State(app): State<App>,
+    principal: MediaPrincipal,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>> {
     validate_ext_id(&id)?;
-    let ext = load_ext_or_404(&app, &id).await?;
-    let files_json: serde_json::Map<String, Value> = ext
-        .files
-        .iter()
-        .map(|(p, bytes)| (p.clone(), encode_file_value(bytes)))
-        .collect();
+    let ext = load_ext_for_reader(&app, &id, &principal.0).await?;
+    let files_json = encoded_files(&app, &ext, &principal.0).await?;
     let summary = ExtensionSummary::from(&ext);
     let mut val = serde_json::to_value(summary)
         .map_err(|e| Error::internal(format!("serialize extension summary failed: {e}")))?;
@@ -664,17 +670,30 @@ async fn http_get(State(app): State<App>, AxumPath(id): AxumPath<String>) -> Res
     Ok(Json(val))
 }
 
+async fn encoded_files(
+    app: &App,
+    ext: &LoadedExtension,
+    principal: &str,
+) -> Result<serde_json::Map<String, Value>> {
+    let files = ext.read_files(app, principal).await?;
+    tokio::task::spawn_blocking(move || {
+        files
+            .into_iter()
+            .map(|(path, bytes)| (path, encode_file_value(&bytes)))
+            .collect()
+    })
+    .await
+    .map_err(|e| Error::internal(format!("extension file encoding failed: {e}")))
+}
+
 async fn http_get_files(
     State(app): State<App>,
+    principal: MediaPrincipal,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>> {
     validate_ext_id(&id)?;
-    let ext = load_ext_or_404(&app, &id).await?;
-    let files_json: serde_json::Map<String, Value> = ext
-        .files
-        .iter()
-        .map(|(p, bytes)| (p.clone(), encode_file_value(bytes)))
-        .collect();
+    let ext = load_ext_for_reader(&app, &id, &principal.0).await?;
+    let files_json = encoded_files(&app, &ext, &principal.0).await?;
     Ok(Json(json!({
         "ext_id": ext.id,
         "scope": ext.scope,
@@ -704,20 +723,15 @@ async fn http_put_files(
 ) -> Result<Json<ExtensionSummary>> {
     validate_ext_id(&id)?;
     let existing = load_ext_or_404(&app, &id).await?;
-    let (manifest, manifest_json) = match req.manifest {
-        Some(m_val) => {
-            let m_json = serde_json::to_string_pretty(&m_val)
-                .map_err(|e| Error::bad(format!("invalid manifest JSON: {e}")))?;
-            let m: ExtensionManifest = serde_json::from_str(&m_json)
-                .map_err(|e| Error::bad(format!("invalid manifest schema: {e}")))?;
-            if m.id != id {
-                return Err(Error::bad("manifest.id must match route extension id"));
-            }
-            (m, m_json)
-        }
-        None => (existing.manifest.clone(), existing.manifest_json.clone()),
+    let manifest_json = match req.manifest {
+        Some(value) => serde_json::to_string_pretty(&value)
+            .map_err(|e| Error::bad(format!("invalid manifest: {e}")))?,
+        None => existing.manifest_json.clone(),
     };
-    let files = decode_file_map(&req.files)?;
+    let package = files::Package::from_request(manifest_json, req.files).await?;
+    if package.manifest.id != id {
+        return Err(Error::bad("manifest.id must match route extension id"));
+    }
     let scope = existing.scope.clone();
     let cur_pin = existing.pin_node_id.clone();
     let cur_cfg_json = serde_json::to_string(&existing.config).unwrap_or_else(|_| "{}".into());
@@ -733,20 +747,17 @@ async fn http_put_files(
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let eid = id.clone();
 
-    app.extensions.runner.reset_ext(&id);
-    if !next_enabled {
-        app.extensions.services.stop_ext(&id);
-    }
-
     let summary = app
         .db
         .write(
             move |tx| {
-                let new_hash = upsert_extension(
+                if !tx.prepare_cached("SELECT 1 FROM extensions WHERE id=?1 AND deleted=0 AND hlc_ts=?2")?
+                    .exists(params![eid,existing.hlc_ts])? {
+                    return Err(Error::conflict("extension changed while preparing files"));
+                }
+                upsert_extension(
                     tx,
-                    &manifest,
-                    &manifest_json,
-                    &files,
+                    &package,
                     &scope,
                     Some(next_enabled),
                     Some(next_auto_attach),
@@ -754,7 +765,7 @@ async fn http_put_files(
                     Some(&cur_cfg_json),
                 )?;
                 if refresh_local_trust {
-                    let perms_json = serde_json::to_string(&manifest.permissions)
+                    let perms_json = serde_json::to_string(&package.manifest.permissions)
                         .unwrap_or_else(|_| "[]".into());
                     let now = crate::utc::now_ms();
                     tx.prepare_cached(
@@ -766,7 +777,7 @@ async fn http_put_files(
                            approved_at=excluded.approved_at,
                            approved_by='local_user'",
                     )?
-                    .execute(params![eid, new_hash, perms_json, now])?;
+                    .execute(params![eid, package.hash, perms_json, now])?;
                 }
                 let loaded = load_extension(tx, &eid, &ceiling)?
                     .ok_or_else(|| Error::internal("extension vanished after file update"))?;
@@ -778,6 +789,10 @@ async fn http_put_files(
             },
         )
         .await?;
+    app.extensions.runner.reset_ext(&id);
+    if !next_enabled {
+        app.extensions.services.stop_ext(&id);
+    }
     Ok(Json(summary))
 }
 
@@ -809,29 +824,25 @@ async fn http_install(
 ) -> Result<(StatusCode, Json<ExtensionSummary>)> {
     let manifest_json = serde_json::to_string_pretty(&req.manifest)
         .map_err(|e| Error::bad(format!("invalid manifest JSON: {e}")))?;
-    let manifest: ExtensionManifest = serde_json::from_str(&manifest_json)
-        .map_err(|e| Error::bad(format!("invalid manifest schema: {e}")))?;
-    let files = decode_file_map(&req.files)?;
+    let package = files::Package::from_request(manifest_json, req.files).await?;
     let cfg_json = req
         .config
         .map(|v| serde_json::to_string(&v))
         .transpose()
         .map_err(|e| Error::bad(format!("invalid config JSON: {e}")))?;
-    let ext_id = manifest.id.clone();
+    let ext_id = package.manifest.id.clone();
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let want_enabled = req.enabled.unwrap_or(false);
-    let want_auto_attach = req.auto_attach.unwrap_or(manifest.auto_attach);
+    let want_auto_attach = req.auto_attach.unwrap_or(package.manifest.auto_attach);
     let auto_trust_local = req.scope == "local" && want_enabled;
 
     let summary = app
         .db
         .write(
             move |tx| {
-                let hash = upsert_extension(
+                upsert_extension(
                     tx,
-                    &manifest,
-                    &manifest_json,
-                    &files,
+                    &package,
                     &req.scope,
                     Some(want_enabled),
                     Some(want_auto_attach),
@@ -839,7 +850,7 @@ async fn http_install(
                     cfg_json.as_deref(),
                 )?;
                 if auto_trust_local {
-                    let perms_json = serde_json::to_string(&manifest.permissions)
+                    let perms_json = serde_json::to_string(&package.manifest.permissions)
                         .unwrap_or_else(|_| "[]".into());
                     let now = crate::utc::now_ms();
                     tx.prepare_cached(
@@ -851,7 +862,7 @@ async fn http_install(
                            approved_at=excluded.approved_at,
                            approved_by='local_user'",
                     )?
-                    .execute(params![ext_id, hash, perms_json, now])?;
+                    .execute(params![ext_id, package.hash, perms_json, now])?;
                 }
                 let loaded = load_extension(tx, &ext_id, &ceiling)?
                     .ok_or_else(|| Error::internal("installed extension missing"))?;
@@ -905,7 +916,7 @@ async fn http_patch(
         .write(
             move |tx| {
                 let loaded_pre = load_extension(tx, &eid, &ceiling)?
-                    .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))?;
+                    .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "extension not found".into()))?;
                 let scope = loaded_pre.scope.clone();
                 let next_enabled = req.enabled.unwrap_or(loaded_pre.enabled);
                 let next_auto_attach = req.auto_attach.unwrap_or(loaded_pre.auto_attach);
@@ -1191,7 +1202,10 @@ async fn http_delete(
                     .query_row([&eid], |r| r.get(0))
                     .optional()?;
                 let Some(scope) = scope else {
-                    return Err(Error(StatusCode::NOT_FOUND, "extension not found".into()));
+                    return Err(Error::new(
+                        StatusCode::NOT_FOUND,
+                        "extension not found".into(),
+                    ));
                 };
                 let ts = tx.tick_hlc()?;
                 let rev = scope_sync_rev(tx, &scope)?;
@@ -1199,6 +1213,7 @@ async fn http_delete(
                     "UPDATE extensions SET deleted=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
                 )?
                 .execute(params![eid, ts, rev])?;
+                files::replace_files(tx, &eid, &scope, &ts, &BTreeMap::new())?;
                 tx.prepare_cached("DELETE FROM local_ext_trust WHERE ext_id=?1")?
                     .execute([&eid])?;
                 if scope == "cluster" {
@@ -1252,12 +1267,15 @@ async fn http_reset_builtin(
 ) -> Result<Json<ExtensionSummary>> {
     validate_ext_id(&id)?;
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let builtin = builtin::find_builtin(&id)
+        .ok_or_else(|| Error::bad(format!("{id} is not a built-in extension")))?;
+    let package = files::prepare_builtin(builtin).await?;
     let eid = id.clone();
     let summary = app
         .db
         .write(
             move |tx| {
-                registry::reset_builtin(tx, &eid)?;
+                registry::write_builtin(tx, &package, true)?;
                 let loaded = load_extension(tx, &eid, &ceiling)?
                     .ok_or_else(|| Error::internal("builtin reset failed"))?;
                 Ok(ExtensionSummary::from(&loaded))

@@ -11,11 +11,12 @@ use axum::{
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::{Map, Value, json};
 
-use crate::{App, Error, Result};
+use crate::{App, Error, Result, media::MediaPrincipal};
 
 use super::{
-    load_trusted_ext,
+    load_ext_for_reader, load_trusted_ext,
     registry::{validate_ext_id, validate_file_path},
+    trusted_ext,
 };
 
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -54,7 +55,7 @@ async fn dispatch_ext_api(
     validate_ext_id(&ext_id)?;
     let ext = load_trusted_ext(&app, &ext_id, "http.routes").await?;
     if ext.manifest.entry.routes.is_none() {
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::NOT_FOUND,
             format!("extension {ext_id} defines no HTTP routes"),
         ));
@@ -203,21 +204,23 @@ async fn dispatch_ext_api(
 
 async fn handle_ext_ui_root(
     State(app): State<App>,
+    principal: MediaPrincipal,
     Path(ext_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    serve_ext_ui(app, ext_id, String::new(), headers).await
+    serve_ext_ui(app, ext_id, String::new(), headers, principal).await
 }
 
 async fn handle_ext_ui(
     State(app): State<App>,
+    principal: MediaPrincipal,
     Path((ext_id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    serve_ext_ui(app, ext_id, path, headers).await
+    serve_ext_ui(app, ext_id, path, headers, principal).await
 }
 
-fn mime_for_path(path: &str) -> &'static str {
+pub(super) fn mime_for_path(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".html") || lower.ends_with(".htm") {
         "text/html; charset=utf-8"
@@ -279,6 +282,7 @@ async fn serve_ext_ui(
     ext_id: String,
     req_path: String,
     headers: HeaderMap,
+    principal: MediaPrincipal,
 ) -> Result<Response> {
     validate_ext_id(&ext_id)?;
 
@@ -291,7 +295,10 @@ async fn serve_ext_ui(
         return Ok(crate::webui::serve_ext_sdk_host(&headers));
     }
 
-    let ext = load_trusted_ext(&app, &ext_id, "ui.panel").await?;
+    let ext = trusted_ext(
+        load_ext_for_reader(&app, &ext_id, &principal.0).await?,
+        "ui.panel",
+    )?;
 
     let rel = req_path.trim_start_matches('/');
     let resolved_path = if rel.is_empty() {
@@ -313,10 +320,14 @@ async fn serve_ext_ui(
     };
     validate_file_path(&resolved_path)?;
 
+    let file = ext
+        .files
+        .get(&resolved_path)
+        .ok_or_else(|| Error::not_found("UI file not found"))?;
     let etag_val = format!(
-        "\"{}:{}\"",
-        &ext.content_hash[..16.min(ext.content_hash.len())],
-        resolved_path
+        "\"{}-{}\"",
+        ext.actual_hash,
+        crate::blobs::hex_encode(&file.hash)
     );
     if headers
         .get(header::IF_NONE_MATCH)
@@ -334,21 +345,19 @@ async fn serve_ext_ui(
     }
 
     let content_type = mime_for_path(&resolved_path);
+    let bytes = ext.read_file(&app, &resolved_path, &principal.0).await?;
     let body_bytes = if content_type.starts_with("text/html") {
-        let html = ext
-            .file_utf8(&resolved_path)
-            .ok_or_else(|| Error(StatusCode::NOT_FOUND, "UI file not found".into()))?;
-        inject_importmap_and_meta(&html, &ext_id).into_bytes()
+        let html = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::bad("invalid UTF-8 in extension HTML"))?;
+        Bytes::from(inject_importmap_and_meta(html, &ext_id))
     } else {
-        ext.files
-            .get(&resolved_path)
-            .cloned()
-            .ok_or_else(|| Error(StatusCode::NOT_FOUND, "UI file not found".into()))?
+        bytes
     };
 
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::ETAG, etag_val)
         .body(axum::body::Body::from(body_bytes))

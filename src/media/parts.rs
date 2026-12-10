@@ -1,11 +1,10 @@
-use rusqlite::Connection;
 use serde_json::Value;
 
 use super::{
-    AttachmentBlob, ContentBlock, can_send_inline_media, format_degraded_file_placeholder,
-    parse_hex_32, resolve_part_media_meta, wire::Page,
+    can_send_inline_media, file_placeholder, media_kind,
+    wire::{MediaInputs, Page},
 };
-use crate::{Error, Result, id::AttachmentId, model::Protocol};
+use crate::{Error, Result, blobs::ResolvedBlobRef, model::Protocol};
 
 pub(crate) fn check_protocol_mime(protocol: Protocol, mime: &str) -> Result<()> {
     let essence = mime.split(';').next().unwrap_or(mime).trim();
@@ -68,7 +67,9 @@ pub(super) fn text(part: &Value) -> Option<&str> {
         return Some(s);
     }
     match part["type"].as_str()? {
-        "text" | "input_text" | "output_text" | "summary_text" => part["text"].as_str(),
+        "text" | "input_text" | "output_text" | "reasoning_text" | "summary_text" => {
+            part["text"].as_str()
+        }
         "refusal" => part["refusal"].as_str(),
         _ => None,
     }
@@ -94,7 +95,7 @@ impl Page {
         }
     }
 
-    fn data(&mut self, mime: Option<&str>, blob: AttachmentBlob) -> Result<()> {
+    fn data(&mut self, mime: Option<&str>, blob: ResolvedBlobRef) -> Result<()> {
         self.json.push(b'"');
         if let Some(mime) = mime {
             self.json.extend_from_slice(b"data:");
@@ -108,106 +109,33 @@ impl Page {
 
     pub(super) fn part(
         &mut self,
-        conn: &Connection,
+        inputs: &MediaInputs,
         protocol: Protocol,
         modalities: &Value,
         part: &Value,
     ) -> Result<()> {
-        if let Some(kind @ ("text" | "image" | "audio" | "video" | "file")) = part["type"].as_str()
-        {
-            match ContentBlock::parse(part)? {
-                ContentBlock::Text { text, .. } => return self.protocol_text_block(protocol, text),
-                ContentBlock::Media {
-                    attachment_id,
-                    blob_hash,
-                    ..
-                }
-                | ContentBlock::File {
-                    attachment_id,
-                    blob_hash,
-                    ..
-                } => {
-                    let meta = resolve_part_media_meta(conn, part);
-                    let live_vfs = meta
-                        .vfs_path
-                        .as_deref()
-                        .filter(|p| crate::vfs::stat(conn, p).ok().flatten().is_some());
-                    let essence = meta
-                        .mime_type
-                        .split(';')
-                        .next()
-                        .unwrap_or(&meta.mime_type)
-                        .trim();
-
-                    if !can_send_inline_media(protocol, modalities, kind, essence) {
-                        let placeholder = format_degraded_file_placeholder(
-                            meta.filename.as_deref(),
-                            essence,
-                            meta.byte_len,
-                            live_vfs,
-                        );
-                        return self.protocol_text_block(protocol, &placeholder);
-                    }
-
-                    let blob_res = if let Some(aid) = attachment_id {
-                        self.attachment(conn, aid)
-                    } else if let Some(h_hex) = blob_hash.or(meta.blob_hash.as_deref())
-                        && let Some(h_bytes) = parse_hex_32(h_hex)
-                    {
-                        AttachmentBlob::lookup_by_hash(
-                            conn,
-                            h_bytes,
-                            essence,
-                            meta.filename.as_deref().unwrap_or(""),
-                        )
-                    } else {
-                        Err(Error::conflict("media blob reference missing"))
-                    };
-
-                    let blob = match blob_res {
-                        Ok(b) => b,
-                        Err(_) => {
-                            // Graceful fallback if local blob bytes are missing or evicted; mark
-                            // transient degradation so wire_memo does not cache the placeholder.
-                            self.degraded_missing_blob = true;
-                            let placeholder = format_degraded_file_placeholder(
-                                meta.filename.as_deref(),
-                                essence,
-                                meta.byte_len,
-                                live_vfs,
-                            );
-                            return self.protocol_text_block(protocol, &placeholder);
-                        }
-                    };
-
-                    if matches!(protocol, Protocol::OpenaiResponses) {
-                        self.responses_media(
-                            attachment_id,
-                            meta.filename.as_deref(),
-                            essence,
-                            blob,
-                        )?;
-                    } else {
-                        self.media(protocol, essence, blob)?;
-                    }
-                    if let Some(vp) = live_vfs {
-                        self.json.push(b',');
-                        self.protocol_text_block(
-                            protocol,
-                            &format!("[Attached file also saved in VFS: `{vp}`]"),
-                        )?;
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        if matches!(protocol, Protocol::OpenaiResponses) {
-            return Err(Error::bad(
-                "expected block type text, image, audio, video or file",
-            ));
-        }
         if let Some(s) = text(part) {
-            return self.text_block(s);
+            return self.protocol_text_block(protocol, s);
+        }
+        if let Some(kind) = media_kind(part) {
+            let input = inputs.resolve(part)?;
+            let r = &input.reference;
+            let mime = r.mime_type.split(';').next().unwrap_or(&r.mime_type).trim();
+            if !input.available || !can_send_inline_media(protocol, modalities, kind, mime) {
+                self.degraded_missing_blob |= !input.available;
+                let placeholder = file_placeholder(r, input.vfs_path.as_deref());
+                return self.protocol_text_block(protocol, &placeholder);
+            }
+            if matches!(protocol, Protocol::OpenaiResponses) {
+                self.responses_media(&r.filename, mime, r.clone())?;
+            } else {
+                self.media(protocol, mime, r.clone())?;
+            }
+            if let Some(path) = input.vfs_path.as_deref() {
+                self.json.push(b',');
+                self.protocol_text_block(protocol, &format!("[Workspace copy: `{path}`]"))?;
+            }
+            return Ok(());
         }
         Err(Error::bad(format!(
             "unsupported content block in model history: {}",
@@ -215,36 +143,19 @@ impl Page {
         )))
     }
 
-    fn responses_media(
-        &mut self,
-        id: Option<AttachmentId>,
-        filename: Option<&str>,
-        mime: &str,
-        blob: AttachmentBlob,
-    ) -> Result<()> {
+    fn responses_media(&mut self, filename: &str, mime: &str, blob: ResolvedBlobRef) -> Result<()> {
         if mime.starts_with("image/") {
             self.json
                 .extend_from_slice(br#"{"type":"input_image","detail":"auto","image_url":"#);
         } else {
-            let fname = filename
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    let ext = match mime {
-                        "audio/mpeg" => "mp3",
-                        "audio/x-wav" | "audio/vnd.wave" => "wav",
-                        "audio/mp4" => "m4a",
-                        "video/quicktime" => "mov",
-                        other => other.split_once('/').map_or("bin", |(_, ext)| ext),
-                    };
-                    match id {
-                        Some(aid) => format!("attachment-{aid}.{ext}"),
-                        None => format!("file.{ext}"),
-                    }
-                });
+            let fname = if filename.is_empty() {
+                "file"
+            } else {
+                filename
+            };
             self.json
                 .extend_from_slice(br#"{"type":"input_file","filename":"#);
-            self.value(&fname)?;
+            self.value(fname)?;
             self.json.extend_from_slice(br#", "file_data":"#);
         }
         self.data(Some(mime), blob)?;
@@ -252,7 +163,7 @@ impl Page {
         Ok(())
     }
 
-    fn media(&mut self, protocol: Protocol, mime: &str, blob: AttachmentBlob) -> Result<()> {
+    fn media(&mut self, protocol: Protocol, mime: &str, blob: ResolvedBlobRef) -> Result<()> {
         let image = matches!(
             mime,
             "image/jpeg" | "image/png" | "image/gif" | "image/webp"

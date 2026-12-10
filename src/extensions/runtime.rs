@@ -1,22 +1,21 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     http::{HeaderName, HeaderValue, Method, Request, header},
 };
 use rquickjs::{Context, Ctx, Function, Runtime, Value as JsValue};
-use rusqlite::OptionalExtension;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 use crate::{
     App, Error, Result,
-    id::{BranchId, CommitId, ItemId},
+    id::{BranchId, MessageId},
     store::branch,
 };
 
@@ -119,8 +118,8 @@ const EXT_BOOTSTRAP_JS: &str = r#"
     }),
     branch: Object.freeze({
       id: meta.branch_id || null,
-      readCommits(opts) { return callHost('branch.readCommits', opts || {}); },
-      readCustomCommits(customType) { return callHost('branch.readCustomCommits', { custom_type: customType ?? null }); },
+      readMessages(opts) { return callHost('branch.readMessages', opts || {}); },
+      readCustomMessages(customType, opts) { return callHost('branch.readCustomMessages', { ...opts, custom_type: customType ?? null }); },
       readHistory(opts) { return callHost('branch.readHistory', opts || {}); },
       writeCheckpoint(opts) { return callHost('branch.writeCheckpoint', opts || {}); },
       writeCustom(opts) { return callHost('branch.writeCustom', opts || {}); },
@@ -278,7 +277,7 @@ struct CompiledExt {
 }
 
 impl CompiledExt {
-    fn compile(ctx: &Ctx<'_>, files: &BTreeMap<String, Vec<u8>>) -> Self {
+    fn compile(ctx: &Ctx<'_>, files: &BTreeMap<String, Bytes>) -> Self {
         let mut js_modules = HashMap::new();
         let mut json_files = HashMap::new();
         for (path, bytes) in files {
@@ -628,6 +627,13 @@ impl ExtRunner {
 
         let cache_key = (ext.id.clone(), ext.content_hash.clone());
         let cached_compiled = self.bytecode_cache.lock().unwrap().get(&cache_key).cloned();
+        let source_files = if cached_compiled.is_none() {
+            tokio::time::timeout(timeout, ext.read_files(app, &format!("ext:{}", ext.id)))
+                .await
+                .map_err(|_| Error::conflict("extension file read timed out"))??
+        } else {
+            BTreeMap::new()
+        };
         let bytecode_cache = Arc::clone(&self.bytecode_cache);
         let entry_path = entry_path.to_owned();
         let export_name = export_name.to_owned();
@@ -660,7 +666,7 @@ impl ExtRunner {
                 let compiled = match cached_compiled {
                     Some(c) => c,
                     None => {
-                        let c = Arc::new(CompiledExt::compile(&ctx, &host_ctx.ext.files));
+                        let c = Arc::new(CompiledExt::compile(&ctx, &source_files));
                         let mut map = bytecode_cache.lock().unwrap();
                         if map.len() >= MAX_BYTECODE_CACHE_ENTRIES {
                             map.clear();
@@ -843,6 +849,10 @@ struct ExtHostContext {
 }
 
 impl ExtHostContext {
+    fn principal(&self) -> String {
+        format!("ext:{}", self.ext.id)
+    }
+
     fn require_perm(&self, perm: &str) -> Result<()> {
         if self.ext.has_perm(perm) {
             Ok(())
@@ -869,23 +879,15 @@ fn req_str<'a>(args: &'a Value, field: &str, op: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::bad(format!("{op} requires {field}")))
 }
 
-fn opt_str_vec(args: &Value, field: &str) -> Vec<String> {
-    args.get(field)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn opt_commit_id(args: &Value, field: &str) -> Result<Option<CommitId>> {
-    args.get(field)
-        .and_then(Value::as_str)
-        .map(|s| s.parse::<CommitId>())
-        .transpose()
-        .map_err(|_| Error::bad(format!("invalid {field}")))
+fn opt_message_id(args: &Value, field: &str) -> Result<Option<MessageId>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .map(Some)
+            .ok_or_else(|| Error::bad(format!("invalid {field}"))),
+    }
 }
 
 async fn dispatch_host_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result<Value> {
@@ -1000,150 +1002,85 @@ async fn dispatch_storage_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
 async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result<Value> {
     let bid = ctx.resolve_bid(&args)?;
     match op {
-        "branch.readCommits" => {
+        "branch.readMessages" | "branch.readCustomMessages" | "branch.readHistory" => {
             ctx.require_perm("branch.read_raw")?;
-            let include_covered = args
-                .get("include_covered")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let head_override = opt_commit_id(&args, "head_id")?;
+            let opts = super::history::ReadOptions::parse(args)?;
+            let history = op == "branch.readHistory";
+            let source = (op == "branch.readCustomMessages").then(|| ctx.principal());
+            if opts.latest
+                && let Some(source) = source
+            {
+                return super::history::latest_marker(&ctx.app, bid, opts, source).await;
+            }
             ctx.app
                 .db
                 .call(move |s| {
-                    read_branch_commits_light(&s.conn, bid, head_override, include_covered)
-                })
-                .await
-        }
-        "branch.readCustomCommits" => {
-            ctx.require_perm("branch.read_raw")?;
-            let custom_type = args
-                .get("custom_type")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            ctx.app
-                .db
-                .call(move |s| read_custom_commits_light(&s.conn, bid, custom_type.as_deref()))
-                .await
-        }
-        "branch.readHistory" => {
-            ctx.require_perm("branch.read_raw")?;
-            let ids = opt_str_vec(&args, "ids");
-            let kinds = opt_str_vec(&args, "kinds");
-            let q = args.get("q").and_then(Value::as_str).map(str::to_owned);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(50)
-                .clamp(1, 200) as usize;
-            let all_branches = args
-                .get("all_branches")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            ctx.app
-                .db
-                .call(move |s| {
-                    read_history_light(
-                        &s.conn,
-                        bid,
-                        &ids,
-                        q.as_deref(),
-                        &kinds,
-                        limit,
-                        all_branches,
-                    )
+                    if history {
+                        super::history::read_history(&s.conn, bid, opts)
+                    } else {
+                        super::history::read_messages(&s.conn, bid, opts, source.as_deref())
+                    }
                 })
                 .await
         }
         "branch.writeCheckpoint" => {
             ctx.require_perm("branch.write_checkpoint")?;
             let summary = req_str(&args, "summary", "writeCheckpoint")?.to_owned();
-            let kept_from = args
-                .get("kept_from_commit_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let tokens_before = args.get("tokens_before").and_then(Value::as_i64);
-            let metadata = args.get("metadata").cloned().unwrap_or_else(|| json!({}));
-            let explicit_parent = opt_commit_id(&args, "parent_id")?;
-            let ext_id = ctx.ext.id.clone();
-
-            let cid = ctx
-                .app
-                .db
-                .write(
-                    move |tx| {
-                        let parent_ids: Vec<_> = explicit_parent
-                            .or(branch(tx, bid)?.head_commit_id)
-                            .into_iter()
-                            .collect();
-                        let mut payload =
-                            json!({ "ext_id": ext_id, "summary": summary, "metadata": metadata });
-                        if let Some(k) = kept_from {
-                            payload["kept_from_commit_id"] = json!(k);
-                        }
-                        if let Some(tb) = tokens_before {
-                            payload["tokens_before"] = json!(tb);
-                        }
-                        let cid = crate::graph::insert_commit(
-                            tx,
-                            "checkpoint",
-                            &parent_ids,
-                            &payload,
-                            true,
-                            Some(bid),
-                            None,
-                        )?;
-                        Ok((cid, branch(tx, bid)?))
-                    },
-                    move |s, (cid, updated)| {
-                        let view = s.bump_view_rev(bid);
-                        s.streams
-                            .publish_branch(bid, "branch.reset", json!({ "view": view }));
-                        s.publish_global(
-                            "graph.changed",
-                            json!({ "branch_id": bid, "commit_id": cid, "kind": "checkpoint" }),
-                        );
-                        s.publish_branch_updated(bid, updated);
-                        Ok(cid)
-                    },
-                )
-                .await?;
-            Ok(json!({ "id": cid }))
+            let parent = opt_message_id(&args, "head_message_id")?;
+            let pinned = args.get("head_message_id").is_some();
+            let keep = match args.get("keep_recent_turns") {
+                None => 1,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| Error::bad("keep_recent_turns must be a nonnegative integer"))?,
+            };
+            ctx.app.db.write(move |tx| {
+                let head = crate::graph::single_head(tx,bid)?;
+                if pinned && parent != head { return Err(Error::conflict("branch head changed")); }
+                let change = crate::graph::checkpoint(tx,bid,&summary,keep)?;
+                Ok((change,branch(tx,bid)?))
+            }, move |s,(change,updated)| {
+                let view = s.bump_view_rev(bid);
+                s.streams.publish_branch(bid,"branch.reset",json!({"view":view}));
+                s.publish_global("graph.changed",json!({"branch_id":bid,"head_message_id":change.head_message_id,"kind":"checkpoint"}));
+                s.publish_branch_updated(bid,updated);
+                Ok(json!(change))
+            }).await
         }
         "branch.writeCustom" => {
             ctx.require_perm("branch.write_custom")?;
-            let custom_type = req_str(&args, "custom_type", "writeCustom")?.to_owned();
-            let data = args.get("data").cloned().unwrap_or_else(|| json!({}));
-            let explicit_parent = opt_commit_id(&args, "parent_id")?;
-            let ext_id = ctx.ext.id.clone();
-
-            let cid = ctx
-                .app
+            let custom_type = req_str(&args, "custom_type", "writeCustom")?;
+            if custom_type.trim().is_empty() || custom_type.len() > 256 {
+                return Err(Error::bad("invalid custom_type"));
+            }
+            let parent = opt_message_id(&args, "head_message_id")?;
+            let pinned = args.get("head_message_id").is_some();
+            let payload = json!({"source":ctx.principal(),"event_type":"ext_marker","notify":false,"content":[],
+                "metadata":{"custom_type":custom_type,"data":args.get("data")}});
+            if serde_json::to_vec(&payload)
+                .map_err(|e| Error::bad(e.to_string()))?
+                .len()
+                > 64 * 1024
+            {
+                return Err(Error::bad("extension marker exceeds 64 KiB"));
+            }
+            ctx.app
                 .db
                 .write(
                     move |tx| {
-                        let parent_ids: Vec<_> = explicit_parent
-                            .or(branch(tx, bid)?.head_commit_id)
-                            .into_iter()
-                            .collect();
-                        let payload = json!({
-                            "ext_id": ext_id,
-                            "custom_type": custom_type,
-                            "data": data,
-                        });
-                        crate::graph::insert_commit(
-                            tx,
-                            "meta_marker",
-                            &parent_ids,
-                            &payload,
-                            false,
-                            explicit_parent.is_none().then_some(bid),
-                            None,
-                        )
+                        let head = crate::graph::single_head(tx, bid)?;
+                        if pinned && parent != head {
+                            return Err(Error::conflict("branch head changed"));
+                        }
+                        crate::graph::append_marker(tx, bid, head, &payload)
                     },
-                    |_s, cid| Ok(cid),
+                    move |s, id| {
+                        s.item_saved(bid, id)?;
+                        Ok(json!({"id":id}))
+                    },
                 )
-                .await?;
-            Ok(json!({ "id": cid }))
+                .await
         }
         "branch.emitEvent" => {
             ctx.require_perm("branch.emit_event")?;
@@ -1181,16 +1118,18 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
                 content,
                 idempotency_key,
             };
+            let principal = ctx.principal();
             let app_for_wake = ctx.app.clone();
             let id = ctx
                 .app
                 .db
                 .write(
-                    move |tx| crate::store::insert_external_event(tx, bid, input),
+                    move |tx| crate::store::insert_external_event_as(tx, bid, input, &principal),
                     move |s, outcome| {
                         let id = match outcome {
                             crate::store::Enqueued::Created(id) => {
-                                s.item_saved(bid, id)?;
+                                let ticket = crate::store::inbox_message_id(id);
+                                s.item_saved(bid, ticket)?;
                                 if wake {
                                     s.wake_waiters(bid);
                                     if !s.closing
@@ -1206,11 +1145,11 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
                                             s.pending_wakes.insert(
                                                 bid,
                                                 crate::store::PendingWake {
-                                                    ticket: id,
+                                                    ticket,
                                                     again: false,
                                                 },
                                             );
-                                            app_for_wake.wake(bid, id);
+                                            app_for_wake.wake(bid, ticket);
                                         }
                                     }
                                 }
@@ -1317,7 +1256,10 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
         .internal_router
         .upgrade()
         .ok_or_else(|| Error::internal("internal router unavailable"))?;
-    let mut builder = Request::builder().method(method).uri(path);
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .extension(crate::media::MediaPrincipal(ctx.principal()));
     if let Some(hdrs) = args.get("headers").and_then(Value::as_object) {
         for (k, v) in hdrs {
             if let (Ok(hn), Some(vs)) = (HeaderName::from_bytes(k.as_bytes()), v.as_str())
@@ -1395,276 +1337,4 @@ async fn dispatch_service_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
         }
         _ => Err(Error::bad(format!("unknown extension host op: {op}"))),
     }
-}
-
-/// Loads attachment metadata `(mime_type, byte_len)` for referenced attachment IDs without reading blob bytes.
-fn load_attachment_meta_for(
-    conn: &rusqlite::Connection,
-    ids: &HashSet<crate::id::AttachmentId>,
-) -> Result<HashMap<String, (String, i64)>> {
-    let mut map = HashMap::new();
-    if ids.is_empty() {
-        return Ok(map);
-    }
-    let mut stmt =
-        conn.prepare_cached("SELECT mime_type, byte_len FROM attachments WHERE id=?1")?;
-    for aid in ids {
-        if let Some((mime, len)) = stmt
-            .query_row([aid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .optional()?
-        {
-            map.insert(aid.to_string(), (mime, len));
-        }
-    }
-    Ok(map)
-}
-
-/// Enriches attachment references inside a payload JSON with `{ attachment_id, mime_type, byte_len }`
-/// while guaranteeing zero binary data is passed into QuickJS.
-fn enrich_light_payload(val: &mut Value, meta: &HashMap<String, (String, i64)>) {
-    match val {
-        Value::Array(arr) => {
-            for item in arr {
-                enrich_light_payload(item, meta);
-            }
-        }
-        Value::Object(map) => {
-            if let Some(aid) = map.get("attachment_id").and_then(Value::as_str)
-                && let Some((mime, len)) = meta.get(aid)
-            {
-                map.insert("mime_type".into(), json!(mime));
-                map.insert("byte_len".into(), json!(len));
-            }
-            for (_, v) in map.iter_mut() {
-                enrich_light_payload(v, meta);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Walks the branch in topological primary-parent-first order and returns lightweight JSON
-/// commit descriptors (zero binary blobs) for extensions like `compaction`.
-fn read_branch_commits_light(
-    conn: &rusqlite::Connection,
-    bid: BranchId,
-    head_override: Option<CommitId>,
-    include_covered: bool,
-) -> Result<Value> {
-    let br = branch(conn, bid)?;
-    let Some(head_id) = head_override.or(br.head_commit_id) else {
-        return Ok(Value::Array(vec![]));
-    };
-
-    let commit_ids: Vec<CommitId> = if !include_covered {
-        let Some(proj) = crate::graph::project_branch(conn, head_id)? else {
-            return Ok(Value::Array(vec![]));
-        };
-        proj.entries.into_iter().map(|e| e.commit_id()).collect()
-    } else {
-        crate::graph::branch_ancestor_topo(conn, head_id)?
-    };
-    let mut out = Vec::with_capacity(commit_ids.len());
-    for cid in commit_ids {
-        if let Some(row) = load_single_light_commit(conn, cid)? {
-            out.push(row);
-        }
-    }
-    Ok(Value::Array(out))
-}
-
-fn load_single_light_commit(conn: &rusqlite::Connection, cid: CommitId) -> Result<Option<Value>> {
-    let row: Option<(String, Option<ItemId>, Option<String>, String)> = conn
-        .prepare_cached("SELECT kind, item_id, turn_id, payload FROM commits WHERE id=?1")?
-        .query_row([cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .optional()?;
-    let Some((kind, item_id, turn_id, payload_str)) = row else {
-        return Ok(None);
-    };
-    if kind == "message_item"
-        && let Some(iid) = item_id
-    {
-        let item_row: Option<(String, Value, Option<ItemId>)> = conn
-            .prepare_cached("SELECT kind, payload, codemode_call_item_id FROM items WHERE id=?1")?
-            .query_row([iid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-        if let Some((ikind, mut payload, cm_call)) = item_row {
-            let mut att_ids = HashSet::new();
-            crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
-            let att_meta = load_attachment_meta_for(conn, &att_ids)?;
-            enrich_light_payload(&mut payload, &att_meta);
-            return Ok(Some(json!({
-                "commit_id": cid,
-                "kind": "message_item",
-                "item_id": iid,
-                "item_kind": ikind,
-                "turn_id": turn_id,
-                "codemode_call_item_id": cm_call,
-                "created_at": iid.timestamp_ms(),
-                "payload": payload,
-            })));
-        }
-    }
-    let mut payload: Value = serde_json::from_str(&payload_str).unwrap_or_else(|_| json!({}));
-    let mut att_ids = HashSet::new();
-    crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
-    let att_meta = load_attachment_meta_for(conn, &att_ids)?;
-    enrich_light_payload(&mut payload, &att_meta);
-    Ok(Some(json!({
-        "commit_id": cid,
-        "kind": kind,
-        "item_id": Value::Null,
-        "item_kind": Value::Null,
-        "turn_id": turn_id,
-        "created_at": cid.timestamp_ms(),
-        "payload": payload,
-    })))
-}
-
-fn read_custom_commits_light(
-    conn: &rusqlite::Connection,
-    bid: BranchId,
-    custom_type: Option<&str>,
-) -> Result<Value> {
-    let br = branch(conn, bid)?;
-    let Some(head_id) = br.head_commit_id else {
-        return Ok(Value::Array(vec![]));
-    };
-    let Some(proj) = crate::graph::project_branch(conn, head_id)? else {
-        return Ok(Value::Array(vec![]));
-    };
-    let mut out = Vec::new();
-    let mut stmt =
-        conn.prepare_cached("SELECT payload FROM commits WHERE id=?1 AND kind='meta_marker'")?;
-    for cid in proj.meta_markers {
-        if let Some(raw) = stmt
-            .query_row([cid], |r| r.get::<_, String>(0))
-            .optional()?
-        {
-            let payload: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-            if let Some(want) = custom_type
-                && payload.get("custom_type").and_then(Value::as_str) != Some(want)
-            {
-                continue;
-            }
-            out.push(json!({
-                "commit_id": cid,
-                "created_at": cid.timestamp_ms(),
-                "payload": payload,
-            }));
-        }
-    }
-    Ok(Value::Array(out))
-}
-
-fn read_history_light(
-    conn: &rusqlite::Connection,
-    bid: BranchId,
-    ids: &[String],
-    q: Option<&str>,
-    kinds: &[String],
-    limit: usize,
-    all_branches: bool,
-) -> Result<Value> {
-    let q_lower = q
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-
-    let mut out = Vec::new();
-    if !ids.is_empty() {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, kind, payload, codemode_call_item_id FROM items WHERE id=?1",
-        )?;
-        for id_str in ids.iter().take(limit) {
-            if let Ok(iid) = id_str.parse::<ItemId>()
-                && let Some((id, kind, mut payload, cm)) = stmt
-                    .query_row([iid], |r| {
-                        Ok((
-                            r.get::<_, ItemId>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Value>(2)?,
-                            r.get::<_, Option<ItemId>>(3)?,
-                        ))
-                    })
-                    .optional()?
-            {
-                let mut att_ids = HashSet::new();
-                crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
-                let att_meta = load_attachment_meta_for(conn, &att_ids)?;
-                enrich_light_payload(&mut payload, &att_meta);
-                out.push(format_history_row(id, kind, payload, cm, &att_meta));
-            }
-        }
-        return Ok(Value::Array(out));
-    }
-
-    let sql = if all_branches {
-        "SELECT id, kind, payload, codemode_call_item_id FROM items ORDER BY id DESC"
-    } else {
-        "SELECT i.id, i.kind, i.payload, i.codemode_call_item_id
-         FROM branch_context bc
-         JOIN items i ON i.id = bc.item_id
-         WHERE bc.branch_id = ?1
-         ORDER BY bc.position DESC"
-    };
-    let mut stmt = conn.prepare_cached(sql)?;
-    let mut rows = if all_branches {
-        stmt.query([])?
-    } else {
-        stmt.query([bid])?
-    };
-    while let Some(r) = rows.next()? {
-        let id: ItemId = r.get(0)?;
-        let kind: String = r.get(1)?;
-        if !kinds.is_empty() && !kinds.iter().any(|k| k == &kind) {
-            continue;
-        }
-        let mut payload: Value = r.get(2)?;
-        if let Some(ref needle) = q_lower {
-            let hay = payload.to_string().to_ascii_lowercase();
-            if !hay.contains(needle) {
-                continue;
-            }
-        }
-        let cm: Option<ItemId> = r.get(3)?;
-        let mut att_ids = HashSet::new();
-        crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
-        let att_meta = load_attachment_meta_for(conn, &att_ids)?;
-        enrich_light_payload(&mut payload, &att_meta);
-        out.push(format_history_row(id, kind, payload, cm, &att_meta));
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out.reverse();
-    Ok(Value::Array(out))
-}
-
-fn format_history_row(
-    id: ItemId,
-    kind: String,
-    payload: Value,
-    cm: Option<ItemId>,
-    att_meta: &HashMap<String, (String, i64)>,
-) -> Value {
-    let mut att_ids = HashSet::new();
-    crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
-    let attachments: Vec<Value> = att_ids
-        .into_iter()
-        .map(|aid| {
-            let (mime, len) = att_meta
-                .get(aid.as_str())
-                .cloned()
-                .unwrap_or_else(|| (String::new(), 0));
-            json!({ "attachment_id": aid, "mime_type": mime, "byte_len": len })
-        })
-        .collect();
-    let mut obj = Map::new();
-    obj.insert("id".into(), json!(id));
-    obj.insert("kind".into(), json!(kind));
-    obj.insert("created_at".into(), json!(id.timestamp_ms()));
-    obj.insert("codemode_call_item_id".into(), json!(cm));
-    obj.insert("payload".into(), payload);
-    obj.insert("attachments".into(), Value::Array(attachments));
-    Value::Object(obj)
 }

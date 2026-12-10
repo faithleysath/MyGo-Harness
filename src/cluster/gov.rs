@@ -2260,7 +2260,6 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                 0
             };
             if (new_read_mask & !old_read_mask) != 0 {
-                tx.conn.execute("DELETE FROM peer_catalog_cursors", [])?;
                 outcome.read_scopes_expanded = true;
             }
             tx.conn.execute(
@@ -2489,25 +2488,6 @@ pub fn list_gov_admins(conn: &Connection) -> Result<Vec<GovAdminRecord>> {
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
-}
-
-pub fn node_can_write_data(
-    conn: &Connection,
-    node_id: &str,
-    check: impl FnOnce(&DataScopes) -> bool,
-) -> Result<bool> {
-    let (cluster_id, self_id): (String, String) = conn.query_row(
-        "SELECT cluster_id, node_id FROM local_node WHERE id=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if cluster_id.is_empty() || node_id == self_id {
-        return Ok(true);
-    }
-    let Some(node) = load_gov_node(conn, node_id)? else {
-        return Ok(false);
-    };
-    Ok(node.is_active() && check(&node.acl.data))
 }
 
 pub fn self_effective_acl(conn: &Connection, ceiling: &LocalCapCeiling) -> Result<NodeAcl> {

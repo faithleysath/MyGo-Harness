@@ -1,8 +1,6 @@
 use crate::{
     App, Error, Json, Query, Result,
-    id::{BranchId, CallId, CommitId, ModelId},
-    media,
-    model::Input,
+    id::{BranchId, ModelId, PlanId, RunId},
     pricing,
     store::DbTx,
 };
@@ -14,148 +12,6 @@ use axum::{
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-// Called inside the transaction which pins the branch's input prefix.
-pub fn begin(
-    tx: &mut DbTx<'_>,
-    bid: BranchId,
-    end: i64,
-    ceiling: &crate::cluster::gov::LocalCapCeiling,
-) -> Result<Input> {
-    let (
-        model_id,
-        provider_id,
-        model,
-        url,
-        key,
-        effort,
-        cache_ttl,
-        prices,
-        head,
-        protocol,
-        max_output_tokens,
-        capabilities,
-    ) = tx
-        .prepare_cached(
-            "SELECT m.id,m.provider_id,m.model_key,p.base_url,p.api_key,b.reasoning_effort,b.cache_ttl,m.pricing,b.head_commit_id,p.protocol,m.max_output_tokens,
-                    m.archived_at IS NULL AND p.archived_at IS NULL,m.input_modalities,m.reasoning_efforts,m.cache_ttls
-             FROM branches b JOIN llm_models m ON m.id=b.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE b.id=? AND b.deleted=0",
-        )?
-        .query_row([bid], |r| {
-            Ok((
-                r.get::<_, ModelId>(0)?,
-                r.get::<_, crate::id::ProviderId>(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                pricing::compiled_book(r, 7)?,
-                r.get::<_, Option<CommitId>>(8)?,
-                r.get(9)?,
-                r.get(10)?,
-                crate::catalog::capability_columns(r, 11),
-            ))
-        })?;
-    if !crate::cluster::ledger::branch_complete(tx, bid)? {
-        return Err(Error::conflict(
-            "branch commit history changed or is incomplete",
-        ));
-    }
-    let wire_head: Option<CommitId> = if end > 0 {
-        let tip: Option<CommitId> = tx
-            .prepare_cached(
-                "SELECT commit_id FROM branch_context WHERE branch_id=?1 AND position=?2",
-            )?
-            .query_row(params![bid, end], |r| r.get(0))
-            .optional()?;
-        if tip.is_none() {
-            return Err(Error::conflict("branch context changed or is incomplete"));
-        }
-        tip
-    } else {
-        None
-    };
-    let (system_prompt, system_hash) = crate::graph::effective_system_prompt(tx, bid, ceiling)?;
-    let (available, modalities, efforts, ttls) = capabilities?;
-    crate::catalog::check_capabilities(
-        model_id,
-        available,
-        &modalities,
-        &efforts,
-        &ttls,
-        protocol,
-    )?;
-    media::check_call_input(tx, bid, model_id, protocol, &modalities, end, head)?;
-    let prev_cache_end = if protocol == crate::model::Protocol::AnthropicMessages && end > 1 {
-        tx.prepare_cached(
-            "SELECT lc.input_end_position
-             FROM llm_calls lc
-             JOIN branch_context ac
-               ON ac.branch_id = lc.branch_id
-              AND ac.position = lc.input_end_position
-              AND (lc.input_head IS NULL OR ac.commit_id = lc.input_head)
-             WHERE lc.branch_id = ?1
-               AND lc.status = 'succeeded'
-               AND lc.input_end_position IS NOT NULL
-               AND lc.input_end_position > 0
-               AND lc.input_end_position < ?2
-             ORDER BY lc.id DESC
-             LIMIT 1",
-        )?
-        .query_row(params![bid, end], |r| r.get::<_, i64>(0))
-        .optional()?
-    } else {
-        None
-    };
-    let started_at = crate::utc::now_ms();
-    let snapshot = prices
-        .as_ref()
-        .and_then(|p| pricing::snapshot(p, started_at));
-    let call_id = CallId::new()?;
-    let origin_seq = crate::cluster::ledger::next_origin_seq(
-        tx,
-        crate::cluster::ledger::CALLS_SCOPE,
-        tx.node_id,
-    )?;
-    tx.prepare_cached(
-        "INSERT INTO llm_calls(id,branch_id,model_id,reasoning_effort,cache_ttl,input_end_position,input_head,started_at,status,pricing_snapshot,origin_node_id,origin_seq)
-         VALUES(?,?,?,?,?,?,?,?,'in_flight',?,?,?)",
-    )?
-    .execute(params![
-        call_id,
-        bid,
-        model_id,
-        effort,
-        cache_ttl,
-        end,
-        head,
-        started_at,
-        snapshot,
-        tx.node_id,
-        origin_seq
-    ])?;
-    tx.stage_catalog();
-    Ok(Input {
-        call_id,
-        provider_id,
-        protocol,
-        model,
-        base_url: url,
-        api_key: key,
-        max_output_tokens,
-        effort,
-        cache_ttl,
-        prev_cache_end,
-        end,
-        head,
-        wire_head,
-        system_prompt,
-        system_hash,
-        modalities,
-        ephemeral_tail: None,
-    })
-}
 
 pub const MAX_STORED_RAW_USAGE_BYTES: usize = 64 * 1024;
 pub const MAX_STORED_ERROR_SUMMARY_BYTES: usize = 8 * 1024;
@@ -189,23 +45,6 @@ fn bounded_json(value: &Value, limit: usize) -> Option<String> {
     };
     serde_json::to_writer(&mut buffer, value).ok()?;
     String::from_utf8(buffer.bytes).ok()
-}
-
-pub(crate) fn clamp_raw_usage_str(raw: Option<String>) -> Option<String> {
-    raw.filter(|s| s.len() <= MAX_STORED_RAW_USAGE_BYTES)
-}
-
-pub(crate) fn clamp_response_id(id: Option<String>) -> Option<String> {
-    id.filter(|s| s.len() <= MAX_STORED_RESPONSE_ID_BYTES)
-}
-
-pub(crate) fn clamp_metrics_str(raw: Option<String>) -> Option<String> {
-    raw.filter(|s| {
-        s.len() <= MAX_STORED_METRICS_BYTES
-            && serde_json::from_str::<Value>(s)
-                .map(|v| v.is_object())
-                .unwrap_or(false)
-    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,26 +93,21 @@ impl Report {
     pub fn finish(
         &mut self,
         tx: &mut DbTx<'_>,
-        id: CallId,
+        id: RunId,
         status: &str,
         reason: Option<&str>,
         at: i64,
     ) -> Result<()> {
         tx.savepoint("finish_call", |tx| {
-            let Some((snapshot, origin_node_id)) = tx
+            let Some(snapshot) = tx
                 .prepare_cached(
-                    "SELECT pricing_snapshot, origin_node_id FROM llm_calls WHERE id=? AND status='in_flight'",
+                    "SELECT pricing_snapshot FROM runs WHERE id=? AND outcome='running'",
                 )?
-                .query_row([id], |r| Ok((r.get::<_, Option<Value>>(0)?, r.get::<_, String>(1)?)))
+                .query_row([id], |r| r.get::<_, Option<Value>>(0))
                 .optional()?
             else {
                 return Ok(());
             };
-            let origin_seq = crate::cluster::ledger::next_origin_seq(
-                tx,
-                crate::cluster::ledger::CALLS_SCOPE,
-                &origin_node_id,
-            )?;
             let full_usage = self.usage.as_ref().filter(|v| v.is_object());
             let bill = pricing::settle(
                 self.protocol,
@@ -296,11 +130,10 @@ impl Report {
             let stored_metrics = self.metrics.as_ref().filter(|v| v.is_object())
                 .and_then(|v| bounded_json(v, MAX_STORED_METRICS_BYTES));
             tx.prepare_cached(
-                "UPDATE llm_calls SET finished_at=?, status=?, error_summary=?, upstream_response_id=?,
+                "UPDATE runs SET finished_at=?, outcome=?, error_summary=?, upstream_response_id=?,
                  http_status=?, raw_usage=?, input_uncached_tokens=?, cache_read_tokens=?, cache_write_tokens=?,
                  cache_write_1h_tokens=?, output_tokens=?, cost_nano_usd=?, pricing_snapshot=?,
-                 request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, retry_count=?, metrics=?,
-                 origin_seq=? WHERE id=? AND status='in_flight'",
+                 request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, retry_count=?, metrics=? WHERE id=? AND outcome='running'",
             )?
             .execute(params![
                 at,
@@ -323,10 +156,8 @@ impl Report {
                 bill.reasoning_tokens,
                 self.retry_count.max(0),
                 stored_metrics,
-                origin_seq,
                 id
             ])?;
-            tx.stage_catalog();
             Ok(())
         })
     }
@@ -334,9 +165,10 @@ impl Report {
 
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/calls", get(list))
-        .route("/calls/summary", get(summary))
-        .route("/calls/{id}", get(one))
+        .merge(crate::plans::routes())
+        .route("/runs", get(list))
+        .route("/runs/summary", get(summary))
+        .route("/runs/{id}", get(one))
 }
 
 fn rate_per_sec(quantity: i64, ms: i64) -> Option<f64> {
@@ -390,7 +222,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
         response_bytes.and_then(|b| stream_ms.or(duration_ms).and_then(|ms| rate_per_sec(b, ms)));
 
     Ok(json!({
-        "id": r.get::<_, CallId>("id")?,
+        "id": r.get::<_, RunId>("id")?,
         "branch_id": r.get::<_, Option<BranchId>>("branch_id")?,
         "model_id": r.get::<_, ModelId>("model_id")?,
         "origin_node_id": r.get::<_, String>("origin_node_id")?,
@@ -400,7 +232,9 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_ms": duration_ms,
-        "status": r.get::<_, String>("status")?,
+        "outcome": r.get::<_, String>("outcome")?,
+        "plan_id":r.get::<_,PlanId>("plan_id")?,
+        "attempt_no":r.get::<_,i64>("attempt_no")?,
         "upstream_response_id": r.get::<_, Option<String>>("upstream_response_id")?,
         "http_status": r.get::<_, Option<i64>>("http_status")?,
         "error_summary": r.get::<_, Option<String>>("error_summary")?,
@@ -445,7 +279,7 @@ fn check_time_range(since: Option<i64>, until: Option<i64>) -> Result<()> {
 struct Filter {
     branch_id: Option<BranchId>,
     model_id: Option<ModelId>,
-    after: Option<CallId>,
+    after: Option<RunId>,
     limit: Option<i64>,
     ids: Option<String>,
     since: Option<i64>,
@@ -461,15 +295,15 @@ fn small_time_window(
 ) -> Result<bool> {
     let (sql, bounds): (_, &[&dyn rusqlite::ToSql]) = match (&since, &until) {
         (Some(lo), Some(hi)) => (
-            "SELECT 1 FROM llm_calls WHERE started_at>=? AND started_at<=? LIMIT 1 OFFSET 200",
+            "SELECT 1 FROM runs WHERE started_at>=? AND started_at<=? LIMIT 1 OFFSET 200",
             &[lo, hi],
         ),
         (Some(lo), None) => (
-            "SELECT 1 FROM llm_calls WHERE started_at>=? LIMIT 1 OFFSET 200",
+            "SELECT 1 FROM runs WHERE started_at>=? LIMIT 1 OFFSET 200",
             &[lo],
         ),
         (None, Some(hi)) => (
-            "SELECT 1 FROM llm_calls WHERE started_at<=? LIMIT 1 OFFSET 200",
+            "SELECT 1 FROM runs WHERE started_at<=? LIMIT 1 OFFSET 200",
             &[hi],
         ),
         _ => return Ok(false),
@@ -487,7 +321,7 @@ macro_rules! call_query {
                     ($time:expr) => {
                         concat!(
                             $prefix,
-                            " FROM llm_calls ",
+                            " FROM runs ",
                             $index,
                             " WHERE 1",
                             $domain,
@@ -507,7 +341,7 @@ macro_rules! call_query {
         macro_rules! scoped {
             ($where:literal, $index:literal) => {
                 if $small {
-                    times!($where, "INDEXED BY calls_by_started", "started_at")
+                    times!($where, "INDEXED BY runs_by_started", "started_at")
                 } else {
                     times!($where, $index, "started_at")
                 }
@@ -516,11 +350,11 @@ macro_rules! call_query {
         match ($q.branch_id.is_some(), $q.model_id.is_some()) {
             (true, true) => scoped!(
                 " AND branch_id=?1 AND model_id=?2",
-                "INDEXED BY calls_by_branch"
+                "INDEXED BY runs_by_branch"
             ),
-            (true, false) => scoped!(" AND branch_id=?1", "INDEXED BY calls_by_branch"),
-            (false, true) => scoped!(" AND model_id=?2", "INDEXED BY calls_by_model"),
-            (false, false) if $small => times!("", "INDEXED BY calls_by_started", "started_at"),
+            (true, false) => scoped!(" AND branch_id=?1", "INDEXED BY runs_by_branch"),
+            (false, true) => scoped!(" AND model_id=?2", "INDEXED BY runs_by_model"),
+            (false, false) if $small => times!("", "INDEXED BY runs_by_started", "started_at"),
             (false, false) => times!("", "", "+started_at"),
         }
     }};
@@ -557,7 +391,7 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
             if trimmed.is_empty() {
                 return Err(Error::bad("ids contains an empty entry"));
             }
-            let id: CallId = trimmed.parse().map_err(Error::bad)?;
+            let id: RunId = trimmed.parse().map_err(Error::bad)?;
             if seen.insert(id) {
                 if ids.len() >= 200 {
                     return Err(Error::bad("expected 1..200 call ids"));
@@ -571,7 +405,7 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
         return app
             .db
             .call(move |s| {
-                let mut sql = String::from("SELECT * FROM llm_calls WHERE id IN (");
+                let mut sql = String::from("SELECT * FROM runs WHERE id IN (");
                 sql.push_str(
                     &std::iter::repeat_n("?", ids.len())
                         .collect::<Vec<_>>()
@@ -618,7 +452,7 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
             );
             let mut stmt = s.conn.prepare_cached(sql)?;
             bind_filters(&mut stmt, &filters)?;
-            stmt.raw_bind_parameter(5, q.after.as_ref().map_or("", CallId::as_str))?;
+            stmt.raw_bind_parameter(5, q.after.as_ref().map_or("", RunId::as_str))?;
             stmt.raw_bind_parameter(6, limit)?;
             Ok(Json(
                 stmt.raw_query()
@@ -629,12 +463,12 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
         .await
 }
 
-async fn one(State(app): State<App>, Path(id): Path<CallId>) -> Result<Json<Value>> {
+async fn one(State(app): State<App>, Path(id): Path<RunId>) -> Result<Json<Value>> {
     app.db
         .call(move |s| {
             Ok(Json(
                 s.conn
-                    .prepare_cached("SELECT * FROM llm_calls WHERE id=?")?
+                    .prepare_cached("SELECT * FROM runs WHERE id=?")?
                     .query_row([id], row)?,
             ))
         })
@@ -665,8 +499,8 @@ async fn summary(State(app): State<App>, Query(q): Query<SummaryFilter>) -> Resu
             let aggregate_sql = call_query!(q, small,
                 concat!("SELECT
                    count(*),
-                   coalesce(sum(CASE WHEN status='succeeded' THEN 1 ELSE 0 END), 0),
-                   coalesce(sum(CASE WHEN status IN ('failed','cancelled','interrupted') THEN 1 ELSE 0 END), 0),
+                   coalesce(sum(CASE WHEN outcome='ok' THEN 1 ELSE 0 END), 0),
+                   coalesce(sum(CASE WHEN outcome IN ('error','cancelled','unknown') THEN 1 ELSE 0 END), 0),
                    coalesce(sum(coalesce(input_uncached_tokens, 0)), 0),
                    coalesce(sum(coalesce(cache_read_tokens, 0)), 0),
                    coalesce(sum(coalesce(cache_write_tokens, 0)), 0),
@@ -674,16 +508,16 @@ async fn summary(State(app): State<App>, Query(q): Query<SummaryFilter>) -> Resu
                    coalesce(sum(coalesce(output_tokens, 0)), 0),
                    coalesce(sum(coalesce(reasoning_tokens, 0)), 0),
                    coalesce(sum(coalesce(cost_nano_usd, 0)), 0),
-                   coalesce(sum(CASE WHEN status='succeeded' AND cost_nano_usd IS NULL THEN 1 ELSE 0 END), 0),
+                   coalesce(sum(CASE WHEN outcome='ok' AND cost_nano_usd IS NULL THEN 1 ELSE 0 END), 0),
                    coalesce(sum(retry_count), 0),
                    coalesce(sum(coalesce(request_bytes, 0)), 0),
                    coalesce(sum(coalesce(response_bytes, 0)), 0),
-                   avg(CASE WHEN status='succeeded' AND ttfb_ms IS NOT NULL THEN CAST(ttfb_ms AS REAL) END),
-                   avg(CASE WHEN status='succeeded' AND ttft_ms IS NOT NULL THEN CAST(ttft_ms AS REAL) END),
-                   avg(CASE WHEN status='succeeded' AND output_tokens > 0 AND finished_at IS NOT NULL AND ttft_ms IS NOT NULL
+                   avg(CASE WHEN outcome='ok' AND ttfb_ms IS NOT NULL THEN CAST(ttfb_ms AS REAL) END),
+                   avg(CASE WHEN outcome='ok' AND ttft_ms IS NOT NULL THEN CAST(ttft_ms AS REAL) END),
+                   avg(CASE WHEN outcome='ok' AND output_tokens > 0 AND finished_at IS NOT NULL AND ttft_ms IS NOT NULL
                                  AND (finished_at - started_at - ttft_ms) > 0
                             THEN (CAST(output_tokens AS REAL) * 1000.0) / CAST(finished_at - started_at - ttft_ms AS REAL) END)", " FROM (SELECT ",
-                  "status,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,cost_nano_usd,",
+                  "outcome,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,cost_nano_usd,",
                   "retry_count,request_bytes,response_bytes,ttfb_ms,ttft_ms,finished_at,started_at"),
                 " ORDER BY rowid)");
             let mut stmt = s.conn.prepare_cached(aggregate_sql)?;
@@ -713,7 +547,7 @@ async fn summary(State(app): State<App>, Query(q): Query<SummaryFilter>) -> Resu
             }).transpose()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let mut last = s.conn.prepare_cached(call_query!(q, small,
                 "SELECT coalesce(input_uncached_tokens,0)+coalesce(cache_read_tokens,0)+coalesce(cache_write_tokens,0)",
-                " AND status='succeeded' AND (input_uncached_tokens IS NOT NULL OR cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL) ORDER BY id DESC LIMIT 1"))?;
+                " AND outcome='ok' AND (input_uncached_tokens IS NOT NULL OR cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL) ORDER BY id DESC LIMIT 1"))?;
             bind_filters(&mut last, &q)?;
             summary["last_input_tokens"] = json!(last.raw_query().next()?.map(|r| r.get::<_, i64>(0)).transpose()?);
             let mut saved_stmt = s.conn.prepare_cached(call_query!(q, small, "SELECT pricing_snapshot,cache_read_tokens",

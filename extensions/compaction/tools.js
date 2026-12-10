@@ -1,173 +1,81 @@
-const { loadConfig, formatContentBlocks, buildPruneMap, performCompaction } = require("./lib.js");
+const { loadConfig, integer, message, messageText, records, edits, performCompaction } = require("./lib.js");
 
 async function compact(opts = {}) {
-  return performCompaction(ext, {
-    keepRecentTokens: opts.keep_recent_tokens ?? opts.keepRecentTokens,
-    emergency: Boolean(opts.force),
-    reason: "manual",
-  });
+  const request = { keep_recent_turns: opts.keep_recent_turns, keep_recent_tokens: opts.keep_recent_tokens, emergency: !!opts.force };
+  const result = await performCompaction(ext, request);
+  if (result.pending_tools) {
+    await ext.scratch.set("deferred_compaction", request);
+    return { compacted: false, deferred: true, reason: "waiting for tool results" };
+  }
+  return result;
 }
 
 async function recall(opts = {}) {
-  const params = {};
-  if (Array.isArray(opts.ids) && opts.ids.length > 0) params.ids = opts.ids;
-  if (typeof opts.query === "string" && opts.query.trim()) params.q = opts.query.trim();
-  if (Array.isArray(opts.kinds) && opts.kinds.length > 0) params.kinds = opts.kinds;
-  if (typeof opts.limit === "number" && opts.limit > 0) params.limit = Math.min(opts.limit, 100);
-  if (opts.all_branches) params.all_branches = true;
-
-  const items = await ext.branch.readHistory(params);
-  const maxChars = typeof opts.max_chars === "number" ? Math.min(opts.max_chars, 60000) : 60000;
-  let usedChars = 0;
-  const out = [];
-  for (const it of items) {
-    const text = it.kind === "function_call"
-      ? `${it.payload?.name || "tool"}(${it.payload?.arguments || ""})`
-      : it.kind === "function_call_output"
-        ? formatContentBlocks(it.payload?.output)
-        : formatContentBlocks(it.payload?.content);
-    const sliceOffset = typeof opts.offset === "number" && opts.offset > 0 ? opts.offset : 0;
-    const remain = Math.max(0, maxChars - usedChars);
-    const sliced = text.slice(sliceOffset, sliceOffset + remain);
-    usedChars += sliced.length;
-    out.push({
-      id: it.id,
-      kind: it.kind,
-      created_at: it.created_at,
-      text: sliced,
-      total_chars: text.length,
-      truncated: sliceOffset + sliced.length < text.length,
-      next_offset: sliceOffset + sliced.length < text.length ? sliceOffset + sliced.length : null,
-      attachments: it.attachments || [],
+  const page = await ext.branch.readHistory({ ids: opts.ids, q: opts.query, kinds: opts.kinds, limit: opts.limit,
+    cursor: opts.cursor, head_message_id: opts.head_message_id, all_branches: !!opts.all_branches });
+  const offset = integer(opts.offset, 0, Number.MAX_SAFE_INTEGER);
+  const max = integer(opts.max_chars, 60000, 60000);
+  let remaining = max;
+  const items = page.messages.map(row => {
+    const n = message(row), text = messageText(n), slice = text.slice(offset, offset + remaining);
+    remaining -= slice.length;
+    const parts = (row.parts || []).map(ref => {
+      const part = (n.payload?.output || n.payload?.content)?.[Number(ref.source.slot)];
+      return { ...ref, type: part?.type || "file" };
     });
-    if (usedChars >= maxChars) break;
-  }
-  return { count: out.length, items: out };
+    return { id: row.id, source_message_id: n.id, kind: n.kind, created_at: row.created_at,
+      text: slice, total_chars: text.length, next_offset: offset + slice.length < text.length ? offset + slice.length : null,
+      omitted: row.omitted, truncated: !!row.omitted || slice.length + offset < text.length, parts };
+  });
+  return { head_message_id: page.head_message_id, next_cursor: page.next_cursor, count: items.length, items };
 }
 
 async function prune(opts = {}) {
+  const first = await ext.branch.readMessages({ limit: 1 });
+  const head = first.head_message_id;
+  const checkpoint = first.messages[0]?.kind === "checkpoint" ? first.messages[0] : null;
+  const byId = new Map(records(checkpoint).filter(r => r.kind === "user" || r.kind === "assistant").map(r => [r.id, r]));
   const op = opts.op || "list";
-  const rawNodes = await ext.branch.readCommits({ include_covered: true });
-  const customNodes = await ext.branch.readCustomCommits("compaction-prune");
-  const pruneMap = buildPruneMap(customNodes);
-
-  // Determine currently compacted prefix boundary
-  let activeCp = null;
-  for (let i = rawNodes.length - 1; i >= 0; i--) {
-    if (rawNodes[i].kind === "checkpoint") {
-      activeCp = rawNodes[i];
-      break;
-    }
-  }
-  const keptFrom = activeCp?.payload?.kept_from_commit_id || null;
-  const msgNodes = rawNodes.filter((n) => n.kind === "message_item");
-  const cutIdx = keptFrom ? msgNodes.findIndex((n) => n.commit_id === keptFrom) : -1;
-  const compactedByItem = new Map();
-  if (cutIdx > 0) {
-    for (let i = 0; i < cutIdx; i++) {
-      if (msgNodes[i].item_id) compactedByItem.set(msgNodes[i].item_id, msgNodes[i]);
-    }
-  }
-
   if (op === "list") {
-    if (Array.isArray(opts.ids) && opts.ids.length > 0) {
-      return {
-        entries: opts.ids.map((id) => {
-          const n = compactedByItem.get(id);
-          if (!n) return { item_id: id, status: "not_in_compacted_prefix" };
-          const body = formatContentBlocks(n.payload?.content);
-          return {
-            item_id: id,
-            kind: n.item_kind,
-            chars: body.length,
-            first_line: body.split("\n")[0].slice(0, 120),
-            pruned: pruneMap.has(id),
-            pruned_chars: pruneMap.has(id) ? pruneMap.get(id).length : null,
-          };
-        }),
-      };
-    }
-    const pending = [];
-    for (const [id, text] of pruneMap.entries()) {
-      pending.push({ item_id: id, chars: text.length, preview: text.slice(0, 120) });
-    }
-    return { active_checkpoint: activeCp?.commit_id || null, kept_from_commit_id: keptFrom, overrides: pending };
-  }
-
-  if (op === "apply") {
-    const editsInput = Array.isArray(opts.edits)
-      ? opts.edits
-      : typeof opts.id === "string"
-        ? [{ id: opts.id, text: opts.text }]
-        : [];
-    const accepted = [];
-    const skipped = [];
-    for (const e of editsInput) {
-      const id = e.id || e.target_item_id;
-      if (typeof id !== "string" || typeof e.text !== "string") {
-        skipped.push({ id, reason: "invalid_entry" });
-        continue;
-      }
-      const n = compactedByItem.get(id);
-      if (!n) {
-        skipped.push({ id, reason: "in_active_tail_or_unknown" });
-        continue;
-      }
-      if (n.item_kind !== "user_message" && n.item_kind !== "assistant_message") {
-        skipped.push({ id, reason: `kind_${n.item_kind}_not_prunable` });
-        continue;
-      }
-      accepted.push({ target_item_id: id, text: e.text });
-    }
-    if (accepted.length > 0) {
-      await ext.branch.writeCustom({
-        custom_type: "compaction-prune",
-        data: { edits: accepted },
-      });
-    }
-    return { applied: accepted.length, skipped };
-  }
-
-  if (op === "revert") {
-    if (typeof opts.id === "string") {
-      await ext.branch.writeCustom({
-        custom_type: "compaction-prune",
-        data: { target_item_id: opts.id, text: null },
-      });
-      return { reverted: opts.id };
-    }
-    await ext.branch.writeCustom({
-      custom_type: "compaction-prune",
-      data: { op: "revert_all" },
+    const overrides = await edits(ext, head);
+    const entries = (opts.ids || [...byId.keys()]).flatMap(id => {
+      const r = byId.get(id);
+      if (!r) return [{ id, status: "not_in_compacted_prefix" }];
+      const changed = overrides.byId.get(id);
+      const pruned = typeof changed === "string" || (changed === undefined && !overrides.restoreAll && !!r.pruned);
+      if (!opts.ids && !pruned) return [];
+      return [{ id, kind: r.kind, chars: r.body.length, first_line: r.body.split("\n", 1)[0].slice(0, 120),
+        pruned, pruned_chars: pruned ? (changed ?? r.body).length : null }];
     });
-    return { reverted: "all" };
+    return { active_checkpoint: checkpoint?.id || null, entries };
   }
-
-  if (op === "commit") {
-    if (!keptFrom) {
-      return { armed: false, reason: "no active checkpoint yet; run compact() first" };
+  if (op === "apply" || op === "revert") {
+    const accepted = [], skipped = [];
+    const input = op === "apply" ? opts.edits || [{ id: opts.id, text: opts.text }] : (opts.id ? [{ id: opts.id, text: null }] : []);
+    for (const e of input) {
+      if (!byId.has(e?.id) || (op === "apply" && typeof e.text !== "string")) {
+        skipped.push({ id: e?.id, reason: "expected a compacted user or assistant message" });
+      } else accepted.push({ id: e.id, text: e.text });
     }
-    // Arm deferred commit so before_settle writes the updated checkpoint without touching the live tail!
-    await ext.scratch.set("prune_commit_armed", { kept_from_commit_id: keptFrom, armed_at: Date.now() });
-    return { armed: true, kept_from_commit_id: keptFrom, note: "Will commit cleanly at turn settle without invalidating current tail." };
+    const all = op === "revert" && !opts.id;
+    if (accepted.length || all) await ext.branch.writeCustom({ head_message_id: head, custom_type: "compaction-prune",
+      data: all ? { op: "revert_all" } : { edits: accepted } });
+    return op === "apply" ? { applied: accepted.length, skipped } : { reverted: all ? "all" : accepted[0]?.id ?? null, skipped };
   }
-
+  if (op === "commit") {
+    if (!checkpoint) return { armed: false, reason: "no active checkpoint" };
+    await ext.scratch.set("deferred_compaction", { checkpoint_id: checkpoint.id });
+    return { armed: true, checkpoint_id: checkpoint.id };
+  }
   throw new Error(`unknown prune op: ${op}`);
 }
 
 async function config(patch) {
-  if (patch && typeof patch === "object") {
-    const cur = await loadConfig(ext);
-    const next = Object.assign({}, cur, patch);
-    await ext.kv.set("config", next);
-    return next;
-  }
-  return loadConfig(ext);
+  const current = await loadConfig(ext);
+  if (!patch || typeof patch !== "object") return current;
+  const next = Object.assign({}, current, patch);
+  await ext.kv.set("config", next);
+  return next;
 }
 
-module.exports = {
-  compact,
-  recall,
-  prune,
-  config,
-};
+module.exports = { compact, recall, prune, config };

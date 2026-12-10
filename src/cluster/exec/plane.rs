@@ -1,12 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
 use axum::body::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use rusqlite::OptionalExtension;
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -22,13 +21,12 @@ use crate::{
     cluster::{
         WeakMap,
         identity::{ResolvedNode, get_peer, resolve_node_target},
-        ledger::{GRAPH_SCOPE, branch_complete, read_vector},
+        ledger::branch_complete,
         net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
-        sync::SyncEngine,
+        sync::{SyncEngine, workspace_sync_unavailable},
     },
     events::Hub,
-    id::{AttachmentId, BranchId, ItemId, McpServerId},
-    media,
+    id::{BranchId, EntryId, InboxId, McpServerId, MessageId},
     store::{Branch, BranchStatus, Db, branch},
 };
 
@@ -462,7 +460,7 @@ impl ExecPlane {
     ) -> Result<(Connection, SendStream, RecvStream)> {
         let peer = self.peer_info(peer_id).await?;
         if !self.net.is_peer_online(&peer.node_id) {
-            return Err(Error(
+            return Err(Error::new(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 format!("target node '{}' is offline", peer.name),
             ));
@@ -471,10 +469,10 @@ impl ExecPlane {
             .net
             .get_or_dial_exec_connection(&peer, cancel)
             .await
-            .map_err(|e| Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?;
+            .map_err(|e| Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?;
         let combined = cancel.child_token();
         if peer_cancel.is_cancelled() {
-            return Err(Error(
+            return Err(Error::new(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 format!("connection to '{}' closed", peer.name),
             ));
@@ -482,14 +480,14 @@ impl ExecPlane {
         let (send, recv) = tokio::select! {
             biased;
             _ = combined.cancelled() => {
-                return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, "cancelled".into()));
+                return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "cancelled".into()));
             }
             _ = peer_cancel.cancelled() => {
-                return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, "peer disconnected".into()));
+                return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "peer disconnected".into()));
             }
             r = conn.open_bi() => r.map_err(|e| {
                 self.net.evict_exec_conn(&peer.node_id, &conn);
-                Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("exec stream open failed: {e}"))
+                Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("exec stream open failed: {e}"))
             })?,
         };
         Ok((conn, send, recv))
@@ -520,7 +518,7 @@ impl ExecPlane {
             *active_conn.lock().unwrap() = Some(conn.clone());
             if let Err(e) = write_framed_chunks(&mut send, bytes, Bytes::new(), "exec").await {
                 self.net.evict_exec_conn(peer_id, &conn);
-                return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, e));
+                return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, e));
             }
             let _ = send.finish();
             match read_exec_frame::<ExecResp>(
@@ -536,7 +534,7 @@ impl ExecPlane {
                 Err(ReadExecErr::Protocol(msg)) => Err(Error::internal(msg)),
                 Err(ReadExecErr::Transport(msg)) => {
                     self.net.evict_exec_conn(peer_id, &conn);
-                    Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg))
+                    Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg))
                 }
             }
         })
@@ -552,12 +550,35 @@ impl ExecPlane {
                 {
                     self.net.evict_exec_conn(peer_id, &conn);
                 }
-                Err(Error(
+                Err(Error::new(
                     axum::http::StatusCode::GATEWAY_TIMEOUT,
                     format!("remote exec request to {peer_id} timed out"),
                 ))
             }
         }
+    }
+
+    async fn unseen_heads(&self, bid: BranchId, heads: Vec<MessageId>) -> Result<bool> {
+        if heads.is_empty() {
+            return Ok(false);
+        }
+        if heads.len() > 256 {
+            return Err(Error::bad("too many heads in occupancy response"));
+        }
+        self.db
+            .call(move |s| {
+                let mut stmt = s.conn.prepare_cached(
+                    "SELECT 1 FROM branch_context WHERE branch_id=?1 AND message_id=?2
+                UNION ALL SELECT 1 FROM branch_heads WHERE branch_id=?1 AND message_id=?2 LIMIT 1",
+                )?;
+                for id in heads {
+                    if !stmt.exists((bid, id))? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
     }
 
     async fn probe_online_occupancy(&self, bid: BranchId) -> Result<Option<String>> {
@@ -593,25 +614,9 @@ impl ExecPlane {
             }
         }))
         .await;
-        let local_state = self
-            .db
-            .call(move |s| {
-                let head_ts: Option<String> = s
-                    .conn
-                    .prepare_cached("SELECT head_ts FROM branches WHERE id=? AND deleted=0")?
-                    .query_row([bid], |r| r.get(0))
-                    .optional()?;
-                let Some(head_ts) = head_ts else {
-                    return Ok(None);
-                };
-                let vector = read_vector(&s.conn, GRAPH_SCOPE)?;
-                Ok(Some((head_ts, vector)))
-            })
-            .await?;
         let mut best: Option<String> = None;
         let mut starting_holder: Option<String> = None;
         let mut deleted_peers = Vec::new();
-        let mut ahead_peers = Vec::new();
         for (peer_id, res) in replies {
             if let Ok(ExecResp::Occupancy {
                 occupied,
@@ -619,26 +624,12 @@ impl ExecPlane {
                 status,
                 occupied_by_claim,
                 branch_deleted,
-                branch_head_ts,
-                graph_vector,
                 ..
             }) = res
             {
                 if branch_deleted {
                     deleted_peers.push(peer_id);
                     continue;
-                }
-                let is_ahead = match &local_state {
-                    Some((local_head_ts, local_vector)) => peer_ahead_of_local(
-                        &branch_head_ts,
-                        &graph_vector,
-                        local_head_ts,
-                        local_vector,
-                    ),
-                    None => !branch_head_ts.is_empty() || !graph_vector.is_empty(),
-                };
-                if is_ahead {
-                    ahead_peers.push(peer_id.clone());
                 }
                 if occupied {
                     let owner = runner_node_id.unwrap_or(peer_id);
@@ -656,7 +647,6 @@ impl ExecPlane {
             }
         }
         if !deleted_peers.is_empty() {
-            let _ = self.sync.sync_graph_strict(&deleted_peers).await;
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
         if let Some(owner) = best {
@@ -666,9 +656,6 @@ impl ExecPlane {
             return Err(Error::conflict(format!(
                 "branch run is starting on node {holder}"
             )));
-        }
-        if !ahead_peers.is_empty() {
-            let _ = self.sync.sync_graph_strict(&ahead_peers).await;
         }
         Ok(None)
     }
@@ -690,7 +677,7 @@ impl ExecPlane {
                 .call(move |s| Ok(resolve_node_target(&s.conn, &target)))
                 .await?
                 .map_err(|(code, msg)| match code {
-                    "ENODENOTFOUND" => Error(axum::http::StatusCode::NOT_FOUND, msg),
+                    "ENODENOTFOUND" => Error::new(axum::http::StatusCode::NOT_FOUND, msg),
                     "ENODEAMBIGUOUS" => Error::conflict(msg),
                     _ => Error::internal(msg),
                 })?;
@@ -698,19 +685,13 @@ impl ExecPlane {
                 ResolvedNode::Local { .. } => self.start_run_local(app, bid).await,
                 ResolvedNode::Remote(peer) => {
                     if !self.net.is_peer_online(&peer.node_id) {
-                        return Err(Error(
+                        return Err(Error::new(
                             axum::http::StatusCode::SERVICE_UNAVAILABLE,
                             format!("target node '{}' is offline", peer.name),
                         ));
                     }
-                    let resp = self
-                        .exec_rpc(
-                            &peer.node_id,
-                            &ExecReq::StartRun { branch_id: bid },
-                            EXEC_OP_TIMEOUT,
-                        )
-                        .await?;
-                    decode_remote_branch(resp, "StartRun")
+                    // A remote run cannot verify the initiating node's inbox and sealed inputs yet.
+                    Err(workspace_sync_unavailable())
                 }
             }
         } else {
@@ -764,7 +745,7 @@ impl ExecPlane {
                 true,
             )
             .await?;
-            self.sync.ensure_branch_attachments(bid).await?;
+            self.sync.ensure_branch_blobs(bid).await?;
             let started = app.start_local_checked(bid, false).await?;
             let peers = self.net.online_peer_ids();
             if !peers.is_empty()
@@ -793,7 +774,7 @@ impl ExecPlane {
         &self,
         app: &App,
         bid: BranchId,
-        ticket: crate::id::ItemId,
+        ticket: MessageId,
     ) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
             match app.start_wake_checked(bid, ticket, true).await {
@@ -872,7 +853,7 @@ impl ExecPlane {
         bid: BranchId,
         purpose: GatePurpose,
         require_branch_complete: bool,
-    ) -> Result<(String, String, BTreeMap<String, i64>)> {
+    ) -> Result<String> {
         let presence = self.presence.clone();
         self.db
             .call(move |s| {
@@ -901,22 +882,17 @@ impl ExecPlane {
                         }
                         if require_branch_complete && !branch_complete(&s.conn, bid)? {
                             return Err(Error::conflict(
-                                "branch commit history is incomplete locally; sync before running",
+                                "branch needs a single fully materialized message head",
                             ));
                         }
                     }
                 }
-                let head_ts: String = s
-                    .conn
-                    .prepare_cached("SELECT head_ts FROM branches WHERE id=? AND deleted=0")?
-                    .query_row([bid], |r| r.get(0))?;
-                let vector = read_vector(&s.conn, GRAPH_SCOPE)?;
-                Ok((s.local_node_id.clone(), head_ts, vector))
+                Ok(s.local_node_id.clone())
             })
             .await
     }
 
-    async fn validate_post_probe_run_ready(&self, bid: BranchId) -> Result<Vec<AttachmentId>> {
+    async fn validate_post_probe_run_ready(&self, bid: BranchId) -> Result<bool> {
         self.db
             .call(move |s| {
                 let current = branch(&s.conn, bid)?;
@@ -925,10 +901,17 @@ impl ExecPlane {
                 }
                 if !branch_complete(&s.conn, bid)? {
                     return Err(Error::conflict(
-                        "branch commit history is incomplete locally; sync before running",
+                        "branch needs a single fully materialized message head",
                     ));
                 }
-                crate::media::missing_branch_context_attachments(&s.conn, bid)
+                Ok(s.conn
+                    .prepare_cached(
+                        "SELECT 1 FROM branch_context c JOIN blob_refs r
+                    ON r.owner_kind='message_part' AND r.owner_id=c.message_id
+                    WHERE c.branch_id=?1 AND NOT EXISTS(SELECT 1 FROM blobs b
+                        WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len) LIMIT 1",
+                    )?
+                    .exists([bid])?)
             })
             .await
     }
@@ -955,7 +938,7 @@ impl ExecPlane {
                 self.validate_pre_probe_preconditions(bid, purpose, true)
                     .await?;
                 if known_pre > 0 && require_model_caps {
-                    self.sync.ensure_branch_attachments(bid).await?;
+                    self.sync.ensure_branch_blobs(bid).await?;
                 }
                 if self.online_exec_run_peers().await.is_empty() {
                     return Ok(ConnectedGate {
@@ -965,9 +948,6 @@ impl ExecPlane {
                 }
                 continue;
             }
-
-            // Run on-demand graph sync BEFORE acquiring the short-lived claim.
-            self.sync.sync_graph_on_demand().await?;
 
             if self.presence.local_owner(bid).is_some() || self.presence.remote_owner(bid).is_some()
             {
@@ -998,21 +978,11 @@ impl ExecPlane {
                 claim_id.clone(),
             );
 
-            let (local_id, local_head_ts, local_vector) = match self
+            let local_id = match self
                 .validate_pre_probe_preconditions(bid, purpose, false)
                 .await
             {
                 Ok(v) => v,
-                Err(err)
-                    if attempt == 0
-                        && err.0 == axum::http::StatusCode::NOT_FOUND
-                        && !online.is_empty() =>
-                {
-                    claim_guard.release_now().await;
-                    // Model or provider referenced by this branch may not have arrived yet.
-                    let _ = self.sync.sync_graph_best_effort().await;
-                    continue;
-                }
                 Err(err) => {
                     claim_guard.release_now().await;
                     return Err(err);
@@ -1070,20 +1040,14 @@ impl ExecPlane {
                         runner_node_id,
                         occupied_by_claim,
                         branch_deleted,
-                        branch_head_ts,
-                        graph_vector,
+                        heads,
                         ..
                     }) => {
                         if branch_deleted {
                             deleted_peers.push(peer_id);
                             continue;
                         }
-                        if peer_ahead_of_local(
-                            &branch_head_ts,
-                            &graph_vector,
-                            &local_head_ts,
-                            &local_vector,
-                        ) {
+                        if self.unseen_heads(bid, heads).await? {
                             ahead_peers.push(peer_id.clone());
                         }
                         if occupied {
@@ -1111,7 +1075,6 @@ impl ExecPlane {
 
             if !deleted_peers.is_empty() {
                 claim_guard.release_now().await;
-                let _ = self.sync.sync_graph_strict(&deleted_peers).await;
                 return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
             if let Some(holder) = hard_occupied {
@@ -1124,23 +1087,7 @@ impl ExecPlane {
             }
             if !ahead_peers.is_empty() {
                 claim_guard.release_now().await;
-                match self.sync.sync_graph_strict(&ahead_peers).await {
-                    Ok(()) => {}
-                    Err(err) if err.0 == axum::http::StatusCode::NOT_FOUND => return Err(err),
-                    Err(err) if attempt + 1 >= max_attempts => return Err(err),
-                    Err(err) => {
-                        tracing::debug!(%bid, error = %err, "strict sync from ahead peers failed; retrying gate");
-                    }
-                }
-                if attempt + 1 < max_attempts {
-                    sleep_jitter(false).await;
-                    continue;
-                }
-                return Err(Error::conflict(if is_delete {
-                    "branch state advanced on cluster peers during delete gate; retry"
-                } else {
-                    "branch state advanced on cluster peers while starting; retry"
-                }));
+                return Err(workspace_sync_unavailable());
             }
             if let Some(holder) = retry_by_claim {
                 claim_guard.release_now().await;
@@ -1156,29 +1103,27 @@ impl ExecPlane {
                     sleep_jitter(false).await;
                     continue;
                 }
-                return Err(Error(
+                return Err(Error::new(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     "timed out verifying branch occupancy with online cluster peers; retry".into(),
                 ));
             }
 
             if matches!(purpose, GatePurpose::Run { .. }) {
-                let missing_atts = match self.validate_post_probe_run_ready(bid).await {
+                let missing_blobs = match self.validate_post_probe_run_ready(bid).await {
                     Ok(v) => v,
                     Err(err) => {
                         claim_guard.release_now().await;
                         return Err(err);
                     }
                 };
-                if require_model_caps && !missing_atts.is_empty() {
+                if require_model_caps && missing_blobs {
                     claim_guard.release_now().await;
-                    self.sync.ensure_branch_attachments(bid).await?;
+                    self.sync.ensure_branch_blobs(bid).await?;
                     if attempt + 1 < max_attempts {
                         continue;
                     }
-                    return Err(Error::conflict(
-                        "attachments fetched; retry starting branch",
-                    ));
+                    return Err(Error::conflict("media fetched; retry starting branch"));
                 }
             }
 
@@ -1214,7 +1159,6 @@ impl ExecPlane {
         if self.presence.known_peer_count() == 0 {
             return app.pause_local(bid, hard).await;
         }
-        self.sync.sync_graph_on_demand().await?;
         if self.presence.local_owner(bid).is_some() {
             return app.pause_local(bid, hard).await;
         }
@@ -1224,7 +1168,7 @@ impl ExecPlane {
         };
         if let Some(peer_id) = target {
             if !self.net.is_peer_online(&peer_id) {
-                return Err(Error(
+                return Err(Error::new(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     format!(
                         "branch is running on node {peer_id}, which is not directly reachable from this node"
@@ -1284,7 +1228,6 @@ impl ExecPlane {
         {
             return self.remote_writer_or_unreach(peer_id);
         }
-        self.sync.sync_graph_on_demand().await?;
         Ok(WriterTarget::Local)
     }
 
@@ -1293,13 +1236,22 @@ impl ExecPlane {
         peer_id: &str,
         bid: BranchId,
         content: Value,
+        entry_ids: Vec<EntryId>,
         key: Option<String>,
-    ) -> Result<(bool, ItemId)> {
-        let content_for_scan = content.clone();
-        let attachments = self
-            .db
-            .call(move |s| media::collect_content_attachment_meta(&s.conn, &content_for_scan))
-            .await?;
+    ) -> Result<(bool, InboxId)> {
+        if content.as_array().is_some_and(|parts| {
+            parts.iter().any(|p| {
+                p.get("upload_id").is_some()
+                    || matches!(
+                        p.pointer("/source/owner_kind").and_then(Value::as_str),
+                        Some("temp_upload" | "in_flight")
+                    )
+            })
+        }) {
+            return Err(Error::conflict(
+                "local uploads must be saved to a shared revision before forwarding",
+            ));
+        }
         match self
             .exec_rpc(
                 peer_id,
@@ -1307,7 +1259,7 @@ impl ExecPlane {
                     branch_id: bid,
                     content,
                     idempotency_key: key,
-                    attachments,
+                    entry_ids,
                 },
                 EXEC_OP_TIMEOUT,
             )
@@ -1318,13 +1270,13 @@ impl ExecPlane {
         }
     }
 
-    pub async fn withdraw_remote(&self, peer_id: &str, bid: BranchId, mid: ItemId) -> Result<()> {
+    pub async fn withdraw_remote(&self, peer_id: &str, bid: BranchId, mid: InboxId) -> Result<()> {
         match self
             .exec_rpc(
                 peer_id,
                 &ExecReq::WithdrawMessage {
                     branch_id: bid,
-                    message_id: mid,
+                    inbox_id: mid,
                 },
                 EXEC_SHORT_TIMEOUT,
             )
@@ -1387,7 +1339,7 @@ impl ExecPlane {
             return Ok(None);
         };
         if !self.net.is_peer_online(&peer_id) {
-            return Err(Error(
+            return Err(Error::new(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 format!(
                     "branch is active on node {peer_id}, which is not directly reachable from this node"
@@ -1418,7 +1370,7 @@ impl ExecPlane {
     }
 
     pub async fn get_task(&self, bid: BranchId, tid: String) -> Result<Value> {
-        ItemId::from_task_id(&tid).map_err(Error::bad)?;
+        MessageId::from_task_id(&tid).map_err(Error::bad)?;
         if let Some(peer_id) = self.remote_runner_for_task(bid)? {
             return match self
                 .exec_rpc(
@@ -1439,7 +1391,7 @@ impl ExecPlane {
     }
 
     pub async fn kill_task(&self, bid: BranchId, tid: String) -> Result<Value> {
-        ItemId::from_task_id(&tid).map_err(Error::bad)?;
+        MessageId::from_task_id(&tid).map_err(Error::bad)?;
         if let Some(peer_id) = self.remote_runner_for_task(bid)? {
             return match self
                 .exec_rpc(
@@ -1528,10 +1480,10 @@ impl ExecPlane {
                 Ok(ExecResp::SseEvent {
                     event,
                     data,
-                    item_id,
+                    message_id,
                 }) => {
                     if hub
-                        .relay_event(bid, cancel, &event, &data, item_id)
+                        .relay_event(bid, cancel, &event, &data, message_id)
                         .is_err()
                     {
                         break;
@@ -1559,18 +1511,6 @@ async fn sleep_jitter(prefer_early: bool) {
         65 + u64::from(raw[0] % 46)
     };
     tokio::time::sleep(Duration::from_millis(ms)).await;
-}
-
-fn peer_ahead_of_local(
-    peer_head_ts: &str,
-    peer_vec: &BTreeMap<String, i64>,
-    local_head_ts: &str,
-    local_vec: &BTreeMap<String, i64>,
-) -> bool {
-    peer_head_ts > local_head_ts
-        || peer_vec
-            .iter()
-            .any(|(node, &seq)| seq > local_vec.get(node).copied().unwrap_or(0))
 }
 
 struct ClaimReleaseGuard {

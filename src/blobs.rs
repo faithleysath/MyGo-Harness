@@ -1,22 +1,21 @@
-use std::collections::HashSet;
-
-use axum::{
-    Router,
-    body::{Body, Bytes},
-    extract::{Path, State},
-    http::{HeaderValue, StatusCode, header},
-    response::Response,
-    routing::get,
-};
-use futures_util::Stream;
+use axum::body::Bytes;
+use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, blob::ZeroBlob, params};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::{App, Error, Result, store::DbTx};
+use crate::{
+    Error, Result,
+    cluster::gov,
+    id::{InboxId, MessageId, RevisionId, UploadId},
+    store::DbTx,
+};
 
 pub const MAX_BLOB_BYTES: usize = 50 * 1024 * 1024;
-const STREAM_FRAME: usize = 192 * 1024;
-const STREAM_READ: usize = STREAM_FRAME * 8;
+const BLOCK_BYTES: usize = 64 * 1024;
+const MAX_PREPARED_BYTES: usize = 3 * MAX_BLOB_BYTES;
+static PREPARED_BYTES: Semaphore = Semaphore::const_new(MAX_PREPARED_BYTES);
+static HASH_WORKERS: Semaphore = Semaphore::const_new(4);
 
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -29,385 +28,550 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode_32(hex: &str) -> Result<[u8; 32]> {
-    let clean = hex.trim().strip_prefix("blake3_").unwrap_or(hex.trim());
-    let b = clean.as_bytes();
-    if b.len() != 64 {
-        return Err(Error::bad("invalid 32-byte hex content_hash"));
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = (b[i * 2] as char)
-            .to_digit(16)
-            .ok_or_else(|| Error::bad("invalid hex character"))?;
-        let lo = (b[i * 2 + 1] as char)
-            .to_digit(16)
-            .ok_or_else(|| Error::bad("invalid hex character"))?;
-        out[i] = ((hi << 4) | lo) as u8;
-    }
-    Ok(out)
+    blake3::Hash::from_hex(hex)
+        .map(|h| *h.as_bytes())
+        .map_err(|_| Error::bad("expected a 64-character BLAKE3 hex digest"))
 }
 
-pub fn blob_present(conn: &Connection, hash: &[u8; 32], expected_len: Option<i64>) -> Result<bool> {
-    let row: Option<i64> = conn
-        .prepare_cached("SELECT byte_len FROM blobs WHERE content_hash=?1")?
-        .query_row([hash.as_slice()], |r| r.get(0))
-        .optional()?;
-    match (row, expected_len) {
-        (Some(actual), Some(exp)) if actual != exp => Err(Error::conflict(
-            "blob content_hash has conflicting byte lengths",
-        )),
-        (Some(_), _) => Ok(true),
-        (None, _) => Ok(false),
-    }
+/// The only input accepted by the CAS writer. Hash and length describe these immutable bytes.
+pub struct PreparedBlob {
+    hash: [u8; 32],
+    chunks: Vec<Bytes>,
+    len: usize,
+    _budget: SemaphorePermit<'static>,
 }
 
-pub fn store_bytes(conn: &Connection, bytes: &[u8]) -> Result<[u8; 32]> {
-    if bytes.len() > MAX_BLOB_BYTES {
-        return Err(Error::bad(format!(
-            "blob exceeds max size ({MAX_BLOB_BYTES} bytes)"
-        )));
+impl PreparedBlob {
+    pub fn hash(&self) -> &[u8; 32] {
+        &self.hash
     }
-    let hash = *blake3::hash(bytes).as_bytes();
-    store_blob_with_hash(conn, &hash, bytes.len() as i64, |blob| {
-        if !bytes.is_empty() {
-            blob.write_at(bytes, 0)?;
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(super) fn prefix(&self, max: usize) -> Bytes {
+        let want = max.min(self.len);
+        if let Some(first) = self.chunks.first()
+            && first.len() >= want
+        {
+            return first.slice(..want);
         }
-        Ok(())
-    })?;
-    Ok(hash)
+        let mut bytes = Vec::with_capacity(want);
+        for chunk in &self.chunks {
+            let n = (want - bytes.len()).min(chunk.len());
+            bytes.extend_from_slice(&chunk[..n]);
+            if bytes.len() == want {
+                break;
+            }
+        }
+        bytes.into()
+    }
 }
 
-pub fn store_blob_with_hash(
-    conn: &Connection,
-    hash: &[u8; 32],
-    len: i64,
-    write: impl FnOnce(&mut rusqlite::blob::Blob<'_>) -> Result<()>,
-) -> Result<usize> {
-    if len < 0 || len as usize > MAX_BLOB_BYTES {
-        return Err(Error::bad("invalid blob byte length"));
+fn budget(len: usize) -> Result<SemaphorePermit<'static>> {
+    if len > MAX_BLOB_BYTES {
+        return Err(Error::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "blob exceeds 50 MiB".into(),
+        ));
     }
-    if !blob_present(conn, hash, Some(len))? {
-        let now = crate::utc::now_ms();
-        if len == 0 {
-            conn.prepare_cached(
-                "INSERT INTO blobs(content_hash, byte_len, data, created_at) VALUES(?1, 0, X'', ?2)",
+    PREPARED_BYTES.try_acquire_many(len as u32).map_err(|_| {
+        Error::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "blob staging capacity exhausted".into(),
+        )
+    })
+}
+
+fn seal(chunks: Vec<Bytes>, len: usize, budget: SemaphorePermit<'static>) -> PreparedBlob {
+    let mut hasher = blake3::Hasher::new();
+    for chunk in &chunks {
+        hasher.update(chunk);
+    }
+    PreparedBlob {
+        hash: *hasher.finalize().as_bytes(),
+        chunks,
+        len,
+        _budget: budget,
+    }
+}
+
+pub fn prepare_small(bytes: Bytes) -> Result<PreparedBlob> {
+    let len = bytes.len();
+    if len > BLOCK_BYTES {
+        return Err(Error::bad(
+            "prepare large blobs before entering the database transaction",
+        ));
+    }
+    prepare_on_worker(bytes)
+}
+
+/// Synchronous entry point for the bounded QuickJS worker pool, outside the DB and Tokio threads.
+pub fn prepare_on_worker(bytes: Bytes) -> Result<PreparedBlob> {
+    let len = bytes.len();
+    let budget = budget(len)?;
+    Ok(seal(vec![bytes], len, budget))
+}
+
+pub async fn prepare(bytes: Bytes) -> Result<PreparedBlob> {
+    if bytes.len() <= BLOCK_BYTES {
+        return prepare_small(bytes);
+    }
+    prepare_blocks(vec![bytes]).await
+}
+
+pub(crate) async fn prepare_blocks(chunks: Vec<Bytes>) -> Result<PreparedBlob> {
+    // Also bound descriptor memory when a remote producer supplies fragmented data.
+    if chunks.len() > MAX_BLOB_BYTES.div_ceil(BLOCK_BYTES) + 1 {
+        return Err(Error::bad("too many blob fragments"));
+    }
+    let len = chunks
+        .iter()
+        .try_fold(0usize, |n, c| n.checked_add(c.len()))
+        .ok_or_else(|| Error::bad("blob length overflow"))?;
+    let budget = budget(len)?;
+    if len <= BLOCK_BYTES {
+        return Ok(seal(chunks, len, budget));
+    }
+    let worker = HASH_WORKERS
+        .acquire()
+        .await
+        .map_err(|_| Error::internal("hash workers closed"))?;
+    tokio::task::spawn_blocking(move || {
+        let _worker = worker;
+        seal(chunks, len, budget)
+    })
+    .await
+    .map_err(|e| Error::internal(format!("blob preparation failed: {e}")))
+}
+
+pub async fn prepare_chunks(
+    chunks: Vec<Bytes>,
+    expected_hash: [u8; 32],
+    expected_len: i64,
+) -> Result<PreparedBlob> {
+    let blob = prepare_blocks(chunks).await?;
+    if expected_len != blob.len as i64 || expected_hash != blob.hash {
+        return Err(Error::bad(
+            "blob length or BLAKE3 digest differs from its reference",
+        ));
+    }
+    Ok(blob)
+}
+
+pub fn store_prepared(conn: &Connection, blob: &PreparedBlob) -> Result<[u8; 32]> {
+    if conn.is_autocommit() {
+        return Err(Error::internal(
+            "storing a blob requires an owner transaction",
+        ));
+    }
+    if blob_present(conn, &blob.hash, Some(blob.len as i64))? {
+        return Ok(blob.hash);
+    }
+    // Roll back a failed incremental write even when a caller handles the error inside its transaction.
+    conn.execute_batch("SAVEPOINT install_blob")?;
+    let installed = (|| -> Result<()> {
+        let rowid = conn
+            .prepare_cached(
+                "INSERT INTO blobs(content_hash,byte_len,data,created_at) VALUES(?1,?2,?3,?4)",
             )?
-            .execute(params![hash.as_slice(), now])?;
-        } else {
-            let rowid = conn
-                .prepare_cached(
-                    "INSERT INTO blobs(content_hash, byte_len, data, created_at) VALUES(?1, ?2, ?3, ?4)",
-                )?
-                .insert(params![hash.as_slice(), len, ZeroBlob(len as u64), now])?;
-            let mut blob = conn.blob_open(rusqlite::MAIN_DB, "blobs", "data", rowid, false)?;
-            write(&mut blob)?;
-            blob.close()?;
+            .insert(params![
+                &blob.hash,
+                blob.len as i64,
+                ZeroBlob(blob.len as u64),
+                crate::utc::now_ms()
+            ])?;
+        if !blob.is_empty() {
+            let mut out = conn.blob_open(rusqlite::MAIN_DB, "blobs", "data", rowid, false)?;
+            let mut offset = 0;
+            for chunk in &blob.chunks {
+                for block in chunk.chunks(BLOCK_BYTES) {
+                    out.write_at(block, offset)?;
+                    offset += block.len();
+                }
+            }
+            out.close()?;
         }
+        conn.execute_batch("RELEASE install_blob")?;
+        Ok(())
+    })();
+    if let Err(err) = installed {
+        conn.execute_batch("ROLLBACK TO install_blob; RELEASE install_blob")?;
+        return Err(err);
     }
-    mark_local_present_for_hash(conn, hash)
-}
-
-/// Marks all referencing metadata tables as `local_present = 1` once a hash lands in `blobs`.
-pub fn mark_local_present_for_hash(conn: &Connection, hash: &[u8; 32]) -> Result<usize> {
-    let mut updated = 0usize;
-    updated += conn
-        .prepare_cached(
-            "UPDATE attachments SET local_present=1 WHERE content_hash=?1 AND local_present=0",
-        )?
-        .execute([hash.as_slice()])?;
-    updated += conn
-        .prepare_cached(
-            "UPDATE vfs_entries SET local_present=1 WHERE content_hash=?1 AND local_present=0",
-        )?
-        .execute([hash.as_slice()])?;
-    updated += conn
-        .prepare_cached(
-            "UPDATE extension_files SET local_present=1 WHERE content_hash=?1 AND local_present=0",
-        )?
-        .execute([hash.as_slice()])?;
-    Ok(updated)
-}
-
-pub fn read_bytes(conn: &Connection, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-    let row: Option<(i64, i64)> = conn
-        .prepare_cached("SELECT rowid, byte_len FROM blobs WHERE content_hash=?1")?
-        .query_row([hash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    let Some((rowid, byte_len)) = row else {
-        return Ok(None);
-    };
-    if byte_len == 0 {
-        return Ok(Some(Vec::new()));
-    }
-    let blob = conn.blob_open(rusqlite::MAIN_DB, "blobs", "data", rowid, true)?;
-    let mut out = vec![0u8; byte_len as usize];
-    blob.read_at_exact(&mut out, 0)?;
-    Ok(Some(out))
+    Ok(blob.hash)
 }
 
 pub fn lookup_blob_meta(conn: &Connection, hash: &[u8; 32]) -> Result<Option<(i64, usize)>> {
-    let row: Option<(i64, i64)> = conn
-        .prepare_cached("SELECT rowid, byte_len FROM blobs WHERE content_hash=?1")?
-        .query_row([hash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+    let row = conn
+        .prepare_cached("SELECT rowid,byte_len,length(data) FROM blobs WHERE content_hash=?1")?
+        .query_row([hash], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
         .optional()?;
-    Ok(row.map(|(rowid, len)| (rowid, len.max(0) as usize)))
+    match row {
+        Some((id, len, actual)) if len == actual && (0..=MAX_BLOB_BYTES as i64).contains(&len) => {
+            Ok(Some((id, len as usize)))
+        }
+        Some(_) => Err(Error::conflict("invalid physical blob length")),
+        None => Ok(None),
+    }
 }
 
-pub fn read_slice(conn: &Connection, hash: &[u8; 32], offset: usize, n: usize) -> Result<Bytes> {
-    let Some((rowid, total)) = lookup_blob_meta(conn, hash)? else {
-        return Err(Error::not_found("blob bytes unavailable locally"));
-    };
+pub fn blob_present(conn: &Connection, hash: &[u8; 32], expected_len: Option<i64>) -> Result<bool> {
+    match lookup_blob_meta(conn, hash)? {
+        Some((_, len)) if expected_len.is_some_and(|n| n != len as i64) => {
+            Err(Error::conflict("blob length differs from its reference"))
+        }
+        row => Ok(row.is_some()),
+    }
+}
+
+fn read_at(conn: &Connection, rowid: i64, len: usize, offset: usize, n: usize) -> Result<Bytes> {
+    if offset > len || n > len - offset {
+        return Err(Error::bad("blob read out of range"));
+    }
     if n == 0 {
         return Ok(Bytes::new());
     }
-    if offset.saturating_add(n) > total {
-        return Err(Error::bad("blob read out of range"));
-    }
     let blob = conn.blob_open(rusqlite::MAIN_DB, "blobs", "data", rowid, true)?;
-    let mut bytes = vec![0u8; n];
+    let mut bytes = vec![0; n];
     blob.read_at_exact(&mut bytes, offset)?;
     Ok(bytes.into())
 }
 
-pub fn has_missing_blobs(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM attachments WHERE local_present = 0)
-             OR EXISTS(SELECT 1 FROM vfs_entries WHERE deleted = 0 AND entry_type = 'file' AND local_present = 0)
-             OR EXISTS(SELECT 1 FROM extension_files WHERE deleted = 0 AND local_present = 0)",
-    )?
-    .query_row([], |r| r.get(0))
+pub fn read_slice(conn: &Connection, hash: &[u8; 32], offset: usize, n: usize) -> Result<Bytes> {
+    let (rowid, len) = lookup_blob_meta(conn, hash)?
+        .ok_or_else(|| Error::conflict("blob bytes unavailable locally"))?;
+    read_at(conn, rowid, len, offset, n)
 }
 
-/// Collects all content hashes actively referenced anywhere in the database, then sweeps
-/// unreferenced blobs older than `cutoff_ms`.
-pub fn gc_orphan_blobs(tx: &mut DbTx<'_>, cutoff_ms: i64, limit: usize) -> Result<usize> {
-    if limit == 0 {
-        return Ok(0);
-    }
-    let mut live: HashSet<[u8; 32]> = HashSet::new();
+pub fn read_prefix(
+    conn: &Connection,
+    hash: &[u8; 32],
+    max_bytes: usize,
+) -> Result<Option<(Bytes, bool)>> {
+    let Some((rowid, len)) = lookup_blob_meta(conn, hash)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        read_at(conn, rowid, len, 0, len.min(max_bytes))?,
+        len > max_bytes,
+    )))
+}
 
-    for sql in [
-        "SELECT DISTINCT content_hash FROM attachments",
-        "SELECT DISTINCT content_hash FROM vfs_entries WHERE deleted=0 AND content_hash IS NOT NULL",
-        "SELECT DISTINCT blob_hash FROM blocks WHERE deleted=0 AND blob_hash IS NOT NULL",
-        "SELECT DISTINCT content_hash FROM extension_files WHERE deleted=0",
-    ] {
-        let mut stmt = tx.prepare_cached(sql)?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let v: Vec<u8> = r.get(0)?;
-            if let Ok(h) = <[u8; 32]>::try_from(v) {
-                live.insert(h);
-            }
+pub fn read_exact_bounded(
+    conn: &Connection,
+    hash: &[u8; 32],
+    max_bytes: usize,
+) -> Result<Option<Bytes>> {
+    let Some((rowid, len)) = lookup_blob_meta(conn, hash)? else {
+        return Ok(None);
+    };
+    if len > max_bytes {
+        return Err(Error::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "blob exceeds read budget".into(),
+        ));
+    }
+    Ok(Some(read_at(conn, rowid, len, 0, len)?))
+}
+
+/// Public handles identify a particular owner and slot. A digest is never a source handle.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlobSource {
+    pub owner_kind: String,
+    pub owner_id: String,
+    pub slot: String,
+}
+
+impl BlobSource {
+    pub fn revision(id: RevisionId) -> Self {
+        Self {
+            owner_kind: "revision".into(),
+            owner_id: id.to_string(),
+            slot: String::new(),
         }
     }
+    pub fn message_part(id: MessageId, index: usize) -> Self {
+        Self {
+            owner_kind: "message_part".into(),
+            owner_id: id.to_string(),
+            slot: index.to_string(),
+        }
+    }
+    pub fn upload(id: UploadId) -> Self {
+        Self {
+            owner_kind: "temp_upload".into(),
+            owner_id: id.to_string(),
+            slot: String::new(),
+        }
+    }
+    pub(crate) fn inbox_part(id: InboxId, index: usize) -> Self {
+        Self {
+            owner_kind: "in_flight".into(),
+            owner_id: id.to_string(),
+            slot: index.to_string(),
+        }
+    }
+    fn part_index(&self) -> Result<usize> {
+        self.slot
+            .parse::<usize>()
+            .ok()
+            .filter(|n| n.to_string() == self.slot)
+            .ok_or_else(|| Error::bad("invalid part index"))
+    }
+}
 
-    // Include all blob hashes referenced by VFS snapshot manifests
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ResolvedBlobRef {
+    pub hash: [u8; 32],
+    pub byte_len: i64,
+    pub mime_type: String,
+    pub filename: String,
+}
+
+fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResolvedBlobRef> {
+    Ok(ResolvedBlobRef {
+        hash: row.get(0)?,
+        byte_len: row.get(1)?,
+        mime_type: row.get(2)?,
+        filename: row.get(3)?,
+    })
+}
+
+pub fn lookup_ref(
+    conn: &Connection,
+    kind: &str,
+    owner: &str,
+    slot: &str,
+) -> Result<Option<ResolvedBlobRef>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT blob_hash,byte_len,mime_type,filename FROM blob_refs
+        WHERE owner_kind=?1 AND owner_id=?2 AND slot=?3 AND byte_len BETWEEN 0 AND ?4
+        AND length(CAST(mime_type AS BLOB))<=255 AND length(CAST(filename AS BLOB))<=255",
+        )?
+        .query_row((kind, owner, slot, MAX_BLOB_BYTES as i64), from_row)
+        .optional()?)
+}
+
+/// The QUIC capability guard checks the runtime ceiling before creating a peer principal.
+/// Re-read durable governance for both endpoints inside the same database job as every grant/read.
+fn peer_scopes(
+    conn: &Connection,
+    principal: &str,
+    permits: fn(&gov::DataScopes) -> bool,
+) -> Result<()> {
+    if principal.is_empty() || principal.len() > 1024 || principal.chars().any(char::is_control) {
+        return Err(Error::forbidden("invalid caller principal"));
+    }
+    let Some(peer) = principal.strip_prefix("peer:") else {
+        return Ok(());
+    };
+    let local = conn
+        .prepare_cached("SELECT node_id FROM local_node WHERE id=1 AND cluster_id<>''")?
+        .query_row([], |r| r.get::<_, String>(0))
+        .optional()?;
+    let Some(local) = local else {
+        return Err(Error::forbidden("peer has no active cluster membership"));
+    };
+    if local == peer {
+        return Err(Error::forbidden("invalid remote caller"));
+    }
+    for id in [peer, &local] {
+        if !gov::load_gov_node(conn, id)?
+            .is_some_and(|node| node.is_active() && permits(&node.acl.data))
+        {
+            return Err(Error::forbidden(
+                "media operation outside peer session permissions",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn require_catalog_read(conn: &Connection, principal: &str) -> Result<()> {
+    peer_scopes(conn, principal, |acl| acl.catalog_read)
+}
+
+pub(crate) fn require_workspace_read(conn: &Connection, principal: &str) -> Result<()> {
+    peer_scopes(conn, principal, |acl| acl.sessions_read)
+}
+
+pub(crate) fn require_workspace_write(conn: &Connection, principal: &str) -> Result<()> {
+    peer_scopes(conn, principal, |acl| acl.sessions_write)
+}
+
+pub(crate) fn require_active_caller(conn: &Connection, principal: &str) -> Result<()> {
+    peer_scopes(conn, principal, |_| true)
+}
+
+/// Resolve only public owner handles. Private uploads additionally require the initiating principal.
+pub fn resolve_source(
+    conn: &Connection,
+    source: &BlobSource,
+    principal: &str,
+) -> Result<ResolvedBlobRef> {
+    match source.owner_kind.as_str() {
+        "message_part" | "revision" => require_workspace_read(conn, principal)?,
+        "temp_upload" => require_active_caller(conn, principal)?,
+        _ => (),
+    }
+    let allowed = match source.owner_kind.as_str() {
+        "revision" if source.slot.is_empty() => {
+            let id = source.owner_id.parse::<RevisionId>().map_err(Error::bad)?;
+            conn.prepare_cached(
+                "SELECT 1 FROM entry_revisions v JOIN entries e ON e.id=v.entry_id
+                JOIN blob_refs r ON r.owner_kind='revision' AND r.owner_id=v.id AND r.slot=''
+                WHERE v.id=?1 AND e.kind='file' AND e.deleted=0 AND r.scope='workspace'
+                AND r.expires_at IS NULL AND r.blob_hash=v.blob_hash AND r.byte_len=v.byte_len",
+            )?
+            .exists([id])?
+        }
+        "message_part" => {
+            let id = source.owner_id.parse::<MessageId>().map_err(Error::bad)?;
+            source.part_index()?;
+            conn.prepare_cached("SELECT 1 FROM blob_refs r JOIN messages m ON m.id=r.owner_id
+                WHERE r.owner_kind='message_part' AND r.owner_id=?1 AND r.slot=?2 AND r.scope='workspace' AND r.expires_at IS NULL
+                AND (EXISTS(SELECT 1 FROM branches b WHERE b.id=m.branch_origin_id AND b.deleted=0)
+                     OR EXISTS(SELECT 1 FROM branch_context c JOIN branches b ON b.id=c.branch_id
+                               WHERE c.message_id=m.id AND b.deleted=0))")?.exists((id, &source.slot))?
+        }
+        "temp_upload" if source.slot.is_empty() => {
+            let id = source.owner_id.parse::<UploadId>().map_err(Error::bad)?;
+            conn.prepare_cached("SELECT 1 FROM blob_refs WHERE owner_kind='temp_upload' AND owner_id=?1
+                AND slot='' AND scope='local' AND created_by=?2 AND created_by<>'' AND expires_at>?3")?
+                .exists((id, principal, crate::utc::now_ms()))?
+        }
+        "in_flight" | "plan" | "snapshot" | "ext_file" => {
+            return Err(Error::forbidden("this owner is not a public media source"));
+        }
+        _ => {
+            return Err(Error::bad(
+                "expected an upload, message part or file revision source",
+            ));
+        }
+    };
+    if allowed
+        && let Some(r) = lookup_ref(conn, &source.owner_kind, &source.owner_id, &source.slot)?
     {
-        let mut stmt = tx.prepare_cached("SELECT manifest_json FROM vfs_snapshots")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let raw: String = r.get(0)?;
-            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
-                for entry in arr {
-                    if let Some(hex) = entry.get("content_hash").and_then(Value::as_str)
-                        && let Ok(h) = hex_decode_32(hex)
-                    {
-                        live.insert(h);
-                    }
-                }
-            }
+        return Ok(r);
+    }
+    Err(Error::not_found("media source not available"))
+}
+
+pub fn put_ref(
+    tx: &mut DbTx<'_>,
+    kind: &str,
+    owner: &str,
+    slot: &str,
+    blob: &ResolvedBlobRef,
+    scope: &str,
+) -> Result<()> {
+    if !matches!(
+        (kind, scope),
+        (
+            "revision" | "message_part" | "snapshot" | "plan",
+            "workspace"
+        ) | ("ext_file", "catalog" | "local")
+    ) {
+        return Err(Error::bad("invalid durable blob owner or scope"));
+    }
+    insert_ref(tx, kind, owner, slot, blob, scope, None, "")
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches the immutable blob_refs row, including temporary ownership"
+)]
+pub(crate) fn insert_ref(
+    tx: &mut DbTx<'_>,
+    kind: &str,
+    owner: &str,
+    slot: &str,
+    blob: &ResolvedBlobRef,
+    scope: &str,
+    expires: Option<i64>,
+    creator: &str,
+) -> Result<()> {
+    if !(0..=MAX_BLOB_BYTES as i64).contains(&blob.byte_len)
+        || blob.filename.len() > 255
+        || blob.filename.chars().any(char::is_control)
+        || blob.mime_type.len() > 255
+    {
+        return Err(Error::bad("invalid blob reference metadata"));
+    }
+    crate::media::any_concrete_mime(&blob.mime_type)?;
+    let present = blob_present(tx, &blob.hash, Some(blob.byte_len))?;
+    if !present {
+        let known = tx
+            .prepare_cached("SELECT byte_len FROM blob_refs WHERE blob_hash=?1 LIMIT 1")?
+            .query_row([&blob.hash], |row| row.get::<_, i64>(0))
+            .optional()?;
+        if known.is_some_and(|len| len != blob.byte_len) {
+            return Err(Error::conflict("blob references disagree on byte length"));
         }
     }
-
-    // Include any blob hashes embedded in frozen context_pointers snapshots, block props,
-    // or direct blob_hash references in items/commits payloads.
-    for sql in [
-        "SELECT snapshot_payload FROM context_pointers",
-        "SELECT props_json FROM blocks WHERE deleted=0 AND props_json LIKE '%\"%'",
-        "SELECT payload FROM items WHERE payload LIKE '%blob_hash%' OR payload LIKE '%blob://%' OR payload LIKE '%content_hash%' OR payload LIKE '%blobHash%'",
-        "SELECT payload FROM commits WHERE payload IS NOT NULL AND (payload LIKE '%blob_hash%' OR payload LIKE '%blob://%' OR payload LIKE '%content_hash%' OR payload LIKE '%blobHash%')",
-    ] {
-        let mut stmt = tx.prepare_cached(sql)?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let raw: String = r.get(0)?;
-            collect_hex_hashes_from_text(&raw, &mut live);
-        }
+    let changed = tx.prepare_cached("INSERT INTO blob_refs(owner_kind,owner_id,slot,blob_hash,byte_len,mime_type,filename,scope,expires_at,created_by,created_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(owner_kind,owner_id,slot) DO NOTHING")?
+        .execute(params![kind, owner, slot, &blob.hash, blob.byte_len, &blob.mime_type, &blob.filename, scope, expires, creator, crate::utc::now_ms()])?;
+    if changed == 0 && !tx.prepare_cached("SELECT 1 FROM blob_refs WHERE owner_kind=?1 AND owner_id=?2 AND slot=?3 AND blob_hash=?4
+        AND byte_len=?5 AND mime_type=?6 AND filename=?7 AND scope=?8 AND expires_at IS ?9 AND created_by=?10")?
+        .exists(params![kind,owner,slot,&blob.hash,blob.byte_len,&blob.mime_type,&blob.filename,scope,expires,creator])? {
+        return Err(Error::conflict("blob reference slot is already bound"));
     }
+    tx.staged.attachment_presence_changed |= !present && changed != 0;
+    Ok(())
+}
 
-    // Stream candidate rows without an arbitrary pre-filter LIMIT so live blobs never starve GC.
-    let candidates: Vec<[u8; 32]> = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT content_hash FROM blobs WHERE created_at <= ?1 ORDER BY created_at ASC",
-        )?;
-        let mut rows = stmt.query(params![cutoff_ms])?;
-        let mut list = Vec::new();
-        while let Some(r) = rows.next()? {
-            let v: Vec<u8> = r.get(0)?;
-            if let Ok(h) = <[u8; 32]>::try_from(v)
-                && !live.contains(&h)
-            {
-                list.push(h);
-                if list.len() >= limit {
-                    break;
-                }
+pub fn has_missing_blobs(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM blob_refs r WHERE (r.expires_at IS NULL OR r.expires_at>?1)
+        AND NOT EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len))")?
+        .query_row([crate::utc::now_ms()], |row| row.get(0))
+}
+
+/// Advance through a bounded page, including live blobs, so a long prefix of retained history
+/// cannot starve later orphans or monopolize the SQLite worker. Rowid breaks creation-time ties.
+pub(crate) fn gc_batch(
+    tx: &mut DbTx<'_>,
+    cutoff: i64,
+    cursor: (i64, i64),
+    limit: usize,
+) -> Result<(usize, Option<(i64, i64)>)> {
+    let limit = limit.clamp(1, 64);
+    let expired = tx.prepare_cached("DELETE FROM blob_refs WHERE (owner_kind,owner_id,slot) IN (
+        SELECT owner_kind,owner_id,slot FROM blob_refs WHERE expires_at IS NOT NULL AND expires_at<=?1
+        AND owner_kind IN ('temp_upload','in_flight') ORDER BY expires_at LIMIT ?2)")?
+        .execute(params![crate::utc::now_ms(), limit as i64])?;
+    let candidates = tx.prepare_cached("SELECT b.created_at,b.rowid,b.byte_len,NOT EXISTS(SELECT 1 FROM blob_refs r WHERE r.blob_hash=b.content_hash)
+        FROM blobs b WHERE (b.created_at,b.rowid)>(?1,?2) AND b.created_at<=?3 ORDER BY b.created_at,b.rowid LIMIT ?4")?
+        .query_map(params![cursor.0,cursor.1,cutoff,limit as i64], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut removed = expired;
+    let mut released = 0;
+    let mut after = cursor;
+    let mut delete = tx.prepare_cached("DELETE FROM blobs WHERE rowid=?1")?;
+    for &(created_at, rowid, len, orphan) in &candidates {
+        if orphan {
+            // An individual large object is atomic. Give the next batch its own SQLite job.
+            if released > 0 && released + len > 8 * 1024 * 1024 {
+                return Ok((removed, Some(after)));
             }
+            removed += delete.execute([rowid])?;
+            released += len;
         }
-        list
-    };
-
-    if candidates.is_empty() {
-        return Ok(0);
+        after = (created_at, rowid);
     }
-    let mut del = tx.prepare_cached("DELETE FROM blobs WHERE content_hash=?1")?;
-    let mut deleted = 0usize;
-    for h in candidates {
-        deleted += del.execute([h.as_slice()])?;
-    }
-    Ok(deleted)
-}
-
-fn collect_hex_hashes_from_text(raw: &str, out: &mut HashSet<[u8; 32]>) {
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i + 64 <= bytes.len() {
-        if bytes[i].is_ascii_hexdigit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                i += 1;
-            }
-            if i - start == 64
-                && let Ok(h) = hex_decode_32(&raw[start..i])
-            {
-                out.insert(h);
-            }
-        } else {
-            i += 1;
-        }
-    }
-}
-
-fn stream_blob_chunks(hash: [u8; 32], total_len: usize, db: crate::store::Db) -> impl Stream<Item = Result<Bytes>> {
-    futures_util::stream::unfold(
-        (true, db, 0usize, Bytes::new()),
-        move |(mut active, db, mut offset, mut buf)| async move {
-            loop {
-                if !buf.is_empty() {
-                    let out = buf.split_to(STREAM_FRAME.min(buf.len()));
-                    return Some((Ok(out), (active, db, offset, buf)));
-                }
-                if !active || offset >= total_len {
-                    return None;
-                }
-                let cur_offset = offset;
-                let want = STREAM_READ.min(total_len - cur_offset);
-                offset += want;
-                match db.call(move |s| read_slice(&s.conn, &hash, cur_offset, want)).await {
-                    Ok(bytes) => buf = bytes,
-                    Err(e) => {
-                        active = false;
-                        return Some((Err(e), (active, db, offset, buf)));
-                    }
-                }
-            }
-        },
-    )
-}
-
-pub fn routes() -> Router<App> {
-    Router::new().route("/blobs/{hash}", get(http_get_blob))
-}
-
-#[derive(serde::Deserialize, Default)]
-struct BlobQuery {
-    #[serde(default)]
-    mime: Option<String>,
-    #[serde(default)]
-    filename: Option<String>,
-    #[serde(default)]
-    download: bool,
-}
-
-pub fn stream_blob_http_response(
-    db: crate::store::Db,
-    hash: [u8; 32],
-    total_len: usize,
-    mime_str: &str,
-    cache_control: &'static str,
-    download_filename: Option<&str>,
-) -> Response {
-    let mut res = Response::new(Body::from_stream(stream_blob_chunks(hash, total_len, db)));
-    *res.status_mut() = StatusCode::OK;
-    if let Ok(v) = HeaderValue::from_str(mime_str) {
-        res.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&total_len.to_string()) {
-        res.headers_mut().insert(header::CONTENT_LENGTH, v);
-    }
-    res.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
-    if let Some(name) = download_filename {
-        let disp = if !name.trim().is_empty() {
-            let safe = name.replace(['"', '\r', '\n', '\\'], "_");
-            format!("attachment; filename=\"{safe}\"")
-        } else {
-            "attachment".to_owned()
-        };
-        if let Ok(v) = HeaderValue::from_str(&disp) {
-            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-        }
-    }
-    res
-}
-
-async fn http_get_blob(
-    State(app): State<App>,
-    Path(raw_hash): Path<String>,
-    crate::Query(q): crate::Query<BlobQuery>,
-) -> Result<Response> {
-    let hash = hex_decode_32(&raw_hash)?;
-    app.cluster.ensure_blob_data(hash, None).await?;
-    let (total_len, fallback_mime) = app
-        .db
-        .call(move |s| {
-            let Some((_, len)) = lookup_blob_meta(&s.conn, &hash)? else {
-                return Err(Error::not_found("blob not found"));
-            };
-            let mime: Option<String> = s
-                .conn
-                .prepare_cached(
-                    "SELECT mime_type FROM attachments WHERE content_hash=?1
-                     UNION ALL SELECT mime_type FROM vfs_entries WHERE content_hash=?1 AND deleted=0
-                     LIMIT 1",
-                )?
-                .query_row([hash.as_slice()], |r| r.get(0))
-                .optional()?;
-            Ok((len, mime))
-        })
-        .await?;
-
-    let mime_str = q
-        .mime
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or(fallback_mime.as_deref())
-        .unwrap_or("application/octet-stream");
-    let dl = if q.download {
-        Some(q.filename.as_deref().unwrap_or(""))
-    } else {
-        None
-    };
-    Ok(stream_blob_http_response(
-        app.db,
-        hash,
-        total_len,
-        mime_str,
-        "private, max-age=31536000, immutable",
-        dl,
-    ))
+    Ok((removed, (candidates.len() == limit).then_some(after)))
 }

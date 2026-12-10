@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use iroh::endpoint::{RecvStream, SendStream};
 use rusqlite::OptionalExtension;
@@ -15,14 +15,12 @@ use super::{
 use crate::{
     App, Error, Result,
     cluster::{
-        WeakMap,
-        ledger::{AttachmentRef, GRAPH_SCOPE, read_vector},
-        net::FrameReadErr as ReadExecErr,
+        WeakMap, ledger::probe_heads, net::FrameReadErr as ReadExecErr, peer_media_principal,
     },
     codemode,
     events::{BranchEventStream, NextBranchNotice},
-    id::{BranchId, ItemId},
-    store::{self, Branch, branch},
+    id::{BranchId, InboxId},
+    store::{Branch, branch},
 };
 
 pub struct ExecServer {
@@ -188,7 +186,12 @@ impl ExecServer {
                     return;
                 }
                 let resp = self
-                    .handle_check_occupancy(&from_peer, branch_id, claim)
+                    .handle_check_occupancy(
+                        &from_peer,
+                        branch_id,
+                        claim,
+                        peer_acl.data.sessions_read && self_acl.data.sessions_read,
+                    )
                     .await;
                 Self::send_reply(&mut send, &resp).await;
             }
@@ -201,27 +204,21 @@ impl ExecServer {
                     Self::send_err(&mut send, 403, "peer lacks exec permission").await;
                     return;
                 }
+                if holder_node_id != from_peer {
+                    Self::send_err(
+                        &mut send,
+                        403,
+                        "claim owner differs from authenticated peer",
+                    )
+                    .await;
+                    return;
+                }
                 self.app.exec.presence().release_remote_claim(
                     branch_id,
                     &holder_node_id,
                     &claim_id,
                 );
                 Self::send_reply(&mut send, &ExecResp::Ack).await;
-            }
-            ExecReq::StartRun { branch_id } => {
-                if !peer_acl.exec.control {
-                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
-                    return;
-                }
-                if !self_acl.exec.run {
-                    Self::send_err(&mut send, 403, "target node lacks exec.run permission").await;
-                    return;
-                }
-                let res = self.app.exec.start_run_local(&self.app, branch_id).await;
-                Self::send_result(&mut send, res, |branch| ExecResp::Branch {
-                    branch: json!(branch),
-                })
-                .await;
             }
             ExecReq::PauseRun { branch_id, hard } => {
                 if !peer_acl.exec.control {
@@ -238,15 +235,34 @@ impl ExecServer {
                 branch_id,
                 content,
                 idempotency_key,
-                attachments,
+                entry_ids,
             } => {
-                if !peer_acl.exec.control {
-                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
+                if !peer_acl.exec.control
+                    || !peer_acl.data.sessions_read
+                    || !self_acl.data.sessions_read
+                {
+                    Self::send_err(
+                        &mut send,
+                        403,
+                        "enqueue requires branch control and workspace read access",
+                    )
+                    .await;
                     return;
                 }
-                let res = self
-                    .handle_enqueue_local(branch_id, content, idempotency_key, attachments)
-                    .await;
+                let res = match self.prepare_local_write(branch_id) {
+                    Ok(()) => {
+                        crate::api::enqueue_user_local(
+                            &self.app,
+                            branch_id,
+                            content,
+                            entry_ids,
+                            idempotency_key,
+                            peer_media_principal(&from_peer).0,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
                 Self::send_result(&mut send, res, |(created, id)| ExecResp::MessageEnqueued {
                     id,
                     created,
@@ -255,13 +271,13 @@ impl ExecServer {
             }
             ExecReq::WithdrawMessage {
                 branch_id,
-                message_id,
+                inbox_id,
             } => {
                 if !peer_acl.exec.control {
                     Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let res = self.handle_withdraw_local(branch_id, message_id).await;
+                let res = self.handle_withdraw_local(branch_id, inbox_id).await;
                 Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
             }
             ExecReq::PatchBranch { branch_id, fields } => {
@@ -340,9 +356,10 @@ impl ExecServer {
         from_peer: &str,
         bid: BranchId,
         claim: Option<RunClaim>,
+        share_heads: bool,
     ) -> ExecResp {
         if let Some(ref c) = claim
-            && !crate::cluster::crypto::is_valid_node_id(&c.node_id)
+            && c.node_id != from_peer
         {
             return ExecResp::Error {
                 status: 400,
@@ -359,16 +376,12 @@ impl ExecServer {
             .app
             .db
             .call(move |s| {
-                let row: Option<(bool, String)> = s
+                let branch_deleted = s
                     .conn
-                    .prepare_cached("SELECT deleted, head_ts FROM branches WHERE id=?")?
-                    .query_row([bid], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()?;
-                let (branch_deleted, branch_head_ts) = match row {
-                    Some((true, _)) => (true, String::new()),
-                    Some((false, ts)) => (false, ts),
-                    None => (false, String::new()),
-                };
+                    .prepare_cached("SELECT deleted FROM branches WHERE id=?1")?
+                    .query_row([bid], |r| r.get::<_, bool>(0))
+                    .optional()?
+                    .unwrap_or(false);
                 if branch_deleted {
                     return Ok(ExecResp::Occupancy {
                         occupied: false,
@@ -377,11 +390,14 @@ impl ExecServer {
                         active_tasks: 0,
                         occupied_by_claim: false,
                         branch_deleted: true,
-                        branch_head_ts: String::new(),
-                        graph_vector: BTreeMap::new(),
+                        heads: Vec::new(),
                     });
                 }
-                let graph_vector = read_vector(&s.conn, GRAPH_SCOPE)?;
+                let heads = if share_heads {
+                    probe_heads(&s.conn, bid)?
+                } else {
+                    Vec::new()
+                };
                 let local_occ = presence.local_owner(bid);
                 let local_active_tasks = codemode::count_branch_tasks(s, bid);
                 let (occupied, runner_node_id, status, active_tasks, occupied_by_claim) =
@@ -425,8 +441,7 @@ impl ExecServer {
                     active_tasks,
                     occupied_by_claim,
                     branch_deleted: false,
-                    branch_head_ts,
-                    graph_vector,
+                    heads,
                 })
             })
             .await;
@@ -434,41 +449,22 @@ impl ExecServer {
         res.unwrap_or_else(Self::to_wire_err)
     }
 
-    async fn prepare_local_write(&self, bid: BranchId) -> Result<()> {
+    fn prepare_local_write(&self, bid: BranchId) -> Result<()> {
         if let Some((owner_id, _)) = self.app.exec.presence().remote_owner(bid) {
             return Err(Error::conflict(format!(
                 "branch is currently occupied on node {owner_id}"
             )));
         }
-        self.app.cluster.sync_graph_on_demand().await
+        Ok(())
     }
 
     async fn handle_pause_local(&self, bid: BranchId, hard: bool) -> Result<Branch> {
-        self.prepare_local_write(bid).await?;
+        self.prepare_local_write(bid)?;
         self.app.pause_local(bid, hard).await
     }
 
-    async fn handle_enqueue_local(
-        &self,
-        bid: BranchId,
-        content: Value,
-        key: Option<String>,
-        attachments: Vec<AttachmentRef>,
-    ) -> Result<(bool, ItemId)> {
-        self.prepare_local_write(bid).await?;
-        match self
-            .app
-            .db
-            .enqueue_with_attachments(bid, content, key, attachments)
-            .await?
-        {
-            store::Enqueued::Created(id) => Ok((true, id)),
-            store::Enqueued::Existing(id) => Ok((false, id)),
-        }
-    }
-
-    async fn handle_withdraw_local(&self, bid: BranchId, mid: ItemId) -> Result<()> {
-        self.prepare_local_write(bid).await?;
+    async fn handle_withdraw_local(&self, bid: BranchId, mid: InboxId) -> Result<()> {
+        self.prepare_local_write(bid)?;
         crate::api::withdraw_local(&self.app, bid, mid).await
     }
 
@@ -477,7 +473,7 @@ impl ExecServer {
         bid: BranchId,
         fields: Map<String, Value>,
     ) -> Result<Branch> {
-        self.prepare_local_write(bid).await?;
+        self.prepare_local_write(bid)?;
         crate::api::patch_branch_local(&self.app, bid, fields).await
     }
 
@@ -504,7 +500,7 @@ impl ExecServer {
                 &ExecResp::SseEvent {
                     event: snap.name().into(),
                     data: snap.data().to_owned(),
-                    item_id: snap.item_id(),
+                    message_id: snap.message_id(),
                 },
             )
             .await
@@ -527,7 +523,7 @@ impl ExecServer {
                         &ExecResp::SseEvent {
                             event: notice.name().into(),
                             data: notice.data().to_owned(),
-                            item_id: notice.item_id(),
+                            message_id: notice.message_id(),
                         },
                     )
                     .await

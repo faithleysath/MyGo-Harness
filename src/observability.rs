@@ -1,16 +1,12 @@
-use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    env, fs,
-    path::Path,
-    sync::OnceLock,
-};
+use std::{collections::BTreeMap, env, fs, path::Path, sync::OnceLock};
 
 use axum::{
     Router,
     extract::{Path as AxumPath, State},
     routing::get,
 };
-use serde_json::{Map, Value, json};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Value, json};
 
 use crate::{
     App, Json, Result,
@@ -18,12 +14,11 @@ use crate::{
         cap::CapServer,
         exec::ExecServer,
         identity::{current_arch, current_os},
-        ledger::{GRAPH_SCOPE, read_vector},
         net::MAX_GLOBAL_INFLIGHT_RPC,
     },
     codemode,
     events::HubStats,
-    id::{AttachmentId, BranchId, CallId, ItemId},
+    id::{BranchId, InboxId, MessageId, PlanId, ProviderId, RunId},
     media,
     model::Protocol,
     store::{self, branch},
@@ -193,12 +188,13 @@ fn sqlite_file_sizes(db_path: &Path) -> (u64, u64, u64) {
 #[derive(Clone, Copy)]
 pub(crate) struct LogicalCounts {
     branches: i64,
-    commits: i64,
-    items: i64,
-    llm_calls: i64,
-    attachments: i64,
-    attachment_bytes: i64,
-    missing_attachments: i64,
+    messages: i64,
+    inbox: i64,
+    plans: i64,
+    runs: i64,
+    blobs: i64,
+    blob_bytes: i64,
+    missing_blobs: i64,
     mcp_configured: i64,
     mcp_enabled: i64,
 }
@@ -220,26 +216,29 @@ fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
         .conn
         .prepare_cached(
             "SELECT (SELECT count(*) FROM branches WHERE deleted=0),
-                (SELECT count(*) FROM commits),
-                (SELECT count(*) FROM items),
-                (SELECT count(*) FROM llm_calls),
-                (SELECT count(*) FROM attachments),
+                (SELECT count(*) FROM messages),
+                (SELECT count(*) FROM inbox),
+                (SELECT count(*) FROM input_plans),
+                (SELECT count(*) FROM runs),
+                (SELECT count(*) FROM blobs),
                 (SELECT coalesce(sum(byte_len),0) FROM blobs),
-                (SELECT count(*) FROM attachments WHERE local_present=0),
+                (SELECT count(*) FROM (SELECT DISTINCT r.blob_hash FROM blob_refs r
+                    WHERE NOT EXISTS (SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash))),
                 count(*), coalesce(sum(enabled=1),0)
          FROM mcp_servers WHERE deleted=0",
         )?
         .query_row([], |r| {
             Ok(LogicalCounts {
                 branches: r.get(0)?,
-                commits: r.get(1)?,
-                items: r.get(2)?,
-                llm_calls: r.get(3)?,
-                attachments: r.get(4)?,
-                attachment_bytes: r.get(5)?,
-                missing_attachments: r.get(6)?,
-                mcp_configured: r.get(7)?,
-                mcp_enabled: r.get(8)?,
+                messages: r.get(1)?,
+                inbox: r.get(2)?,
+                plans: r.get(3)?,
+                runs: r.get(4)?,
+                blobs: r.get(5)?,
+                blob_bytes: r.get(6)?,
+                missing_blobs: r.get(7)?,
+                mcp_configured: r.get(8)?,
+                mcp_enabled: r.get(9)?,
             })
         })?;
     s.runtime_counts = committed.then_some((changes, version, counts));
@@ -295,13 +294,14 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<Value>> {
                 "journal_mode": journal_mode,
                 "rows": {
                     "branches": counts.branches,
-                    "commits": counts.commits,
-                    "items": counts.items,
-                    "llm_calls": counts.llm_calls,
-                    "attachments": counts.attachments,
+                    "messages": counts.messages,
+                    "inbox": counts.inbox,
+                    "input_plans": counts.plans,
+                    "runs": counts.runs,
+                    "blobs": counts.blobs,
                 },
-                "attachment_bytes": counts.attachment_bytes,
-                "missing_attachments": counts.missing_attachments,
+                "blob_bytes": counts.blob_bytes,
+                "missing_blobs": counts.missing_blobs,
                 "writer": writer,
             });
             let mcp = json!({
@@ -407,12 +407,12 @@ fn join_text_parts(val: &Value, include_refusal: bool) -> String {
 
 fn preview_item(kind: &str, payload: &Value) -> String {
     let raw = match kind {
-        "function_call" => format!(
+        "tool_call" => format!(
             "{} {}",
             payload["name"].as_str().unwrap_or("tool"),
             payload["arguments"].as_str().unwrap_or("")
         ),
-        "function_call_output" => payload["output"]
+        "tool_result" => payload["output"]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| join_text_parts(&payload["output"], false)),
@@ -422,7 +422,7 @@ fn preview_item(kind: &str, payload: &Value) -> String {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" "),
-        "codemode_event" => format!(
+        "external_event" if payload.get("task_id").is_some() => format!(
             "{} #{}: {}",
             payload["event"].as_str().unwrap_or(""),
             payload["sequence"].as_i64().unwrap_or(0),
@@ -434,6 +434,12 @@ fn preview_item(kind: &str, payload: &Value) -> String {
             payload["event_type"].as_str().unwrap_or(""),
             join_text_parts(&payload["content"], false),
         ),
+        "checkpoint" => payload["summary"].as_str().unwrap_or("").to_owned(),
+        "merge_import" => format!(
+            "Imported {} from {}",
+            payload["kind"].as_str().unwrap_or("message"),
+            payload["source_message_id"].as_str().unwrap_or("")
+        ),
         _ => payload["content"]
             .as_str()
             .map(str::to_owned)
@@ -443,269 +449,140 @@ fn preview_item(kind: &str, payload: &Value) -> String {
     crate::calls::truncate_utf8(&clean, 140)
 }
 
-fn reasoning_would_skip(
-    target: Protocol,
-    provider_id: Option<crate::id::ProviderId>,
-    model_key: &str,
-    payload: &Value,
-) -> bool {
-    if let Some(pid) = provider_id {
-        return !media::reasoning_replayable(target, pid, model_key, payload);
+// Diagnostics examine a bounded recent window of this branch. Frozen run plans provide exact historical inputs.
+const CONTEXT_SAMPLE: i64 = 128;
+const CONTEXT_SAMPLE_BYTES: i64 = 16 * 1024 * 1024;
+
+fn context_breakdown(
+    s: &store::Store,
+    bid: BranchId,
+    model: Option<&(Protocol, ProviderId, String)>,
+) -> Result<Value> {
+    let end = store::max_context_position(&s.conn, bid)?;
+    let size = if s.has_octet_length {
+        "octet_length(m.payload_json)"
+    } else {
+        "length(CAST(m.payload_json AS BLOB))"
+    };
+    let sql = format!("SELECT c.position,m.id,m.kind,m.created_at,{size},
+        CASE WHEN {size}<=8192 THEN m.payload_json END,
+        (SELECT coalesce(sum(r.byte_len),0) FROM blob_refs r WHERE r.owner_kind='message_part' AND r.owner_id=m.id),
+        CASE WHEN m.kind='reasoning' THEN json_object('protocol',json_extract(m.payload_json,'$.protocol'),
+            'provider_id',json_extract(m.payload_json,'$.provider_id'),'model_key',json_extract(m.payload_json,'$.model_key')) END
+        FROM branch_context c JOIN messages m ON m.id=c.message_id
+        WHERE c.branch_id=?1 AND c.position>?2 ORDER BY c.position DESC LIMIT ?3");
+    let mut stmt = s.conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query((bid, end - CONTEXT_SAMPLE, CONTEXT_SAMPLE))?;
+    let mut kinds: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mut ranked = Vec::new();
+    let (mut seen, mut payload_bytes, mut media_bytes) = (0, 0, 0);
+    let (mut skipped_count, mut skipped_bytes) = (0, 0);
+    let mut first = end + 1;
+    while payload_bytes < CONTEXT_SAMPLE_BYTES
+        && let Some(r) = rows.next()?
+    {
+        let position: i64 = r.get(0)?;
+        let id: MessageId = r.get(1)?;
+        let kind: String = r.get(2)?;
+        let created_at: i64 = r.get(3)?;
+        let size: i64 = r.get(4)?;
+        let content: Option<Value> = r.get(5)?;
+        let refs: i64 = r.get(6)?;
+        if let Some((protocol, provider, key)) = model
+            && let Some(identity) = r.get::<_, Option<Value>>(7)?
+            && !media::wire::reasoning_replayable(*protocol, *provider, key, &identity)
+        {
+            skipped_count += 1;
+            skipped_bytes += size;
+        }
+        let totals = kinds.entry(kind.clone()).or_default();
+        totals.0 += 1;
+        totals.1 += size;
+        payload_bytes += size;
+        media_bytes += refs;
+        seen += 1;
+        first = position;
+        let weight = size + refs;
+        let preview = content.as_ref().map(|body| preview_item(&kind, body));
+        ranked.push((
+            weight,
+            position,
+            json!({"position":position,"message_id":id,"kind":kind,"created_at":created_at,
+            "payload_bytes":size,"media_bytes":refs,"preview":preview}),
+        ));
     }
-    let src = payload.get("protocol").and_then(Value::as_str);
-    match target {
-        Protocol::OpenaiResponses => matches!(src, Some("openai-chat" | "anthropic-messages")),
-        Protocol::OpenaiChat => src != Some("openai-chat"),
-        Protocol::AnthropicMessages => src != Some("anthropic-messages"),
+    ranked.sort_unstable_by_key(|r| std::cmp::Reverse((r.0, r.1)));
+    let top: Vec<_> = ranked.into_iter().take(10).map(|(_, _, row)| row).collect();
+    let by_kind: serde_json::Map<_, _> = kinds
+        .into_iter()
+        .map(|(kind, (count, bytes))| (kind, json!({"count":count,"payload_bytes":bytes})))
+        .collect();
+    let missing: Vec<Value> = s.conn.prepare_cached("SELECT r.owner_id,r.slot,r.byte_len FROM branch_context c
+        JOIN blob_refs r ON r.owner_kind='message_part' AND r.owner_id=c.message_id
+        WHERE c.branch_id=?1 AND c.position>=?2 AND NOT EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash)
+        ORDER BY c.position DESC LIMIT 64")?.query_map((bid,first), |r| Ok(json!({"message_id":r.get::<_,MessageId>(0)?,
+            "slot":r.get::<_,String>(1)?,"byte_len":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<_>>()?;
+    Ok(
+        json!({"total_messages":end,"sampled_messages":seen,"truncated":seen<end,"payload_bytes":payload_bytes,
+        "referenced_media_bytes":media_bytes,"missing_parts":missing,"by_kind":by_kind,"skipped_reasoning":{"count":skipped_count,
+        "payload_bytes":skipped_bytes},"top_messages":top,"cache_breaks":cache_breaks(&s.conn,bid)?}),
+    )
+}
+
+fn cache_breaks(conn: &Connection, bid: BranchId) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare_cached("WITH recent AS (SELECT id,plan_id,started_at,outcome,input_end_position,
+        input_uncached_tokens,cache_read_tokens,metrics FROM runs WHERE branch_id=? ORDER BY id DESC LIMIT 128)
+        SELECT id,plan_id,started_at,input_end_position,input_uncached_tokens,cache_read_tokens,
+        substr(json_extract(metrics,'$.cache_diff.reason'),1,256),json_extract(metrics,'$.cache_diff.first_diff_pos'),
+        json_extract(metrics,'$.cache_diff.idle_ms') FROM recent WHERE outcome='ok' AND input_uncached_tokens IS NOT NULL
+        AND cache_read_tokens IS NOT NULL ORDER BY id")?;
+    let mut rows = stmt.query([bid])?;
+    let mut previous: Option<(Option<i64>, i64)> = None;
+    let mut breaks = Vec::new();
+    while let Some(r) = rows.next()? {
+        let pos: Option<i64> = r.get(3)?;
+        let cached: i64 = r.get(5)?;
+        if let Some((prev_pos, prev_cached)) = previous
+            && prev_cached > 0
+            && cached == 0
+            && pos.zip(prev_pos).is_none_or(|(now, old)| now >= old)
+        {
+            breaks.push(json!({"run_id":r.get::<_,RunId>(0)?,"plan_id":r.get::<_,PlanId>(1)?,"started_at":r.get::<_,i64>(2)?,
+                "input_end_position":pos,"prev_input_end_position":prev_pos,"prev_cache_read_tokens":prev_cached,
+                "input_uncached_tokens":r.get::<_,i64>(4)?,"attribution":r.get::<_,Option<String>>(6)?,
+                "first_diff_position":r.get::<_,Option<i64>>(7)?,"idle_ms":r.get::<_,Option<i64>>(8)?}));
+        }
+        previous = Some((pos, cached));
     }
+    if breaks.len() > 20 {
+        breaks.drain(..breaks.len() - 20);
+    }
+    Ok(breaks)
 }
 
 async fn branch_diagnostics(
     State(app): State<App>,
     AxumPath(bid): AxumPath<BranchId>,
 ) -> Result<Json<Value>> {
-    crate::api::sync_graph_if_clustered(&app).await?;
-    let (active_subscribers, active_draft_bytes) = app.streams.branch_stats(bid);
-    let diag = app
-        .db
-        .call(move |s| {
-            let info = branch(&s.conn, bid)?;
-            let (protocol, provider_id, model_key): (Protocol, Option<crate::id::ProviderId>, String) = s
-                .conn
-                .prepare_cached(
-                    "SELECT p.protocol, m.provider_id, m.model_key FROM llm_models m
-                     JOIN llm_providers p ON p.id=m.provider_id
-                     WHERE m.id=?1",
-                )?
-                .query_row([info.model_id], |r| Ok((r.get(0)?, Some(r.get(1)?), r.get(2)?)))
-                .unwrap_or((Protocol::OpenaiResponses, None, String::new()));
-            let needs_model = store::needs_model(&s.conn, bid)?;
-            let view_token = s.view_token(bid);
-
-            let pending_user_messages: i64 = s.conn.prepare_cached(
-                "SELECT count(*) FROM pending_inputs WHERE branch_id=?1 AND kind='user_message'",
-            )?
-            .query_row([bid], |r| r.get(0))?;
-
-            let mut ev_stmt = s.conn.prepare_cached(
-                "SELECT i.id, i.payload FROM pending_inputs p
-                 JOIN items i ON i.id=p.item_id
-                 WHERE p.branch_id=?1 AND p.kind='codemode_event'
-                 ORDER BY p.item_id LIMIT 128",
-            )?;
-            let pending_codemode_events: Vec<Value> = ev_stmt
-                .query_map([bid], |r| {
-                    let id: ItemId = r.get(0)?;
-                    let payload: Value = r.get(1)?;
-                    Ok(json!({
-                        "id": id,
-                        "created_at": id.timestamp_ms(),
-                        "task_id": payload["task_id"].as_str().unwrap_or(""),
-                        "event": payload["event"].as_str().unwrap_or(""),
-                        "sequence": payload["sequence"].as_i64().unwrap_or(0),
-                        "notify": payload["notify"].as_bool().unwrap_or(false),
-                    }))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-
-            // Attachment bytes per item in branch_context + missing attachments
-            let mut att_by_item: HashMap<String, u64> = HashMap::new();
-            let mut seen_atts: HashSet<AttachmentId> = HashSet::new();
-            let mut total_attachment_bytes = 0u64;
-            let mut missing_attachment_ids = Vec::new();
-            {
-                let mut att_stmt = s.conn.prepare_cached(
-                    "SELECT ia.item_id, a.id, a.byte_len, (a.local_present=0)
-                     FROM branch_context ac
-                     JOIN item_attachments ia ON ia.item_id=coalesce(ac.item_id, ac.commit_id)
-                     JOIN attachments a ON a.id=ia.attachment_id
-                     WHERE ac.branch_id=?1",
-                )?;
-                let mut rows = att_stmt.query([bid])?;
-                while let Some(r) = rows.next()? {
-                    let item_id: String = r.get(0)?;
-                    let att_id: AttachmentId = r.get(1)?;
-                    let len = u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
-                    let missing: bool = r.get(3)?;
-                    *att_by_item.entry(item_id).or_default() += len;
-                    if seen_atts.insert(att_id) {
-                        total_attachment_bytes = total_attachment_bytes.saturating_add(len);
-                        if missing {
-                            missing_attachment_ids.push(att_id);
-                        }
-                    }
-                }
-            }
-            missing_attachment_ids.sort();
-
-            // Context breakdown
-            let mut total_items = 0usize;
-            let mut total_payload_bytes = 0u64;
-            let mut by_kind: BTreeMap<String, (usize, u64)> = BTreeMap::new();
-            let mut skipped_count = 0usize;
-            let mut skipped_bytes = 0u64;
-            let mut ranked: Vec<(u64, i64, ItemId, String, u64, u64, String)> =
-                Vec::with_capacity(11);
-            {
-                macro_rules! context_sizes {
-                    ($bytes:literal) => { concat!("SELECT ac.position, i.id, i.kind, ", $bytes,
-                        ", i.origin_node_id, CASE WHEN i.kind='reasoning' THEN i.payload END
-                         FROM branch_context ac JOIN items i ON i.id=ac.item_id
-                         WHERE ac.branch_id=?1 ORDER BY ac.position") };
-                }
-                let mut ctx_stmt = s.conn.prepare_cached(if s.has_octet_length {
-                    context_sizes!("octet_length(i.payload)")
-                } else { context_sizes!("length(CAST(i.payload AS BLOB))") })?;
-                let mut rows = ctx_stmt.query([bid])?;
-                while let Some(r) = rows.next()? {
-                    let position: i64 = r.get(0)?;
-                    let item_id: ItemId = r.get(1)?;
-                    let kind: String = r.get(2)?;
-                    let bytes = u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0);
-                    let origin_node_id: String = r.get(4)?;
-                    let payload: Option<Value> = r.get(5)?;
-                    total_items += 1;
-                    total_payload_bytes = total_payload_bytes.saturating_add(bytes);
-                    let entry = by_kind.entry(kind.clone()).or_default();
-                    entry.0 += 1;
-                    entry.1 = entry.1.saturating_add(bytes);
-                    if kind == "reasoning"
-                        && payload.as_ref().is_some_and(|p| reasoning_would_skip(protocol, provider_id, &model_key, p))
-                    {
-                        skipped_count += 1;
-                        skipped_bytes = skipped_bytes.saturating_add(bytes);
-                    }
-                    let att_bytes = att_by_item.get(item_id.as_str()).copied().unwrap_or(0);
-                    let weight = bytes.saturating_add(att_bytes);
-                    if ranked.len() < 10
-                        || ranked.last().is_some_and(|last| (weight, position) > (last.0, last.1))
-                    {
-                        ranked.push((weight, position, item_id, kind, bytes, att_bytes, origin_node_id));
-                        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-                        ranked.truncate(10);
-                    }
-                }
-            }
-            let mut payload_stmt = s.conn.prepare_cached("SELECT payload FROM items WHERE id=?")?;
-            let top_items: Vec<Value> = ranked
-                .into_iter()
-                .map(|(_, position, item_id, kind, payload_bytes, attachment_bytes, origin_node_id)| {
-                    let payload: Value = payload_stmt.query_row([item_id], |r| r.get(0))?;
-                    Ok(json!({
-                        "position": position,
-                        "item_id": item_id,
-                        "kind": kind,
-                        "payload_bytes": payload_bytes,
-                        "attachment_bytes": attachment_bytes,
-                        "created_at": item_id.timestamp_ms(),
-                        "origin_node_id": origin_node_id,
-                        "preview": preview_item(&kind, &payload),
-                    }))
-                })
-                .collect::<rusqlite::Result<_>>()?;
-
-            let by_kind_json: Map<String, Value> = by_kind
-                .into_iter()
-                .map(|(k, (count, payload_bytes))| {
-                    (k, json!({ "count": count, "payload_bytes": payload_bytes }))
-                })
-                .collect();
-
-            // Prompt cache break detection over succeeded calls
-            let mut cache_breaks: VecDeque<Value> = VecDeque::with_capacity(20);
-            {
-                let mut call_stmt = s.conn.prepare_cached(
-                    "SELECT id, started_at, input_end_position, input_uncached_tokens, cache_read_tokens, metrics
-                     FROM llm_calls
-                     WHERE branch_id=?1 AND status='succeeded'
-                     ORDER BY id ASC",
-                )?;
-                let mut rows = call_stmt.query([bid])?;
-                let mut prev: Option<(Option<i64>, i64)> = None;
-                while let Some(r) = rows.next()? {
-                    let call_id: CallId = r.get(0)?;
-                    let started_at: i64 = r.get(1)?;
-                    let pos: Option<i64> = r.get(2)?;
-                    let uncached: Option<i64> = r.get(3)?;
-                    let cached: Option<i64> = r.get(4)?;
-                    if let (Some(u), Some(c)) = (uncached, cached) {
-                        if let Some((prev_pos, prev_cached)) = prev
-                            && prev_cached > 0
-                            && c == 0
-                            && pos.zip(prev_pos).is_none_or(|(cur, old)| cur >= old)
-                        {
-                            let metrics: Option<Value> = r.get(5)?;
-                            if cache_breaks.len() == 20 { cache_breaks.pop_front(); }
-                            let diff = metrics.as_ref().and_then(|m| m.get("cache_diff"));
-                            let mut entry = json!({
-                                "call_id": call_id,
-                                "started_at": started_at,
-                                "input_end_position": pos,
-                                "prev_input_end_position": prev_pos,
-                                "prev_cache_read_tokens": prev_cached,
-                                "input_uncached_tokens": u,
-                            });
-                            if let Some(attr) = diff.and_then(|d| d.get("reason")).and_then(Value::as_str) {
-                                entry["attribution"] = json!(attr);
-                            }
-                            if let Some(dp) = diff.and_then(|d| d.get("first_diff_pos")).and_then(Value::as_i64) {
-                                entry["first_diff_position"] = json!(dp);
-                            }
-                            if let Some(idle) = diff.and_then(|d| d.get("idle_ms")).and_then(Value::as_i64) {
-                                entry["idle_ms"] = json!(idle);
-                            }
-                            cache_breaks.push_back(entry);
-                        }
-                        prev = Some((pos, c));
-                    }
-                }
-            }
-
-            let live_blocks_count: i64 = s
-                .conn
-                .prepare_cached("SELECT count(*) FROM blocks WHERE deleted=0")?
-                .query_row([], |r| r.get(0))?;
-            let skills_count = crate::vfs::list_skills(&s.conn).map_or(0, |v| v.len());
-
-            let sync_vectors: Vec<Value> = read_vector(&s.conn, GRAPH_SCOPE)?
-                .into_iter()
-                .map(|(node_id, seq)| json!({ "node_id": node_id, "seq": seq }))
-                .collect();
-
-            Ok(json!({
-                "branch_id": bid,
-                "model_id": info.model_id,
-                "protocol": protocol.as_str(),
-                "head_commit_id": info.head_commit_id,
-                "state_machine": {
-                    "needs_model": needs_model,
-                    "view_token": view_token,
-                    "active_subscribers": active_subscribers,
-                    "active_draft_bytes": active_draft_bytes,
-                    "pending_user_messages": usize::try_from(pending_user_messages).unwrap_or(0),
-                    "pending_codemode_events": pending_codemode_events,
-                },
-                "context_breakdown": {
-                    "total_items": total_items,
-                    "total_payload_bytes": total_payload_bytes,
-                    "total_attachment_bytes": total_attachment_bytes,
-                    "missing_attachment_ids": missing_attachment_ids,
-                    "by_kind": Value::Object(by_kind_json),
-                    "skipped_reasoning": {
-                        "count": skipped_count,
-                        "payload_bytes": skipped_bytes,
-                    },
-                    "top_items": top_items,
-                    "cache_breaks": Vec::from(cache_breaks),
-                },
-                "dag": {
-                    "live_blocks_count": live_blocks_count,
-                    "skills_count": skills_count,
-                },
-                "sync_vectors": sync_vectors,
-            }))
-        })
-        .await?;
-
-    Ok(Json(diag))
+    let (subscribers, draft_bytes) = app.streams.branch_stats(bid);
+    let diagnostics = app.db.call(move |s| {
+        let info = branch(&s.conn,bid)?;
+        let model = s.conn.prepare_cached("SELECT p.protocol,m.provider_id,m.model_key FROM llm_models m JOIN llm_providers p ON p.id=m.provider_id WHERE m.id=?")?
+            .query_row([info.model_id],|r| Ok((r.get::<_,Protocol>(0)?,r.get::<_,ProviderId>(1)?,r.get::<_,String>(2)?))).optional()?;
+        let pending_user: i64 = s.conn.prepare_cached("SELECT count(*) FROM inbox WHERE branch_id=? AND consumed_by_message_id IS NULL AND kind='user'")?
+            .query_row([bid],|r|r.get(0))?;
+        let events: Vec<Value> = s.conn.prepare_cached("SELECT id,created_at,json_extract(payload_json,'$.task_id'),
+            json_extract(payload_json,'$.event'),json_extract(payload_json,'$.sequence') FROM inbox WHERE branch_id=? AND
+            consumed_by_message_id IS NULL AND kind='codemode_event' AND json_extract(payload_json,'$.notify')=1 ORDER BY created_at,id LIMIT 128")?
+            .query_map([bid],|r| Ok(json!({"inbox_id":r.get::<_,InboxId>(0)?,"created_at":r.get::<_,i64>(1)?,
+                "task_id":r.get::<_,String>(2)?,"event":r.get::<_,String>(3)?,"sequence":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<_>>()?;
+        let needs_model = (info.heads.len()<=1).then(|| store::needs_model(&s.conn,bid)).transpose()?;
+        let context = context_breakdown(s,bid,model.as_ref())?;
+        Ok(json!({"branch_id":bid,"model_id":info.model_id,"directory_id":info.directory_id,"heads":info.heads,
+            "head_message_id":info.head_message_id,"protocol":model.as_ref().map(|m|m.0.as_str()),
+            "state_machine":{"needs_model":needs_model,"view_token":s.view_token(bid),"active_subscribers":subscribers,
+            "active_draft_bytes":draft_bytes,"pending_user_messages":pending_user,"pending_codemode_events":events},
+            "context_breakdown":context}))
+    }).await?;
+    Ok(Json(diagnostics))
 }

@@ -725,11 +725,11 @@ impl HumanPrinter {
 
     fn handle_event(&mut self, event: &str, data: &Value) {
         match event {
-            "item.delta" => {
+            "message.delta" => {
                 if data["field"].as_str() == Some("text")
                     && let Some(delta) = data["delta"].as_str()
                 {
-                    if let Some(cid) = data["llm_call_id"].as_str()
+                    if let Some(cid) = data["run_id"].as_str()
                         && !self.streamed_text_calls.contains(cid)
                     {
                         self.streamed_text_calls.insert(cid.to_owned());
@@ -737,16 +737,16 @@ impl HumanPrinter {
                     self.write_stdout_text(delta);
                 }
             }
-            "item.started" => {
+            "message.started" => {
                 if data["kind"].as_str() == Some("function_call") {
                     let name = data["name"].as_str().unwrap_or("tool");
                     self.ensure_stdout_newline();
                     eprintln!("{} {name}", Style::stderr().dim("[tool]"));
                 }
             }
-            "item.saved" => {
-                if data["kind"].as_str() == Some("assistant_message") {
-                    let already = data["llm_call_id"]
+            "message.saved" => {
+                if data["kind"].as_str() == Some("assistant") {
+                    let already = data["run_id"]
                         .as_str()
                         .is_some_and(|cid| self.streamed_text_calls.contains(cid));
                     if !already {
@@ -880,7 +880,7 @@ async fn exec_async(
 
     // 2. Enqueue prompt message (if provided)
     if let Some(text) = prompt {
-        let msg_path = format!("/branches/{bid}/messages");
+        let msg_path = format!("/branches/{bid}/inbox");
         let payload = json!({"content": [{"type": "text", "text": text}]});
         client
             .send_value(reqwest::Method::POST, &msg_path, Some(&payload))
@@ -1019,9 +1019,9 @@ async fn exec_async(
                 && !matches!(
                     event_name,
                     "branch.status"
-                        | "item.delta"
-                        | "item.started"
-                        | "item.saved"
+                        | "message.delta"
+                        | "message.started"
+                        | "message.saved"
                         | "attempt.retry"
                 )
             {

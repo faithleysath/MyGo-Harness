@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -7,12 +7,9 @@ use tokio::sync::Semaphore;
 
 use crate::{
     Error, Result,
-    cluster::{
-        ledger::AttachmentRef,
-        net::{FrameReadErr as ReadExecErr, read_json_frame, write_json_frame},
-    },
+    cluster::net::{FrameReadErr as ReadExecErr, read_json_frame, write_json_frame},
     codemode,
-    id::{BranchId, ItemId, McpServerId},
+    id::{BranchId, EntryId, InboxId, McpServerId, MessageId},
     store::{Branch, BranchStatus, Db, branch},
 };
 
@@ -61,9 +58,6 @@ enum ExecReq {
         holder_node_id: String,
         claim_id: String,
     },
-    StartRun {
-        branch_id: BranchId,
-    },
     PauseRun {
         branch_id: BranchId,
         hard: bool,
@@ -73,11 +67,11 @@ enum ExecReq {
         content: Value,
         idempotency_key: Option<String>,
         #[serde(default)]
-        attachments: Vec<AttachmentRef>,
+        entry_ids: Vec<EntryId>,
     },
     WithdrawMessage {
         branch_id: BranchId,
-        message_id: ItemId,
+        inbox_id: InboxId,
     },
     PatchBranch {
         branch_id: BranchId,
@@ -122,15 +116,13 @@ enum ExecResp {
         #[serde(default)]
         branch_deleted: bool,
         #[serde(default)]
-        branch_head_ts: String,
-        #[serde(default)]
-        graph_vector: BTreeMap<String, i64>,
+        heads: Vec<MessageId>,
     },
     Branch {
         branch: Value,
     },
     MessageEnqueued {
-        id: ItemId,
+        id: InboxId,
         created: bool,
     },
     Tasks {
@@ -146,7 +138,7 @@ enum ExecResp {
         event: String,
         data: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        item_id: Option<ItemId>,
+        message_id: Option<MessageId>,
     },
     SseEnd,
     Error {
@@ -185,7 +177,7 @@ fn wire_error(status: u16, message: String) -> Error {
         .ok()
         .filter(|s| s.is_client_error() || s.is_server_error())
         .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
-    Error(code, message)
+    Error::new(code, message)
 }
 
 fn decode_remote_branch(resp: ExecResp, op: &str) -> Result<Branch> {
@@ -205,11 +197,11 @@ async fn db_list_tasks(db: &Db, bid: BranchId, include_output: bool) -> Result<V
 }
 
 async fn db_get_task(db: &Db, bid: BranchId, tid: &str) -> Result<Value> {
-    let id = ItemId::from_task_id(tid).map_err(Error::bad)?;
+    let id = MessageId::from_task_id(tid).map_err(Error::bad)?;
     db.call(move |s| {
         branch(&s.conn, bid)?;
         codemode::get_task_status(s, bid, id)?.ok_or_else(|| {
-            Error(
+            Error::new(
                 axum::http::StatusCode::NOT_FOUND,
                 "unknown codemode task in this branch".into(),
             )
@@ -219,11 +211,11 @@ async fn db_get_task(db: &Db, bid: BranchId, tid: &str) -> Result<Value> {
 }
 
 async fn db_kill_task(db: &Db, bid: BranchId, tid: &str) -> Result<Value> {
-    let id = ItemId::from_task_id(tid).map_err(Error::bad)?;
+    let id = MessageId::from_task_id(tid).map_err(Error::bad)?;
     db.call(move |s| {
         branch(&s.conn, bid)?;
         codemode::stop_task(s, bid, id).ok_or_else(|| {
-            Error(
+            Error::new(
                 axum::http::StatusCode::NOT_FOUND,
                 "task is not active".into(),
             )

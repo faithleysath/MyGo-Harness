@@ -1,6 +1,6 @@
 use crate::{
     App, Error, Json, Query, Result, calls,
-    id::{BranchId, ItemId},
+    id::{BranchId, MessageId},
     model::{self, Failure},
     store::{self, Branch, BranchStatus, Store, branch},
 };
@@ -26,7 +26,7 @@ pub struct Control {
 enum StartEffect {
     None,
     Idle(i64),
-    Worker(Vec<ItemId>, i64),
+    Worker(Vec<MessageId>, i64, Option<Box<model::Input>>),
 }
 
 #[derive(Deserialize, Default)]
@@ -34,7 +34,18 @@ enum StartEffect {
 struct StartRunBody {
     #[serde(default)]
     node: Option<String>,
+    #[serde(default)]
+    plan_id: Option<crate::id::PlanId>,
+    #[serde(default)]
+    preview_fingerprint: Option<String>,
 }
+#[derive(Clone)]
+struct StartIntent {
+    selection: crate::plans::Selection,
+    principal: String,
+    accepted: Arc<std::sync::atomic::AtomicBool>,
+}
+tokio::task_local! {static START_INTENT:StartIntent;}
 
 /// 启动或恢复分支执行
 ///
@@ -49,9 +60,26 @@ pub async fn start_branch(app: &App, bid: BranchId, node: Option<String>) -> Res
     app.exec.start_run(app, bid, node).await
 }
 
+pub async fn start_branch_as(
+    app: &App,
+    bid: BranchId,
+    node: Option<String>,
+    principal: String,
+) -> Result<Branch> {
+    let intent = StartIntent {
+        selection: Default::default(),
+        principal,
+        accepted: Arc::default(),
+    };
+    START_INTENT
+        .scope(intent, start_branch(app, bid, node))
+        .await
+}
+
 pub async fn start(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
+    principal: crate::media::MediaPrincipal,
     body: Bytes,
 ) -> Result<Json<Branch>> {
     let req: StartRunBody = if body.is_empty() {
@@ -59,11 +87,48 @@ pub async fn start(
     } else {
         serde_json::from_slice(&body).map_err(|e| Error::bad(e.to_string()))?
     };
-    start_branch(&app, bid, req.node).await.map(Json)
+    let actor = principal.0.clone();
+    app.db
+        .call(move |s| crate::blobs::require_workspace_write(&s.conn, &actor))
+        .await?;
+    let selection = crate::plans::Selection {
+        plan_id: req.plan_id,
+        preview_fingerprint: req.preview_fingerprint,
+    };
+    if selection.plan_id.is_some() && selection.preview_fingerprint.is_some() {
+        return Err(Error::bad("specify plan_id or preview_fingerprint"));
+    }
+    if selection.reviewed()
+        && let Some(target) = req.node.clone()
+    {
+        app.db
+            .call(move |s| {
+                match crate::cluster::identity::resolve_node_target(&s.conn, target.trim()) {
+                    Ok(crate::cluster::identity::ResolvedNode::Local { .. }) => Ok(()),
+                    Ok(_) => Err(Error::conflict(
+                        "reviewed plan must be sent on its originating node",
+                    )),
+                    Err((_, e)) => Err(Error::bad(e)),
+                }
+            })
+            .await?;
+    }
+    let intent = StartIntent {
+        selection,
+        principal: principal.0,
+        accepted: Arc::default(),
+    };
+    let result = START_INTENT
+        .scope(intent.clone(), start_branch(&app, bid, req.node))
+        .await?;
+    if intent.selection.reviewed() && !intent.accepted.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(Error::conflict("branch already running"));
+    }
+    Ok(Json(result))
 }
 
 impl App {
-    pub fn wake(&self, bid: BranchId, ticket: ItemId) {
+    pub fn wake(&self, bid: BranchId, ticket: MessageId) {
         let app = self.clone();
         self.workers.spawn(async move {
             loop {
@@ -126,7 +191,7 @@ impl App {
     pub(crate) async fn start_wake_checked(
         &self,
         bid: BranchId,
-        ticket: ItemId,
+        ticket: MessageId,
         verify_standalone: bool,
     ) -> Result<Branch> {
         self.start_worker_inner(bid, Some(ticket), verify_standalone)
@@ -136,7 +201,7 @@ impl App {
     async fn start_worker_inner(
         &self,
         bid: BranchId,
-        ticket: Option<ItemId>,
+        ticket: Option<MessageId>,
         verify_standalone: bool,
     ) -> Result<Branch> {
         let automatic = ticket.is_some();
@@ -146,8 +211,41 @@ impl App {
                 .call(move |s| Ok(s.branch_view(branch(&s.conn, bid)?)))
                 .await;
         }
+        let intent = START_INTENT.try_with(Clone::clone).ok();
+        let principal = intent
+            .as_ref()
+            .map(|i| i.principal.clone())
+            .unwrap_or_else(|| {
+                if automatic {
+                    "inbox_wake".into()
+                } else {
+                    "user".into()
+                }
+            });
+        let selection = intent
+            .as_ref()
+            .map(|i| i.selection.clone())
+            .unwrap_or_default();
+        let prepared = if selection.reviewed() {
+            self.db
+                .call(move |s| {
+                    if s.active.contains_key(&bid) {
+                        Err(Error::conflict("branch already running"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await?;
+            Some(crate::plans::prepare(self, bid, &selection).await?)
+        } else {
+            None
+        };
+        let review_fingerprint = prepared.as_ref().map(|plan| plan.fingerprint().to_owned());
+        let ceiling = self.cluster.net.local_cap_ceiling().clone();
+        let requested_by = principal.clone();
         let worker = self.clone();
-        self.db
+        let result = self
+            .db
             .start_write(
                 bid,
                 ticket,
@@ -173,12 +271,14 @@ impl App {
                         return Ok((current, StartEffect::None));
                     }
                     let model_id = current.model_id;
-                    let (modalities, _, _, protocol) =
-                        crate::catalog::available_capabilities(conn, model_id)?;
+                    crate::catalog::available_capabilities(conn, model_id)?;
                     if current.status == BranchStatus::Pausing {
                         return Err(Error::conflict("branch is pausing"));
                     }
                     if active {
+                        if selection.reviewed() {
+                            return Err(Error::conflict("branch already running"));
+                        }
                         return Ok((current, StartEffect::None));
                     }
                     if !crate::cluster::ledger::branch_complete(conn, bid)? {
@@ -189,33 +289,32 @@ impl App {
                     let unfinished = store::needs_model(conn, bid)?;
                     let now = crate::utc::now_ms();
                     if !unfinished && !store::has_pending(conn, bid)? {
+                        if let Some(plan) = &prepared {
+                            plan.verify_for_start(conn, bid, &ceiling)?;
+                            return Err(Error::conflict("branch has no pending model input"));
+                        }
                         if current.status == BranchStatus::Paused {
                             conn.set_branch_durable_status(bid, "idle", "", now)?;
                             return Ok((branch(conn, bid)?, StartEffect::Idle(now)));
                         }
                         return Ok((current, StartEffect::None));
                     }
-                    // Validate active context + pending items against the model's protocol BEFORE
-                    // moving pending messages into append-only branch_context so unsupported MIME
-                    // types never poison the branch.
-                    let end = store::max_context_position(conn, bid)?;
-                    crate::media::check_call_input(
-                        conn,
-                        bid,
-                        model_id,
-                        protocol,
-                        &modalities,
-                        end,
-                        current.head_commit_id,
-                    )?;
-                    let recovered = if unfinished {
-                        store::publish_tools(conn, bid, true, None, Some(current.head_commit_id))?.0
+                    let mut saved = if unfinished {
+                        store::publish_tools(conn, bid, true, None, Some(current.head_message_id))?
+                            .0
                     } else {
                         Vec::new()
                     };
-                    store::take_pending(conn, bid)?;
+                    let first = if let Some(plan) = prepared {
+                        let (input, messages) =
+                            crate::plans::begin_attempt(conn, bid, plan, &ceiling, &requested_by)?;
+                        saved.extend(messages);
+                        Some(Box::new(input))
+                    } else {
+                        None
+                    };
                     conn.set_branch_local_status(bid, "running", "", now)?;
-                    Ok((branch(conn, bid)?, StartEffect::Worker(recovered, now)))
+                    Ok((branch(conn, bid)?, StartEffect::Worker(saved, now, first)))
                 },
                 move |s, (current, effect)| {
                     // This committed start observed all earlier notifications. A later
@@ -240,10 +339,13 @@ impl App {
                             s.refresh_local_presence_with(bid, BranchStatus::Idle, "", updated_at);
                             s.notify_status(bid, "idle", "", updated_at);
                         }
-                        StartEffect::Worker(recovered, updated_at) => {
-                            let notices = recovered
-                                .into_iter()
-                                .try_for_each(|id| s.item_saved(bid, id));
+                        StartEffect::Worker(saved, updated_at, first) => {
+                            if let Some(ref intent) = intent {
+                                intent
+                                    .accepted
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            publish_saved(s, bid, saved);
                             let run_gen = s.bump_run_gen(bid);
                             let control = Control {
                                 soft: CancellationToken::new(),
@@ -261,394 +363,81 @@ impl App {
                             s.publish_global("graph.changed", json!({"branch_id": bid}));
                             let tracker = worker.workers.clone();
                             // A committed start owns a worker even if the client left or a notice failed.
-                            tracker.spawn(worker.run(bid, control));
-                            notices?;
+                            tracker.spawn(worker.run(bid, control, first.map(|v| *v), principal));
                         }
                     }
                     Ok(s.branch_view(current))
                 },
             )
-            .await
+            .await;
+        match (result, review_fingerprint) {
+            (Err(err), Some(fp)) if crate::plans::is_drift(&err) => {
+                Err(crate::plans::drift_details(self, bid, &fp, err).await)
+            }
+            (result, _) => result,
+        }
     }
 }
 
-struct PendingObservation {
-    category: String,
-    label: String,
-    text: String,
-    scope: String,
-    target_key: String,
-    seen_hash: String,
-    comments_hash: String,
-    meta: serde_json::Value,
-}
-
-fn collect_pending_observations(
-    conn: &rusqlite::Connection,
-    bid: BranchId,
-) -> Result<Vec<PendingObservation>> {
-    use rusqlite::OptionalExtension;
-    use std::collections::BTreeMap;
-
-    let mut pending = Vec::new();
-
-    // 1. Global Skills catalog (`/skills/`) initial snapshot or incremental diff
-    let skills = crate::vfs::list_skills(conn)?;
-    let cur_fp = crate::vfs::skills_catalog_fingerprint(&skills);
-    let cur_map: BTreeMap<String, (String, String)> = skills
-        .iter()
-        .map(|s| {
-            (
-                s.name.clone(),
-                (s.description.clone(), s.skill_md_hash.clone()),
-            )
-        })
-        .collect();
-    let cur_meta_val = serde_json::to_value(&cur_map).unwrap_or_else(|_| json!({}));
-
-    let seen_cat: Option<(String, String)> = conn
-        .prepare_cached(
-            "SELECT seen_hash, meta_json FROM branch_observations
-             WHERE branch_id=?1 AND scope='skills_catalog' AND target_key=''",
-        )?
-        .query_row([bid], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-
-    match seen_cat {
-        None => {
-            if !skills.is_empty() {
-                let mut block = String::from(
-                    "<skills_catalog>\nAvailable global skills in distributed VFS (`/skills/`):\n",
-                );
-                for s in &skills {
-                    block.push_str(&format!("- {} ({}): {}\n", s.name, s.path, s.description));
-                }
-                block.push_str("</skills_catalog>");
-                pending.push(PendingObservation {
-                    category: "skills".into(),
-                    label: "Global Skills Catalog".into(),
-                    text: block,
-                    scope: "skills_catalog".into(),
-                    target_key: String::new(),
-                    seen_hash: cur_fp,
-                    comments_hash: String::new(),
-                    meta: cur_meta_val,
-                });
-            }
-        }
-        Some((prev_fp, prev_meta)) if prev_fp != cur_fp => {
-            let prev_map: BTreeMap<String, (String, String)> =
-                serde_json::from_str(&prev_meta).unwrap_or_default();
-            if prev_map.is_empty() && !skills.is_empty() {
-                let mut block = String::from(
-                    "<skills_catalog>\nAvailable global skills in distributed VFS (`/skills/`):\n",
-                );
-                for s in &skills {
-                    block.push_str(&format!("- {} ({}): {}\n", s.name, s.path, s.description));
-                }
-                block.push_str("</skills_catalog>");
-                pending.push(PendingObservation {
-                    category: "skills".into(),
-                    label: "Global Skills Catalog".into(),
-                    text: block,
-                    scope: "skills_catalog".into(),
-                    target_key: String::new(),
-                    seen_hash: cur_fp,
-                    comments_hash: String::new(),
-                    meta: cur_meta_val,
-                });
-            } else {
-                let mut parts = Vec::new();
-                for (name, (desc, hash)) in &cur_map {
-                    match prev_map.get(name) {
-                        None => parts.push(format!("+ {name} ({desc})")),
-                        Some((_, old_hash)) if old_hash != hash => {
-                            parts.push(format!("~ {name} ({desc})"));
-                        }
-                        _ => {}
-                    }
-                }
-                for name in prev_map.keys() {
-                    if !cur_map.contains_key(name) {
-                        parts.push(format!("- {name}"));
-                    }
-                }
-                if !parts.is_empty() {
-                    pending.push(PendingObservation {
-                        category: "delta".into(),
-                        label: "Skills Catalog Delta".into(),
-                        text: format!(
-                            "<context_delta scope=\"skills_catalog\">\nGlobal skills changed: {}\nCall vfs.readText('/skills/<name>/SKILL.md') for latest.\n</context_delta>",
-                            parts.join("; ")
-                        ),
-                        scope: "skills_catalog".into(),
-                        target_key: String::new(),
-                        seen_hash: cur_fp,
-                        comments_hash: String::new(),
-                        meta: cur_meta_val,
-                    });
-                }
-            }
-        }
-        _ => {}
-    }
-
-    // 2. Previously read skill files that changed content_hash or were removed in VFS
-    let skill_files: Vec<(String, String)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT target_key, seen_hash FROM branch_observations
-             WHERE branch_id=?1 AND scope='skill_file' AND muted=0 ORDER BY target_key ASC",
-        )?;
-        stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (path, seen_hash) in skill_files {
-        if seen_hash == "__deleted__" {
-            continue;
-        }
-        match crate::vfs::stat(conn, &path)? {
-            Some(info) => {
-                let cur_h = info.content_hash.unwrap_or_default();
-                if !cur_h.is_empty() && cur_h != seen_hash {
-                    pending.push(PendingObservation {
-                        category: "delta".into(),
-                        label: format!("Skill Updated · {path}"),
-                        text: format!(
-                            "<context_delta scope=\"skill_file\" path=\"{path}\">\nSkill file updated in VFS. Call vfs.readText(\"{path}\") if needed.\n</context_delta>"
-                        ),
-                        scope: "skill_file".into(),
-                        target_key: path,
-                        seen_hash: cur_h,
-                        comments_hash: String::new(),
-                        meta: json!({}),
-                    });
-                }
-            }
-            None => {
-                pending.push(PendingObservation {
-                    category: "delta".into(),
-                    label: format!("Skill Removed · {path}"),
-                    text: format!(
-                        "<context_delta scope=\"skill_file\" path=\"{path}\" status=\"deleted\">\nSkill file removed from VFS.\n</context_delta>"
-                    ),
-                    scope: "skill_file".into(),
-                    target_key: path,
-                    seen_hash: "__deleted__".into(),
-                    comments_hash: String::new(),
-                    meta: json!({}),
-                });
-            }
-        }
-    }
-
-    // 3. Previously referenced/observed Live Blocks that changed content_hash or open comments
-    let obs_blocks: Vec<(String, String, String)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT target_key, seen_hash, comments_hash FROM branch_observations
-             WHERE branch_id=?1 AND scope='block' AND muted=0 ORDER BY target_key ASC",
-        )?;
-        stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (bid_str, seen_hash, seen_chash) in obs_blocks {
-        if seen_hash == "__deleted__" {
-            continue;
-        }
-        let Ok(blk_id) = bid_str.parse::<crate::id::BlockId>() else {
-            continue;
-        };
-        match crate::blocks::compute_live_block_hash(conn, blk_id)? {
-            Some(live_hash) => {
-                let Ok(live) = crate::blocks::get_block(conn, blk_id) else {
-                    continue;
-                };
-                let open_comments = crate::blocks::list_comments(conn, blk_id, Some("open"))?;
-                let chash = crate::blocks::comments_fingerprint(&open_comments);
-                if live_hash != seen_hash || chash != seen_chash {
-                    let vfs_hint = live
-                        .vfs_path
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .map(|p| format!(" vfs_path=\"{p}\""))
-                        .unwrap_or_default();
-                    let comment_block = if chash != seen_chash && !open_comments.is_empty() {
-                        crate::blocks::format_comments_block(&open_comments)
-                    } else {
-                        String::new()
-                    };
-                    let title_safe = live.title.replace('"', "'");
-                    pending.push(PendingObservation {
-                        category: "delta".into(),
-                        label: format!("Block Updated · {}", if live.title.is_empty() { blk_id.to_string() } else { live.title.clone() }),
-                        text: format!(
-                            "<context_delta block_id=\"{blk_id}\" kind=\"{}\" title=\"{title_safe}\"{vfs_hint}>\nLive workspace block updated ({} open comments). Call blocks.get(\"{blk_id}\") for latest content.{comment_block}\n</context_delta>",
-                            live.kind,
-                            open_comments.len(),
-                        ),
-                        scope: "block".into(),
-                        target_key: bid_str,
-                        seen_hash: live_hash,
-                        comments_hash: chash,
-                        meta: json!({ "kind": live.kind, "title": live.title }),
-                    });
-                }
-            }
-            None => {
-                pending.push(PendingObservation {
-                    category: "delta".into(),
-                    label: format!("Block Deleted · {bid_str}"),
-                    text: format!(
-                        "<context_delta block_id=\"{bid_str}\" status=\"deleted\">\nReferenced live block was deleted (earlier pointer snapshot remains in history).\n</context_delta>"
-                    ),
-                    scope: "block".into(),
-                    target_key: bid_str,
-                    seen_hash: "__deleted__".into(),
-                    comments_hash: String::new(),
-                    meta: json!({ "deleted": true }),
-                });
-            }
-        }
-    }
-
-    Ok(pending)
-}
-
-pub fn preview_dynamic_observations(
-    conn: &rusqlite::Connection,
-    bid: BranchId,
-) -> Result<Vec<(String, String, String)>> {
-    Ok(collect_pending_observations(conn, bid)?
-        .into_iter()
-        .map(|p| (p.category, p.label, p.text))
-        .collect())
-}
-
-fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Result<()> {
-    let Some(head) = branch(tx, bid)?.head_commit_id else {
-        return Ok(());
-    };
-
-    let pending = collect_pending_observations(tx.conn, bid)?;
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let only_skills = pending.len() == 1 && pending[0].category == "skills";
-    let snapshot_type = if only_skills {
-        "skills_catalog"
-    } else {
-        "observation_delta"
-    };
-    let combined = if pending.len() > 1 && pending.iter().all(|p| p.category == "delta") {
-        let inner = pending
-            .iter()
-            .map(|p| p.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "<context_delta merged=\"{}\">\n{inner}\n</context_delta>",
-            pending.len()
-        )
-    } else {
-        pending
-            .iter()
-            .map(|p| p.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    };
-    let payload = json!({
-        "snapshot_type": snapshot_type,
-        "content": [{ "type": "text", "text": combined }],
-    });
-    let cid = crate::graph::insert_commit(
-        tx,
-        "context_snapshot",
-        &[head],
-        &payload,
-        true,
-        Some(bid),
-        None,
-    )?;
-    for obs in pending {
-        crate::blocks::record_commit_observation(
-            tx,
-            cid,
-            &obs.scope,
-            &obs.target_key,
-            &obs.seen_hash,
-            &obs.comments_hash,
-            &obs.meta,
-        )?;
-    }
-    crate::graph::rematerialize_branch_observations(tx.conn, bid, cid)?;
-    Ok(())
-}
-
-/// Scans an assistant message for `block://blk_...` links and automatically binds one-shot
-/// output `context_pointers` (`direction = "out"`) on `commit_id` so subsequent edits or comments
-/// on those blocks trigger `<context_delta>` notifications on the next turn.
-pub(crate) fn bind_output_block_pointers(
+pub(crate) fn append_output(
     tx: &mut store::DbTx<'_>,
     bid: BranchId,
-    commit_id: crate::id::CommitId,
+    kind: &str,
     item: &serde_json::Value,
-) -> Result<()> {
-    let mut text = String::new();
-    if let Some(arr) = item.get("content").and_then(serde_json::Value::as_array) {
-        for part in arr {
-            if let Some(t) = part.get("text").and_then(serde_json::Value::as_str) {
-                text.push_str(t);
-                text.push('\n');
+    run: crate::id::RunId,
+    head: Option<MessageId>,
+) -> Result<(MessageId, Option<MessageId>)> {
+    if kind != "assistant_message" && kind != "assistant" {
+        return store::add_context_item_at(tx, bid, kind, item, run, Some(head));
+    }
+    let mut observed = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut note = |text: &str| -> Result<()> {
+        if !text.contains("entry://") && !text.contains("vfs://") {
+            return Ok(());
+        }
+        for id in crate::resources::extract_references(tx, text)? {
+            if seen.insert(id) {
+                if seen.len() > 64 {
+                    return Err(Error::bad(
+                        "too many workspace references in assistant output",
+                    ));
+                }
+                let resource = match crate::resources::render_resource(tx, id, None) {
+                    Ok(r) => r,
+                    Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => continue,
+                    Err(e) => return Err(e),
+                };
+                observed.push(
+                    serde_json::from_value(resource.observation())
+                        .map_err(|e| Error::internal(e.to_string()))?,
+                );
             }
         }
-    } else if let Some(s) = item.get("content").and_then(serde_json::Value::as_str) {
-        text.push_str(s);
+        Ok(())
+    };
+    if let Some(text) = item["content"].as_str() {
+        note(text)?;
     }
-    if !text.contains("block://") {
-        return Ok(());
+    if let Some(parts) = item["content"].as_array() {
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                note(text)?;
+            }
+        }
     }
-    let blk_ids = crate::blocks::extract_markdown_block_ids(&text);
-    if blk_ids.is_empty() {
-        return Ok(());
+    let id = crate::graph::append_message(tx, bid, head, "assistant", item, &observed, Some(run))?;
+    Ok((id, Some(id)))
+}
+
+// SQLite commits before these notices. A subscriber disappearing or malformed local
+// display data cannot undo an already opened attempt or prevent its worker from running.
+fn publish_saved(s: &Store, bid: BranchId, ids: Vec<MessageId>) {
+    for id in ids {
+        if let Err(err) = s.item_saved(bid, id) {
+            tracing::error!(%bid,%id,error=%err,"could not publish committed message");
+        }
     }
-    let mut created = 0usize;
-    use rusqlite::OptionalExtension as _;
-    for blk_id in blk_ids {
-        let Ok(block) = crate::blocks::get_block(tx.conn, blk_id) else {
-            continue;
-        };
-        let ptr_id = crate::id::PointerId::new()?;
-        let Ok((snap_payload, live_hash, comments_hash)) =
-            crate::blocks::build_block_snapshot_payload(tx.conn, blk_id, ptr_id, None)
-        else {
-            continue;
-        };
-        let was_muted: bool = tx
-            .prepare_cached(
-                "SELECT muted != 0 FROM branch_observations
-                 WHERE branch_id=?1 AND scope='block' AND target_key=?2",
-            )?
-            .query_row(rusqlite::params![bid, blk_id.as_str()], |r| r.get(0))
-            .optional()?
-            .unwrap_or(false);
-        crate::blocks::insert_context_pointer(
-            tx,
-            ptr_id,
-            commit_id,
-            "out",
-            blk_id,
-            &block.kind,
-            &block.title,
-            &snap_payload,
-            &live_hash,
-            &comments_hash,
-            was_muted,
-        )?;
-        created += 1;
-    }
-    if created > 0 {
-        crate::graph::rematerialize_branch_observations(tx.conn, bid, commit_id)?;
-    }
-    Ok(())
 }
 
 fn ensure_not_deleted(conn: &rusqlite::Connection, bid: BranchId) -> Result<()> {
@@ -670,19 +459,17 @@ fn persist_step_state(
     let now = crate::utc::now_ms();
     if matches!(state, "idle" | "paused") {
         let status_ts = conn.tick_hlc()?;
-        let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
         conn.prepare_cached(
             "UPDATE branches
              SET status=?2,
-                 last_error=CASE WHEN ?2='paused' THEN coalesce(nullif(?6,''), nullif(local_error,''), last_error) ELSE '' END,
+                 last_error=CASE WHEN ?2='paused' THEN coalesce(nullif(?5,''), nullif(local_error,''), last_error) ELSE '' END,
                  local_status=NULL,
                  local_error='',
                  updated_at=max(updated_at,?3),
-                 status_ts=?4,
-                 sync_rev=?5
+                 status_ts=?4
              WHERE id=?1",
         )?
-        .execute((bid, state, now, status_ts, rev, err_override))?;
+        .execute((bid, state, now, status_ts, err_override))?;
         conn.stage_catalog();
     } else {
         conn.set_branch_local_status(bid, "running", "", now)?;
@@ -715,16 +502,19 @@ fn finalize_run_state(
 async fn finish_fallback_report(
     db: &store::Db,
     report: Option<Arc<Mutex<calls::Report>>>,
-    call_id: crate::id::CallId,
+    call_id: crate::id::RunId,
     finished_at: i64,
 ) {
     if let Some(report) = report {
         let _ = db
             .call(move |s| {
-                report
-                    .lock()
-                    .unwrap()
-                    .finish(&mut s.tx(), call_id, "succeeded", None, finished_at)
+                report.lock().unwrap().finish(
+                    &mut s.tx(),
+                    call_id,
+                    "error",
+                    Some("upstream completed but local output did not commit"),
+                    finished_at,
+                )
             })
             .await;
     }
@@ -877,8 +667,14 @@ impl App {
         });
     }
 
-    async fn run(self, bid: BranchId, control: Control) {
-        let outcome = self.run_loop(bid, &control).await;
+    async fn run(
+        self,
+        bid: BranchId,
+        control: Control,
+        first: Option<model::Input>,
+        principal: String,
+    ) {
+        let outcome = self.run_loop(bid, &control, first, &principal).await;
         if let Err(problem) = outcome {
             let settled = self
                 .db
@@ -901,177 +697,133 @@ impl App {
         }
     }
 
-    async fn run_loop(&self, bid: BranchId, control: &Control) -> Result<()> {
+    async fn run_loop(
+        &self,
+        bid: BranchId,
+        control: &Control,
+        mut first: Option<model::Input>,
+        principal: &str,
+    ) -> Result<()> {
         let mut retries = 0;
         let mut overflow_retries = 0u32;
         let mut attempt = 0u64;
         let mut prior_retries: Vec<calls::RetryRecord> = Vec::new();
-        let mut retry_body: Option<model::CachedBody> = None;
+        let mut retry_plan: Option<crate::id::PlanId> = None;
         let run_gen = control.run_gen;
         loop {
-            // Phase 1: ingest pending inputs and verify the branch still needs a model call.
-            let soft_pre = control.soft.clone();
-            let pre_needed = self
-                .db
-                .write_for_run(
-                    bid,
-                    run_gen,
-                    move |conn| {
-                        if soft_pre.is_cancelled() {
-                            return Err(Error::conflict("paused"));
-                        }
-                        ensure_not_deleted(conn, bid)?;
-                        store::take_pending(conn, bid)?;
-                        if !store::needs_model(conn, bid)? {
-                            let now = crate::utc::now_ms();
-                            conn.set_branch_durable_status(bid, "idle", "", now)?;
-                            return Ok(Err(now));
-                        }
-                        Ok(Ok(()))
-                    },
-                    move |s, outcome| match outcome {
-                        Ok(()) => Ok(true),
-                        Err(now) => {
-                            finalize_run_state(s, bid, run_gen, "idle", now)?;
-                            Ok(false)
-                        }
-                    },
-                )
-                .await?;
-            if !pre_needed {
-                return Ok(());
-            }
-
-            // Phase 2: L2 `before_step` lifecycle hooks (fail-open, outside DB write lock).
-            if let Err(e) = self.extensions.run_before_step(self, bid).await {
-                tracing::warn!(%bid, error = %e, "before_step extension hooks failed");
-            }
-
-            // Phase 3: ingest any events emitted by `before_step` and begin the LLM call.
-            enum BeginOutcome {
-                Input(Box<model::Input>),
-                Idle(i64),
-            }
-            let soft = control.soft.clone();
-            crate::vfs::ensure_skills_md_blobs(self).await;
-            let ceiling = self.cluster.net.local_cap_ceiling().clone();
-            let input = self
-                .db
-                .write_for_run(
-                    bid,
-                    run_gen,
-                    move |conn| {
-                        if soft.is_cancelled() {
-                            return Err(Error::conflict("paused"));
-                        }
-                        ensure_not_deleted(conn, bid)?;
-                        store::take_pending(conn, bid)?;
-                        // A queued message can be withdrawn before this worker takes it.
-                        if !store::needs_model(conn, bid)? {
-                            let now = crate::utc::now_ms();
-                            conn.set_branch_durable_status(bid, "idle", "", now)?;
-                            return Ok(BeginOutcome::Idle(now));
-                        }
-                        // Zero-cache-busting dynamic observations: inject initial global skills catalog
-                        // once per branch, plus compact delta notices whenever `/skills/` or referenced
-                        // live blocks changed since last seen by this branch.
-                        inject_dynamic_observations(conn, bid)?;
-                        let end = store::max_context_position(conn, bid)?;
-                        let input = calls::begin(conn, bid, end, &ceiling)?;
-                        Ok(BeginOutcome::Input(Box::new(input)))
-                    },
-                    move |s, outcome| match outcome {
-                        BeginOutcome::Input(input) => Ok(Some(*input)),
-                        BeginOutcome::Idle(now) => {
-                            finalize_run_state(s, bid, run_gen, "idle", now)?;
-                            Ok(None)
-                        }
-                    },
-                )
-                .await?;
-            let Some(mut input) = input else {
-                return Ok(());
-            };
-
-            // Phase 4: L2 `transform_context` hooks (injects ephemeral_tail without breaking cache).
-            match self
-                .extensions
-                .run_transform_context(self, bid, &input.model)
-                .await
-            {
-                Ok(tail) => input.ephemeral_tail = tail,
-                Err(e) => {
-                    tracing::warn!(%bid, error = %e, "transform_context extension hooks failed");
+            let input = if let Some(input) = first.take() {
+                input
+            } else if let Some(pid) = retry_plan.take() {
+                if control.soft.is_cancelled() {
+                    return Err(Error::conflict("paused"));
                 }
-            }
+                crate::plans::retry(self, bid, pid, run_gen).await?
+            } else {
+                let soft = control.soft.clone();
+                let needed = self
+                    .db
+                    .write_for_run(
+                        bid,
+                        run_gen,
+                        move |tx| {
+                            if soft.is_cancelled() {
+                                return Err(Error::conflict("paused"));
+                            }
+                            ensure_not_deleted(tx, bid)?;
+                            if store::needs_model(tx, bid)? || store::has_pending(tx, bid)? {
+                                return Ok(None);
+                            }
+                            let now = crate::utc::now_ms();
+                            tx.set_branch_durable_status(bid, "idle", "", now)?;
+                            Ok(Some(now))
+                        },
+                        move |s, done| {
+                            if let Some(now) = done {
+                                finalize_run_state(s, bid, run_gen, "idle", now)?;
+                            }
+                            Ok(done.is_none())
+                        },
+                    )
+                    .await?;
+                if !needed {
+                    return Ok(());
+                }
+                if self.exec.presence().has_null_attachments() {
+                    self.cluster.ensure_branch_blobs(bid).await?;
+                }
+                crate::vfs::ensure_skills_md_blobs(self).await;
+                let direct = crate::plans::Selection::default();
+                let mut round = 0;
+                loop {
+                    let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=crate::plans::prepare_step(self,bid,&direct,round==0)=>res};
+                    let ceiling = self.cluster.net.local_cap_ceiling().clone();
+                    let who = principal.to_owned();
+                    let soft = control.soft.clone();
+                    let started = match frozen {
+                        Ok(frozen) => {
+                            self.db
+                                .write_for_run(
+                                    bid,
+                                    run_gen,
+                                    move |tx| {
+                                        if soft.is_cancelled() {
+                                            return Err(Error::conflict("paused"));
+                                        }
+                                        crate::plans::begin_attempt(tx, bid, frozen, &ceiling, &who)
+                                    },
+                                    move |s, (input, saved)| {
+                                        publish_saved(s, bid, saved);
+                                        Ok(input)
+                                    },
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match started {
+                        Err(e) if crate::plans::is_drift(&e) && round < 2 => {
+                            round += 1;
+                            continue;
+                        }
+                        result => break result?,
+                    }
+                }
+            };
+            let plan_id = input.plan_id;
+            let input_head = input.head;
             attempt += 1;
             let call_id = input.call_id;
-            let call_started_ms = crate::utc::now_ms();
             let attempt_started = std::time::Instant::now();
             self.streams.start_call(bid, call_id);
             let mut output = model::Output {
                 current_head: input.head,
                 ..Default::default()
             };
-            let has_null_att = self.exec.presence().has_null_attachments();
-            let streamed = tokio::select! {
-                biased;
-                _ = control.hard.cancelled() => Err(Failure::Cancelled),
-                result = async {
-                    if has_null_att {
-                        self.cluster
-                            .ensure_branch_attachments(bid)
-                            .await
-                            .map_err(Failure::Fatal)?;
-                    }
-                    self.stream(
-                        bid,
-                        input,
-                        &mut output,
-                        &control.hard,
-                        run_gen,
-                        &mut retry_body,
-                    )
-                    .await
-                } => result,
-            };
+            let streamed=tokio::select!{biased;_=control.hard.cancelled()=>Err(Failure::Cancelled),result=self.stream(bid,input,&mut output,&control.hard,run_gen)=>result}.and_then(|()|if output.answer || output.tools{Ok(())}else{Err(Failure::Fatal(Error::internal("model completed without an answer or tool call")))});
             let finished_at = crate::utc::now_ms();
             let attempt_elapsed_ms =
                 i64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(i64::MAX);
             let last_http_status = output.report.http_status;
             let mut report = std::mem::take(&mut output.report);
             report.attach_retries(&prior_retries);
-            if streamed.is_ok()
-                && let Some(cache_diff) = crate::media::record_cache_diff(
-                    bid,
-                    call_started_ms,
-                    finished_at,
-                    &output.slot_hashes,
-                )
-            {
-                let obj = report.metrics.get_or_insert_with(|| json!({}));
-                if let Some(map) = obj.as_object_mut() {
-                    map.insert("cache_diff".into(), cache_diff);
-                }
-            }
             // The buffered terminal reply and its billing record can commit together.
             let final_report = if streamed.is_ok() && output.final_item.is_some() {
                 Some(Arc::new(Mutex::new(report)))
             } else {
                 let (status, reason): (&str, Option<String>) = match &streamed {
-                    Ok(()) => ("succeeded", None),
+                    Ok(()) => ("ok", None),
                     Err(Failure::Cancelled) => {
                         ("cancelled", Some("request cancelled locally".into()))
                     }
                     Err(Failure::Transient { message, .. }) => (
-                        "failed",
+                        "error",
                         Some(calls::truncate_utf8(
                             message,
                             calls::MAX_STORED_ERROR_SUMMARY_BYTES,
                         )),
                     ),
                     Err(Failure::Fatal(err)) => (
-                        "failed",
+                        "error",
                         Some(calls::truncate_utf8(
                             &err.1,
                             calls::MAX_STORED_ERROR_SUMMARY_BYTES,
@@ -1123,9 +875,7 @@ impl App {
                             )?;
                             Ok(missing)
                         })?;
-                        for id in missing {
-                            s.item_saved(bid, id)?;
-                        }
+                        publish_saved(s, bid, missing);
                         Ok(())
                     })
                     .await?;
@@ -1137,7 +887,8 @@ impl App {
                 Err(Failure::Transient {
                     message: reason,
                     retry_after,
-                }) if retries < 3 => {
+                }) if retries < 3 && !output.tools && output.current_head == input_head => {
+                    retry_plan = Some(plan_id);
                     retries += 1;
                     let base_ms = 1000u64 << (retries - 1); // 1s, 2s, 4s
                     let mut rand_bytes = [0u8; 4];
@@ -1184,7 +935,7 @@ impl App {
                         {
                             Ok(true) => {
                                 overflow_retries += 1;
-                                retry_body = None;
+                                retry_plan = None;
                                 tracing::info!(%bid, overflow_retries, "extension handled context overflow; retrying step");
                                 continue;
                             }
@@ -1196,18 +947,12 @@ impl App {
                     }
                     return Err(err);
                 }
-                Ok(()) if !output.answer && !output.tools => {
-                    self.streams.clear_call(bid, call_id, true);
-                    return Err(Error::internal(
-                        "model completed without an answer or tool call",
-                    ));
-                }
                 Ok(()) => (),
             }
             retries = 0;
             overflow_retries = 0;
             prior_retries.clear();
-            retry_body = None;
+            retry_plan = None;
             let tools = output.tools;
             let final_output_index = output.final_output_index;
             let soft = control.soft.clone();
@@ -1219,54 +964,36 @@ impl App {
                     run_gen,
                     move |conn| {
                         ensure_not_deleted(conn, bid)?;
+                        let mut saved=Vec::new();
                         if tools {
-                            // If a codemode extension attached a custom/checkpoint commit onto head_commit_id
-                            // during this step, link tool outputs linearly after it to avoid forking.
-                            if let Ok(br_now) = branch(conn, bid)
-                                && let Some(cur_h) = br_now.head_commit_id
-                                && Some(cur_h) != step_head
-                                && let Ok(Some(kind)) = conn
-                                    .prepare_cached("SELECT kind FROM commits WHERE id=?1")
-                                    .and_then(|mut st| {
-                                        rusqlite::OptionalExtension::optional(
-                                            st.query_row(rusqlite::params![cur_h], |r| {
-                                                r.get::<_, String>(0)
-                                            }),
-                                        )
-                                    })
-                                && matches!(kind.as_str(), "meta_marker" | "checkpoint")
-                            {
-                                step_head = Some(cur_h);
-                            }
-                            let (_, next_head) = store::publish_tools(
+                            let current=crate::graph::single_head(conn,bid)?;
+                            if current!=step_head && let Some(head)=current && conn.prepare_cached("SELECT 1 FROM messages WHERE id=? AND (kind='checkpoint' OR send_to_llm=0)")?.exists([head])?{step_head=current;}
+                            let (results, next_head) = store::publish_tools(
                                 conn,
                                 bid,
                                 false,
                                 Some(call_id),
                                 Some(step_head),
                             )?;
+                            saved.extend(results);
                             step_head = next_head;
                         }
                         if let Some(report) = final_report {
-                            report.lock().unwrap().finish(conn, call_id, "succeeded", None, finished_at)?;
+                            report.lock().unwrap().finish(conn, call_id, "ok", None, finished_at)?;
                         }
-                        let saved = if let Some(item) = output.final_item {
-                            let (id, next_head) = store::add_context_item_at(
+                        if let Some(item) = output.final_item {
+                            let (id, next_head) = append_output(
                                 conn,
                                 bid,
                                 "assistant_message",
                                 &item,
                                 call_id,
-                                Some(step_head),
+                                step_head,
                             )?;
-                            if let Some(cid) = next_head {
-                                bind_output_block_pointers(conn, bid, cid, &item)?;
-                            }
+
                             step_head = next_head;
-                            Some(id)
-                        } else {
-                            None
-                        };
+                            saved.push(id);
+                        }
                         let has_pending = store::has_pending(conn, bid)?;
                         if will_settle && !has_pending {
                             // Hold status as running while `before_settle` hooks execute outside DB lock.
@@ -1307,7 +1034,7 @@ impl App {
                             && state != "running"
                             && let Some(h) = step_head
                         {
-                            crate::cluster::ledger::mark_turn_settled_commit(conn, bid, h)?;
+                            store::mark_settled(conn, bid, h)?;
                         }
                         let now = persist_step_state(
                             conn,
@@ -1318,9 +1045,7 @@ impl App {
                         Ok((saved, state, now))
                     },
                     move |s, (saved, state, now)| {
-                        if let Some(id) = saved {
-                            s.item_saved(bid, id)?;
-                        }
+                        publish_saved(s,bid,saved);
                         let stopped = !matches!(state, "running" | "settling");
                         if stopped {
                             finalize_run_state(s, bid, run_gen, state, now)?;
@@ -1370,9 +1095,9 @@ impl App {
                                 "idle"
                             };
                             if state != "running"
-                                && let Some(h) = cur_br.head_commit_id
+                                && let Some(h) = cur_br.head_message_id
                             {
-                                crate::cluster::ledger::mark_turn_settled_commit(conn, bid, h)?;
+                                store::mark_settled(conn, bid, h)?;
                             }
                             let now = persist_step_state(conn, bid, state, "")?;
                             Ok((state, now))

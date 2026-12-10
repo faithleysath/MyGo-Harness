@@ -318,7 +318,7 @@ async fn check_updates(
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (app, query);
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "update checks are not supported on this platform".into(),
         ));
@@ -346,7 +346,7 @@ async fn check_updates(
         let asset = update::platform_asset().ok();
         let checked = update::release::check(&sources, &channel, crate::VERSION, asset.as_deref())
             .await
-            .map_err(|e| Error(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            .map_err(|e| Error::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
         {
             let mut guard = app.system.update_cache.lock().await;
             *guard = Some(CachedCheck {
@@ -409,7 +409,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = app;
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "self-update is not supported on this platform".into(),
         ));
@@ -417,7 +417,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let asset = update::platform_asset()
-            .map_err(|e| Error(StatusCode::NOT_IMPLEMENTED, e.to_string()))?;
+            .map_err(|e| Error::new(StatusCode::NOT_IMPLEMENTED, e.to_string()))?;
         let mut guard = app
             .system
             .try_claim_busy(&app, "an update or restart is already in progress")?;
@@ -594,7 +594,7 @@ async fn trigger_restart(State(app): State<App>) -> Result<(StatusCode, Json<Upd
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = app;
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "service restart is not supported on this platform".into(),
         ));
@@ -636,7 +636,7 @@ async fn get_permissions(State(app): State<App>) -> Result<Json<serde_json::Valu
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "macOS permission management is only available on macOS".into(),
         ));
@@ -663,7 +663,7 @@ async fn request_permissions(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, body);
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "macOS permission management is only available on macOS".into(),
         ));
@@ -695,7 +695,7 @@ async fn open_permission_settings(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, body);
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "macOS permission management is only available on macOS".into(),
         ));
@@ -718,7 +718,7 @@ async fn setup_permission_signing(State(app): State<App>) -> Result<Json<serde_j
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "macOS local code signing is only available on macOS".into(),
         ));

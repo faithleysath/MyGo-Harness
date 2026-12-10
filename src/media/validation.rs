@@ -1,216 +1,230 @@
-use super::{parse_hex_32, require};
-use crate::id::AttachmentId;
-use rusqlite::Connection;
-use serde::{
-    Deserialize, Deserializer,
-    de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
-};
+use std::collections::HashMap;
+
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
-use std::fmt;
 
-#[derive(Deserialize, PartialEq)]
-#[serde(field_identifier, rename_all = "snake_case")]
-enum Field {
-    Content,
-    Output,
-    Summary,
-    Type,
-    Text,
-    AttachmentId,
-    BlobHash,
-    Filename,
-    MimeType,
-    VfsPath,
-    ByteLen,
-    Image,
-    Audio,
-    Video,
-    File,
-    InputText,
-    OutputText,
-    Refusal,
-    ReasoningText,
-    SummaryText,
-    #[serde(other)]
-    Other,
-}
+use super::require;
+use crate::{
+    Error, Result,
+    id::{BranchId, MessageId, ModelId},
+    model::Protocol,
+    store::DbTx,
+};
 
-pub(super) struct Validator<'a> {
-    conn: &'a Connection,
-    text: bool,
-}
-
-impl<'a> Validator<'a> {
-    pub(super) fn new(conn: &'a Connection, modalities: &'a Value) -> Self {
-        Self {
-            conn,
-            text: require(modalities, "text").is_ok(),
+pub(super) fn filename(raw: &str, mime: &str) -> String {
+    let basename = raw.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let mut name = String::new();
+    for ch in basename
+        .trim_matches('.')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+    {
+        if name.len() + ch.len_utf8() > 200 {
+            break;
         }
+        name.push(ch);
     }
+    let trimmed = name.trim_matches([' ', '.']);
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let ext = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "application/pdf" => "pdf",
+        "text/csv" => "csv",
+        "text/tab-separated-values" => "tsv",
+        "text/markdown" => "md",
+        "text/plain" => "txt",
+        "application/json" => "json",
+        "application/zip" => "zip",
+        _ => "bin",
+    };
+    format!("upload.{ext}")
+}
 
-    pub(super) fn accepts(&self, kind: &str, bytes: &[u8]) -> bool {
-        let mut de = serde_json::Deserializer::from_slice(bytes);
-        let scan = Scan {
-            validator: self,
-            kind,
-            slot: Slot::Payload,
+fn svg(prefix: &[u8]) -> bool {
+    let mut data = prefix
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(prefix)
+        .trim_ascii_start();
+    while data.starts_with(b"<?") || data.starts_with(b"<!--") {
+        let end: &[u8] = if data.starts_with(b"<?") {
+            b"?>"
+        } else {
+            b"-->"
         };
-        scan.deserialize(&mut de).unwrap_or(false) && de.end().is_ok()
+        let Some(pos) = data.windows(end.len()).position(|w| w == end) else {
+            return false;
+        };
+        data = data[pos + end.len()..].trim_ascii_start();
     }
+    data.strip_prefix(b"<svg")
+        .and_then(|rest| rest.first())
+        .is_some_and(|c| c.is_ascii_whitespace() || matches!(*c, b'>' | b'/'))
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Slot {
-    Payload,
-    Parts,
-    Block,
-    Nonblank,
-    ValidHash,
-    Skip,
+fn text_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xff\xfe")
+        || bytes.starts_with(b"\xfe\xff")
+        || !bytes.contains(&0)
+            && std::str::from_utf8(bytes)
+                .err()
+                .is_none_or(|e| e.error_len().is_none())
 }
 
-#[derive(Clone, Copy)]
-struct Scan<'a> {
-    validator: &'a Validator<'a>,
-    kind: &'a str,
-    slot: Slot,
-}
-
-impl Scan<'_> {
-    fn at(self, slot: Slot) -> Self {
-        Self { slot, ..self }
-    }
-
-    fn block<'de, A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-        let mut fields = 0;
-        let mut tag = Field::Other;
-        let mut nonblank = false;
-        let mut id: Option<AttachmentId> = None;
-        let mut has_hash = false;
-        let mut has_vfs = false;
-        let mut has_unknown = false;
-        while let Some(key) = map.next_key::<Field>()? {
-            fields += 1;
-            match key {
-                Field::Type => tag = map.next_value()?,
-                Field::Text => nonblank = map.next_value_seed(self.at(Slot::Nonblank))?,
-                Field::AttachmentId => id = map.next_value::<Option<AttachmentId>>()?,
-                Field::BlobHash => has_hash = map.next_value_seed(self.at(Slot::ValidHash))?,
-                Field::VfsPath => has_vfs = map.next_value_seed(self.at(Slot::Nonblank))?,
-                Field::Filename | Field::MimeType | Field::ByteLen => {
-                    map.next_value_seed(self.at(Slot::Skip))?;
-                }
-                _ => {
-                    has_unknown = true;
-                    map.next_value_seed(self.at(Slot::Skip))?;
-                }
-            }
-        }
-        if !self.validator.text {
-            return Ok(false);
-        }
-        match tag {
-            Field::Text => Ok(fields == 2 && nonblank),
-            Field::InputText
-            | Field::OutputText
-            | Field::SummaryText
-            | Field::ReasoningText
-            | Field::Refusal => Ok(self.kind != "user_message"),
-            Field::Image | Field::Audio | Field::Video | Field::File => {
-                if has_unknown || (id.is_none() && !has_hash && !has_vfs) {
-                    return Ok(false);
-                }
-                if let Some(aid) = id {
-                    let exists = self
-                        .validator
-                        .conn
-                        .prepare_cached("SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?)")
-                        .and_then(|mut s| s.query_row([aid], |r| r.get::<_, bool>(0)))
-                        .unwrap_or(false);
-                    return Ok(exists);
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for Scan<'_> {
-    type Value = bool;
-    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<bool, D::Error> {
-        de.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Scan<'_> {
-    type Value = bool;
-    fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt.write_str("JSON value")
-    }
-    fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
-        Ok(self.slot == Slot::Skip)
-    }
-    fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
-        Ok(self.slot == Slot::Skip)
-    }
-    fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
-        Ok(self.slot == Slot::Skip)
-    }
-    fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
-        Ok(self.slot == Slot::Skip)
-    }
-    fn visit_unit<E>(self) -> Result<bool, E> {
-        Ok(self.slot == Slot::Skip || self.slot == Slot::Parts && self.kind == "reasoning")
-    }
-    fn visit_str<E>(self, s: &str) -> Result<bool, E> {
-        Ok(match self.slot {
-            Slot::Skip => true,
-            Slot::Nonblank => !s.trim().is_empty(),
-            Slot::ValidHash => parse_hex_32(s).is_some(),
-            Slot::Parts => self.kind != "user_message" && self.validator.text,
-            _ => false,
+pub(super) fn check_signature(mime: &str, bytes: &[u8]) -> Result<()> {
+    let riff = |kind: &[u8]| bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(kind);
+    let ftyp = bytes.get(4..8) == Some(b"ftyp") && bytes.len() >= 12;
+    let brand = |brands: &[&[u8]]| {
+        ftyp && (brands.contains(&&bytes[8..12]) || {
+            let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+            bytes.get(16..size.min(bytes.len())).is_some_and(|b| {
+                b.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|brand| brands.contains(&brand.as_slice()))
+            })
         })
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-        let parts = self.slot == Slot::Parts;
-        let child = self.at(if parts { Slot::Block } else { Slot::Skip });
-        let mut valid = parts || self.slot == Slot::Skip;
-        let mut empty = true;
-        while let Some(ok) = seq.next_element_seed(child)? {
-            valid &= ok;
-            empty = false;
+    };
+    let ebml = bytes.starts_with(b"\x1a\x45\xdf\xa3");
+    let mpeg_audio = bytes.starts_with(b"ID3")
+        || bytes.len() >= 4
+            && bytes[0] == 0xff
+            && bytes[1] & 0xe0 == 0xe0
+            && bytes[1] & 0x18 != 0x08
+            && bytes[1] & 0x06 != 0
+            && !matches!(bytes[2] & 0xf0, 0 | 0xf0)
+            && bytes[2] & 0x0c != 0x0c;
+    let valid = match mime {
+        "image/png" | "image/apng" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => riff(b"WEBP"),
+        "image/svg+xml" => svg(bytes),
+        "image/bmp" | "image/x-ms-bmp" => bytes.starts_with(b"BM"),
+        "image/tiff" => bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*"),
+        "image/vnd.microsoft.icon" | "image/x-icon" => bytes.starts_with(b"\0\0\x01\0"),
+        "image/avif" => brand(&[b"avif", b"avis"]),
+        "image/heic" | "image/heif" => {
+            brand(&[b"heic", b"heix", b"mif1", b"msf1", b"hevc", b"hevx"])
         }
-        Ok(valid && !(parts && self.kind == "user_message" && empty))
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-        if self.slot == Slot::Block {
-            return self.block(map);
+        "audio/mpeg" | "audio/mp3" => mpeg_audio,
+        "audio/wav" | "audio/x-wav" | "audio/vnd.wave" | "audio/wave" => riff(b"WAVE"),
+        "audio/flac" | "audio/x-flac" => bytes.starts_with(b"fLaC"),
+        "audio/ogg" | "audio/opus" | "video/ogg" | "application/ogg" => bytes.starts_with(b"OggS"),
+        "audio/aac" => {
+            bytes.starts_with(b"ADIF")
+                || bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] & 0xf6 == 0xf0
         }
-        let payload = self.slot == Slot::Payload;
-        let mut valid = !payload
-            || !matches!(self.kind, "codemode_event" | "external_event")
-            || self.validator.text;
-        let mut found = false;
-        while let Some(key) = map.next_key::<Field>()? {
-            let selected = payload
-                && match key {
-                    Field::Summary => self.kind == "reasoning",
-                    Field::Output => self.kind == "function_call_output",
-                    Field::Content => matches!(
-                        self.kind,
-                        "reasoning"
-                            | "user_message"
-                            | "assistant_message"
-                            | "codemode_event"
-                            | "external_event"
-                    ),
-                    _ => false,
-                };
-            found |= selected;
-            valid &=
-                map.next_value_seed(self.at(if selected { Slot::Parts } else { Slot::Skip }))?;
+        "audio/midi" | "audio/x-midi" => bytes.starts_with(b"MThd"),
+        "audio/aiff" | "audio/x-aiff" => {
+            bytes.starts_with(b"FORM") && matches!(bytes.get(8..12), Some(b"AIFF" | b"AIFC"))
         }
-        Ok(valid && (self.slot == Slot::Skip || payload && (found || self.kind == "reasoning")))
+        "audio/mp4" | "audio/x-m4a" | "video/mp4" | "video/quicktime" | "video/3gpp" => ftyp,
+        "audio/webm" | "video/webm" | "video/x-matroska" => ebml,
+        "video/avi" | "video/x-msvideo" => riff(b"AVI "),
+        "video/mpeg" => matches!(bytes.get(..4), Some(b"\0\0\x01\xba" | b"\0\0\x01\xb3")),
+        "application/pdf" => bytes.starts_with(b"%PDF-"),
+        "application/zip" => matches!(
+            bytes.get(..4),
+            Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+        ),
+        "application/gzip" | "application/x-gzip" => bytes.starts_with(b"\x1f\x8b"),
+        "application/json" | "application/xml" | "application/xhtml+xml" => text_prefix(bytes),
+        _ if mime.starts_with("text/") => text_prefix(bytes),
+        _ if mime.starts_with("image/")
+            || mime.starts_with("audio/")
+            || mime.starts_with("video/") =>
+        {
+            false
+        }
+        _ => true,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::bad(format!(
+            "bytes do not have a recognized signature for {mime}"
+        )))
     }
+}
+
+// The append/inbox validators already checked every row's payload and typed media sources.
+// Every unsupported modality degrades to text, so model switching only needs the text capability
+// and a proof that the selected prefix is still the one being validated.
+#[derive(Default)]
+pub struct ValidationCache {
+    heads: HashMap<BranchId, (ModelId, Protocol, i64, Option<MessageId>)>,
+}
+
+impl ValidationCache {
+    pub fn invalidate(&mut self, bid: BranchId) {
+        self.heads.remove(&bid);
+    }
+    pub fn clear(&mut self) {
+        self.heads.clear();
+    }
+}
+
+pub fn check_branch(
+    conn: &Connection,
+    bid: BranchId,
+    _protocol: Protocol,
+    modalities: &Value,
+) -> Result<()> {
+    if require(modalities, "text").is_ok() {
+        return Ok(());
+    }
+    let content = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM branch_context WHERE branch_id=?1)
+        OR EXISTS(SELECT 1 FROM inbox WHERE branch_id=?1 AND consumed_by_message_id IS NULL)",
+        )?
+        .query_row([bid], |r| r.get::<_, bool>(0))?;
+    if content {
+        return Err(Error::conflict(
+            "model must accept text to replay branch content",
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_call_input(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    model: ModelId,
+    protocol: Protocol,
+    modalities: &Value,
+    end: i64,
+    head: Option<MessageId>,
+) -> Result<()> {
+    check_branch(tx, bid, protocol, modalities)?;
+    let proof = (model, protocol, end, head);
+    if tx.validation_cache.heads.get(&bid) == Some(&proof) {
+        return Ok(());
+    }
+    let current = tx
+        .prepare_cached("SELECT message_id FROM branch_context WHERE branch_id=?1 AND position=?2")?
+        .query_row((bid, end), |r| r.get::<_, MessageId>(0))
+        .optional()?;
+    if current != head || (end == 0) != head.is_none() || end < 0 {
+        return Err(Error::conflict("model input head changed"));
+    }
+    if tx.validation_cache.heads.len() >= 256
+        && !tx.validation_cache.heads.contains_key(&bid)
+        && let Some(key) = tx.validation_cache.heads.keys().next().copied()
+    {
+        tx.validation_cache.heads.remove(&key);
+    }
+    tx.validation_cache.heads.insert(bid, proof);
+    Ok(())
 }

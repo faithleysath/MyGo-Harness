@@ -6,11 +6,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
-const MAX_MIGRATION_BACKUPS: usize = 3;
 const WAL_MARK_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -158,107 +157,23 @@ fn rescue_rolledback_wal(db_path: &Path, expected_mark: i64) -> io::Result<Optio
     res.map(|()| Some(dest))
 }
 
-fn prune_migration_backups(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(SystemTime, String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !(name.starts_with("pre-migrate-") && name.ends_with(".sqlite3")) {
-                return None;
-            }
-            let meta = entry.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            Some((modified, name, entry.path()))
-        })
-        .collect();
-    if files.len() <= MAX_MIGRATION_BACKUPS {
-        return;
-    }
-    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    for (_, _, path) in files.into_iter().skip(MAX_MIGRATION_BACKUPS) {
-        let _ = fs::remove_file(path);
-    }
-}
-
-pub(super) fn backup_before_migration(
-    conn: &Connection,
-    db_path: &Path,
-    from_version: i64,
-    to_version: i64,
-) -> Result<PathBuf> {
-    let dir = backups_dir(db_path);
-    ensure_backups_dir(&dir)?;
-    let ts = crate::utc::now_ms();
-    let mut attempt = 0u32;
-    let dest = loop {
-        let name = if attempt == 0 {
-            format!("pre-migrate-v{from_version}-to-v{to_version}-{ts}.sqlite3")
-        } else {
-            format!("pre-migrate-v{from_version}-to-v{to_version}-{ts}-{attempt}.sqlite3")
-        };
-        let candidate = dir.join(name);
-        if !candidate.try_exists()? {
-            break candidate;
-        }
-        attempt += 1;
-    };
-    let dest_str = dest
-        .to_str()
-        .ok_or_else(|| Error::internal("pre-migration backup path must be valid UTF-8"))?;
-    conn.execute("VACUUM INTO ?1", params![dest_str])?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
-    }
-    prune_migration_backups(&dir);
-    tracing::info!(
-        path = %dest.display(),
-        from = from_version,
-        to = to_version,
-        "created pre-migration database backup"
-    );
-    Ok(dest)
-}
-
-/// Verify the database against the external WAL mark file before any write or migration runs.
+/// Verify the database against the external WAL mark file before writing to an existing database.
 /// Returns the floor mark that the next startup mark must stay strictly above.
 pub(super) fn check_startup_rollback(
     conn: &Connection,
     db_path: &Path,
-    version: i64,
     allow_db_rollback: bool,
 ) -> Result<i64> {
     let Some(sidecar) = read_mark_file(db_path) else {
         return Ok(0);
     };
-    let has_wal_mark = version >= 4
-        && conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_node') WHERE name='wal_mark')",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap_or(false);
-    let row: Option<(String, i64)> = if has_wal_mark {
-        conn.query_row(
+    let row: Option<(String, i64)> = conn
+        .query_row(
             "SELECT db_epoch, wal_mark FROM local_node WHERE id=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-    } else {
-        conn.query_row("SELECT db_epoch FROM local_node WHERE id=1", [], |r| {
-            Ok((r.get::<_, String>(0)?, 0i64))
-        })
-        .optional()?
-    };
+        .optional()?;
     let Some((db_epoch, found_mark)) = row else {
         return Ok(0);
     };

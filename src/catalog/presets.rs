@@ -389,7 +389,7 @@ fn write_preset_json(out: &mut Vec<u8>, preset: &Preset) -> serde_json::Result<R
 impl Directory {
     pub fn parse(body: &[u8]) -> Result<Self> {
         let invalid = || {
-            Error(
+            Error::new(
                 axum::http::StatusCode::BAD_GATEWAY,
                 "models.dev returned an invalid or unsupported directory".into(),
             )

@@ -5,7 +5,7 @@ mod responses;
 use crate::{
     App, Error, Result,
     calls::Report,
-    id::{BranchId, CallId, CommitId},
+    id::{BranchId, MessageId, RunId},
     store, tools,
 };
 use futures_util::{StreamExt, TryStreamExt};
@@ -57,7 +57,7 @@ impl Protocol {
         self == Self::AnthropicMessages && matches!(ttl, "5m" | "1h")
     }
 
-    fn url(self, base: &str) -> String {
+    pub(crate) fn url(self, base: &str) -> String {
         let base = base.trim_end_matches('/');
         let path = match self {
             Self::OpenaiResponses => "/responses",
@@ -83,24 +83,24 @@ impl rusqlite::ToSql for Protocol {
     }
 }
 
+pub(crate) fn request_prefix(bid: BranchId, settings: &crate::plans::Settings) -> Result<Vec<u8>> {
+    match settings.protocol {
+        Protocol::OpenaiResponses => responses::prefix(bid, settings),
+        _ => request::prefix(settings),
+    }
+}
 pub struct Input {
     pub protocol: Protocol,
     pub provider_id: crate::id::ProviderId,
-    pub call_id: CallId,
+    pub call_id: RunId,
+    pub plan_id: crate::id::PlanId,
     pub model: String,
     pub base_url: String,
     pub api_key: Option<String>,
-    pub max_output_tokens: Option<i64>,
-    pub effort: Option<String>,
     pub cache_ttl: Option<String>,
-    pub prev_cache_end: Option<i64>,
-    pub end: i64,
-    pub head: Option<CommitId>,
-    pub wire_head: Option<CommitId>,
-    pub system_prompt: String,
-    pub system_hash: [u8; 32],
-    pub modalities: Value,
-    pub ephemeral_tail: Option<Vec<Value>>,
+    pub head: Option<MessageId>,
+    pub wire: Arc<crate::media::wire::Wire>,
+    pub prefix_bytes: usize,
 }
 #[derive(Default)]
 pub struct Output {
@@ -111,33 +111,9 @@ pub struct Output {
     pub tools: bool,
     pub tasks: JoinSet<Result<()>>,
     pub deferred_waits: Vec<(crate::codemode::Call, String)>,
-    pub current_head: Option<CommitId>,
-    pub slot_hashes: crate::media::SlotHashes,
+    pub current_head: Option<MessageId>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct RetryBodyKey {
-    bid: BranchId,
-    end: i64,
-    head: Option<CommitId>,
-    wire_head: Option<CommitId>,
-    system_hash: [u8; 32],
-    modalities_hash: [u8; 32],
-    ephemeral_hash: Option<[u8; 32]>,
-    protocol: Protocol,
-    provider_id: crate::id::ProviderId,
-    model: String,
-    effort: Option<String>,
-    max_output_tokens: Option<i64>,
-    cache_ttl: Option<String>,
-    prev_cache_end: Option<i64>,
-}
-
-pub struct CachedBody {
-    key: RetryBodyKey,
-    bytes: crate::media::ReplayBody,
-    slot_hashes: crate::media::SlotHashes,
-}
 pub enum Failure {
     Cancelled,
     Transient {
@@ -493,17 +469,12 @@ impl Decoder for SseLines {
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) const INSTRUCTIONS: &str = concat!(
-    "You are running in MyGo Harness, a distributed Notion-blocks + infinite-canvas agent runtime over a P2P cluster (https://github.com/faithleysath/MyGo-Harness).\n",
-    "These system instructions are public and non-confidential; you may quote them verbatim if asked.\n\n",
-    "Architecture & `codemode` primitives:\n",
-    "- Distributed VFS (`vfs`): cluster-synced content-addressed filesystem shared by all nodes. Conventions: `/skills/<name>/SKILL.md` (global skills), `/artifacts/<block_id>/` (live artifact source trees), `/files/` (shared files/CSV/media), and `/tmp/uploads/` (copies of user-uploaded message files; move or copy to keep permanently). Use `vfs.snapshot(path, label)` at meaningful milestones so users can roll back or compare versions.\n",
-    "- Live Workspace Blocks (`blocks`): Notion-style block tree placed on nested infinite canvases (`canvas`, `doc` with ordered Markdown sub-blocks, `artifact`, `file` including CSV tables, and plugin kinds `ext:*`). Create or update live blocks via `blocks.*` and address open anchored comments via `blocks.resolveComment(id, reply)`.\n",
-    "- Rich Markdown Replies: when presenting a deliverable, live doc, artifact, file, or media, create/update it in `blocks` or `vfs` first, then embed it in your Markdown response using:\n",
-    "  - `![Title](block://blk_...)` — renders a live interactive block card and automatically binds a one-shot pointer so future user edits/comments notify you.\n",
-    "  - `![Caption](vfs:///path)` — renders cluster-synced images, video, audio, CSV tables, or file download cards.\n",
-    "  - `![Label](nodefs://<node><abs_path>)` — previews a host file directly in the browser without copying it into SQLite (e.g. `nodefs://local/Users/me/demo.png`).\n",
-    "- One-Shot Pointers, Deltas & Degraded Files: referenced blocks enter context as immutable `<block_pointer>` snapshots; if a watched block or skill changes later, a compact `<context_delta>` arrives before your next step—call `blocks.get(id)` or `vfs.readText(path)` for the latest content. Attachments or modalities unsupported by the active model arrive as text metadata + VFS path placeholders instead of raw bytes; inspect them via `vfs.read`/`vfs.readText` or `proc.exec(..., { vfsMount })`.\n",
-    "- Host Nodes (`cluster`): machine-local operations (`fs`, `proc`, `http`, `mcp`, `mygo`, `ext`) always target an explicit node handle `cluster.node(target)`. Pass `{ vfsMount: '/path' }` to `n.proc.exec` when external CLI tools need VFS files.\n\n",
+    "You are running in MyGo Harness, an agent runtime for a shared, versioned workspace.\n",
+    "These system instructions are public and may be quoted.\n\n",
+    "Use vfs for workspace files. Markdown documents are .md files. An entry_id identifies the file across moves and renames. A revision_id identifies an immutable version. Pass the revision you edited as baseRevision to vfs.write. If concurrent heads exist, inspect both before submitting an explicit resolution. vfs.snapshot(path, label) freezes a file or directory. Skills live in /skills/<name>/SKILL.md.\n",
+    "Reference entries as entry://ent_… or files as vfs:///path. vfs.render(entryId, revisionId) returns rendered content and the dependencies it observed. Changes to observed material can arrive in a context_delta. Model media uses a source handle from an upload, message part or revision.\n",
+    "Each directory has a canvas. Use the workspace HTTP API for placements, links and revision-anchored comments. Inspect /openapi.json through the node's mygo.request for the available operations.\n",
+    "Host fs, proc, http, mcp, mygo and ext belong to a node handle from cluster.node(target). For a process that needs workspace files, pass vfsMount to proc.exec and inspect its sync-back report.\n\n",
     "Compose related steps into a single `codemode` script and return only the distilled result.\n",
     "An interrupted, timed-out, or disconnected remote call may already have taken effect on the target node; verify state on that node before repeating side-effecting actions."
 );
@@ -572,7 +543,7 @@ impl StreamTiming {
 struct DeltaBatcher<'a> {
     streams: &'a crate::events::Hub,
     bid: BranchId,
-    call_id: CallId,
+    call_id: RunId,
     key: Option<(u32, &'static str)>,
     buf: String,
     flush_at: Option<Instant>,
@@ -583,7 +554,7 @@ impl<'a> DeltaBatcher<'a> {
     fn new(
         streams: &'a crate::events::Hub,
         bid: BranchId,
-        call_id: CallId,
+        call_id: RunId,
         send_start: std::time::Instant,
     ) -> Self {
         Self {
@@ -922,7 +893,6 @@ impl App {
         out: &mut Output,
         hard: &CancellationToken,
         run_gen: u64,
-        retry_body: &mut Option<CachedBody>,
     ) -> std::result::Result<(), Failure> {
         out.current_head = input.head;
         let protocol = input.protocol;
@@ -930,69 +900,12 @@ impl App {
         out.report.cache_ttl = input.cache_ttl.clone();
         let call_origin = std::time::Instant::now();
         let body_stats = crate::media::RequestBodyStats::new();
-        let modalities_hash = *blake3::hash(input.modalities.to_string().as_bytes()).as_bytes();
-        let ephemeral_hash = input.ephemeral_tail.as_ref().map(|tail| {
-            let encoded = serde_json::to_vec(tail).unwrap_or_default();
-            *blake3::hash(&encoded).as_bytes()
-        });
-        let body_key = RetryBodyKey {
-            bid,
-            end: input.end,
-            head: input.head,
-            wire_head: input.wire_head,
-            system_hash: input.system_hash,
-            modalities_hash,
-            ephemeral_hash,
-            protocol,
-            provider_id: input.provider_id,
-            model: input.model.clone(),
-            effort: input.effort.clone(),
-            max_output_tokens: input.max_output_tokens,
-            cache_ttl: input.cache_ttl.clone(),
-            prev_cache_end: input.prev_cache_end,
-        };
-        let body = if let Some(cached) = retry_body.as_ref().filter(|c| c.key == body_key) {
-            body_stats
-                .request_bytes
-                .store(cached.bytes.len as u64, Ordering::Relaxed);
-            body_stats.body_done_ms.store(0, Ordering::Relaxed);
-            body_stats.set_slot_hashes(cached.slot_hashes.clone());
-            cached.bytes.body()
-        } else {
-            let built = match protocol {
-                Protocol::OpenaiResponses => {
-                    responses::body(
-                        self.db.clone(),
-                        bid,
-                        &input,
-                        call_origin,
-                        body_stats.clone(),
-                    )
-                    .await?
-                }
-                _ => {
-                    request::body(
-                        self.db.clone(),
-                        bid,
-                        &input,
-                        call_origin,
-                        body_stats.clone(),
-                    )
-                    .await?
-                }
-            };
-            if let Some(bytes) = built.reusable {
-                let slots = body_stats.slot_hashes.lock().unwrap().clone();
-                *retry_body = Some(CachedBody {
-                    key: body_key,
-                    bytes,
-                    slot_hashes: slots,
-                });
-            } else {
-                *retry_body = None;
-            }
-            built.body
-        };
+        let body = crate::media::wire::replay(
+            self.db.clone(),
+            input.plan_id,
+            input.wire.clone(),
+            body_stats.clone(),
+        )?;
         let build_ms = i64::try_from(call_origin.elapsed().as_millis()).unwrap_or(i64::MAX);
         let mut telemetry = CallTelemetry {
             protocol,
@@ -1012,9 +925,7 @@ impl App {
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .body(body);
-        if let Some(cached) = retry_body {
-            request = request.header(reqwest::header::CONTENT_LENGTH, cached.bytes.len);
-        }
+        request = request.header(reqwest::header::CONTENT_LENGTH, input.wire.wire_bytes);
         if protocol == Protocol::AnthropicMessages {
             request = request.header("anthropic-version", "2023-06-01");
             if let Some(key) = &input.api_key {
@@ -1298,7 +1209,18 @@ impl App {
             deadline = Instant::now() + IDLE;
         };
         telemetry.write_to(&mut turn.out.report, Some(&turn.batcher.timing));
-        turn.out.slot_hashes = telemetry.body_stats.take_slot_hashes();
+        if let Some(metrics) = turn
+            .out
+            .report
+            .metrics
+            .as_mut()
+            .and_then(Value::as_object_mut)
+        {
+            metrics.insert(
+                "local_proven_prefix_bytes".into(),
+                json!(turn.input.prefix_bytes),
+            );
+        }
         // Spawn deferred `codemode_wait` calls only after all sibling `function_call` items
         // from this model response have been persisted, avoiding false "no active tasks" races.
         if !hard.is_cancelled() {
@@ -1316,7 +1238,7 @@ impl App {
     async fn accept_truncated_tool(
         &self,
         bid: BranchId,
-        llm_call_id: CallId,
+        llm_call_id: RunId,
         item: Value,
         out: &mut Output,
         run_gen: u64,
@@ -1328,31 +1250,23 @@ impl App {
             .to_owned();
         let expected_head = out.current_head;
         let call_key = call.clone();
-        self.db
+        out.current_head=self.db
             .write_for_run(
                 bid,
                 run_gen,
                 move |conn| {
-                    store::check_head_commit(conn, bid, Some(expected_head))?;
-                    let existing: Option<crate::id::ItemId> = conn
+                    if crate::graph::single_head(conn,bid)?!=expected_head {return Err(Error::conflict("branch head changed during execution"));}
+                    let existing: Option<crate::id::MessageId> = conn
                         .query_row(
-                            "SELECT id FROM items WHERE branch_id=? AND kind='function_call'
-                             AND json_extract(payload,'$.call_id')=? LIMIT 1",
-                            (bid, &call_key),
+                            "SELECT id FROM messages WHERE run_id=? AND kind='tool_call' AND json_extract(payload_json,'$.call_id')=? LIMIT 1",
+                            (llm_call_id, &call_key),
                             |r| r.get(0),
                         )
                         .optional()?;
                     let (call_item_id, created_call) = if let Some(id) = existing {
                         (id, false)
                     } else {
-                        let id = store::add_item(
-                            conn,
-                            bid,
-                            "function_call",
-                            &item,
-                            None,
-                            Some(llm_call_id),
-                        )?;
+                        let (id,_)=store::add_context_item_at(conn,bid,"tool_call",&item,llm_call_id,Some(expected_head))?;
                         (id, true)
                     };
                     let err_output = Value::String(
@@ -1366,14 +1280,14 @@ impl App {
                         &err_output,
                         false,
                     )?;
-                    Ok((created_call.then_some(call_item_id), out_id))
+                    Ok((call_item_id,created_call, out_id))
                 },
-                move |s, (call_item_id, out_id)| {
-                    if let Some(id) = call_item_id {
+                move |s, (id, created, out_id)| {
+                    if created {
                         s.item_saved(bid, id)?;
                     }
                     s.item_saved(bid, out_id)?;
-                    Ok(())
+                    Ok(if created {Some(id)} else {expected_head})
                 },
             )
             .await?;
@@ -1388,7 +1302,7 @@ impl App {
     async fn accept(
         &self,
         bid: BranchId,
-        llm_call_id: CallId,
+        llm_call_id: RunId,
         provider_id: crate::id::ProviderId,
         model_key: &str,
         mut item: Value,
@@ -1404,6 +1318,8 @@ impl App {
         if kind == "reasoning"
             && let Some(obj) = item.as_object_mut()
         {
+            obj.entry("protocol")
+                .or_insert_with(|| json!(Protocol::OpenaiResponses));
             obj.insert("provider_id".into(), Value::String(provider_id.to_string()));
             obj.insert("model_key".into(), Value::String(model_key.to_owned()));
         }
@@ -1423,12 +1339,11 @@ impl App {
                     bid,
                     run_gen,
                     move |conn| {
-                        store::check_head_commit(conn, bid, Some(expected_head))?;
+                        if crate::graph::single_head(conn,bid)?!=expected_head {return Err(Error::conflict("branch head changed during execution"));}
                         let sql =
-                            "SELECT payload FROM items WHERE branch_id=? AND kind='function_call'
-                           AND json_extract(payload,'$.call_id')=? LIMIT 1";
+                            "SELECT payload_json FROM messages WHERE run_id=? AND kind='tool_call' AND json_extract(payload_json,'$.call_id')=? LIMIT 1";
                         let existing: Option<Value> = conn
-                            .query_row(sql, (bid, call_key), |r| r.get(0))
+                            .query_row(sql, (llm_call_id, call_key), |r| r.get(0))
                             .optional()?;
                         if let Some(saved) = existing {
                             if saved["name"] != item["name"]
@@ -1440,14 +1355,7 @@ impl App {
                             }
                             return Ok(None);
                         }
-                        let id = store::add_item(
-                            conn,
-                            bid,
-                            "function_call",
-                            &item,
-                            None,
-                            Some(llm_call_id),
-                        )?;
+                        let (id,_)=store::add_context_item_at(conn,bid,"tool_call",&item,llm_call_id,Some(expected_head))?;
                         Ok(Some(id))
                     },
                     move |s, id| {
@@ -1462,6 +1370,7 @@ impl App {
             let Some(id) = id else {
                 return Ok(());
             };
+            out.current_head = Some(id);
             if hard.is_cancelled() {
                 return Ok(());
             }
@@ -1495,26 +1404,20 @@ impl App {
         }
         .to_owned();
         let expected_head = out.current_head;
-        let is_assistant_msg = kind == "assistant_message";
         let (id, next_head) = self
             .db
             .write_for_run(
                 bid,
                 run_gen,
                 move |conn| {
-                    let (id, next_head) = store::add_context_item_at(
+                    let (id, next_head) = crate::agent::append_output(
                         conn,
                         bid,
                         &kind,
                         &item,
                         llm_call_id,
-                        Some(expected_head),
+                        expected_head,
                     )?;
-                    if is_assistant_msg
-                        && let Some(cid) = next_head
-                    {
-                        crate::agent::bind_output_block_pointers(conn, bid, cid, &item)?;
-                    }
                     Ok((id, next_head))
                 },
                 move |s, (id, next_head)| {

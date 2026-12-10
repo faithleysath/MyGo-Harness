@@ -50,9 +50,13 @@ use crate::{
         net::ActiveTicket,
     },
     events::Hub,
-    id::{AttachmentId, BranchId},
+    id::BranchId,
     store::Db,
 };
+
+fn peer_media_principal(node_id: &str) -> crate::media::MediaPrincipal {
+    crate::media::MediaPrincipal(format!("peer:{node_id}"))
+}
 
 const DEFAULT_TICKET_TTL_SECS: i64 = 600;
 const MIN_TICKET_TTL_SECS: i64 = 30;
@@ -969,7 +973,7 @@ impl Cluster {
                 passphrase,
                 move |conn, aid| {
                     let target = load_gov_node(conn, &target_check)?.ok_or_else(|| {
-                        Error(
+                        Error::new(
                             axum::http::StatusCode::NOT_FOUND,
                             "node not found in governance".into(),
                         )
@@ -1036,7 +1040,7 @@ impl Cluster {
             passphrase,
             move |conn, _| {
                 if load_gov_node(conn, &target_check)?.is_none() {
-                    return Err(Error(
+                    return Err(Error::new(
                         axum::http::StatusCode::NOT_FOUND,
                         "node not found in governance".into(),
                     ));
@@ -1215,7 +1219,7 @@ impl Cluster {
                     .into_iter()
                     .find(|a| a.admin_key_id == aid_check)
                     .ok_or_else(|| {
-                        Error(
+                        Error::new(
                             axum::http::StatusCode::NOT_FOUND,
                             "admin_key_id not found in governance".into(),
                         )
@@ -1283,7 +1287,7 @@ impl Cluster {
             1,
             move |conn, _| {
                 if load_gov_node(conn, &target_check)?.is_none() {
-                    return Err(Error(
+                    return Err(Error::new(
                         axum::http::StatusCode::NOT_FOUND,
                         "node not found in governance".into(),
                     ));
@@ -1326,23 +1330,17 @@ impl Cluster {
             .map_err(|e| Error::internal(format!("leave task aborted: {e}")))?
     }
 
-    pub async fn sync_graph_on_demand(&self) -> Result<()> {
-        self.sync.sync_graph_on_demand().await
-    }
-
-    pub async fn ensure_blob_data(
+    pub async fn ensure_blob_ref(
         &self,
+        kind: &str,
+        owner: &str,
+        slot: &str,
         hash: [u8; 32],
-        expected_len: Option<i64>,
     ) -> Result<()> {
-        self.sync.ensure_blob_data(hash, expected_len).await
+        self.sync.ensure_blob_ref(kind, owner, slot, hash).await
     }
 
-    pub async fn ensure_attachment_data(&self, id: AttachmentId) -> Result<()> {
-        self.sync.ensure_attachment_data(id).await
-    }
-
-    pub async fn ensure_branch_attachments(&self, bid: BranchId) -> Result<()> {
-        self.sync.ensure_branch_attachments(bid).await
+    pub async fn ensure_branch_blobs(&self, bid: BranchId) -> Result<()> {
+        self.sync.ensure_branch_blobs(bid).await
     }
 }

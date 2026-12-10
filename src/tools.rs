@@ -23,18 +23,14 @@ const CODEMODE_DESCRIPTION: &str = concat!(
     "Runtime:\n",
     "- 96 MiB RAM, 256 KiB stack; no fetch, Buffer or setTimeout; use built-in APIs, URL, URLSearchParams, atob, btoa, TextEncoder, TextDecoder, Date, console and await sleep(ms).\n",
     "- At most 16 concurrent host calls or open streams per task (32 I/O slots globally); use a node's proc.exec for heavy CPU or memory work.\n",
-    "- Exactly 5 top-level namespaces exist: vfs, blocks, branch, task, and cluster.\n\n",
-    "Distributed VFS (vfs — global, cluster-synced via content-addressed blobs):\n",
-    "- await vfs.readText(path) / vfs.read(path,{encoding?}) / vfs.write(path,textOrUint8Array,{mimeType?}) / vfs.list(dir?,{recursive?}) / vfs.glob(pattern) / vfs.stat(path) / vfs.mkdir(path) / vfs.remove(path,{recursive?}) / vfs.copy(from,to) / vfs.move(from,to).\n",
-    "- Manual immutable snapshots (any file or directory): await vfs.snapshot(path,label?), await vfs.snapshots(path?), await vfs.restore(snapshotId), await vfs.fork(snapshotId,destPath).\n",
-    "- Path conventions: /skills/<name>/SKILL.md (read on demand when a skill from <skills_catalog> applies; reads track hash changes), /artifacts/<blk_id>/, /files/, /tmp/uploads/.\n\n",
-    "Live Workspace Blocks (blocks — Notion block tree + infinite canvas, global & cluster-synced):\n",
-    "- Top kinds: 'canvas' (nested sub-canvas), 'doc' (ordered Notion sub-blocks: paragraph, heading, code, quote, callout, list_item, todo, divider, embed, file), 'artifact' (VFS-backed HTML/Slides/SVG/Markdown app), 'file' (image/video/audio/PDF/CSV/binary; CSV tables live here as text/csv), plus plugin kinds 'ext:<ext_id>:<sub_kind>'.\n",
-    "- await blocks.kinds(), blocks.list({parentId?,kind?,query?,includeSubBlocks?}), blocks.get(id) (block + children + markdown + comments + files + snapshots + placement; tracks hash for live delta), blocks.readFile(id,{encoding?}).\n",
-    "- await blocks.create({kind,title?,parentId?,canvasId?,afterId?,beforeId?,props?,markdown?,files?,vfsPath?,blobHash?,filename?,mimeType?,data?,text?,x?,y?,w?,h?,color?}), blocks.update(id,{title?,props?,markdown?,vfsPath?,blobHash?,mimeType?,data?,text?,x?,y?,w?,h?,collapsed?,color?,canvasId?}), blocks.move(id,{parentId?,afterId?,beforeId?}), blocks.remove(id), blocks.fork(id,{title?,parentId?,copyComments?}), blocks.appendMarkdown(id,markdown,{afterId?}).\n",
-    "- Canvas layout & links: await blocks.place(id,{canvasId?,x,y,w?,h?,collapsed?,color?}), blocks.link(fromId,toId,{canvasId?,label?}), blocks.unlink(fromId,toId,{canvasId?}).\n",
-    "- Anchored comments: await blocks.comments(id,{status?}), blocks.addComment(id,{body,anchor?}), blocks.resolveComment(commentId,reply?).\n",
-    "- Plugin blocks: await blocks.refresh(id), blocks.action(id,action,args?).\n\n",
+    "- Shared workspace operations use vfs. Branch and task operations use branch and task. Host capabilities use cluster.node(target).\n\n",
+    "Distributed workspace (vfs):\n",
+    "- await vfs.readText(path) or vfs.read(path,{encoding?:'utf8'}); the default is Uint8Array. Reads and writes allow up to 8 MiB.\n",
+    "- await vfs.write(path,textOrUint8Array,{mimeType?,baseRevision?,parentIds?}); omit the base for a new file, pass the revision_id from stat for an edit, or pass parentIds to merge heads.\n",
+    "- await vfs.list(dir?,{recursive?}), vfs.glob(pattern), vfs.stat(path), vfs.mkdir(path), vfs.remove(path,{recursive?}), vfs.copy(from,to), vfs.move(from,to). Entries retain their entry_id across renames.\n",
+    "- await vfs.render(entryId,revisionId?) returns content and the dependencies it actually used. Read skills on demand at /skills/<name>/SKILL.md. Markdown documents are ordinary .md files.\n",
+    "- await vfs.snapshot(path,label?), vfs.snapshots(path?), vfs.restore(snapshotId), vfs.fork(snapshotId,destPath).\n",
+    "- Use n.mygo.request for directory canvases (/canvas), placements, revision-anchored comments (/entries/{id}/comments), and extension actions (/entries/{id}/actions/{action}). Consult /openapi.json for request shapes.\n\n",
     "Cluster (cluster — host node handles; no bare global fs/http/proc/mcp/mygo/ext):\n",
     "- await cluster.nodes() returns [{id,name,description,os,arch,online,role,exec_run,capabilities}] sorted by (name, id).\n",
     "- const n = cluster.node(target) binds a node by exact id or unique name, exposing n.fs, n.http, n.proc, n.mcp, n.mygo, and n.ext.\n",
@@ -48,17 +44,17 @@ const CODEMODE_DESCRIPTION: &str = concat!(
     "- await n.http.request(urlOrOpts,opts?) accepts (url,opts?) or ({url,method,headers,body,timeoutMs,stream,followRedirects}) and returns {status,ok,headers,body,text(),json()} (8 MiB buffered or stream:true).\n",
     "- HTTP 4xx/5xx return normally; network/timeout/redirect/size failures throw Error with error.code.\n\n",
     "Processes (n.proc):\n",
-    "- await n.proc.exec(program,args,{cwd,env,stdin,timeoutMs,vfsMount}) runs an executable directly on node n (no shell; pass vfsMount: '/artifacts/...' or '/skills/...' or {vfsPath,syncBack?:true} to check out a VFS subtree into a temp dir and sync diffs back automatically; 1 MiB head+tail cap per stream).\n\n",
+    "- await n.proc.exec(program,args,{cwd,env,stdin,timeoutMs,vfsMount}) runs an executable directly on node n (no shell; pass vfsMount: '/skills/...' or {vfsPath,syncBack?:true} to check out a directory and write changes against its exported revisions; inspect vfs_sync for skipped files and conflicts; 1 MiB head+tail cap per stream).\n\n",
     "MCP (n.mcp) & Extensions (n.ext):\n",
     "- await n.mcp.servers(), n.mcp.tools(server,queryOrOpts?), n.mcp.call(server,tool,args), n.mcp.resources/resourceTemplates/readResource/prompts/getPrompt.\n",
     "- await n.ext.list(), n.ext.describe(id), n.ext.<id>.<method>(...args) (underscores map to hyphens).\n\n",
     "Branch, Tasks & MyGo (branch, task, n.mygo):\n",
-    "- branch.id identifies this branch; branch.canvasId identifies the current canvas; await branch.emit(textOrBlocks) queues a separate event in this branch.\n",
+    "- branch.id identifies this branch; branch.directoryId identifies its workspace directory (null for root); await branch.emit(textOrBlocks) queues a separate event in this branch.\n",
     "- task.id identifies this task; await task.detach(value?), task.list(), task.status(id), task.kill(id), task.renew(id, durationSeconds).\n",
     "- await n.mygo.request(pathOrOpts,opts?) calls node n's authenticated MyGo HTTP API (read /openapi.json for routes).\n\n",
     "Output (zero-copy media supported):\n",
-    "- Return text, JSON-serializable values, or content blocks (256 KiB text budget; 52 MiB media budget). Console output accompanies the result.\n",
-    "- Blocks: {type:'text',text}, or zero-copy media/file references: {type:'image'|'audio'|'video'|'file', vfs_path} | {type:'...', block_id} | {type:'...', blob_hash, mime_type?, filename?} | {type:'...', attachment_id} | {type:'...', mime_type, data:Uint8Array} (up to 50 MiB; unsupported modalities degrade gracefully)."
+    "- Return text, JSON-serializable values, or content blocks (256 KiB inline text, 52 MiB task output budget). Oversized text keeps a head+tail preview and a codemode-output.txt file containing the full captured text. Console output accompanies the result.\n",
+    "- Blocks: {type:'text',text}, or zero-copy media/file references: {type:'image'|'audio'|'video'|'file', vfs_path} | {type:'...', entry_id, revision_id?} | {type:'...', upload_id} | {type:'...', source:{owner_kind,owner_id,slot}, blob_hash?, mime_type?, filename?} (source authorizes the bytes and fixes their MIME) | {type:'...', mime_type, data:Uint8Array} (up to 50 MiB; unsupported modalities degrade gracefully)."
 );
 
 const CODEMODE_WAIT_DESCRIPTION: &str = concat!(
@@ -72,7 +68,7 @@ const LABEL_PARAM_DESC: &str =
     "Optional short name shown in task lists and lease warnings (up to 256 bytes).";
 const TRIGGER_CODE_PARAM_DESC: &str = concat!(
     "Optional one-shot nonempty async JS body up to 256 KiB (omit when simply waiting for task completion/events). ",
-    "Same runtime as codemode (vfs, blocks, cluster.nodes/node, task.list/status, branch.id/canvasId, URL, URLSearchParams, atob, btoa, sleep; no branch.emit, task.detach, task.kill, or task.renew; task.id is null). ",
+    "Same runtime as codemode (vfs, cluster.nodes/node, task.list/status, branch.id/directoryId, URL, URLSearchParams, atob, btoa, sleep; no branch.emit, task.detach, task.kill, or task.renew; task.id is null). ",
     "Not a periodic callback: returning any value (including null/undefined) or reaching the end wakes immediately with reason 'trigger', return value, and console output—write your own loop to poll a custom condition. ",
     "Keep side-effect-free (never recovered or replayed if interrupted). ",
     "Example: while (true) { const s = await task.status('cm_01h455vb4pex5vsknk084sn02q'); if (s.running_commands?.some(c => /ERR/.test(c.stderr))) return s; await sleep(500); }"

@@ -1,424 +1,257 @@
 const DEFAULTS = {
-  thresholdRatio: 0.8,
-  keepRecentTokens: 20000,
-  toolArgs: 300,
-  toolResultHead: 200,
-  toolResultTail: 100,
-  collapseOldTools: true,
-  collapseEvents: true,
-  mergeRepeats: true,
+  thresholdRatio: 0.8, keepRecentTokens: 20000, toolArgs: 300,
+  toolResultHead: 200, toolResultTail: 100,
+  collapseOldTools: true, collapseEvents: true, mergeRepeats: true,
 };
+const HEADER = "Compacted branch messages. Recall the originals by message ID.";
+const SUMMARY_BYTES = 128 * 1024;
+const HEADER_PATTERN = /^\[([a-z_]+) (msg_[0-9a-hjkmnp-tv-z]{26})( pruned)?\]$/;
 
-function posInt(val, fallback) {
-  return typeof val === "number" && Number.isInteger(val) && val >= 0 ? val : fallback;
+function integer(value, fallback, max) {
+  return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, max) : fallback;
 }
 
 async function loadConfig(ext) {
-  let kvCfg = null;
-  try {
-    kvCfg = await ext.kv.get("config");
-  } catch {}
-  const base = Object.assign({}, DEFAULTS, ext.config || {}, kvCfg && typeof kvCfg === "object" ? kvCfg : {});
-  const ratio = typeof base.thresholdRatio === "number" && base.thresholdRatio > 0.1 && base.thresholdRatio <= 0.98
-    ? base.thresholdRatio
-    : DEFAULTS.thresholdRatio;
+  let stored;
+  try { stored = await ext.kv.get("config"); } catch {}
+  const base = Object.assign({}, DEFAULTS, ext.config, stored);
+  const ratio = base.thresholdRatio;
   return {
-    thresholdRatio: ratio,
-    keepRecentTokens: posInt(base.keepRecentTokens, DEFAULTS.keepRecentTokens),
-    toolArgs: posInt(base.toolArgs, DEFAULTS.toolArgs),
-    toolResultHead: posInt(base.toolResultHead, DEFAULTS.toolResultHead),
-    toolResultTail: posInt(base.toolResultTail, DEFAULTS.toolResultTail),
-    collapseOldTools: base.collapseOldTools !== false,
-    collapseEvents: base.collapseEvents !== false,
+    thresholdRatio: typeof ratio === "number" && ratio > 0.1 && ratio <= 0.98 ? ratio : DEFAULTS.thresholdRatio,
+    keepRecentTokens: integer(base.keepRecentTokens, DEFAULTS.keepRecentTokens, Number.MAX_SAFE_INTEGER),
+    toolArgs: integer(base.toolArgs, DEFAULTS.toolArgs, 16384),
+    toolResultHead: integer(base.toolResultHead, DEFAULTS.toolResultHead, 16384),
+    toolResultTail: integer(base.toolResultTail, DEFAULTS.toolResultTail, 16384),
+    collapseOldTools: base.collapseOldTools !== false, collapseEvents: base.collapseEvents !== false,
     mergeRepeats: base.mergeRepeats !== false,
   };
 }
 
-function estimateChars(node) {
-  if (!node) return 0;
-  if (node.kind === "checkpoint") {
-    return typeof node.payload?.summary === "string" ? node.payload.summary.length : 0;
-  }
-  const p = node.payload;
-  if (!p) return 0;
-  try {
-    return JSON.stringify(p).length;
-  } catch {
-    return 0;
-  }
+function truncate(text, head, tail = 0) {
+  if (text.length <= head + tail) return text;
+  return text.slice(0, head) + `…(+${text.length - head - tail})` + (tail ? text.slice(-tail) : "");
 }
 
-function estimateTokens(node) {
-  return Math.ceil(estimateChars(node) / 4);
+function message(row) {
+  if (row.kind !== "merge_import" || !row.payload) return row;
+  return { ...row, id: row.payload.source_message_id, kind: row.payload.kind, payload: row.payload.payload };
 }
 
-function truncateHead(text, limit) {
-  const s = String(text || "");
-  if (limit === 0) return s.length > 0 ? `…(+${s.length})` : "";
-  if (s.length <= limit) return s;
-  return `${s.slice(0, limit)}…(+${s.length - limit})`;
-}
-
-function truncateHeadTail(text, head, tail) {
-  const s = String(text || "");
-  if (head === 0 && tail === 0) return s.length > 0 ? `…(+${s.length})` : "";
-  if (s.length <= head + tail) return s;
-  if (tail === 0) return `${s.slice(0, head)}…(+${s.length - head})`;
-  const cut = s.length - head - tail;
-  return `${s.slice(0, head)}…(+${cut})…${s.slice(s.length - tail)}`;
-}
-
-function formatContentBlocks(content) {
+function formatContentBlocks(content, refs = []) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  const parts = [];
-  for (const blk of content) {
-    if (!blk || typeof blk !== "object") continue;
-    const t = blk.type;
-    if (t === "text" || t === "input_text" || t === "output_text" || t === "refusal") {
-      const txt = typeof blk.text === "string" ? blk.text : typeof blk.refusal === "string" ? blk.refusal : "";
-      if (txt) parts.push(txt);
-    } else if (t === "image" || t === "audio" || t === "video") {
-      const mime = typeof blk.mime_type === "string" ? blk.mime_type : "";
-      const fmt = mime.includes("/") ? mime.split("/")[1] : t;
-      const aid = blk.attachment_id || "";
-      parts.push(`[${t} ${fmt}${aid ? " " + aid : ""}]`);
-    }
-  }
-  return parts.join("\n");
+  return content.map(part => {
+    if (!part || typeof part !== "object") return "";
+    if (typeof part.text === "string") return part.text;
+    if (typeof part.refusal === "string") return part.refusal;
+    const source = part.source;
+    if (source?.owner_kind !== "message_part") return "";
+    const ref = refs.find(r => r.source.owner_id === source.owner_id && r.source.slot === source.slot);
+    return `[${part.type} ${ref?.mime_type || ""} ${source.owner_id}/${source.slot}]`;
+  }).filter(Boolean).join("\n");
 }
 
-function escapeLineMarkers(text) {
-  return String(text || "")
-    .split("\n")
-    .map((line) => {
-      if (/^(\[(user|assistant|background|event)\b|\* |→|\(collapsed )/.test(line)) {
-        return "\\" + line;
-      }
-      return line;
-    })
-    .join("\n");
+function messageText(row) {
+  if (!row.payload) return `[${row.payload_bytes || 0} bytes omitted from history view]`;
+  const p = row.payload;
+  if (row.kind === "checkpoint") return p.summary;
+  if (row.kind === "tool_call") return `${p.name}(${p.arguments})`;
+  if (row.kind === "reasoning") return formatContentBlocks(p.summary, row.parts);
+  return formatContentBlocks(p.output ?? p.content, row.parts);
 }
 
-function buildPruneMap(customNodes) {
-  // Replays branch-scoped immutable custom nodes in order: latest entry per target_item_id wins;
-  // text === null means reverted.
-  const map = new Map();
-  for (const cn of customNodes || []) {
-    const p = cn.payload || {};
-    if (p.custom_type !== "compaction-prune") continue;
-    const d = p.data || {};
-    if (d.op === "revert_all") {
-      map.clear();
-    } else if (typeof d.target_item_id === "string") {
-      if (d.text === null || d.text === undefined) {
-        map.delete(d.target_item_id);
-      } else {
-        map.set(d.target_item_id, String(d.text));
-      }
-    } else if (Array.isArray(d.edits)) {
-      for (const e of d.edits) {
-        if (!e || typeof e.target_item_id !== "string") continue;
-        if (e.text === null || e.text === undefined) map.delete(e.target_item_id);
-        else map.set(e.target_item_id, String(e.text));
-      }
-    }
+// Keep one page at a time. Every later page and the eventual write are tied to the first head.
+async function walk(ext, head, customType, visit) {
+  let after = 0;
+  for (;;) {
+    const opts = { head_message_id: head, after_position: after, limit: 128 };
+    const page = customType ? await ext.branch.readCustomMessages(customType, opts) : await ext.branch.readMessages(opts);
+    head = page.head_message_id;
+    for (const row of page.messages) if (visit(row) === false) return head;
+    if (page.next_position == null) return head;
+    if (page.next_position <= after) throw new Error("history cursor did not advance");
+    after = page.next_position;
   }
-  return map;
 }
 
-function renderSummary(nodesToCompact, prevRoundCutoffIdx, cfg, pruneMap) {
-  const header =
-    "Format: entries start with [user itm_...] / [assistant itm_...] / * tool itm_... / → itm_...; " +
-    "a leading backslash marks literal text; '(collapsed N tool calls ...)' folds older tool runs; " +
-    "'[background]' / '[event]' are folded structured events. Use cluster.node(target).ext.compaction.recall({ ids }) to read full text or return [{ type:'image', attachment_id }] to inspect media.";
-
-  const blocks = [header];
-  let toolRun = [];
-  let bgNotices = [];
-
-  const flushToolRun = () => {
-    if (toolRun.length === 0) return;
-    const firstId = toolRun[0].item_id || "";
-    const lastId = toolRun[toolRun.length - 1].item_id || "";
-    const callCount = toolRun.filter((x) => x.item_kind === "function_call").length || toolRun.length;
-    blocks.push(`(collapsed ${callCount} tool calls ${firstId}..${lastId})`);
-    for (const notice of bgNotices) blocks.push(notice);
-    toolRun = [];
-    bgNotices = [];
-  };
-
-  let i = 0;
-  while (i < nodesToCompact.length) {
-    const n = nodesToCompact[i];
-    const isOldRound = i < prevRoundCutoffIdx;
-
-    if (n.kind !== "message_item" && n.kind !== "context_snapshot") {
-      i += 1;
-      continue;
+async function context(ext, head) {
+  const turns = [];
+  let checkpoint = null;
+  let openCalls = 0;
+  head = await walk(ext, head, null, row => {
+    const turn = row.turn_id || row.id;
+    if (turns.length === 0 || turns[turns.length - 1].id !== turn) {
+      if (turns.length === 32768) throw new Error("branch exceeds the checkpoint turn budget");
+      turns.push({ id: turn, position: row.position, tokens: 0 });
     }
-    if (n.kind === "context_snapshot") {
-      flushToolRun();
-      const title = n.payload?.title ? ` ${n.payload.title}` : "";
-      const txt = formatContentBlocks(n.payload?.content);
-      blocks.push(`[snapshot ${n.commit_id}${title}]\n${escapeLineMarkers(truncateHead(txt, 600))}`);
-      i += 1;
-      continue;
-    }
-
-    const ik = n.item_kind;
-    const iid = n.item_id || n.commit_id;
-    const payload = n.payload || {};
-
-    if (ik === "reasoning") {
-      i += 1;
-      continue;
-    }
-
-    if (ik === "function_call" || ik === "function_call_output") {
-      if (isOldRound && cfg.collapseOldTools) {
-        toolRun.push(n);
-        if (ik === "function_call_output" && n.codemode_call_item_id) {
-          const outText = formatContentBlocks(payload.output).slice(0, 120).replace(/\s+/g, " ");
-          bgNotices.push(`[background] started (${n.codemode_call_item_id}): ${outText}`);
-        }
-        i += 1;
-        continue;
-      }
-      flushToolRun();
-      if (ik === "function_call") {
-        const name = payload.name || "tool";
-        const argsStr = typeof payload.arguments === "string"
-          ? payload.arguments
-          : JSON.stringify(payload.arguments || {});
-        blocks.push(`* ${name} ${iid} ${truncateHead(argsStr, cfg.toolArgs)}`);
-      } else {
-        const outStr = formatContentBlocks(payload.output);
-        blocks.push(`→ ${iid} ${truncateHeadTail(outStr, cfg.toolResultHead, cfg.toolResultTail)}`);
-      }
-      i += 1;
-      continue;
-    }
-
-    flushToolRun();
-
-    // Structured background task events: zero regex!
-    if (ik === "codemode_event") {
-      if (isOldRound && cfg.collapseEvents) {
-        const taskId = payload.task_id || "";
-        const evKind = payload.event || "event";
-        let count = 1;
-        if (cfg.mergeRepeats && evKind === "message") {
-          while (
-            i + 1 < nodesToCompact.length &&
-            i + 1 < prevRoundCutoffIdx &&
-            nodesToCompact[i + 1].item_kind === "codemode_event" &&
-            (nodesToCompact[i + 1].payload?.task_id || "") === taskId &&
-            (nodesToCompact[i + 1].payload?.event || "") === "message"
-          ) {
-            count += 1;
-            i += 1;
-          }
-        }
-        const suffix = count > 1 ? ` ×${count}` : "";
-        const snippet = formatContentBlocks(payload.content).slice(0, 100).replace(/\s+/g, " ");
-        blocks.push(`[background] ${taskId} ${evKind}${suffix}: ${snippet}`);
-      } else {
-        const taskId = payload.task_id || "";
-        const evKind = payload.event || "event";
-        const body = truncateHeadTail(formatContentBlocks(payload.content), cfg.toolResultHead, cfg.toolResultTail);
-        blocks.push(`[background] ${iid} (${taskId} ${evKind})\n${escapeLineMarkers(body)}`);
-      }
-      i += 1;
-      continue;
-    }
-
-    // Structured external events: zero regex!
-    if (ik === "external_event") {
-      const src = payload.source || "external";
-      const evType = payload.event_type || "event";
-      const gkey = payload.group_key || "";
-      if (isOldRound && cfg.collapseEvents) {
-        let count = 1;
-        if (cfg.mergeRepeats) {
-          while (
-            i + 1 < nodesToCompact.length &&
-            i + 1 < prevRoundCutoffIdx &&
-            nodesToCompact[i + 1].item_kind === "external_event" &&
-            (nodesToCompact[i + 1].payload?.source || "external") === src &&
-            (nodesToCompact[i + 1].payload?.event_type || "event") === evType &&
-            (nodesToCompact[i + 1].payload?.group_key || "") === gkey
-          ) {
-            count += 1;
-            i += 1;
-          }
-        }
-        const suffix = count > 1 ? ` ×${count}` : "";
-        const snippet = formatContentBlocks(payload.content).slice(0, 120).replace(/\s+/g, " ");
-        blocks.push(`[event] ${src}/${evType}${gkey ? "#" + gkey : ""}${suffix}: ${snippet}`);
-      } else {
-        const body = truncateHeadTail(formatContentBlocks(payload.content), cfg.toolResultHead, cfg.toolResultTail);
-        blocks.push(`[event] ${iid} (${src}/${evType})\n${escapeLineMarkers(body)}`);
-      }
-      i += 1;
-      continue;
-    }
-
-    if (ik === "user_message" || ik === "assistant_message") {
-      const role = ik === "user_message" ? "user" : "assistant";
-      const pruned = pruneMap.get(iid);
-      if (pruned !== undefined) {
-        blocks.push(`[${role} ${iid} pruned]\n${escapeLineMarkers(pruned)}`);
-      } else {
-        const body = formatContentBlocks(payload.content);
-        blocks.push(`[${role} ${iid}]\n${escapeLineMarkers(body)}`);
-      }
-      i += 1;
-      continue;
-    }
-
-    i += 1;
-  }
-
-  flushToolRun();
-  blocks.push("---\nRecall any item_id with cluster.node(target).ext.compaction.recall({ ids: ['itm_...'] }).");
-  return blocks.join("\n\n");
-}
-
-function chooseCutPoint(rawNodes, keepRecentTokens, minNodesToCompact) {
-  // Find safe turn/user boundary keeping ~keepRecentTokens at the tail.
-  // Never cut inside an unclosed tool call sequence.
-  const msgNodes = rawNodes.filter((n) => n.kind === "message_item" || n.kind === "context_snapshot");
-  if (msgNodes.length <= minNodesToCompact) return null;
-
-  let tailTokens = 0;
-  let cutIdx = msgNodes.length;
-  for (let i = msgNodes.length - 1; i >= 0; i--) {
-    const n = msgNodes[i];
-    const t = estimateTokens(n);
-    if (tailTokens + t > keepRecentTokens && i < msgNodes.length - 1) {
-      break;
-    }
-    tailTokens += t;
-    cutIdx = i;
-  }
-
-  // Snap cutIdx forward/backward to a clean user_message or context_snapshot boundary so we never split a tool step.
-  while (cutIdx < msgNodes.length && msgNodes[cutIdx].item_kind !== "user_message") {
-    cutIdx += 1;
-  }
-  if (cutIdx <= 0) {
-    // Fallback: keep only the last turn if even one turn exceeds keepRecentTokens
-    for (let i = msgNodes.length - 1; i >= 1; i--) {
-      if (msgNodes[i].item_kind === "user_message") {
-        cutIdx = i;
-        break;
-      }
-    }
-  }
-  if (cutIdx <= 0 || cutIdx >= msgNodes.length) {
-    // Can still compact everything except the final node if forced (overflow)
-    if (minNodesToCompact === 1 && msgNodes.length >= 2) {
-      cutIdx = msgNodes.length - 1;
-    } else {
-      return null;
-    }
-  }
-  return {
-    msgNodes,
-    cutIdx,
-    keptFromCommitId: msgNodes[cutIdx].commit_id,
-    nodesToCompact: msgNodes.slice(0, cutIdx),
-  };
-}
-
-async function performCompaction(ext, opts) {
-  const cfg = await loadConfig(ext);
-  const keepTokens = opts && typeof opts.keepRecentTokens === "number"
-    ? Math.max(0, Math.floor(opts.keepRecentTokens))
-    : cfg.keepRecentTokens;
-  const forceBoundaryCommitId = opts && typeof opts.forceKeptFromCommitId === "string"
-    ? opts.forceKeptFromCommitId
-    : null;
-  const minCompact = opts && opts.emergency ? 1 : 2;
-
-  const rawNodes = await ext.branch.readCommits({ include_covered: true });
-  const customNodes = await ext.branch.readCustomCommits("compaction-prune");
-  const pruneMap = buildPruneMap(customNodes);
-
-  // Locate previous checkpoint boundary (if any) so older rounds fold tool calls
-  let prevKeptCommitId = null;
-  for (let i = rawNodes.length - 1; i >= 0; i--) {
-    if (rawNodes[i].kind === "checkpoint") {
-      prevKeptCommitId = rawNodes[i].payload?.kept_from_commit_id || null;
-      break;
-    }
-  }
-
-  const msgNodes = rawNodes.filter((n) => n.kind === "message_item" || n.kind === "context_snapshot");
-  let cutIdx = -1;
-  let keptFromCommitId = null;
-  let nodesToCompact = [];
-
-  if (forceBoundaryCommitId) {
-    const idx = msgNodes.findIndex((n) => n.commit_id === forceBoundaryCommitId);
-    if (idx <= 0) {
-      return { compacted: false, reason: "no compacted prefix to rebuild" };
-    }
-    cutIdx = idx;
-    keptFromCommitId = forceBoundaryCommitId;
-    nodesToCompact = msgNodes.slice(0, cutIdx);
-  } else {
-    const choice = chooseCutPoint(rawNodes, keepTokens, minCompact);
-    if (!choice) {
-      return { compacted: false, reason: "history too short to compact" };
-    }
-    cutIdx = choice.cutIdx;
-    keptFromCommitId = choice.keptFromCommitId;
-    nodesToCompact = choice.nodesToCompact;
-  }
-
-  // Cutoff between previous round(s) and newly compacted round
-  let prevRoundCutoffIdx = 0;
-  if (prevKeptCommitId) {
-    const prevIdx = nodesToCompact.findIndex((n) => n.commit_id === prevKeptCommitId);
-    if (prevIdx > 0) prevRoundCutoffIdx = prevIdx;
-    else if (forceBoundaryCommitId) prevRoundCutoffIdx = nodesToCompact.length;
-  }
-
-  const tokensBefore = nodesToCompact.reduce((s, n) => s + estimateTokens(n), 0);
-  const summary = renderSummary(nodesToCompact, prevRoundCutoffIdx, cfg, pruneMap);
-  const tokensAfter = Math.ceil(summary.length / 4);
-
-  const cp = await ext.branch.writeCheckpoint({
-    summary,
-    kept_from_commit_id: keptFromCommitId,
-    tokens_before: tokensBefore,
-    metadata: {
-      ext_id: "compaction",
-      compacted_commits: nodesToCompact.length,
-      tokens_after: tokensAfter,
-      pruned_entries: pruneMap.size,
-      reason: opts?.reason || "manual",
-    },
+    if (row.kind === "checkpoint") checkpoint = row;
+    if (!row.send_to_llm) return;
+    const current = message(row);
+    turns[turns.length - 1].tokens += Math.ceil(row.payload_bytes / 4);
+    if (current.kind === "tool_call") openCalls++;
+    if (current.kind === "tool_result") openCalls--;
   });
-
-  return {
-    compacted: true,
-    checkpoint_commit_id: cp.id,
-    kept_from_commit_id: keptFromCommitId,
-    compacted_commits: nodesToCompact.length,
-    tokens_before: tokensBefore,
-    tokens_after: tokensAfter,
-    summary_chars: summary.length,
-  };
+  return { head, turns, checkpoint, openTools: openCalls !== 0 };
 }
 
-module.exports = {
-  DEFAULTS,
-  loadConfig,
-  estimateTokens,
-  formatContentBlocks,
-  buildPruneMap,
-  performCompaction,
-};
+function quoted(text) {
+  return String(text).replace(/^(?=[\\[])/gm, "\\");
+}
+function unquoted(text) {
+  return text.replace(/^\\(?=[\\[])/gm, "");
+}
+
+// Only summaries produced by this extension have editable records. A user checkpoint stays opaque.
+function records(checkpoint) {
+  if (!checkpoint) return [];
+  const summary = checkpoint.payload?.summary;
+  if (typeof summary !== "string") throw new Error("checkpoint exceeds the extension history read budget");
+  if (!summary.startsWith(HEADER + "\n")) {
+    return [{ kind: "checkpoint", id: checkpoint.id, body: summary }];
+  }
+  const out = [];
+  let current;
+  for (const line of summary.slice(HEADER.length + 1).split("\n")) {
+    const m = HEADER_PATTERN.exec(line);
+    if (m) {
+      if (current) out.push({ ...current, body: unquoted(current.body.join("\n")) });
+      current = { kind: m[1], id: m[2], pruned: !!m[3], body: [] };
+    } else if (current) current.body.push(line);
+  }
+  if (current) out.push({ ...current, body: unquoted(current.body.join("\n")) });
+  return out;
+}
+
+async function edits(ext, head) {
+  const byId = new Map();
+  let restoreAll = false, chars = 0;
+  await walk(ext, head, "compaction-prune", row => {
+    const data = message(row).payload?.metadata?.data;
+    if (data?.op === "revert_all") { byId.clear(); restoreAll = true; chars = 0; return; }
+    for (const edit of data?.edits || []) {
+      if (typeof edit.id !== "string" || !(edit.text === null || typeof edit.text === "string")) continue;
+      chars -= (byId.get(edit.id) || "").length;
+      byId.set(edit.id, edit.text);
+      chars += (edit.text || "").length;
+      if (byId.size > 4096 || chars > SUMMARY_BYTES) throw new Error("prune overrides exceed the checkpoint budget");
+    }
+  });
+  return { byId, restoreAll };
+}
+
+async function resolveEdits(ext, head, previous, overrides) {
+  const restore = [];
+  for (const r of previous) {
+    if (r.kind !== "user" && r.kind !== "assistant") continue;
+    if (typeof overrides.byId.get(r.id) === "string") {
+      r.body = overrides.byId.get(r.id);
+      r.pruned = true;
+    } else if (r.pruned && (overrides.restoreAll || overrides.byId.has(r.id))) restore.push(r);
+  }
+  let restoredChars = 0;
+  for (let i = 0; i < restore.length; i += 32) {
+    const batch = restore.slice(i, i + 32);
+    const wanted = new Map(batch.map(r => [r.id, r]));
+    const opts = { ids: batch.map(r => r.id), head_message_id: head };
+    do {
+      const page = await ext.branch.readHistory(opts);
+      for (const row of page.messages) {
+        const r = wanted.get(row.id);
+        if (!r || row.omitted) continue;
+        r.body = truncate(messageText(message(row)), 12000);
+        restoredChars += r.body.length;
+        if (restoredChars > SUMMARY_BYTES * 4) throw new Error("restored text exceeds the checkpoint budget");
+        r.pruned = false;
+        wanted.delete(r.id);
+      }
+      opts.cursor = page.next_cursor;
+    } while (opts.cursor != null);
+    if (wanted.size) throw new Error("original message unavailable for prune revert");
+  }
+}
+
+function record(row, cfg) {
+  const n = message(row);
+  if (!row.send_to_llm || n.kind === "reasoning") return null;
+  const p = n.payload || {};
+  let kind = n.kind, body = messageText(n);
+  if (kind === "tool_call") body = truncate(body, cfg.toolArgs);
+  else if (kind === "tool_result") body = truncate(body, cfg.toolResultHead, cfg.toolResultTail);
+  else if (kind === "external_event") {
+    kind = p.task_id ? "background" : "event";
+    body = `${p.task_id || p.source}/${p.event || p.event_type}${p.group_key ? "#" + p.group_key : ""}\n${truncate(body, cfg.toolResultHead, cfg.toolResultTail)}`;
+  } else body = truncate(body, 12000);
+  return { kind, id: n.id, body };
+}
+
+function foldOld(rows, cfg) {
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (cfg.collapseOldTools && (r.kind === "tool_call" || r.kind === "tool_result")) {
+      let calls = 0, end = i;
+      while (end < rows.length && ["tool_call", "tool_result"].includes(rows[end].kind)) {
+        if (rows[end].kind === "tool_call") calls++;
+        end++;
+      }
+      out.push({ kind: "tools", id: r.id, body: `${calls} tool calls through ${rows[end - 1].id}` });
+      i = end - 1;
+    } else if (cfg.collapseEvents && (r.kind === "event" || r.kind === "background")) {
+      const key = r.body.split("\n", 1)[0];
+      let count = 1;
+      while (cfg.mergeRepeats && rows[i+1]?.kind === r.kind && rows[i+1].body.split("\n", 1)[0] === key) { count++; i++; }
+      out.push({ ...r, body: truncate(r.body, 120) + (count > 1 ? ` ×${count}` : "") });
+    } else out.push(r);
+  }
+  return out;
+}
+
+function keepTurns(turns, keepTokens) {
+  let kept = 0, sum = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (kept > 0 && sum + turns[i].tokens > keepTokens) break;
+    sum += turns[i].tokens;
+    kept++;
+  }
+  return kept;
+}
+
+async function performCompaction(ext, opts = {}) {
+  const cfg = await loadConfig(ext);
+  const state = await context(ext, opts.head_message_id);
+  if (state.openTools) return { compacted: false, pending_tools: true };
+  const rebuild = opts.checkpoint_id != null;
+  if (rebuild && opts.checkpoint_id !== state.checkpoint?.id) return { compacted: false, reason: "checkpoint changed" };
+  const estimated = keepTurns(state.turns, opts.keep_recent_tokens ?? cfg.keepRecentTokens);
+  const suggested = opts.emergency ? Math.min(estimated, Math.max(0, state.turns.length - 1)) : estimated;
+  const keep = rebuild ? state.turns.length - 1 : integer(opts.keep_recent_turns, suggested, state.turns.length);
+  const folded = state.turns.length - keep;
+  if (folded <= 0 || (!rebuild && state.checkpoint && folded === 1)) return { compacted: false, reason: "no new complete turns to compact" };
+  const stop = state.turns[folded]?.position ?? Infinity;
+  const prior = records(state.checkpoint);
+  await resolveEdits(ext, state.head, prior, await edits(ext, state.head));
+  const chunks = [HEADER];
+  let bytes = HEADER.length, omitted = 0, firstOmitted = null;
+  const append = r => {
+    if (!r) return;
+    const entry = `[${r.kind} ${r.id}${r.pruned ? " pruned" : ""}]\n${quoted(r.body)}`;
+    // UTF-8 uses at most three bytes per UTF-16 code unit; account for JSON escaping too.
+    const size = 1 + JSON.stringify(entry).length * 3;
+    if (bytes + size > SUMMARY_BYTES - 256) { omitted++; firstOmitted ??= r.id; return; }
+    bytes += size;
+    chunks.push(entry);
+  };
+  for (const r of foldOld(prior, cfg)) append(r);
+  await walk(ext, state.head, null, row => {
+    if (row.position >= stop) return false;
+    if (row.kind !== "checkpoint") append(record(row, cfg));
+  });
+  if (omitted) chunks.push(`[omitted ${firstOmitted}]\n${omitted} records exceeded the summary budget. Originals are retained.`);
+  const summary = chunks.join("\n");
+  const cp = await ext.branch.writeCheckpoint({ head_message_id: state.head, keep_recent_turns: keep, summary });
+  return { compacted: true, head_message_id: cp.head_message_id, keep_recent_turns: keep,
+    compacted_turns: folded, tokens_before: state.turns.slice(0, folded).reduce((n,t) => n + t.tokens, 0),
+    tokens_after: Math.ceil(summary.length / 4), summary_chars: summary.length };
+}
+
+module.exports = { loadConfig, integer, message, messageText, context, records, edits, performCompaction };

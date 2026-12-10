@@ -1,16 +1,14 @@
-use rusqlite::Connection;
 use serde_json::{Value, value::RawValue};
 use std::borrow::Cow;
 
 use super::{
-    at_part, can_send_inline_media, format_degraded_file_placeholder,
+    at_part, can_send_inline_media, file_placeholder,
     parts::{parts, text},
-    resolve_part_media_meta,
-    wire::Page,
+    wire::{MediaInputs, Page},
 };
 use crate::{
     Error, Result,
-    id::{CallId, ProviderId},
+    id::{ProviderId, RunId},
     model::Protocol,
 };
 
@@ -29,7 +27,7 @@ pub(super) struct Messages {
     protocol: Protocol,
     open: Open,
     emitted: bool,
-    assistant_call: Option<CallId>,
+    assistant_call: Option<RunId>,
     chat_text: bool,
 }
 
@@ -143,7 +141,7 @@ impl Page {
 
     fn content_array(
         &mut self,
-        conn: &Connection,
+        inputs: &MediaInputs,
         protocol: Protocol,
         modalities: &Value,
         content: &[Value],
@@ -157,7 +155,7 @@ impl Page {
             if i > 0 || label.is_some() {
                 self.json.push(b',');
             }
-            self.part(conn, protocol, modalities, part)
+            self.part(inputs, protocol, modalities, part)
                 .map_err(|err| at_part(i, err))?;
         }
         self.json.push(b']');
@@ -214,7 +212,7 @@ impl Messages {
         self.open = role;
     }
 
-    fn chat_field(&mut self, page: &mut Page, call: Option<CallId>, next: Open) {
+    fn chat_field(&mut self, page: &mut Page, call: Option<RunId>, next: Open) {
         if self.assistant_call != call
             || self.open == Open::ChatTools && next != Open::ChatTools
             || self.chat_text && self.open != Open::ChatText && next == Open::ChatText
@@ -245,7 +243,7 @@ impl Messages {
     fn user(
         &mut self,
         page: &mut Page,
-        conn: &Connection,
+        inputs: &MediaInputs,
         modalities: &Value,
         content: &[Value],
         label: Option<&str>,
@@ -265,7 +263,7 @@ impl Messages {
                 page.join_text(content, br#"\n"#)?;
                 page.json.push(b'"');
             } else {
-                page.content_array(conn, self.protocol, modalities, content, label)?;
+                page.content_array(inputs, self.protocol, modalities, content, label)?;
             }
             page.json.push(b'}');
         } else {
@@ -275,7 +273,7 @@ impl Messages {
             }
             for (i, part) in content.iter().enumerate() {
                 self.block(page, Open::UserBlocks);
-                page.part(conn, self.protocol, modalities, part)
+                page.part(inputs, self.protocol, modalities, part)
                     .map_err(|e| at_part(i, e))?;
             }
         }
@@ -301,16 +299,16 @@ impl Messages {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "message materializer takes page, DB connection, modalities, item metadata, and cache controls explicitly"
+        reason = "message materializer takes page, captured media inputs, modalities, item metadata, and cache controls explicitly"
     )]
     pub(super) fn item(
         &mut self,
         page: &mut Page,
-        conn: &Connection,
+        inputs: &MediaInputs,
         modalities: &Value,
         kind: &str,
         payload: &Value,
-        call: Option<CallId>,
+        call: Option<RunId>,
         mark_cache: bool,
         cache_ttl: Option<&str>,
         provider_id: ProviderId,
@@ -318,7 +316,7 @@ impl Messages {
     ) -> Result<()> {
         let chat = matches!(self.protocol, Protocol::OpenaiChat);
         match kind {
-            "user_message" | "codemode_event" | "external_event" => {
+            "user" | "codemode_event" | "external_event" => {
                 let label = match kind {
                     "codemode_event" => Some(event_label(payload)?),
                     "external_event" => Some(external_event_label(payload)?),
@@ -327,7 +325,7 @@ impl Messages {
                 let before = page.json.len();
                 self.user(
                     page,
-                    conn,
+                    inputs,
                     modalities,
                     parts(&payload["content"])?,
                     label.as_deref(),
@@ -336,9 +334,9 @@ impl Messages {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }
             }
-            "context_snapshot" => {
+            "context_delta" => {
                 let before = page.json.len();
-                self.user(page, conn, modalities, parts(&payload["content"])?, None)?;
+                self.user(page, inputs, modalities, parts(&payload["content"])?, None)?;
                 if mark_cache && !chat {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }
@@ -347,12 +345,12 @@ impl Messages {
                 let text = checkpoint_text(payload)?;
                 let content = [serde_json::json!({ "type": "text", "text": text })];
                 let before = page.json.len();
-                self.user(page, conn, modalities, &content, None)?;
+                self.user(page, inputs, modalities, &content, None)?;
                 if mark_cache && !chat {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }
             }
-            "assistant_message" => {
+            "assistant" => {
                 let content = parts(&payload["content"])?;
                 if chat {
                     self.chat_field(page, call, Open::ChatText);
@@ -406,7 +404,7 @@ impl Messages {
                 page.json.push(b'}');
             }
             "reasoning" => (),
-            "function_call" => {
+            "tool_call" => {
                 let id = wire_call_id(self.protocol, field(payload, "call_id")?);
                 let name = field(payload, "name")?;
                 let args = field(payload, "arguments")?;
@@ -447,12 +445,12 @@ impl Messages {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "tool result encoder requires page, DB connection, modalities, payload, replay mode, and cache controls"
+        reason = "tool result encoder requires page, captured media inputs, modalities, payload, replay mode, and cache controls"
     )]
     pub(super) fn result(
         &mut self,
         page: &mut Page,
-        conn: &Connection,
+        inputs: &MediaInputs,
         modalities: &Value,
         payload: &Value,
         replay_media: bool,
@@ -464,28 +462,35 @@ impl Messages {
         let content = parts(output)?;
         if matches!(self.protocol, Protocol::OpenaiChat) {
             if replay_media {
-                let inline_media: Vec<(usize, &Value)> = content
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| {
-                        if text(p).is_some() {
-                            return false;
-                        }
-                        let pkind = p["type"].as_str().unwrap_or("");
-                        let meta = resolve_part_media_meta(conn, p);
-                        can_send_inline_media(self.protocol, modalities, pkind, &meta.mime_type)
-                    })
-                    .collect();
-                if !inline_media.is_empty() {
-                    self.close(page);
-                    page.json
-                        .extend_from_slice(br#",{"role":"user","content":["#);
-                    page.text_block(&format!("Media returned by tool call {id}:"))?;
-                    for (i, part) in inline_media {
-                        page.json.push(b',');
-                        page.part(conn, self.protocol, modalities, part)
-                            .map_err(|err| at_part(i, err))?;
+                let mut opened = false;
+                for (i, part) in content.iter().enumerate() {
+                    if text(part).is_some() {
+                        continue;
                     }
+                    let input = inputs.resolve(part).map_err(|e| at_part(i, e))?;
+                    let kind = part["type"].as_str().unwrap_or("");
+                    if !input.available
+                        || !can_send_inline_media(
+                            self.protocol,
+                            modalities,
+                            kind,
+                            &input.reference.mime_type,
+                        )
+                    {
+                        continue;
+                    }
+                    if !opened {
+                        self.close(page);
+                        page.json
+                            .extend_from_slice(br#",{"role":"user","content":["#);
+                        page.text_block(&format!("Media returned by tool call {id}:"))?;
+                        opened = true;
+                    }
+                    page.json.push(b',');
+                    page.part(inputs, self.protocol, modalities, part)
+                        .map_err(|e| at_part(i, e))?;
+                }
+                if opened {
                     page.json.extend_from_slice(b"]}");
                 }
                 return Ok(false);
@@ -504,22 +509,22 @@ impl Messages {
                     page.fragment(s)?;
                 } else {
                     let pkind = part["type"].as_str().unwrap_or("");
-                    let meta = resolve_part_media_meta(conn, part);
-                    if can_send_inline_media(self.protocol, modalities, pkind, &meta.mime_type) {
+                    let input = inputs.resolve(part).map_err(|e| at_part(i, e))?;
+                    if input.available
+                        && can_send_inline_media(
+                            self.protocol,
+                            modalities,
+                            pkind,
+                            &input.reference.mime_type,
+                        )
+                    {
                         has_inline_media = true;
                         page.fragment("[Media in the following message for this tool call.]")?;
                     } else {
-                        let live_vfs = meta
-                            .vfs_path
-                            .as_deref()
-                            .filter(|p| crate::vfs::stat(conn, p).ok().flatten().is_some());
-                        let ph = format_degraded_file_placeholder(
-                            meta.filename.as_deref(),
-                            &meta.mime_type,
-                            meta.byte_len,
-                            live_vfs,
-                        );
-                        page.fragment(&ph)?;
+                        page.fragment(&file_placeholder(
+                            &input.reference,
+                            input.vfs_path.as_deref(),
+                        ))?;
                     }
                 }
             }
@@ -535,7 +540,7 @@ impl Messages {
         if let Some(s) = output.as_str() {
             page.value(s)?;
         } else {
-            page.content_array(conn, self.protocol, modalities, content, None)?;
+            page.content_array(inputs, self.protocol, modalities, content, None)?;
         }
         page.json.push(b'}');
         if mark_cache {

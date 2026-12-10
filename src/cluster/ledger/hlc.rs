@@ -1,12 +1,6 @@
-use std::collections::BTreeMap;
-
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 
 use crate::{Error, Result};
-
-pub const CALLS_SCOPE: &str = "calls";
-pub const GRAPH_SCOPE: &str = "graph";
-pub const GRAPH_MUT_SCOPE: &str = "graph_mut";
 
 // Strict upper bound for HLC physical wall milliseconds (~36M years), preventing u64 saturation.
 pub const MAX_HLC_WALL_MS: u64 = 1u64 << 60;
@@ -197,39 +191,4 @@ pub fn next_catalog_rev(conn: &Connection) -> Result<i64> {
             "UPDATE local_node SET catalog_rev = catalog_rev + 1 WHERE id=1 RETURNING catalog_rev",
         )?
         .query_row([], |r| r.get(0))?)
-}
-
-pub fn next_origin_seq(conn: &Connection, scope: &str, node_id: &str) -> Result<i64> {
-    let seq: i64 = conn
-        .prepare_cached(
-            "INSERT INTO sync_vectors(scope, node_id, seq) VALUES(?1, ?2, 1)
-             ON CONFLICT(scope, node_id) DO UPDATE SET seq = sync_vectors.seq + 1
-             RETURNING seq",
-        )?
-        .query_row(params![scope, node_id], |r| r.get(0))?;
-    Ok(seq)
-}
-
-pub fn advance_vector(conn: &Connection, scope: &str, node_id: &str, seq: i64) -> Result<()> {
-    if seq <= 0 || node_id.is_empty() {
-        return Ok(());
-    }
-    conn.prepare_cached(
-        "INSERT INTO sync_vectors(scope, node_id, seq) VALUES(?1, ?2, ?3)
-         ON CONFLICT(scope, node_id) DO UPDATE SET seq = max(sync_vectors.seq, excluded.seq)",
-    )?
-    .execute(params![scope, node_id, seq])?;
-    Ok(())
-}
-
-pub fn read_vector(conn: &Connection, scope: &str) -> Result<BTreeMap<String, i64>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT node_id, seq FROM sync_vectors WHERE scope = ?1 ORDER BY node_id",
-    )?;
-    let rows = stmt
-        .query_map([scope], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-    Ok(rows)
 }

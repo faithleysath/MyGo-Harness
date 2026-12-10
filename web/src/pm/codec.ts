@@ -389,7 +389,7 @@ function flattenBlockText(container: PMNode): string {
   return chunks.join("\n");
 }
 
-/** Serialize ProseMirror `doc` back to backend `SubBlockSpec[]` for lossless `PATCH /blocks/{id}`. */
+/** Flatten the editor tree into its ordered block payload. */
 export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
   const out: SubBlockPayload[] = [];
   const usedIds = new Set<string>();

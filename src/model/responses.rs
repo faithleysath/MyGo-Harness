@@ -1,20 +1,13 @@
 use super::{
-    Failure, INSTRUCTIONS, Input, Protocol, Turn, fatal, has_answer, is_transient_upstream_error,
-    transient, upstream_error,
+    Failure, INSTRUCTIONS, Turn, fatal, has_answer, is_transient_upstream_error, transient,
+    upstream_error,
 };
-use crate::{Error, Result, calls::Report, id::BranchId, store::Db, tools};
+use crate::{Error, Result, calls::Report, id::BranchId, plans::Settings, tools};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::OnceLock;
 
-pub(super) async fn body(
-    db: Db,
-    bid: BranchId,
-    input: &Input,
-    origin: Instant,
-    stats: Arc<crate::media::RequestBodyStats>,
-) -> Result<crate::media::BuiltBody> {
+pub(super) fn prefix(bid: BranchId, input: &Settings) -> Result<Vec<u8>> {
     static STATIC_TOOLS_AND_DEV: OnceLock<Vec<u8>> = OnceLock::new();
     static STATIC_TOOLS_PREFIX: OnceLock<Vec<u8>> = OnceLock::new();
     let use_default_sys = input.system_prompt == INSTRUCTIONS;
@@ -59,26 +52,7 @@ pub(super) async fn body(
         prefix.push(b'}');
     }
     prefix.extend_from_slice(&tools_and_dev);
-    crate::media::messages_input(
-        db,
-        crate::media::WireRequest {
-            bid,
-            end: input.end,
-            head: input.wire_head,
-            system_hash: input.system_hash,
-            modalities: input.modalities.clone(),
-            ephemeral_tail: input.ephemeral_tail.clone(),
-            prefix,
-            protocol: Protocol::OpenaiResponses,
-            provider_id: input.provider_id,
-            model_key: input.model.clone(),
-            cache_ttl: None,
-            prev_cache_end: None,
-            origin,
-            stats,
-        },
-    )
-    .await
+    Ok(prefix)
 }
 #[derive(Deserialize)]
 struct Frame<'a> {
