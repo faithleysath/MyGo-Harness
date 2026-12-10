@@ -549,16 +549,6 @@
               }
             }
           },
-          "501": {
-            "description": "Required workspace replication is unavailable.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
           "503": {
             "description": "The executing node or its service is unavailable.",
             "content": {
@@ -2121,16 +2111,6 @@
               }
             }
           },
-          "501": {
-            "description": "Required workspace replication is unavailable.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
           "503": {
             "description": "The executing node or its service is unavailable.",
             "content": {
@@ -2260,7 +2240,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "返回当前节点处于 standalone 单机态还是 cluster 集群态、本机后量子身份与有效 ACL、已知对等节点（含在线状态、权限档位与吊销标记）及全部 Admin 副章列表。 当前节点使用集群线协议 wire 12。握手会拒绝线版本不同的节点。每个对端的 sync.catalog_rev_cursor 表示本机已提交的远端目录水位。"
+        "description": "返回当前节点处于 standalone 单机态还是 cluster 集群态、本机后量子身份与有效 ACL、已知对等节点（含在线状态、权限档位与吊销标记）及全部 Admin 副章列表。 握手会拒绝线版本不同的节点。每个对端的 sync.watermarks 按当前可见域返回本机已提交的连续水位和代次。"
       }
     },
     "/cluster/admin/prepare": {
@@ -2453,6 +2433,28 @@
           "409": {
             "$ref": "#/components/responses/Error409"
           }
+        }
+      }
+    },
+    "/cluster/compact-epoch": {
+      "post": {
+        "operationId": "compact_cluster_epoch",
+        "tags": ["集群"],
+        "summary": "Seal an acknowledged epoch and truncate covered operations",
+        "description": "Requires the direct local administrator. Clustered operation also requires the Admin signing key and acknowledgements from every active governance writer at the same watermarks. An offline writer blocks the cut. Compaction retains live and pinned history and retires eligible orphan history. Physical blobs follow the ordinary grace period.",
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {"admin_passphrase": {"type": "string", "writeOnly": true}}}}}},
+        "responses": {
+          "401": {"$ref": "#/components/responses/Error401"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "429": {"description": "Concurrent operation or byte budget exhausted."},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "200": {"description": "Committed epoch", "content": {"application/json": {"schema": {"type": "object", "required": ["epoch"], "properties": {"epoch": {"type": "integer", "minimum": 1}}}}}},
+          "400": {"description": "Invalid request or snapshot exceeds the configured budget"},
+          "403": {"description": "Missing local administrator or valid cluster signing authority"},
+          "409": {"description": "Unacknowledged writer, unapplied operation or concurrent change during capture"}
         }
       }
     },
@@ -2997,19 +2999,6 @@
           "500": {
             "$ref": "#/components/responses/Error500"
           },
-          "501": {
-            "description": "存在可与本机交换工作区数据的在线对端。wire 12 尚未提供工作区复制。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                },
-                "example": {
-                  "error": "workspace replication is unavailable on this wire version"
-                }
-              }
-            }
-          },
           "504": {
             "description": "本次目录同步达到分页上限，尚未追平对端。",
             "content": {
@@ -3021,7 +3010,7 @@
             }
           }
         },
-        "description": "逐个对端先同步治理记录，再按当前权限拉取目录、共享 MCP 和集群扩展。每页独立提交。任一在线对端与本机满足工作区读写配对时返回 501，已提交的治理和目录变更仍然生效。配对条件为本机可读且对端可写，或本机可写且对端可读。没有在线对端时汇总计数为 0。"
+        "description": "逐个在线对端同步治理记录及授权域内的操作。应用连续的操作后推进水位。对端基线、水位或依赖尚未追平时返回 409。请求带 branch_id 时会检查分支媒体是否就绪。"
       }
     },
     "/cluster/tickets": {
@@ -3545,6 +3534,7 @@
         "description": "返回内置扩展、本机扩展与集群共享扩展清单，附带 BLAKE3 content_hash、双轨信任状态（builtin / trusted_local / trusted_gov / pending_approval / hash_changed / revoked）、实际生效权限及 UI 挂载点。",
         "operationId": "list_extensions",
         "responses": {
+          "403": {"$ref": "#/components/responses/Error403"},
           "200": {
             "description": "扩展列表",
             "content": {
@@ -3615,6 +3605,8 @@
           }
         },
         "responses": {
+          "403": {"$ref": "#/components/responses/Error403"},
+          "409": {"$ref": "#/components/responses/Error409"},
           "201": {
             "description": "已安装",
             "content": {
@@ -3650,6 +3642,7 @@
           }
         ],
         "responses": {
+          "403": {"$ref": "#/components/responses/Error403"},
           "200": {
             "description": "扩展详情",
             "content": {
@@ -3704,6 +3697,7 @@
           }
         },
         "responses": {
+          "403": {"$ref": "#/components/responses/Error403"},
           "200": {
             "description": "更新后的扩展摘要",
             "content": {
@@ -3978,6 +3972,7 @@
         ],
         "summary": "Read extension manifest and all source files stored in SQLite",
         "responses": {
+          "403": {"$ref": "#/components/responses/Error403"},
           "200": {
             "description": "Extension files",
             "content": {
@@ -4038,6 +4033,7 @@
           }
         },
         "responses": {
+          "403": {"$ref": "#/components/responses/Error403"},
           "200": {
             "description": "Updated extension summary",
             "content": {
@@ -4799,6 +4795,7 @@
           }
         ],
         "responses": {
+          "403": {"$ref": "#/components/responses/Error403"},
           "200": {
             "description": "试连结果，ok 表示握手和目录读取是否成功",
             "content": {
@@ -8176,6 +8173,14 @@
           }
         ],
         "responses": {
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "429": {"description": "Concurrent operation or byte budget exhausted."},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"},
           "200": {
             "description": "Raw host file bytes"
           },
@@ -11730,6 +11735,29 @@
         }
       }
     },
+    "/entries/{id}/merge": {
+      "post": {
+        "operationId": "merge_entry_text",
+        "summary": "Merge two text revision heads",
+        "description": "Uses the unique nearest common ancestor. Distinct line edits are saved as a revision with both parents. Each UTF-8 input is limited to 1 MiB and 65535 lines. The returned conflict hunks use zero-based half-open base line intervals and preserve line endings.",
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"$ref": "#/components/schemas/EntryId"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["parent_ids"], "properties": {"parent_ids": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true, "items": {"$ref": "#/components/schemas/RevisionId"}}}}}}},
+        "responses": {
+          "401": {"$ref": "#/components/responses/Error401"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "200": {"description": "New merged revision", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VfsEntryInfo"}}}},
+          "400": {"description": "Invalid UTF-8, non-text file, invalid request, or merge budget exceeded"},
+          "403": {"description": "Workspace read and write permission required"},
+          "404": {"description": "File or revision unavailable"},
+          "409": {"description": "Heads changed, ancestry or bytes incomplete, or edits overlap. An overlap returns base_revision, heads, left and right alongside error."},
+          "429": {"description": "VFS writer capacity exhausted"}
+        }
+      }
+    },
     "/entries/{id}/raw": {
       "get": {
         "tags": [
@@ -14812,7 +14840,7 @@
           },
           "proc": {
             "type": "boolean",
-            "description": "在目标节点执行受管进程。远端 proc.exec 请求 vfsMount 需要工作区复制，wire 12 会在启动进程前拒绝该挂载。"
+            "description": "在目标节点执行受管进程。远端 vfsMount 检查单跳委托、工作区读写权限与同步水位，回写时复核写权限。"
           },
           "mcp": {
             "type": "boolean"
@@ -15064,6 +15092,11 @@
           "token": {
             "type": "string",
             "description": "一次性入群券（mygo-ticket-v1:...）或离线工牌（mygo-grant-v1:...）"
+          },
+          "import_existing": {
+            "type": "boolean",
+            "default": false,
+            "description": "在新成员自己的日志中写入获准域的既有数据基线导入记录。"
           },
           "force": {
             "type": "boolean",
@@ -15589,7 +15622,7 @@
           "graph_updated": {
             "type": "boolean",
             "const": false,
-            "description": "wire 12 的成功响应中固定为 false。工作区复制需要独立的复制协议。"
+            "description": "本次拉取是否应用了工作区操作。"
           }
         }
       },
@@ -15991,7 +16024,7 @@
           },
           "run": {
             "type": "boolean",
-            "description": "参与分支执行和占用探测。双方拥有 sessions_read 时，探测可返回该分支的 msg_ 头集合。指定另一在线节点从本机直接开跑需要工作区复制，wire 12 返回 501。已审阅计划指定其他节点时返回 409。"
+            "description": "参与分支执行和占用探测。远程开跑核对来源委托、目标节点、待执行输入、模型目的端及已应用水位。已审阅计划指定其他节点时返回 409。"
           }
         }
       },
@@ -17556,7 +17589,7 @@
           "last_sync_at",
           "last_sync_duration_ms",
           "last_sync_error",
-          "catalog_rev_cursor"
+          "watermarks"
         ],
         "properties": {
           "last_sync_at": {
@@ -17592,21 +17625,17 @@
               }
             ]
           },
-          "catalog_rev_cursor": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "format": "int64",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "最近成功提交的远端目录修订号。游标存于内存，并绑定对端节点、当前集群成员代次、双方数据权限及远端数据库代次。重启、切换成员关系或权限变化后重新拉取。没有匹配当前权限的游标时返回 null。"
+          "watermarks": {
+            "type": "object",
+            "propertyNames": {"enum": ["workspace", "catalog", "secrets", "calls"]},
+            "additionalProperties": {
+              "type": "object", "required": ["epoch", "applied_seq"],
+              "properties": {"epoch": {"type": "integer", "minimum": 1}, "applied_seq": {"type": "integer", "minimum": 0}}
+            },
+            "description": "按域持久化的远端已应用水位。空对象表示尚无可见记录。"
           }
         },
-        "description": "本机最近一次从该节点拉取目录的结果。时间和耗时以毫秒计。手动同步的工作区结果由 POST /cluster/sync 返回。"
+        "description": "本机最近一次从该节点拉取业务操作的结果。时间和耗时以毫秒计。手动同步的工作区结果由 POST /cluster/sync 返回。"
       },
       "PeerWorkload": {
         "type": "object",

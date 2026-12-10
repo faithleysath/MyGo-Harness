@@ -8,11 +8,9 @@ CREATE TABLE llm_providers (
     protocol TEXT NOT NULL DEFAULT 'openai-responses' CHECK (protocol IN ('openai-responses','openai-chat','anthropic-messages')),
     protocol_ts TEXT NOT NULL DEFAULT '',
     archived_at INTEGER,
-    archived_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+    archived_ts TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX llm_providers_active_name ON llm_providers(name) WHERE archived_at IS NULL;
-CREATE INDEX llm_providers_by_rev ON llm_providers(sync_rev, id);
 
 CREATE TABLE llm_models (
     id TEXT PRIMARY KEY,
@@ -32,11 +30,9 @@ CREATE TABLE llm_models (
     pricing TEXT CHECK(pricing IS NULL OR json_type(pricing)='object'),
     pricing_ts TEXT NOT NULL DEFAULT '',
     archived_at INTEGER,
-    archived_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+    archived_ts TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX llm_models_active_key ON llm_models(provider_id, model_key) WHERE archived_at IS NULL;
-CREATE INDEX llm_models_by_rev ON llm_models(sync_rev, id);
 
 CREATE VIEW model_catalog AS
 SELECT m.id,
@@ -78,11 +74,9 @@ CREATE TABLE mcp_servers (
     oauth_epoch_ts TEXT NOT NULL DEFAULT '',
     oauth_ts TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
     CHECK (deleted = 1 OR name != '')
 );
 CREATE INDEX mcp_servers_active_name ON mcp_servers(name) WHERE deleted = 0;
-CREATE INDEX mcp_servers_by_rev ON mcp_servers(sync_rev, id) WHERE shared = 1;
 
 CREATE TABLE mcp_oauth (
     server_id TEXT PRIMARY KEY,
@@ -106,7 +100,7 @@ CREATE TABLE blobs (
 CREATE INDEX blobs_by_created_at ON blobs(created_at);
 
 CREATE TABLE blob_refs (
-    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('revision','message_part','plan','snapshot','ext_file','temp_upload','in_flight')),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('revision','message_part','plan','snapshot','epoch','epoch_source','op','ext_file','temp_upload','in_flight')),
     owner_id TEXT NOT NULL,
     slot TEXT NOT NULL,
     blob_hash BLOB NOT NULL CHECK (typeof(blob_hash)='blob' AND length(blob_hash)=32),
@@ -118,6 +112,14 @@ CREATE TABLE blob_refs (
     created_by TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     PRIMARY KEY (owner_kind,owner_id,slot)
+) WITHOUT ROWID;
+CREATE TABLE pending_revision_bytes (
+    revision_id TEXT PRIMARY KEY NOT NULL,
+    source_node_id TEXT NOT NULL,
+    blob_hash BLOB NOT NULL CHECK(typeof(blob_hash)='blob' AND length(blob_hash)=32),
+    byte_len INTEGER NOT NULL CHECK(byte_len>=0),
+    mime_type TEXT NOT NULL,
+    filename TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX blob_refs_by_hash ON blob_refs(blob_hash);
 CREATE INDEX blob_refs_by_expires ON blob_refs(expires_at) WHERE expires_at IS NOT NULL;
@@ -182,6 +184,7 @@ CREATE TABLE placements (
     hlc_ts TEXT NOT NULL
 );
 CREATE INDEX placements_by_dir ON placements(directory_id,id) WHERE deleted=0;
+CREATE INDEX placements_by_target ON placements(target_kind,target_id) WHERE deleted=0;
 CREATE TABLE canvas_links (
     id TEXT PRIMARY KEY NOT NULL,
     directory_id TEXT NOT NULL,
@@ -249,6 +252,7 @@ CREATE TABLE messages (
     parent_id TEXT,
     depth INTEGER NOT NULL CHECK (depth>=0),
     branch_origin_id TEXT NOT NULL,
+    replica_writer TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL CHECK (kind IN ('user','assistant','reasoning','tool_call','tool_result','external_event','context_delta','merge_import','checkpoint')),
     turn_id TEXT,
     run_id TEXT,
@@ -308,6 +312,7 @@ CREATE TABLE runs (
     attempt_no INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no>0),
     input_end_position INTEGER,
     origin_node_id TEXT NOT NULL,
+    replica_writer TEXT NOT NULL DEFAULT '',
     outcome TEXT NOT NULL CHECK (outcome IN ('running','ok','error','cancelled','unknown')),
     model_id TEXT NOT NULL,
     reasoning_effort TEXT,
@@ -359,6 +364,7 @@ CREATE TABLE branch_subscriptions (
     target_kind TEXT NOT NULL,
     target_id TEXT NOT NULL,
     muted INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0,1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (branch_id,target_kind,target_id)
 ) WITHOUT ROWID;
 
@@ -376,10 +382,8 @@ CREATE TABLE extensions (
     pin_node_id TEXT NOT NULL DEFAULT '',
     config_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(config_json) = 'object'),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
-    hlc_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+    hlc_ts TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX extensions_by_rev ON extensions(sync_rev, id) WHERE scope = 'cluster';
 
 CREATE TABLE extension_files (
     ext_id TEXT NOT NULL,
@@ -388,10 +392,8 @@ CREATE TABLE extension_files (
     byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len >= 0),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
     hlc_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
     PRIMARY KEY (ext_id, path)
 ) WITHOUT ROWID;
-CREATE INDEX extension_files_by_rev ON extension_files(sync_rev, ext_id, path);
 CREATE INDEX extension_files_live ON extension_files(ext_id,path) WHERE deleted=0;
 
 -- Local-only per-node extension trust approvals (never synced across cluster)
@@ -420,10 +422,8 @@ CREATE TABLE ext_kv (
     value_json TEXT NOT NULL CHECK (json_valid(value_json)),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
     hlc_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
     PRIMARY KEY (ext_id, key)
 ) WITHOUT ROWID;
-CREATE INDEX ext_kv_by_rev ON ext_kv(sync_rev, ext_id, key);
 
 -- =============================================================================
 -- Cluster Identity, Governance, Peers & Sync Cursors
@@ -446,7 +446,6 @@ CREATE TABLE local_node (
     db_epoch TEXT NOT NULL CHECK (db_epoch != ''),
     meta_seq INTEGER NOT NULL DEFAULT 1 CHECK (meta_seq > 0),
     membership_gen INTEGER NOT NULL DEFAULT 1 CHECK (membership_gen > 0),
-    catalog_rev INTEGER NOT NULL DEFAULT 0 CHECK (catalog_rev >= 0),
     gov_rev INTEGER NOT NULL DEFAULT 0 CHECK (gov_rev >= 0),
     effective_read_mask INTEGER NOT NULL DEFAULT 0 CHECK (effective_read_mask >= 0),
     hlc_high_water TEXT NOT NULL DEFAULT '',
@@ -556,6 +555,19 @@ CREATE TABLE sync_watermarks (
     applied_seq INTEGER NOT NULL CHECK (applied_seq>=0),
     PRIMARY KEY (scope,epoch,writer_id)
 ) WITHOUT ROWID;
+-- Local-only recovery receipts for writes that missed a governance-authorized epoch switch.
+CREATE TABLE epoch_recovery (
+    cluster_id TEXT NOT NULL, scope TEXT NOT NULL, epoch INTEGER NOT NULL, writer_id TEXT NOT NULL,
+    seq INTEGER NOT NULL, op_id TEXT NOT NULL, op_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY(cluster_id,scope,epoch,writer_id,seq)
+) WITHOUT ROWID;
+CREATE TABLE epoch_barriers (
+    scope TEXT PRIMARY KEY NOT NULL,
+    next_epoch INTEGER NOT NULL,
+    leader TEXT NOT NULL,
+    nonce TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE sync_epochs (
     scope TEXT NOT NULL CHECK (scope IN ('workspace','catalog','secrets','calls')),
     epoch INTEGER NOT NULL CHECK (epoch>0),
@@ -572,4 +584,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 9;
+PRAGMA user_version = 10;

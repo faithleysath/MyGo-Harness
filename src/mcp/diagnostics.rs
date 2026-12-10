@@ -98,12 +98,15 @@ async fn test_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Res
     crate::delegation::current()?.require_cap(crate::cluster::gov::CapPrimitive::Mcp)?;
     let endpoint = app
         .db
-        .call(move |s| {
-            s.mcp.clear_failure(id);
-            config::endpoint_by_id(&s.conn, id)
-        })
+        .call(move |s| config::endpoint_by_id(&s.conn, id))
         .await?;
     super::require_endpoint(&app, &endpoint).await?;
+    app.db
+        .call(move |s| {
+            s.mcp.clear_failure(id);
+            Ok(())
+        })
+        .await?;
     let endpoint_revision = endpoint.revision;
     let _permit = app.mcp_probes.try_acquire().map_err(|_| {
         crate::Error::new(

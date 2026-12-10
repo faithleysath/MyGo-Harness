@@ -1,3 +1,11 @@
+function withReview(summary) {
+  if (summary.trust_status !== "pending_approval") return summary;
+  return {
+    ...summary,
+    review: { content_hash: summary.content_hash, permissions: summary.requested_permissions },
+  };
+}
+
 async function createExtension(opts = {}) {
   const res = await ext.mygo.request("/extensions", {
     method: "POST",
@@ -11,7 +19,7 @@ async function createExtension(opts = {}) {
     },
   });
   if (!res.ok) throw new Error(`createExtension failed (${res.status}): ${JSON.stringify(res.body)}`);
-  return res.body;
+  return withReview(res.body);
 }
 
 async function getFiles(extId) {
@@ -32,7 +40,7 @@ async function saveFiles(extId, opts = {}) {
     body,
   });
   if (!res.ok) throw new Error(`saveFiles failed (${res.status}): ${JSON.stringify(res.body)}`);
-  return res.body;
+  return withReview(res.body);
 }
 
 async function listExtensions() {

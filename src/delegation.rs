@@ -80,15 +80,19 @@ pub fn extension_caps(ext: &crate::extensions::registry::LoadedExtension) -> Cap
 
 impl DelegationContext {
     pub fn direct(app: &App) -> Self {
-        let ceiling = app.cluster.net.local_cap_ceiling();
+        let acl = app
+            .cluster
+            .net
+            .local_cap_ceiling()
+            .apply_to_self_acl(&gov::NodeAcl::full_member());
         Self {
             origin: OriginPrincipal::LocalAdmin,
             actor: ActorKind::Direct,
             target_node_id: app.cluster.net.local_node_id().to_owned(),
-            effective_caps: ceiling.allowed_provide.clone(),
-            data_scopes: DataScopes::full(),
-            can_exec_control: true,
-            can_exec_run: !ceiling.worker_mode,
+            effective_caps: acl.cap.provide_primitives,
+            data_scopes: acl.data,
+            can_exec_control: acl.exec.control,
+            can_exec_run: acl.exec.run,
             can_approve_local_trust: true,
             recursion_depth: 0,
             deadline_ms: None,
@@ -230,6 +234,12 @@ impl DelegationContext {
             self.can_exec_run &= current.can_exec_run;
         }
         self.effective_caps = self.effective_caps.intersect(&ceiling.allowed_provide);
+        if ceiling.worker_mode {
+            self.data_scopes = DataScopes::none();
+            self.can_exec_control = false;
+            self.can_exec_run = false;
+            self.effective_caps.mygo_api = false;
+        }
         for actor in self.ancestors.iter().chain([&self.actor]) {
             let (ext_id, content_hash, perms): (_, _, &[String]) = match actor {
                 ActorKind::Extension {
@@ -271,7 +281,16 @@ impl DelegationContext {
         }
         let mut ctx = self.clone();
         let ceiling = app.cluster.net.local_cap_ceiling().clone();
-        if !ctx.is_remote() && ctx.deadline_ms.is_none() && ctx.recursion_depth == 0 {
+        if !ctx.is_remote()
+            && ctx.additional_origins.is_empty()
+            && ctx.deadline_ms.is_none_or(|d| d > crate::utc::now_ms())
+            && ctx
+                .ancestors
+                .iter()
+                .chain([&ctx.actor])
+                .all(|a| matches!(a, ActorKind::Direct | ActorKind::Codemode { .. }))
+            && !ceiling.worker_mode
+        {
             ctx.effective_caps = ctx.effective_caps.intersect(&ceiling.allowed_provide);
             return Ok(ctx);
         }

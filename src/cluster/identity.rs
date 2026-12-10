@@ -316,8 +316,8 @@ pub fn ensure_local_node(conn: &Connection) -> Result<()> {
             id, iroh_secret_key, iroh_endpoint_id,
             node_pq_alg, node_pq_seed, node_pq_pubkey, node_id,
             cluster_id, root_pubkey_alg, root_pubkey,
-            name, description, db_epoch, meta_seq, membership_gen, catalog_rev, gov_rev
-         ) VALUES(1,?1,?2,?3,?4,?5,?6,'',0,X'',?7,'',?8,1,1,0,0)",
+            name, description, db_epoch, meta_seq, membership_gen, gov_rev
+         ) VALUES(1,?1,?2,?3,?4,?5,?6,'',0,X'',?7,'',?8,1,1,0)",
         params![
             iroh_secret.as_slice(),
             iroh_endpoint_id,
@@ -769,11 +769,12 @@ fn resolve_join_collisions(
         &local.name,
         |id, new_name, ()| {
             let ts = tx.tick_hlc()?;
-            let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
+
             tx.conn.execute(
-                "UPDATE llm_providers SET name=?2, name_ts=?3, sync_rev=?4 WHERE id=?1",
-                params![id, new_name, ts, rev],
+                "UPDATE llm_providers SET name=?2, name_ts=?3 WHERE id=?1",
+                params![id, new_name, ts],
             )?;
+            tx.record(crate::cluster::ops::Record::Provider, &[id])?;
             tx.stage_catalog();
             Ok(())
         },
@@ -792,11 +793,11 @@ fn resolve_join_collisions(
         |id, new_name, shared| {
             let ts = tx.tick_hlc()?;
             if shared {
-                let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
                 tx.conn.execute(
-                    "UPDATE mcp_servers SET name=?2, name_ts=?3, revision=revision+1, sync_rev=?4 WHERE id=?1",
-                    params![id, new_name, ts, rev],
+                    "UPDATE mcp_servers SET name=?2, name_ts=?3, revision=revision+1 WHERE id=?1",
+                    params![id, new_name, ts],
                 )?;
+                tx.record(crate::cluster::ops::Record::Mcp, &[id])?;
                 tx.stage_catalog();
             } else {
                 tx.conn.execute(
@@ -811,8 +812,21 @@ fn resolve_join_collisions(
     Ok(renamed)
 }
 
-fn clear_cluster_state_tables(conn: &Connection) -> Result<()> {
+fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
+    if let Some(j) = tx.journal {
+        j.invalidate();
+    }
+    let conn = tx.conn;
+    conn.execute(
+        "DELETE FROM blob_refs WHERE owner_kind IN ('epoch','epoch_source','op')",
+        [],
+    )?;
     for table in [
+        "ops",
+        "op_staging",
+        "sync_watermarks",
+        "sync_epochs",
+        "epoch_barriers",
         "local_admin_vault",
         "gov_events",
         "gov_admins",
@@ -842,7 +856,7 @@ pub fn apply_init_cluster(
         ));
     }
     let next_gen = local.membership_gen + 1;
-    clear_cluster_state_tables(tx.conn)?;
+    clear_cluster_state_tables(tx)?;
     tx.conn.execute(
         "UPDATE local_node
          SET cluster_id=?1, root_pubkey_alg=?2, root_pubkey=?3,
@@ -907,7 +921,7 @@ pub fn apply_join_cluster(
             ));
         }
         let next_gen = local.membership_gen + 1;
-        clear_cluster_state_tables(tx.conn)?;
+        clear_cluster_state_tables(tx)?;
         tx.conn.execute(
             "UPDATE local_node
              SET cluster_id=?1, root_pubkey_alg=?2, root_pubkey=?3,
@@ -994,7 +1008,7 @@ pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
          WHERE id=1",
         params![next_gen],
     )?;
-    clear_cluster_state_tables(tx.conn)?;
+    clear_cluster_state_tables(tx)?;
     tx.stage_peers_changed();
     let updated = load_local_node(tx.conn)?;
     Ok((next_gen, updated))

@@ -158,6 +158,7 @@ impl Report {
                 stored_metrics,
                 id
             ])?;
+            tx.record(crate::cluster::ops::Record::Run,&[id.as_str()])?;
             Ok(())
         })
     }

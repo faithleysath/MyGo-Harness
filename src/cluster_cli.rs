@@ -96,6 +96,7 @@ enum Command {
     Join {
         token: Option<String>,
         force: bool,
+        import_existing: bool,
     },
     Leave {
         yes: bool,
@@ -269,7 +270,11 @@ fn subcommand_help(cmd: &str) {
             );
         }
         "join" => {
-            s.usage("mygo cluster join [TOKEN|-] [--force] [--json]");
+            s.usage("mygo cluster join [TOKEN|-] [--force] [--import-existing] [--json]");
+            s.row(
+                "--import-existing",
+                "Record existing local data as this node's scoped baseline import",
+            );
             println!("Join a cluster with an online ticket (mygo-ticket-v1:...) or offline grant.");
             s.section("Options:");
             s.row(
@@ -839,7 +844,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             }
         }
         "join" => {
-            let (mut token, mut force) = (None, false);
+            let (mut token, mut force, mut import_existing) = (None, false, false);
             scan_args(
                 &mut iter,
                 &mut connect,
@@ -847,6 +852,10 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 None,
                 PosMode::Arg(&mut token, true),
                 |flag, inline, _| {
+                    if flag == "--import-existing" && inline.is_none() {
+                        import_existing = true;
+                        return Ok(true);
+                    }
                     if flag == "--force" && inline.is_none() {
                         force = true;
                         return Ok(true);
@@ -855,7 +864,11 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 },
                 "cluster join",
             )?;
-            Command::Join { token, force }
+            Command::Join {
+                token,
+                force,
+                import_existing,
+            }
         }
         "leave" => {
             let mut yes = false;
@@ -1981,13 +1994,13 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("\n{}", so.dim("Save these 24 words offline in a password manager before closing this terminal."));
             Ok(())
         }
-        Command::Join { token, force } => {
+        Command::Join {
+            token,
+            force,
+            import_existing,
+        } => {
             let tok = obtain_public_token(token, "Paste invite ticket or offline grant: ")?;
-            let body = if force {
-                json!({ "token": tok, "force": true })
-            } else {
-                json!({ "token": tok })
-            };
+            let body = json!({"token":tok,"force":force,"import_existing":import_existing});
             let resp =
                 send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
             if json_out {

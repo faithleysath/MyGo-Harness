@@ -42,6 +42,7 @@ use crate::{
 // Explicit write context passed to every mutation on the dedicated SQLite thread.
 // Replaces ambient thread-locals so savepoint rollbacks never leak sync signals or cache proofs.
 pub struct DbTx<'a> {
+    pub(crate) journal: Option<&'a crate::cluster::ops::Journal>,
     pub conn: &'a Connection,
     pub node_id: &'a str,
     pub hlc: &'a mut HlcClock,
@@ -55,6 +56,17 @@ impl Deref for DbTx<'_> {
     fn deref(&self) -> &Self::Target {
         self.conn
     }
+}
+
+/// Advance the local capture cursor inside the same transaction as the business mutation.
+pub(crate) fn advance_commit_seq(conn: &Connection, before: u64) -> Result<()> {
+    if conn.total_changes() != before {
+        let changed=conn.prepare_cached("UPDATE local_node SET local_commit_seq=local_commit_seq+1 WHERE id=1 AND local_commit_seq<9223372036854775807")?.execute([])?;
+        if changed != 1 {
+            return Err(Error::conflict("local commit sequence exhausted"));
+        }
+    }
+    Ok(())
 }
 
 impl DbTx<'_> {
@@ -95,6 +107,7 @@ impl DbTx<'_> {
         let mut child_staged = StagedSignals::default();
         let res = {
             let mut child = DbTx {
+                journal: self.journal,
                 conn: self.conn,
                 node_id: self.node_id,
                 hlc: self.hlc,
@@ -113,6 +126,9 @@ impl DbTx<'_> {
                 Ok(val)
             }
             Err(err) => {
+                if let Some(j) = self.journal {
+                    j.invalidate();
+                }
                 self.hlc.invalidate_persisted();
                 self.validation_cache.clear();
                 self.conn
@@ -140,6 +156,7 @@ impl DbTx<'_> {
             )?
             .execute(params![bid, state, reason, now, status_ts])?;
         if changed > 0 {
+            self.record(crate::cluster::ops::Record::Branch, &[bid.as_str()])?;
             self.stage_catalog();
         }
         Ok(changed)
@@ -269,6 +286,7 @@ pub struct PendingWake {
 }
 
 pub struct Store {
+    pub(crate) journal: crate::cluster::ops::Journal,
     pub conn: Connection,
     db_path: PathBuf,
     last_marked_changes: u64,
@@ -333,6 +351,7 @@ impl Db {
             sentinel::check_startup_rollback(&conn, path, allow_db_rollback)?
         };
         let tx = conn.transaction()?;
+        let before = tx.total_changes();
         if is_fresh {
             let schema = crate::decompress_asset_str(include_bytes!(concat!(
                 env!("OUT_DIR"),
@@ -351,10 +370,12 @@ impl Db {
         let peer_count = crate::cluster::identity::count_peers(&tx)?;
         presence.set_known_peer_count(peer_count);
         presence.set_has_null_attachments(crate::blobs::has_missing_blobs(&tx)?);
+        let journal = crate::cluster::ops::Journal::default();
         let mut startup_staged = StagedSignals::default();
         let mut validation_cache = ValidationCache::default();
         {
             let mut db_tx = DbTx {
+                journal: Some(&journal),
                 conn: &tx,
                 node_id: &local_node_id,
                 hlc: &mut hlc,
@@ -389,6 +410,7 @@ impl Db {
             )?;
             crate::codemode::ledger::recover(&mut db_tx)?;
         }
+        advance_commit_seq(&tx, before)?;
         let (mark_epoch, startup_mark) = sentinel::advance_mark_in_tx(&tx, mark_floor)?;
         tx.commit()?;
         if let Err(err) = sentinel::write_mark_file(path, &mark_epoch, startup_mark) {
@@ -406,6 +428,7 @@ impl Db {
             .spawn(move || {
                 let _entered = runtime.enter();
                 let mut store = Store {
+                    journal,
                     conn,
                     db_path: store_db_path,
                     last_marked_changes,
@@ -546,7 +569,12 @@ impl Db {
             expected_run_gen,
             apply: Box::new(move |tx, active| {
                 let result = crate::delegation::sync_with(delegation.clone(), || {
-                    tx.and_then(|tx| apply(tx, active))
+                    tx.and_then(|tx| {
+                        let before = tx.conn.total_changes();
+                        let value = apply(tx, active)?;
+                        advance_commit_seq(tx.conn, before)?;
+                        Ok(value)
+                    })
                 });
                 (
                     result.is_ok(),
@@ -611,20 +639,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn tx(&mut self) -> DbTx<'_> {
-        DbTx {
-            conn: &self.conn,
-            node_id: &self.local_node_id,
-            hlc: &mut self.hlc,
-            staged: &mut self.staged,
-            validation_cache: &mut self.validation_cache,
-        }
-    }
-
     // Run an explicit SQLite transaction on the Store thread, merging staged sync signals only
     // after COMMIT and clearing validation cache on rollback.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut DbTx<'_>) -> Result<T>) -> Result<T> {
-        let (value, staged) = self.run_transaction(f)?;
+        let (value, staged) = self.run_transaction(true, f)?;
         self.staged.merge(staged);
         Ok(value)
     }
@@ -634,6 +652,7 @@ impl Store {
     pub fn tx_silent<T>(&mut self, f: impl FnOnce(&mut DbTx<'_>) -> Result<T>) -> Result<T> {
         let mut ignored = StagedSignals::default();
         let mut db_tx = DbTx {
+            journal: None,
             conn: &self.conn,
             node_id: &self.local_node_id,
             hlc: &mut self.hlc,
@@ -649,16 +668,19 @@ impl Store {
         &mut self,
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.run_transaction(f).map(|(value, _)| value)
+        self.run_transaction(false, f).map(|(value, _)| value)
     }
 
     fn run_transaction<T>(
         &mut self,
+        local: bool,
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
     ) -> Result<(T, StagedSignals)> {
         let tx = self.conn.transaction()?;
         let mut staged = StagedSignals::default();
+        let before = tx.total_changes();
         let result = f(&mut DbTx {
+            journal: local.then_some(&self.journal),
             conn: &tx,
             node_id: &self.local_node_id,
             hlc: &mut self.hlc,
@@ -667,10 +689,12 @@ impl Store {
         });
         result
             .and_then(|value| {
+                advance_commit_seq(&tx, before)?;
                 tx.commit()?;
                 Ok((value, staged))
             })
             .inspect_err(|_| {
+                self.journal.invalidate();
                 self.hlc.invalidate_persisted();
                 self.validation_cache.clear();
             })
@@ -782,6 +806,7 @@ impl Store {
                 if singleton {
                     let (ok, reply) = (write.apply)(
                         Ok(&mut DbTx {
+                            journal: Some(&self.journal),
                             conn: &tx,
                             node_id: local_node_id,
                             hlc,
@@ -793,6 +818,7 @@ impl Store {
                     replies.push(reply);
                     if !ok {
                         batch_staged.clear();
+                        self.journal.invalidate();
                         hlc.invalidate_persisted();
                         validation_cache.clear();
                         return Ok(tx.rollback()?);
@@ -805,6 +831,7 @@ impl Store {
                 let (ok, reply) = match &savepoint {
                     Ok(sp) => {
                         let mut db_tx = DbTx {
+                            journal: Some(&self.journal),
                             conn: sp,
                             node_id: local_node_id,
                             hlc,
@@ -823,6 +850,7 @@ impl Store {
                 } else {
                     hlc.invalidate_persisted();
                     validation_cache.clear();
+                    self.journal.invalidate();
                     savepoint.finish()?;
                 }
             }
@@ -830,6 +858,7 @@ impl Store {
             Ok(())
         })();
         if let Err(error) = &committed {
+            self.journal.invalidate();
             self.hlc.invalidate_persisted();
             self.validation_cache.clear();
             replies.extend(pending.map(|write| (write.apply)(Err(error.clone()), false).1));
@@ -905,7 +934,7 @@ impl Store {
             crate::calls::truncate_utf8(reason, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES);
         let reason = reason_bounded.as_str();
         let now = crate::utc::now_ms();
-        self.tx().savepoint("store_status", |tx| {
+        self.transaction(|tx| {
             if matches!(state, "idle" | "paused") {
                 tx.set_branch_durable_status(bid, state, reason, now)?;
             } else {
@@ -1255,11 +1284,12 @@ pub fn mark_settled(tx: &mut DbTx<'_>, bid: BranchId, head: MessageId) -> Result
         "INSERT INTO turn_settled(message_id) VALUES(?) ON CONFLICT(message_id) DO NOTHING",
     )?
     .execute([head])?;
+    tx.record(crate::cluster::ops::Record::Settled, &[head.as_str()])?;
     tx.stage_graph();
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

@@ -617,7 +617,7 @@ export interface PeerSyncView {
   last_sync_at: number | null;
   last_sync_duration_ms: number | null;
   last_sync_error: string | null;
-  catalog_rev_cursor: number | null;
+  watermarks: Partial<Record<"workspace" | "catalog" | "secrets" | "calls", { epoch: number; applied_seq: number }>>;
 }
 
 export type AclPreset = "admin" | "member" | "worker" | "observer" | "custom";

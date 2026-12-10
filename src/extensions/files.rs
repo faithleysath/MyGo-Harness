@@ -10,7 +10,8 @@ use super::{
     builtin::{BUILTIN_EXTENSIONS, BuiltinExtension},
     fullstack::mime_for_path,
     registry::{
-        ExtensionManifest, LoadedExtension, scope_sync_rev, validate_file_path, validate_manifest,
+        ExtensionManifest, LoadedExtension, check_package_scope, validate_file_path,
+        validate_manifest,
     },
 };
 use crate::{App, Error, Result, blobs, store::DbTx};
@@ -311,17 +312,21 @@ pub(super) fn replace_files(
         if files.contains_key(&path) {
             continue;
         }
-        let rev = scope_sync_rev(tx, scope)?;
-        tx.prepare_cached("UPDATE extension_files SET deleted=1, hlc_ts=?3, sync_rev=?4 WHERE ext_id=?1 AND path=?2")?
-            .execute(params![id,path,ts,rev])?;
+        check_package_scope(scope)?;
+        tx.prepare_cached(
+            "UPDATE extension_files SET deleted=1, hlc_ts=?3 WHERE ext_id=?1 AND path=?2",
+        )?
+        .execute(params![id, path, ts])?;
+        tx.record(crate::cluster::ops::Record::ExtFile, &[id, &path])?;
     }
     for (path, blob) in files {
         let hash = blobs::store_prepared(tx, blob)?;
-        let rev = scope_sync_rev(tx, scope)?;
-        tx.prepare_cached("INSERT INTO extension_files(ext_id,path,content_hash,byte_len,deleted,hlc_ts,sync_rev)
-            VALUES(?1,?2,?3,?4,0,?5,?6) ON CONFLICT(ext_id,path) DO UPDATE SET
-            content_hash=excluded.content_hash,byte_len=excluded.byte_len,deleted=0,hlc_ts=excluded.hlc_ts,sync_rev=excluded.sync_rev")?
-            .execute(params![id,path,&hash[..],blob.len() as i64,ts,rev])?;
+        check_package_scope(scope)?;
+        tx.prepare_cached("INSERT INTO extension_files(ext_id,path,content_hash,byte_len,deleted,hlc_ts)
+            VALUES(?1,?2,?3,?4,0,?5) ON CONFLICT(ext_id,path) DO UPDATE SET
+            content_hash=excluded.content_hash,byte_len=excluded.byte_len,deleted=0,hlc_ts=excluded.hlc_ts")?
+            .execute(params![id,path,&hash[..],blob.len() as i64,ts])?;
+        tx.record(crate::cluster::ops::Record::ExtFile, &[id, path])?;
     }
     sync_file_refs(tx, id, None)
 }

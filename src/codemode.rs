@@ -1220,15 +1220,17 @@ fn tick(s: &mut Store, app: &App, id: MessageId) -> Result<Option<Instant>> {
         );
         info["threshold_seconds"] = json!(WARNINGS[task.warning + crossed - 1].as_secs());
         let content = json!([{"type":"text","text":info.to_string()}]);
-        let saved = ledger::event(
-            &mut s.tx(),
-            bid,
-            id,
-            ledger::Event::LeaseWarning,
-            &content,
-            true,
-            &[],
-        )?;
+        let saved = s.transaction(|tx| {
+            ledger::event(
+                tx,
+                bid,
+                id,
+                ledger::Event::LeaseWarning,
+                &content,
+                true,
+                &[],
+            )
+        })?;
         s.tasks.get_mut(&id).unwrap().warning += crossed;
         event_saved(s, app, bid, saved, true);
     }

@@ -1,12 +1,10 @@
+use super::{
+    ExtKvWire, ExtensionFileWire, ExtensionWire, McpChange, McpOAuthGrantWire, McpServerWire,
+    ModelWire, ProviderWire, lww_take, lww_take_pair,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{
-    CatalogDelta, CatalogMergeOutcome, DELTA_PAGE_LIMIT, ExtKvWire, ExtensionFileWire,
-    ExtensionWire, MAX_DELTA_BYTES, McpChange, McpOAuthGrantWire, McpServerWire, ModelWire,
-    ProviderWire, collect_bounded_metas, current_catalog_rev, est_wire_bytes, legacy_byte_lengths,
-    lww_take, lww_take_pair, next_catalog_rev, page_rows,
-};
 use crate::{
     Error, Result, blobs,
     extensions::registry,
@@ -38,23 +36,21 @@ fn canonical_json_object(raw: &str) -> (serde_json::Map<String, Value>, String) 
 }
 
 fn upsert_tombstoned_mcp(conn: &Connection, id: McpServerId) -> Result<()> {
-    let rev = next_catalog_rev(conn)?;
     conn.prepare_cached(
         "INSERT INTO mcp_servers(
             id, name, name_ts, description, description_ts, enabled, enabled_ts,
             shared, transport, allowed_tools, allowed_tools_ts, config_json, headers_json,
             timeout_ms, timeout_ts, revision, headers_epoch_ts, headers_ts,
-            auth_config_ts, oauth_epoch_ts, oauth_ts, deleted, sync_rev
-         ) VALUES(?1,'','','','',0,'',1,'streamable-http',NULL,'','{}','{}',1,'',1,'','','','','',1,?2)
+            auth_config_ts, oauth_epoch_ts, oauth_ts, deleted
+         ) VALUES(?1,'','','','',0,'',1,'streamable-http',NULL,'','{}','{}',1,'',1,'','','','','',1)
          ON CONFLICT(id) DO UPDATE SET
             deleted=1, name='', name_ts='', description='', description_ts='',
             enabled=0, enabled_ts='', transport='streamable-http', config_json='{}', headers_json='{}',
             revision=mcp_servers.revision+1, headers_epoch_ts='', headers_ts='',
             auth_config_ts='', oauth_epoch_ts='', allowed_tools=NULL,
-            allowed_tools_ts='', timeout_ms=1, timeout_ts='', oauth_ts='',
-            sync_rev=excluded.sync_rev",
+            allowed_tools_ts='', timeout_ms=1, timeout_ts='', oauth_ts=''",
     )?
-    .execute(params![id, rev])?;
+    .execute(params![id])?;
     conn.prepare_cached("DELETE FROM mcp_oauth WHERE server_id=?")?
         .execute([id])?;
     Ok(())
@@ -80,6 +76,7 @@ pub fn tombstone_shared_mcp(tx: &mut DbTx<'_>, id: McpServerId) -> Result<bool> 
         return Ok(false);
     }
     upsert_tombstoned_mcp(tx, id)?;
+    tx.record(crate::cluster::ops::Record::Mcp, &[id.as_str()])?;
     tx.stage_catalog();
     Ok(true)
 }
@@ -87,7 +84,7 @@ pub fn tombstone_shared_mcp(tx: &mut DbTx<'_>, id: McpServerId) -> Result<bool> 
 const MCP_WIRE_COLUMNS: &str = "m.id, m.name, m.name_ts, m.description, m.description_ts,
                 m.enabled, m.enabled_ts, m.transport, m.allowed_tools, m.allowed_tools_ts,
                 m.config_json, m.headers_json, m.timeout_ms, m.timeout_ts, m.headers_epoch_ts, m.headers_ts,
-                m.auth_config_ts, m.oauth_epoch_ts, m.oauth_ts, m.deleted, m.sync_rev,
+                m.auth_config_ts, m.oauth_epoch_ts, m.oauth_ts, m.deleted,
                 o.generation, o.auth_config_ts, o.auth_fingerprint, o.binding, o.credentials, o.rejected";
 
 fn mcp_wire_from_row_ex(
@@ -95,18 +92,18 @@ fn mcp_wire_from_row_ex(
     include_pending_oauth: bool,
 ) -> rusqlite::Result<McpServerWire> {
     let deleted: bool = r.get(19)?;
-    let oauth_gen: Option<String> = r.get(21)?;
-    let credentials: Option<String> = r.get(25)?;
-    let rejected: Option<bool> = r.get(26)?;
+    let oauth_gen: Option<String> = r.get(20)?;
+    let credentials: Option<String> = r.get(24)?;
+    let rejected: Option<bool> = r.get(25)?;
     let oauth = if (!deleted || include_pending_oauth)
         && let Some(generation) = oauth_gen
         && (include_pending_oauth || credentials.is_some() || rejected == Some(true))
     {
         Some(McpOAuthGrantWire {
             generation,
-            auth_config_ts: r.get::<_, Option<String>>(22)?.unwrap_or_default(),
-            auth_fingerprint: r.get::<_, Option<String>>(23)?.unwrap_or_default(),
-            binding: r.get(24)?,
+            auth_config_ts: r.get::<_, Option<String>>(21)?.unwrap_or_default(),
+            auth_fingerprint: r.get::<_, Option<String>>(22)?.unwrap_or_default(),
+            binding: r.get(23)?,
             credentials,
             rejected: rejected.unwrap_or(false),
         })
@@ -135,7 +132,6 @@ fn mcp_wire_from_row_ex(
         oauth,
         oauth_ts: r.get(18)?,
         deleted,
-        sync_rev: r.get(20)?,
     })
 }
 
@@ -167,7 +163,6 @@ fn provider_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderWir
             protocol_ts,
             archived_at,
             archived_ts,
-            sync_rev
         }
     )
 }
@@ -230,20 +225,18 @@ pub fn merge_provider_wire_with_secret_policy(
         }
     };
 
-    let rev = next_catalog_rev(conn)?;
     conn.prepare_cached(
-        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,archived_at,archived_ts,sync_rev)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,archived_at,archived_ts)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name, name_ts=excluded.name_ts,
            base_url=excluded.base_url, api_key=excluded.api_key, endpoint_ts=excluded.endpoint_ts,
            protocol=excluded.protocol, protocol_ts=excluded.protocol_ts,
-           archived_at=excluded.archived_at, archived_ts=excluded.archived_ts,
-           sync_rev=excluded.sync_rev",
+           archived_at=excluded.archived_at, archived_ts=excluded.archived_ts",
     )?
     .execute(params![
         merged.id, merged.name, merged.name_ts, merged.base_url, merged.api_key, merged.endpoint_ts,
-        merged.protocol, merged.protocol_ts, merged.archived_at, merged.archived_ts, rev
+        merged.protocol, merged.protocol_ts, merged.archived_at, merged.archived_ts
     ])?;
     Ok((true, Some(w.id)))
 }
@@ -339,14 +332,13 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
         }
     };
 
-    let rev = next_catalog_rev(conn)?;
     conn.prepare_cached(
         "INSERT INTO llm_models(
             id, provider_id, model_key, identity_ts,
             context_window_tokens, context_window_ts, max_output_tokens, max_output_ts,
             input_modalities, input_modalities_ts, reasoning_efforts, reasoning_efforts_ts,
-            cache_ttls, cache_ttls_ts, pricing, pricing_ts, archived_at, archived_ts, sync_rev
-         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            cache_ttls, cache_ttls_ts, pricing, pricing_ts, archived_at, archived_ts
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET
             provider_id=excluded.provider_id, model_key=excluded.model_key, identity_ts=excluded.identity_ts,
             context_window_tokens=excluded.context_window_tokens, context_window_ts=excluded.context_window_ts,
@@ -355,8 +347,7 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
             reasoning_efforts=excluded.reasoning_efforts, reasoning_efforts_ts=excluded.reasoning_efforts_ts,
             cache_ttls=excluded.cache_ttls, cache_ttls_ts=excluded.cache_ttls_ts,
             pricing=excluded.pricing, pricing_ts=excluded.pricing_ts,
-            archived_at=excluded.archived_at, archived_ts=excluded.archived_ts,
-            sync_rev=excluded.sync_rev",
+            archived_at=excluded.archived_at, archived_ts=excluded.archived_ts",
     )?
     .execute(params![
         w.id, merged.provider_id, merged.model_key, merged.identity_ts,
@@ -365,7 +356,7 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
         merged.input_modalities, merged.input_modalities_ts,
         merged.reasoning_efforts, merged.reasoning_efforts_ts,
         merged.cache_ttls, merged.cache_ttls_ts,
-        merged.pricing, merged.pricing_ts, merged.archived_at, merged.archived_ts, rev
+        merged.pricing, merged.pricing_ts, merged.archived_at, merged.archived_ts
     ])?;
     Ok((true, Some(w.id)))
 }
@@ -424,7 +415,7 @@ pub fn merge_mcp_server_wire(
         );
         let existing: Option<(McpServerWire, bool)> = conn
             .prepare_cached(&sql)?
-            .query_row([w.id], |r| Ok((mcp_wire_from_row_ex(r, true)?, r.get::<_, bool>(27)?)))
+            .query_row([w.id], |r| Ok((mcp_wire_from_row_ex(r, true)?, r.get::<_, bool>(26)?)))
             .optional()?;
 
         if existing.as_ref().is_some_and(|(r, shared)| r.deleted || !shared) {
@@ -571,14 +562,14 @@ pub fn merge_mcp_server_wire(
 
         let evict_pool = is_new || enabled_changed || allowed_tools_changed || timeout_changed || auth_changed || headers_changed || oauth_binding_changed;
         let cancel_login = !is_new && ((enabled_changed && !cur.enabled) || auth_changed || oauth_binding_changed);
-        let rev = next_catalog_rev(conn)?;
+
         conn.prepare_cached(
             "INSERT INTO mcp_servers(
                 id, name, name_ts, description, description_ts, enabled, enabled_ts,
                 shared, transport, allowed_tools, allowed_tools_ts, config_json, headers_json,
                 timeout_ms, timeout_ts, revision, headers_epoch_ts, headers_ts,
-                auth_config_ts, oauth_epoch_ts, oauth_ts, deleted, sync_rev
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,?14,1,?15,?16,?17,?18,?19,0,?21)
+                auth_config_ts, oauth_epoch_ts, oauth_ts, deleted
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,?14,1,?15,?16,?17,?18,?19,0)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, name_ts=excluded.name_ts,
                 description=excluded.description, description_ts=excluded.description_ts,
@@ -590,15 +581,14 @@ pub fn merge_mcp_server_wire(
                 revision=mcp_servers.revision+?20,
                 headers_epoch_ts=excluded.headers_epoch_ts, headers_ts=excluded.headers_ts,
                 auth_config_ts=excluded.auth_config_ts,
-                oauth_epoch_ts=excluded.oauth_epoch_ts, oauth_ts=excluded.oauth_ts,
-                sync_rev=excluded.sync_rev",
+                oauth_epoch_ts=excluded.oauth_epoch_ts, oauth_ts=excluded.oauth_ts",
         )?
         .execute(params![
             w.id, cur.name, cur.name_ts, cur.description, cur.description_ts,
             cur.enabled, cur.enabled_ts, cur.transport, cur.allowed_tools, cur.allowed_tools_ts,
             cur.config_json, cur.headers_json, cur.timeout_ms, cur.timeout_ts,
             cur.headers_epoch_ts, cur.headers_ts, cur.auth_config_ts,
-            cur.oauth_epoch_ts, cur.oauth_ts, i64::from(evict_pool), rev
+            cur.oauth_epoch_ts, cur.oauth_ts, i64::from(evict_pool)
         ])?;
 
         match next_grant {
@@ -635,15 +625,15 @@ pub fn merge_extension_wire(tx: &mut DbTx<'_>, w: &ExtensionWire) -> Result<bool
     if existing.is_some_and(|(scope, cur_ts)| scope != "cluster" || w.hlc_ts <= cur_ts) {
         return Ok(false);
     }
-    let rev = next_catalog_rev(conn)?;
+
     conn.prepare_cached(
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
-         VALUES(?1, 'cluster', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts)
+         VALUES(?1, 'cluster', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET
             content_hash=excluded.content_hash, manifest_json=excluded.manifest_json,
             enabled=excluded.enabled, auto_attach=excluded.auto_attach,
             pin_node_id=excluded.pin_node_id, config_json=excluded.config_json,
-            deleted=excluded.deleted, hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
+            deleted=excluded.deleted, hlc_ts=excluded.hlc_ts",
     )?
     .execute(params![
         w.id,
@@ -655,7 +645,7 @@ pub fn merge_extension_wire(tx: &mut DbTx<'_>, w: &ExtensionWire) -> Result<bool
         w.config_json,
         i64::from(w.deleted),
         w.hlc_ts,
-        rev
+
     ])?;
     registry::sync_file_refs(conn, &w.id, None)?;
     Ok(true)
@@ -683,13 +673,13 @@ fn merge_hlc_ext_child<V: rusqlite::ToSql>(
     if cur_ts.as_deref().is_some_and(|t| hlc_ts <= t) {
         return Ok(false);
     }
-    let rev = next_catalog_rev(tx)?;
+
     tx.prepare_cached(upsert_sql)?
-        .execute(params![ext_id, key, val, deleted, hlc_ts, rev])?;
+        .execute(params![ext_id, key, val, deleted, hlc_ts])?;
     Ok(true)
 }
 
-fn merge_extension_file_wire(
+pub(crate) fn merge_extension_file_wire(
     tx: &mut DbTx<'_>,
     w: &ExtensionFileWire,
     verified: Option<&blobs::PreparedBlob>,
@@ -719,13 +709,21 @@ fn merge_extension_file_wire(
             .ok_or_else(|| Error::bad("extension file lacks verified content"))?;
         blobs::store_prepared(tx.conn, content)?;
     }
-    let rev = next_catalog_rev(tx)?;
+
     tx.prepare_cached(
-        "INSERT INTO extension_files(ext_id,path,content_hash,byte_len,deleted,hlc_ts,sync_rev)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)
+        "INSERT INTO extension_files(ext_id,path,content_hash,byte_len,deleted,hlc_ts)
+         VALUES(?1,?2,?3,?4,?5,?6)
          ON CONFLICT(ext_id,path) DO UPDATE SET content_hash=excluded.content_hash,
-            byte_len=excluded.byte_len,deleted=excluded.deleted,hlc_ts=excluded.hlc_ts,sync_rev=excluded.sync_rev",
-    )?.execute(params![&w.ext_id, &w.path, w.content_hash, w.byte_len, w.deleted, &w.hlc_ts, rev])?;
+            byte_len=excluded.byte_len,deleted=excluded.deleted,hlc_ts=excluded.hlc_ts",
+    )?
+    .execute(params![
+        &w.ext_id,
+        &w.path,
+        w.content_hash,
+        w.byte_len,
+        w.deleted,
+        &w.hlc_ts
+    ])?;
     registry::sync_file_refs(tx.conn, &w.ext_id, Some(&w.path))?;
     Ok(true)
 }
@@ -743,86 +741,16 @@ pub fn merge_ext_kv_wire(tx: &mut DbTx<'_>, w: &ExtKvWire) -> Result<bool> {
     merge_hlc_ext_child(
         tx,
         "SELECT hlc_ts FROM ext_kv WHERE ext_id=?1 AND key=?2",
-        "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts, sync_rev)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts)
+         VALUES(?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(ext_id, key) DO UPDATE SET
-            value_json=excluded.value_json, deleted=excluded.deleted, hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
-        &w.ext_id, &w.key, &w.value_json, w.deleted, &w.hlc_ts,
+            value_json=excluded.value_json, deleted=excluded.deleted, hlc_ts=excluded.hlc_ts",
+        &w.ext_id,
+        &w.key,
+        &w.value_json,
+        w.deleted,
+        &w.hlc_ts,
     )
-}
-
-pub fn apply_catalog_delta(
-    tx: &mut DbTx<'_>,
-    delta: &CatalogDelta,
-    verified_files: &[Option<blobs::PreparedBlob>],
-    sender_scopes: &crate::cluster::gov::DataScopes,
-) -> Result<CatalogMergeOutcome> {
-    tx.savepoint("merge_catalog_delta", |tx| {
-        let mut out = CatalogMergeOutcome::default();
-        let mut mark_cat = |changed: bool| {
-            if changed {
-                out.changed = true;
-                out.catalog_changed = true;
-            }
-        };
-        if sender_scopes.catalog_write || sender_scopes.secrets_write {
-            for p in &delta.providers {
-                mark_cat(
-                    merge_provider_wire_with_secret_policy(tx, p, sender_scopes.secrets_write)?.0,
-                );
-            }
-        }
-        if sender_scopes.catalog_write {
-            for m in &delta.models {
-                mark_cat(merge_model_wire(tx, m)?.0);
-            }
-            for e in &delta.extensions {
-                if merge_extension_wire(tx, e)? {
-                    mark_cat(true);
-                    out.extensions_changed = true;
-                }
-            }
-            if verified_files.len() != delta.extension_files.len() {
-                return Err(Error::internal("catalog file verification count mismatch"));
-            }
-            for (f, verified) in delta.extension_files.iter().zip(verified_files) {
-                if merge_extension_file_wire(tx, f, verified.as_ref())? {
-                    mark_cat(true);
-                    out.extensions_changed = true;
-                }
-            }
-            for kv in &delta.ext_kv {
-                mark_cat(merge_ext_kv_wire(tx, kv)?);
-            }
-        }
-        if sender_scopes.secrets_write {
-            for s in &delta.mcp_servers {
-                let (changed, ch) = merge_mcp_server_wire(tx, s)?;
-                if changed {
-                    out.changed = true;
-                }
-                if let Some(ch) = ch {
-                    out.mcp_changes.push(ch);
-                }
-            }
-        }
-        Ok(out)
-    })
-}
-
-enum CatalogKey {
-    Provider(ProviderId),
-    Model(ModelId),
-    Mcp(McpServerId),
-    Extension(String),
-    ExtensionFile(String, String),
-    ExtKv(String, String),
-}
-
-struct CatalogMeta {
-    sync_rev: i64,
-    est_bytes: usize,
-    key: CatalogKey,
 }
 
 fn model_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ModelWire> {
@@ -847,307 +775,6 @@ fn model_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ModelWire> {
             pricing_ts,
             archived_at,
             archived_ts,
-            sync_rev
         }
     )
-}
-
-fn extension_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionWire> {
-    from_row_fields!(
-        r,
-        ExtensionWire {
-            id,
-            content_hash,
-            manifest_json,
-            enabled: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
-            auto_attach: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
-            pin_node_id,
-            config_json,
-            deleted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
-            hlc_ts,
-            sync_rev
-        }
-    )
-}
-
-fn load_pair_rows<T>(
-    conn: &Connection,
-    sql: &str,
-    keys: Vec<(String, String)>,
-    decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Vec<T>> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare_cached(sql)?;
-    let mut out = Vec::with_capacity(keys.len());
-    for (a, b) in keys {
-        if let Some(row) = stmt.query_row(params![a, b], &decode).optional()? {
-            out.push(row);
-        }
-    }
-    Ok(out)
-}
-
-fn push_catalog_metas<P: rusqlite::Params>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-    decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<CatalogMeta>,
-    metas: &mut Vec<CatalogMeta>,
-    safe_ceiling: &mut i64,
-) -> Result<()> {
-    let mut stmt = conn.prepare_cached(sql)?;
-    let list = stmt
-        .query_map(params, decode)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    collect_bounded_metas(list, |m| m.sync_rev, metas, safe_ceiling);
-    Ok(())
-}
-
-pub fn read_catalog_delta(
-    conn: &Connection,
-    has_octet_length: bool,
-    since_rev: i64,
-    peer_scopes: &crate::cluster::gov::DataScopes,
-) -> Result<CatalogDelta> {
-    let db_epoch: String =
-        conn.query_row("SELECT db_epoch FROM local_node WHERE id=1", [], |r| {
-            r.get(0)
-        })?;
-    let head_rev = current_catalog_rev(conn)?;
-    if !peer_scopes.catalog_read && !peer_scopes.secrets_read {
-        return Ok(CatalogDelta {
-            db_epoch,
-            next_rev: head_rev,
-            has_more: false,
-            ..Default::default()
-        });
-    }
-    let mut metas: Vec<CatalogMeta> = Vec::new();
-    let mut safe_ceiling = i64::MAX;
-    let page = params![since_rev, DELTA_PAGE_LIMIT as i64];
-
-    let mut push_cat = |sql: &str,
-                        decode: fn(&rusqlite::Row<'_>) -> rusqlite::Result<CatalogMeta>|
-     -> Result<()> {
-        push_catalog_metas(conn, sql, page, decode, &mut metas, &mut safe_ceiling)
-    };
-    if peer_scopes.catalog_read || peer_scopes.secrets_read {
-        push_cat(
-            size_sql!(
-                has_octet_length,
-                "SELECT id, sync_rev, octet_length(name) + octet_length(base_url)
-                        + coalesce(octet_length(api_key), 0) + length(protocol) + length(protocol_ts) + 192
-                 FROM llm_providers WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
-            ),
-            |r| Ok(CatalogMeta { sync_rev: r.get(1)?, est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 192), key: CatalogKey::Provider(r.get(0)?) }),
-        )?;
-    }
-
-    if peer_scopes.catalog_read {
-        push_cat(
-            size_sql!(
-                has_octet_length,
-                "SELECT id, sync_rev, octet_length(model_key) + octet_length(input_modalities)
-                        + octet_length(reasoning_efforts) + octet_length(max_output_ts)
-                        + coalesce(octet_length(pricing), 0) + 320
-                 FROM llm_models WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
-            ),
-            |r| {
-                Ok(CatalogMeta {
-                    sync_rev: r.get(1)?,
-                    est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 256),
-                    key: CatalogKey::Model(r.get(0)?),
-                })
-            },
-        )?;
-        push_cat(
-            size_sql!(
-                has_octet_length,
-                "SELECT id, sync_rev, octet_length(manifest_json) + octet_length(config_json) + 384
-                 FROM extensions WHERE scope = 'cluster' AND sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
-            ),
-            |r| Ok(CatalogMeta { sync_rev: r.get(1)?, est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 256), key: CatalogKey::Extension(r.get(0)?) }),
-        )?;
-        push_cat(
-            "SELECT f.ext_id, f.path, f.sync_rev, CASE WHEN f.deleted=0 THEN f.byte_len ELSE 0 END
-                 + length(CAST(f.path AS BLOB)) + length(CAST(f.ext_id AS BLOB)) + 256
-             FROM extension_files f JOIN extensions e ON e.id=f.ext_id AND e.scope='cluster'
-             WHERE f.sync_rev>?1 AND (e.deleted=0 OR f.deleted=1)
-             ORDER BY f.sync_rev,f.ext_id,f.path LIMIT (?2+0)",
-            |r| {
-                Ok(CatalogMeta {
-                    sync_rev: r.get(2)?,
-                    est_bytes: est_wire_bytes(r.get(3)?, 512, 1, 256),
-                    key: CatalogKey::ExtensionFile(r.get(0)?, r.get(1)?),
-                })
-            },
-        )?;
-        push_cat(
-            size_sql!(
-                has_octet_length,
-                "SELECT k.ext_id, k.key, k.sync_rev, octet_length(k.value_json) + 256
-                 FROM ext_kv k
-                 JOIN extensions e ON e.id = k.ext_id
-                 WHERE e.scope = 'cluster' AND k.sync_rev > ?1
-                 ORDER BY k.sync_rev ASC, k.ext_id ASC, k.key ASC LIMIT (?2+0)"
-            ),
-            |r| {
-                Ok(CatalogMeta {
-                    sync_rev: r.get(2)?,
-                    est_bytes: est_wire_bytes(r.get(3)?, 256, 2, 192),
-                    key: CatalogKey::ExtKv(r.get(0)?, r.get(1)?),
-                })
-            },
-        )?;
-    }
-
-    if peer_scopes.secrets_read {
-        push_cat(
-            size_sql!(
-                has_octet_length,
-                "SELECT m.id, m.sync_rev, octet_length(m.name) + octet_length(m.description)
-                        + octet_length(m.config_json) + octet_length(m.headers_json)
-                        + coalesce(octet_length(m.allowed_tools), 0)
-                        + coalesce(octet_length(o.binding), 0) + coalesce(octet_length(o.credentials), 0) + 512
-                 FROM mcp_servers m LEFT JOIN mcp_oauth o ON o.server_id = m.id
-                 WHERE m.shared = 1 AND m.sync_rev > ?1 ORDER BY m.sync_rev ASC, m.id ASC LIMIT (?2+0)"
-            ),
-            |r| Ok(CatalogMeta { sync_rev: r.get(1)?, est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 512), key: CatalogKey::Mcp(r.get(0)?) }),
-        )?;
-    }
-
-    metas.retain(|r| r.sync_rev <= safe_ceiling);
-    metas.sort_by_key(|m| m.sync_rev);
-
-    let mut delta = CatalogDelta {
-        db_epoch,
-        next_rev: since_rev,
-        has_more: safe_ceiling < i64::MAX,
-        ..Default::default()
-    };
-
-    let mut total_bytes = 0usize;
-    let mut providers = Vec::new();
-    let mut models = Vec::new();
-    let mut servers = Vec::new();
-    let mut extensions = Vec::new();
-    let mut ext_files = Vec::new();
-    let mut ext_kvs = Vec::new();
-    for (idx, meta) in metas.into_iter().enumerate() {
-        if meta.est_bytes > crate::cluster::net::RPC_RESP_HEADER_MAX {
-            return Err(Error::conflict("catalog row exceeds transfer budget"));
-        }
-        if idx == DELTA_PAGE_LIMIT
-            || (idx > 0 && total_bytes.saturating_add(meta.est_bytes) > MAX_DELTA_BYTES)
-        {
-            delta.has_more = true;
-            break;
-        }
-        total_bytes += meta.est_bytes;
-        delta.next_rev = meta.sync_rev;
-        match meta.key {
-            CatalogKey::Provider(id) => providers.push(id),
-            CatalogKey::Model(id) => models.push(id),
-            CatalogKey::Mcp(id) => servers.push(id),
-            CatalogKey::Extension(id) => extensions.push(id),
-            CatalogKey::ExtensionFile(eid, path) => ext_files.push((eid, path)),
-            CatalogKey::ExtKv(eid, k) => ext_kvs.push((eid, k)),
-        }
-    }
-    delta.providers = page_rows(
-        conn,
-        provider_wire_sql!(
-            ", j.key FROM json_each(?1) j CROSS JOIN llm_providers WHERE llm_providers.id=j.value"
-        ),
-        &providers,
-        provider_wire_from_row,
-    )?;
-    if !peer_scopes.secrets_read {
-        for p in &mut delta.providers {
-            p.api_key = None;
-            p.endpoint_ts.clear();
-        }
-    }
-    delta.models = page_rows(
-        conn,
-        model_wire_sql!(
-            ", j.key FROM json_each(?1) j CROSS JOIN llm_models WHERE llm_models.id=j.value"
-        ),
-        &models,
-        model_wire_from_row,
-    )?;
-    if !servers.is_empty() {
-        delta.mcp_servers = page_rows(
-            conn,
-            &format!(
-                "SELECT {MCP_WIRE_COLUMNS}, j.key FROM json_each(?1) j CROSS JOIN mcp_servers m LEFT JOIN mcp_oauth o ON o.server_id=m.id WHERE m.id=j.value"
-            ),
-            &servers,
-            mcp_wire_from_row,
-        )?;
-    }
-    delta.extensions = page_rows(
-        conn,
-        "SELECT e.id, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev, j.key
-         FROM json_each(?1) j CROSS JOIN extensions e WHERE e.id=j.value AND e.scope='cluster'",
-        &extensions,
-        extension_wire_from_row,
-    )?;
-    delta.extension_files = load_pair_rows(
-        conn,
-        "SELECT f.ext_id, f.path, f.content_hash, f.byte_len, f.deleted, f.hlc_ts, f.sync_rev,
-                CASE WHEN f.deleted=0 AND b.byte_len<=2097152 THEN b.data END
-         FROM extension_files f
-         JOIN extensions e ON e.id=f.ext_id AND e.scope='cluster'
-         LEFT JOIN blob_refs r ON r.owner_kind='ext_file' AND r.owner_id=f.ext_id AND r.slot=f.path
-             AND r.scope='catalog' AND r.expires_at IS NULL AND r.blob_hash=f.content_hash AND r.byte_len=f.byte_len
-         LEFT JOIN blobs b ON e.deleted=0 AND b.content_hash=r.blob_hash AND b.byte_len=r.byte_len
-         WHERE f.ext_id=?1 AND f.path=?2",
-        ext_files,
-        |r| {
-            Ok(ExtensionFileWire {
-                ext_id: r.get(0)?,
-                path: r.get(1)?,
-                content_hash: r.get(2)?,
-                byte_len: r.get(3)?,
-                deleted: r.get::<_, i64>(4)? != 0,
-                hlc_ts: r.get(5)?,
-                sync_rev: r.get(6)?,
-                data: r.get(7)?,
-            })
-        },
-    )?;
-    delta.ext_kv = load_pair_rows(
-        conn,
-        "SELECT ext_id, key, value_json, deleted, hlc_ts, sync_rev FROM ext_kv WHERE ext_id=?1 AND key=?2",
-        ext_kvs,
-        |r| {
-            from_row_fields!(
-                r,
-                ExtKvWire {
-                    ext_id,
-                    key,
-                    value_json,
-                    deleted,
-                    hlc_ts,
-                    sync_rev
-                }
-            )
-        },
-    )?;
-    if delta
-        .extension_files
-        .iter()
-        .any(|file| !file.deleted && file.data.is_none())
-    {
-        return Err(Error::conflict(
-            "catalog file bytes unavailable from the current source",
-        ));
-    }
-    if !delta.has_more {
-        delta.next_rev = head_rev;
-    }
-    Ok(delta)
 }

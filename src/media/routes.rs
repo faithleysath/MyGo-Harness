@@ -194,6 +194,15 @@ async fn message_raw(
 }
 
 pub async fn download_source(app: &App, source: &BlobSource, principal: &str) -> Result<Response> {
+    if source.owner_kind == "revision" && source.slot.is_empty() {
+        app.cluster
+            .sync
+            .hydrate_pending_revision(
+                source.owner_id.parse().map_err(Error::bad)?,
+                principal.to_owned(),
+            )
+            .await?;
+    }
     let (handle, actor) = (source.clone(), principal.to_owned());
     let (r, present) = app
         .db

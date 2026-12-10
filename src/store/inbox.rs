@@ -290,6 +290,7 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     )?.execute(params![id,bid,kind,key,body,observations,delegation,now])?;
     tx.prepare_cached("UPDATE branches SET updated_at=max(updated_at,?2) WHERE id=?1")?
         .execute((bid, now))?;
+    tx.record(crate::cluster::ops::Record::Inbox, &[id.as_str()])?;
     tx.stage_graph();
     Ok(Enqueued::Created(id))
 }
@@ -368,6 +369,13 @@ pub(super) fn consume_one(
         mid,
         kind == "external_event" && payload["event"] == "completed",
     ))?;
+    if tx.recording()? {
+        tx.append_op(
+            "workspace",
+            "inbox.consume",
+            &json!({"id":id,"branch_id":bid,"message_id":mid}),
+        )?;
+    }
     Ok(mid)
 }
 
@@ -377,6 +385,13 @@ pub fn withdraw_input(tx: &mut DbTx<'_>, bid: BranchId, id: InboxId) -> Result<(
         return Err(Error::conflict("only pending user input can be withdrawn"));
     }
     media::release_inbox_parts(tx, id)?;
+    if tx.recording()? {
+        tx.append_op(
+            "workspace",
+            "inbox.withdraw",
+            &json!({"id":id,"branch_id":bid}),
+        )?;
+    }
     tx.stage_graph();
     Ok(())
 }

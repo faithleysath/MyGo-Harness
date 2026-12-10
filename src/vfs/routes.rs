@@ -17,7 +17,7 @@ use tokio::sync::Semaphore;
 
 const PREVIEW: usize = 64 * 1024;
 const MAX_PREVIEW: usize = 8 * 1024 * 1024;
-static WRITERS: Semaphore = Semaphore::const_new(2);
+pub(super) static WRITERS: Semaphore = Semaphore::const_new(2);
 
 pub fn routes() -> Router<App> {
     Router::new()
@@ -29,6 +29,7 @@ pub fn routes() -> Router<App> {
         .route("/vfs/import-nodefs", post(import_nodefs))
         .route("/entries/{id}", get(entry))
         .route("/entries/{id}/raw", get(raw))
+        .route("/entries/{id}/merge", post(super::merge::merge))
         .route("/snapshots", get(snapshots).post(snapshot_create))
         .route("/snapshots/{id}", get(snapshot_get))
         .route("/snapshots/{id}/file", get(snapshot_file))

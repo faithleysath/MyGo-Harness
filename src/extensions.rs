@@ -34,8 +34,8 @@ use crate::{
 };
 
 use registry::{
-    ExtensionSummary, LoadedExtension, encode_file_value, list_extensions, load_extension,
-    resolve_branch_extensions, resolve_optional_branch_extensions, scope_sync_rev,
+    ExtensionSummary, LoadedExtension, check_package_scope, encode_file_value, list_extensions,
+    load_extension, resolve_branch_extensions, resolve_optional_branch_extensions,
     upsert_extension, validate_ext_id,
 };
 use runtime::{DEFAULT_HOOK_TIMEOUT, ExtRunner};
@@ -128,7 +128,7 @@ impl ExtensionManager {
                         biased;
                         _ = cancel.cancelled() => break,
                         _ = ticker.tick() => {
-                            app.extensions.reconcile_services(&app).await;
+                            app.extensions.services.reconcile(&app).await;
                             if ticks.is_multiple_of(10) {
                                 app.extensions.tick_crons(&app).await;
                             }
@@ -137,45 +137,6 @@ impl ExtensionManager {
                     }
                 }
             }));
-    }
-
-    /// Stops any locally running managed child process whose extension was deleted,
-    /// disabled, revoked/tampered (including via remote cluster sync), or re-pinned away.
-    async fn reconcile_services(&self, app: &App) {
-        let active_exts = self.services.active_ext_ids();
-        if active_exts.is_empty() {
-            return;
-        }
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
-        let local_node_id = app.cluster.net.local_node_id().to_owned();
-        let Ok(to_stop) = app
-            .db
-            .call(move |s| {
-                let mut stop = Vec::new();
-                for eid in active_exts {
-                    let keep = match load_extension(&s.conn, &eid, &ceiling)? {
-                        Some(ext) => {
-                            ext.enabled
-                                && ext.has_perm("proc.service")
-                                && (ext.pin_node_id.is_empty() || ext.pin_node_id == local_node_id)
-                        }
-                        None => false,
-                    };
-                    if !keep {
-                        stop.push(eid);
-                    }
-                }
-                Ok(stop)
-            })
-            .await
-        else {
-            return;
-        };
-        for eid in to_stop {
-            tracing::info!(ext_id = %eid, "stopping managed services after extension deletion, disable, or repin");
-            self.services.stop_ext(&eid);
-            self.runner.reset_ext(&eid);
-        }
     }
 
     async fn tick_crons(&self, app: &App) {
@@ -817,6 +778,9 @@ async fn http_install(
     let manifest_json = serde_json::to_string_pretty(&req.manifest)
         .map_err(|e| Error::bad(format!("invalid manifest JSON: {e}")))?;
     let package = files::Package::from_request(manifest_json, req.files).await?;
+    if req.config.is_some() && !crate::delegation::current()?.data_scopes.secrets_write {
+        return Err(Error::forbidden("extension config requires secrets_write"));
+    }
     let cfg_json = req
         .config
         .map(|v| serde_json::to_string(&v))
@@ -831,7 +795,11 @@ async fn http_install(
         .db
         .write(
             move |tx| {
+                let mut config = cfg_json;
                 if let Some(previous) = load_extension(tx, &ext_id, &ceiling)? {
+                    if config.is_none() {
+                        config = Some(previous.config.to_string());
+                    }
                     if previous.scope != req.scope {
                         return Err(Error::conflict(
                             "extension scope cannot change on reinstall",
@@ -848,12 +816,13 @@ async fn http_install(
                     Some(false),
                     Some(want_auto_attach),
                     req.pin_node_id.as_deref(),
-                    cfg_json.as_deref(),
+                    config.as_deref(),
                 )?;
                 let mut loaded = load_extension(tx, &ext_id, &ceiling)?
                     .ok_or_else(|| Error::internal("installed extension missing"))?;
                 if want_enabled && loaded.is_trusted() {
                     tx.execute("UPDATE extensions SET enabled=1 WHERE id=?1", [&ext_id])?;
+                    tx.record(crate::cluster::ops::Record::Extension, &[&ext_id])?;
                     loaded.enabled = true;
                 }
                 Ok(ExtensionSummary::from(&loaded))
@@ -888,6 +857,9 @@ async fn http_patch(
     Json(req): Json<PatchExtReq>,
 ) -> Result<Json<ExtensionSummary>> {
     validate_ext_id(&id)?;
+    if req.config.is_some() && !crate::delegation::current()?.data_scopes.secrets_write {
+        return Err(Error::forbidden("extension config requires secrets_write"));
+    }
     if let Some(ref c) = req.config
         && !c.is_object()
     {
@@ -923,9 +895,9 @@ async fn http_patch(
                     return Err(Error::forbidden("extension requires explicit approval for this content hash"));
                 }
                 let ts = tx.tick_hlc()?;
-                let rev = scope_sync_rev(tx, &scope)?;
+                check_package_scope(&scope)?;
                 tx.prepare_cached(
-                    "UPDATE extensions SET enabled=?2, auto_attach=?3, pin_node_id=?4, config_json=?5, hlc_ts=?6, sync_rev=?7
+                    "UPDATE extensions SET enabled=?2, auto_attach=?3, pin_node_id=?4, config_json=?5, hlc_ts=?6
                      WHERE id=?1",
                 )?
                 .execute(params![
@@ -935,11 +907,12 @@ async fn http_patch(
                     next_pin,
                     next_cfg,
                     ts,
-                    rev
+
                 ])?;
                 if scope == "cluster" {
                     tx.stage_catalog();
                 }
+                tx.record(crate::cluster::ops::Record::Extension,&[&eid])?;
                 let loaded = load_extension(tx, &eid, &ceiling)?
                     .ok_or_else(|| Error::internal("extension vanished"))?;
                 Ok(ExtensionSummary::from(&loaded))
@@ -1046,8 +1019,8 @@ async fn http_enable(
                         )?
                         .execute(params![eid2, hash, perms_json, now])?;
                         let ts = tx.tick_hlc()?;
-                        let rev = scope_sync_rev(tx, &scope)?;
-                        if tx.execute("UPDATE extensions SET enabled=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1 AND deleted=0 AND scope='local' AND hlc_ts=?4 AND content_hash=?5",params![eid2,ts,rev,reviewed_version,hash])? != 1 { return Err(Error::conflict("extension changed during approval")); }
+                        check_package_scope(&scope)?;
+                        if tx.execute("UPDATE extensions SET enabled=1, hlc_ts=?2 WHERE id=?1 AND deleted=0 AND scope='local' AND hlc_ts=?3 AND content_hash=?4",params![eid2,ts,reviewed_version,hash])? != 1 { return Err(Error::conflict("extension changed during approval")); }
                         Ok(())
                     },
                     |_, ()| Ok(()),
@@ -1074,8 +1047,9 @@ async fn http_enable(
                 .write(
                     move |tx| {
                         let ts = tx.tick_hlc()?;
-                        let rev = scope_sync_rev(tx, "cluster")?;
-                        if tx.execute("UPDATE extensions SET enabled=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1 AND deleted=0 AND scope='cluster' AND hlc_ts=?4", params![eid2,ts,rev,reviewed_version])? != 1 { return Err(Error::conflict("extension changed during approval")); }
+                        check_package_scope("cluster")?;
+                        if tx.execute("UPDATE extensions SET enabled=1, hlc_ts=?2 WHERE id=?1 AND deleted=0 AND scope='cluster' AND hlc_ts=?3", params![eid2,ts,reviewed_version])? != 1 { return Err(Error::conflict("extension changed during approval")); }
+                        tx.record(crate::cluster::ops::Record::Extension,&[&eid2])?;
                         tx.stage_catalog();
                         Ok(())
                     },
@@ -1132,11 +1106,10 @@ async fn http_disable(
         .write(
             move |tx| {
                 let ts = tx.tick_hlc()?;
-                let rev = scope_sync_rev(tx, &scope)?;
-                tx.prepare_cached(
-                    "UPDATE extensions SET enabled=0, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
-                )?
-                .execute(params![eid, ts, rev])?;
+                check_package_scope(&scope)?;
+                tx.prepare_cached("UPDATE extensions SET enabled=0, hlc_ts=?2 WHERE id=?1")?
+                    .execute(params![eid, ts])?;
+                tx.record(crate::cluster::ops::Record::Extension, &[&eid])?;
                 if scope == "cluster" {
                     tx.stage_catalog();
                 }
@@ -1194,11 +1167,10 @@ async fn http_delete(
                     ));
                 };
                 let ts = tx.tick_hlc()?;
-                let rev = scope_sync_rev(tx, &scope)?;
-                tx.prepare_cached(
-                    "UPDATE extensions SET deleted=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
-                )?
-                .execute(params![eid, ts, rev])?;
+                check_package_scope(&scope)?;
+                tx.prepare_cached("UPDATE extensions SET deleted=1, hlc_ts=?2 WHERE id=?1")?
+                    .execute(params![eid, ts])?;
+                tx.record(crate::cluster::ops::Record::Extension, &[&eid])?;
                 files::replace_files(tx, &eid, &scope, &ts, &BTreeMap::new())?;
                 tx.prepare_cached("DELETE FROM local_ext_trust WHERE ext_id=?1")?
                     .execute([&eid])?;
@@ -1221,7 +1193,7 @@ async fn http_delete(
         let manager = Arc::clone(&app.extensions.private_db);
         tokio::task::spawn_blocking(move || manager.remove_db(&id))
             .await
-            .map_err(|e| Error::internal(e.to_string()))?;
+            .map_err(|e| Error::internal(e.to_string()))??;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1310,7 +1282,7 @@ async fn http_start_service(
     let res = app
         .extensions
         .services
-        .start(&app, id, &ext.pin_node_id, name, spec)
+        .start(&app, &ext, name, spec)
         .await?;
     Ok(Json(res))
 }

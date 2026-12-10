@@ -108,8 +108,16 @@ fn summarize(
     if max > *remaining {
         return Err(Error::bad("skill catalog exceeds its read budget"));
     }
-    let bytes = blobs::read_prefix(conn, &blobs::hex_decode_32(hex)?, PREFIX)?
-        .map_or_else(Bytes::new, |(b, _)| b);
+    let bytes = if md.local_present {
+        let source = blobs::resolve_source(
+            conn,
+            &blobs::BlobSource::revision(current_revision(md)?),
+            crate::media::LOCAL_PRINCIPAL,
+        )?;
+        blobs::read_prefix(conn, &source.hash, PREFIX)?.map_or_else(Bytes::new, |(b, _)| b)
+    } else {
+        Bytes::new()
+    };
     *remaining = remaining.saturating_sub(bytes.len());
     let (display_name, description) = meta(&String::from_utf8_lossy(&bytes), &name);
     Ok(Some(SkillSummary {
@@ -169,8 +177,8 @@ pub fn skills_catalog_fingerprint(skills: &[SkillSummary]) -> String {
     h.finalize().to_hex().to_string()
 }
 
-pub async fn ensure_skills_md_blobs(app: &App) {
-    let _ = ensure_for(app, crate::media::LOCAL_PRINCIPAL).await;
+pub async fn ensure_skills_md_blobs(app: &App) -> Result<()> {
+    ensure_for(app, crate::media::LOCAL_PRINCIPAL).await
 }
 
 async fn ensure_for(app: &App, principal: &str) -> Result<()> {
@@ -198,10 +206,9 @@ async fn ensure_for(app: &App, principal: &str) -> Result<()> {
         })
         .await?;
     for (rev, hash) in missing {
-        let _ = app
-            .cluster
+        app.cluster
             .ensure_blob_ref("revision", rev.as_str(), "", hash)
-            .await;
+            .await?;
     }
     Ok(())
 }

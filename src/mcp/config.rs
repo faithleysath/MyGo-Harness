@@ -548,8 +548,8 @@ fn save(
             "INSERT INTO mcp_servers(
                 id,name,name_ts,description,description_ts,enabled,enabled_ts,shared,transport,
                 allowed_tools,allowed_tools_ts,config_json,headers_json,timeout_ms,timeout_ts,revision,
-                headers_epoch_ts,headers_ts,auth_config_ts,oauth_epoch_ts,oauth_ts,deleted,sync_rev
-             ) VALUES(?1,?2,?10,?3,?10,?4,?10,0,?5,?6,?10,?7,?8,?9,?10,1,?10,?10,?10,?10,?10,0,0)",
+                headers_epoch_ts,headers_ts,auth_config_ts,oauth_epoch_ts,oauth_ts,deleted
+             ) VALUES(?1,?2,?10,?3,?10,?4,?10,0,?5,?6,?10,?7,?8,?9,?10,1,?10,?10,?10,?10,?10,0)",
             params![
                 new_id,
                 c.name,
@@ -579,17 +579,12 @@ fn save(
     };
     ensure_name_available(tx, &c.name, id)?;
     let ts = tx.tick_hlc()?;
-    let sync_rev = if c.shared {
-        crate::cluster::ledger::next_catalog_rev(tx)?
-    } else {
-        0
-    };
     let promoted_to_shared = old.as_ref().is_some_and(|s| !s.cfg.shared && c.shared);
     let sql = "INSERT INTO mcp_servers(
             id,name,name_ts,description,description_ts,enabled,enabled_ts,shared,transport,
             allowed_tools,allowed_tools_ts,config_json,headers_json,timeout_ms,timeout_ts,revision,
-            headers_epoch_ts,headers_ts,auth_config_ts,oauth_epoch_ts,oauth_ts,deleted,sync_rev
-        ) VALUES(?1,?2,?11,?3,?11,?4,?11,?5,?6,?7,?11,?8,?9,?10,?11,1,?11,?11,?11,?11,?11,0,?12)
+            headers_epoch_ts,headers_ts,auth_config_ts,oauth_epoch_ts,oauth_ts,deleted
+        ) VALUES(?1,?2,?11,?3,?11,?4,?11,?5,?6,?7,?11,?8,?9,?10,?11,1,?11,?11,?11,?11,?11,0)
         ON CONFLICT(id) DO UPDATE SET
             name=excluded.name,
             name_ts=CASE WHEN mcp_servers.shared < excluded.shared OR mcp_servers.name != excluded.name THEN ?11 ELSE mcp_servers.name_ts END,
@@ -606,15 +601,14 @@ fn save(
             timeout_ms=excluded.timeout_ms,
             timeout_ts=CASE WHEN mcp_servers.shared < excluded.shared OR mcp_servers.timeout_ms != excluded.timeout_ms THEN ?11 ELSE mcp_servers.timeout_ts END,
             revision=mcp_servers.revision+1,
-            headers_epoch_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?14 THEN ?11 WHEN ?13 THEN mcp_servers.auth_config_ts ELSE mcp_servers.headers_epoch_ts END,
-            headers_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?14 OR ?13 THEN ?11 ELSE mcp_servers.headers_ts END,
-            auth_config_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?14 THEN ?11 ELSE mcp_servers.auth_config_ts END,
-            oauth_epoch_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?14 THEN ?11 ELSE mcp_servers.oauth_epoch_ts END,
-            oauth_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?14 THEN ?11 ELSE mcp_servers.oauth_ts END,
-            sync_rev=excluded.sync_rev
+            headers_epoch_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 THEN ?11 WHEN ?12 THEN mcp_servers.auth_config_ts ELSE mcp_servers.headers_epoch_ts END,
+            headers_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 OR ?12 THEN ?11 ELSE mcp_servers.headers_ts END,
+            auth_config_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 THEN ?11 ELSE mcp_servers.auth_config_ts END,
+            oauth_epoch_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 THEN ?11 ELSE mcp_servers.oauth_epoch_ts END,
+            oauth_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 THEN ?11 ELSE mcp_servers.oauth_ts END
         WHERE mcp_servers.deleted=0
         RETURNING id";
-    let id = tx.query_row(
+    let id: McpServerId = tx.query_row(
         sql,
         params![
             id,
@@ -628,7 +622,6 @@ fn save(
             headers_doc,
             c.timeout_ms,
             ts,
-            sync_rev,
             headers_changed,
             auth_config_changed,
         ],
@@ -643,6 +636,7 @@ fn save(
         )?;
     }
     if c.shared {
+        tx.record(crate::cluster::ops::Record::Mcp, &[id.as_str()])?;
         tx.stage_catalog();
     }
     let info = by_id(tx, id)?;
@@ -690,9 +684,11 @@ async fn patch_server(
     app.db
         .call(move |s| {
             let tx = s.conn.transaction()?;
+            let before = tx.total_changes();
             let mut staged = crate::cluster::ledger::StagedSignals::default();
             let res = {
                 let mut db_tx = crate::store::DbTx {
+                    journal: Some(&s.journal),
                     conn: &tx,
                     node_id: &s.local_node_id,
                     hlc: &mut s.hlc,
@@ -703,6 +699,7 @@ async fn patch_server(
             };
             let (value, cancel_login) = res
                 .and_then(|v| {
+                    crate::store::advance_commit_seq(&tx, before)?;
                     tx.commit()?;
                     Ok(v)
                 })

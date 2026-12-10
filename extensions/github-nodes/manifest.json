@@ -14,7 +14,8 @@
     "nodes.kind",
     "http.outbound",
     "codemode.module",
-    "ui.panel"
+    "ui.panel",
+    "mygo.api"
   ],
   "node_kinds": [
     {

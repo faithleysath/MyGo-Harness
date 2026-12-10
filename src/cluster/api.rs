@@ -45,6 +45,7 @@ pub fn routes() -> Router<App> {
         .route("/cluster/root/revoke-admin", post(root_revoke_admin))
         .route("/cluster/root/override-node", post(root_override_node))
         .route("/cluster/sync", post(sync_now))
+        .route("/cluster/compact-epoch", post(compact_epoch))
 }
 
 fn no_store_json<T: Serialize>(status: StatusCode, body: T) -> Response {
@@ -158,7 +159,7 @@ fn load_self_gov_summary(
 async fn load_cluster_status(app: &App) -> Result<Value> {
     let online_set: HashSet<String> = app.cluster.net.online_peer_ids().into_iter().collect();
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let (local, gov_rev, peers, gov_nodes, admins, self_gov_summary, hlc_drift_ms) = app
+    let (local, gov_rev, peers, gov_nodes, admins, self_gov_summary, hlc_drift_ms,watermarks) = app
         .db
         .call(move |s| {
             let local = load_local_node(&s.conn)?;
@@ -174,6 +175,14 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             let self_gov_summary =
                 load_self_gov_summary(&s.conn, &local, &ceiling, &admins, self_gov)?;
             let drift = s.hlc_drift_ms();
+            let rights=crate::delegation::current()?.data_scopes.intersect(&self_gov_summary.acl.data);
+            let mut watermarks=HashMap::<String,BTreeMap<String,Value>>::new();
+            let mut stmt=s.conn.prepare_cached("SELECT writer_id,scope,epoch,applied_seq FROM sync_watermarks w WHERE epoch=coalesce((SELECT max(epoch) FROM sync_epochs e WHERE e.scope=w.scope),1)")?;
+            let mut rows=stmt.query([])?;
+            while let Some(row)=rows.next()? {
+                let scope:String=row.get(1)?;
+                if match scope.as_str() {"catalog"=>rights.catalog_read,"secrets"=>rights.secrets_read,"workspace"|"calls"=>rights.sessions_read,_=>false} {watermarks.entry(row.get(0)?).or_default().insert(scope,json!({"epoch":row.get::<_,i64>(2)?,"applied_seq":row.get::<_,i64>(3)?}));}
+            }
             Ok((
                 local,
                 gov_rev,
@@ -181,7 +190,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                 gov_nodes,
                 admins,
                 self_gov_summary,
-                drift,
+                drift,watermarks,
             ))
         })
         .await?;
@@ -235,8 +244,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             "last_sync_at": st.as_ref().and_then(|v| v.last_sync_at),
             "last_sync_duration_ms": st.as_ref().and_then(|v| v.last_sync_duration_ms),
             "last_sync_error": st.and_then(|v| v.last_sync_error),
-            "catalog_rev_cursor": gov_rec.as_ref().filter(|g| g.is_active()).and_then(|g|
-                app.cluster.sync.catalog_cursor_rev(&p.node_id, local.membership_gen, &self_gov_summary.acl.data, &g.acl.data)),
+            "watermarks": watermarks.get(&p.node_id).cloned().unwrap_or_default(),
         });
         let (iroh_endpoint_id, preset, acl, expires_at, revoked) = match gov_rec {
             Some(g) => (
@@ -340,7 +348,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                         "last_sync_at": null,
                         "last_sync_duration_ms": null,
                         "last_sync_error": null,
-                        "catalog_rev_cursor": null,
+                        "watermarks": {},
                     },
                 }),
             ),
@@ -427,6 +435,7 @@ struct InitClusterBody {
 }
 
 async fn init_cluster(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<InitClusterBody>,
 ) -> Result<Response> {
@@ -503,10 +512,19 @@ struct JoinBody {
     token: String,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    import_existing: bool,
 }
 
-async fn join(State(app): State<App>, Json(body): Json<JoinBody>) -> Result<Json<Value>> {
-    let outcome = app.cluster.join_with_token(body.token, body.force).await?;
+async fn join(
+    _: crate::delegation::DirectAdmin,
+    State(app): State<App>,
+    Json(body): Json<JoinBody>,
+) -> Result<Json<Value>> {
+    let outcome = app
+        .cluster
+        .join_with_token(body.token, body.force, body.import_existing)
+        .await?;
     Ok(Json(json!({
         "joined": true,
         "cluster_id": outcome.cluster_id,
@@ -525,7 +543,7 @@ async fn join(State(app): State<App>, Json(body): Json<JoinBody>) -> Result<Json
     })))
 }
 
-async fn leave(State(app): State<App>) -> Result<Json<Value>> {
+async fn leave(_: crate::delegation::DirectAdmin, State(app): State<App>) -> Result<Json<Value>> {
     let _ = app.cluster.leave_cluster().await?;
     Ok(Json(load_cluster_status(&app).await?))
 }
@@ -703,6 +721,26 @@ async fn root_override_node(
         .root_override_node(mnemonic, body.node_id, state)
         .await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CompactBody {
+    admin_passphrase: Option<String>,
+}
+
+async fn compact_epoch(
+    _: crate::delegation::DirectAdmin,
+    State(app): State<App>,
+    body: Option<Json<CompactBody>>,
+) -> Result<Json<Value>> {
+    let pass = body.and_then(|b| b.0.admin_passphrase).map(Zeroizing::new);
+    let epoch = app
+        .workers
+        .spawn(async move { app.cluster.compact_epoch(pass).await })
+        .await
+        .map_err(|_| Error::internal("epoch coordinator stopped"))??;
+    Ok(Json(json!({"epoch":epoch})))
 }
 
 #[derive(Deserialize, Default)]

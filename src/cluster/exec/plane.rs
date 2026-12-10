@@ -23,7 +23,7 @@ use crate::{
         identity::{ResolvedNode, get_peer, resolve_node_target},
         ledger::branch_complete,
         net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
-        sync::{SyncEngine, workspace_sync_unavailable},
+        sync::SyncEngine,
     },
     events::Hub,
     id::{BranchId, EntryId, InboxId, McpServerId, MessageId},
@@ -690,8 +690,25 @@ impl ExecPlane {
                             format!("target node '{}' is offline", peer.name),
                         ));
                     }
-                    // A remote run cannot verify the initiating node's inbox and sealed inputs yet.
-                    Err(workspace_sync_unavailable())
+                    let ctx = crate::delegation::current()?.checked(app).await?;
+                    if ctx.is_remote() {
+                        return Err(Error::forbidden("multi-hop execution is forbidden"));
+                    }
+                    ctx.require_exec()?;
+                    let anchor = self
+                        .db
+                        .call(move |s| crate::agent::RunAnchor::read(&s.conn, bid))
+                        .await?;
+                    let req = ExecReq::StartRun {
+                        branch_id: bid,
+                        target: peer.node_id.clone(),
+                        anchor,
+                        delegation: Box::new(ctx),
+                    };
+                    decode_remote_branch(
+                        self.exec_rpc(&peer.node_id, &req, EXEC_OP_TIMEOUT).await?,
+                        "StartRun",
+                    )
                 }
             }
         } else {
@@ -1087,7 +1104,15 @@ impl ExecPlane {
             }
             if !ahead_peers.is_empty() {
                 claim_guard.release_now().await;
-                return Err(workspace_sync_unavailable());
+                for peer in &ahead_peers {
+                    self.sync.catch_up(peer).await?;
+                }
+                if attempt + 1 < max_attempts {
+                    continue;
+                }
+                return Err(Error::conflict(
+                    "peer branch heads changed during occupancy check",
+                ));
             }
             if let Some(holder) = retry_by_claim {
                 claim_guard.release_now().await;

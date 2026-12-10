@@ -31,13 +31,14 @@ function resolveTarget(data) {
   return { owner, repo, number, apiBase };
 }
 
-function buildHeaders() {
+function buildHeaders(apiBase) {
   const headers = {
     Accept: "application/vnd.github+json",
     "User-Agent": "MyGo-Harness-GitHub-Nodes/1.0",
   };
   const tok = ext.config && typeof ext.config.token === "string" ? ext.config.token.trim() : "";
-  if (tok) headers.Authorization = `Bearer ${tok}`;
+  const approvedBase = String(ext.config?.api_base || "https://api.github.com").trim().replace(/\/+$/, "");
+  if (tok && apiBase === approvedBase) headers.Authorization = `Bearer ${tok}`;
   return headers;
 }
 
@@ -48,7 +49,7 @@ async function fetchFromGitHub(subKind, data) {
   }
   const seg = subKind === "pr" ? "pulls" : "issues";
   const url = `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${seg}/${number}`;
-  const resp = await ext.http.request(url, { method: "GET", headers: buildHeaders(), timeout_ms: 15000 });
+  const resp = await ext.http.request(url, { method: "GET", headers: buildHeaders(apiBase), timeout_ms: 15000 });
   if (!resp || !resp.ok || !resp.json) {
     const msg =
       (resp && resp.json && resp.json.message) ||
@@ -84,23 +85,23 @@ async function fetchFromGitHub(subKind, data) {
   });
   const prefix = subKind === "pr" ? "PR" : "Issue";
   const title = j.title ? `#${number} ${String(j.title)}` : `${prefix} ${owner}/${repo}#${number}`;
-  return { title, props: nextData, data: nextData };
+  return { title, props: nextData };
 }
 
 async function refresh_node(ctx) {
-  const node = (ctx && (ctx.block || ctx.node)) || {};
+  const node = ctx?.node || {};
   const subKind = (ctx && ctx.kind) || "pr";
-  return await fetchFromGitHub(subKind, node.props || node.data || {});
+  return await fetchFromGitHub(subKind, node.props || {});
 }
 
 async function handle_action(ctx) {
-  const node = (ctx && (ctx.block || ctx.node)) || {};
+  const node = ctx?.node || {};
   const subKind = (ctx && ctx.kind) || "pr";
   const action = String((ctx && ctx.action) || "");
   const args = (ctx && ctx.args) || {};
 
   if (action === "set_ref") {
-    let nextData = Object.assign({}, node.props || node.data || {});
+    let nextData = Object.assign({}, node.props || {});
     if (args.ref) {
       const parsed = parseRef(args.ref);
       if (!parsed) throw new Error("Expected owner/repo#123 or GitHub PR/Issue URL");
@@ -127,7 +128,7 @@ async function handle_action(ctx) {
           warning: nextData.sync_error,
           patch: {
             title: `${nextData.owner}/${nextData.repo}#${nextData.number}`,
-            data: nextData,
+            props: nextData,
           },
         };
       }
@@ -137,7 +138,7 @@ async function handle_action(ctx) {
       refreshed: false,
       patch: {
         title: `${nextData.owner}/${nextData.repo}#${nextData.number}`,
-        data: nextData,
+        props: nextData,
       },
     };
   }
@@ -145,12 +146,12 @@ async function handle_action(ctx) {
   if (action === "post_comment") {
     const body = String(args.body || "").trim();
     if (!body) throw new Error("Comment body cannot be empty");
-    const { owner, repo, number, apiBase } = resolveTarget(node.props || node.data || {});
+    const { owner, repo, number, apiBase } = resolveTarget(node.props || {});
     if (!owner || !repo || !number) throw new Error("Missing owner/repo/number");
     const url = `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments`;
     const resp = await ext.http.request(url, {
       method: "POST",
-      headers: buildHeaders(),
+      headers: buildHeaders(apiBase),
       body: { body },
       timeout_ms: 15000,
     });
@@ -164,9 +165,9 @@ async function handle_action(ctx) {
 }
 
 function format_context(ctx) {
-  const node = (ctx && (ctx.block || ctx.node)) || {};
+  const node = ctx?.node || {};
   const subKind = (ctx && ctx.kind) || "pr";
-  const d = node.props || node.data || {};
+  const d = node.props || {};
   const label = subKind === "pr" ? "GitHub Pull Request" : "GitHub Issue";
   const repoRef = d.owner && d.repo && d.number ? `${d.owner}/${d.repo}#${d.number}` : d.ref || "(unconfigured)";
   const lines = [`# ${label}: ${node.title || repoRef}`];

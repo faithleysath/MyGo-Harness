@@ -77,6 +77,7 @@ pub(super) fn insert_plan(
         .ok_or_else(|| Error::internal("missing compiled segments"))?;
     let hash = blobs::store_prepared(tx, blob)?;
     tx.prepare_cached("INSERT INTO input_plans(id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,deps_fingerprint,est_input_tokens,state,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![frozen.id,bid,d.base.head,json!(d.base.inbox),d.settings.model_id,d.settings.protocol,VERSION,hash.as_slice(),d.fingerprint,d.wire.est_tokens() as i64,if expires.is_some(){"staged"}else{"committed"},expires,now])?;
+    tx.record(crate::cluster::ops::Record::Plan, &[frozen.id.as_str()])?;
     let root = blobs::ResolvedBlobRef {
         hash,
         byte_len: blob.len() as i64,
@@ -134,6 +135,21 @@ pub(super) fn input_authority(
         )?;
         if let Some(who) = who {
             contributors.insert(who);
+        }
+    }
+    if let Some(head) = base.head {
+        let writer: String = conn.query_row(
+            "SELECT replica_writer FROM messages WHERE id=?",
+            [head],
+            |r| r.get(0),
+        )?;
+        if !writer.is_empty() {
+            ctx.intersect(&crate::delegation::DelegationContext::remote(
+                conn,
+                &writer,
+                &ctx.target_node_id,
+                ceiling,
+            )?)?;
         }
     }
     if base.inbox.is_empty()
@@ -196,6 +212,7 @@ pub(crate) fn begin_attempt(
         if changed != 1 {
             return Err(Error::conflict("staged plan expired or was sent"));
         }
+        tx.record(crate::cluster::ops::Record::Plan, &[id.as_str()])?;
     } else {
         insert_plan(tx, bid, &frozen, &media, None, now)?;
     }
@@ -265,7 +282,12 @@ fn retry_with(
     principal: &str,
     ceiling: &LocalCapCeiling,
 ) -> Result<model::Input> {
-    let (no,outcome,mut delegation):(i64,String,Value)=tx.prepare_cached("SELECT attempt_no,outcome,delegation_json FROM runs WHERE branch_id=? AND plan_id=? ORDER BY attempt_no DESC LIMIT 1")?.query_row((bid,pid),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (no,outcome,mut delegation,executor):(i64,String,Value,String)=tx.prepare_cached("SELECT attempt_no,outcome,delegation_json,CASE WHEN replica_writer='' THEN origin_node_id ELSE '' END FROM runs WHERE branch_id=? AND plan_id=? ORDER BY attempt_no DESC LIMIT 1")?.query_row((bid,pid),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    if executor != tx.node_id {
+        return Err(Error::conflict(
+            "retry the frozen run on its original executor",
+        ));
+    }
     if !matches!(outcome.as_str(), "unknown" | "error" | "cancelled") {
         return Err(Error::conflict("run is already running or completed"));
     }
@@ -322,6 +344,7 @@ fn open(
     }
     let end = crate::store::max_context_position(tx, bid)?;
     tx.prepare_cached("INSERT INTO runs(id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot) VALUES(?,?,?,?,?,?,?,'running',?,?,?,?,?)")?.execute(params![run,bid,pid,delegation,no,end,tx.node_id,d.settings.model_id,d.settings.effort,d.settings.cache_ttl,now,pricing])?;
+    tx.record(crate::cluster::ops::Record::Run, &[run.as_str()])?;
     Ok(model::Input {
         call_id: run,
         plan_id: pid,

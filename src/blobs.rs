@@ -150,6 +150,62 @@ pub(crate) async fn prepare_blocks(chunks: Vec<Bytes>) -> Result<PreparedBlob> {
     .map_err(|e| Error::internal(format!("blob preparation failed: {e}")))
 }
 
+/// Hold large transfers outside the heap until all scoped chunks arrive. The private
+/// temporary file disappears on cancellation, digest mismatch, or successful sealing.
+pub(crate) async fn prepare_transfer(
+    stream: impl futures_util::Stream<Item = Result<Vec<u8>>>,
+    hash: [u8; 32],
+    len: i64,
+) -> Result<PreparedBlob> {
+    use futures_util::{StreamExt, TryStreamExt};
+    use std::io::{Read, Seek};
+    use tokio::io::AsyncWriteExt;
+    let total = usize::try_from(len)
+        .ok()
+        .filter(|n| *n <= MAX_BLOB_BYTES)
+        .ok_or_else(|| Error::bad("invalid blob transfer size"))?;
+    if total <= 2 * 1024 * 1024 {
+        return prepare_chunks(stream.map_ok(Bytes::from).try_collect().await?, hash, len).await;
+    }
+    let file = tokio::task::spawn_blocking(tempfile::tempfile)
+        .await
+        .map_err(|e| Error::internal(e.to_string()))??;
+    let mut file = tokio::fs::File::from_std(file);
+    let mut count = 0;
+    tokio::pin!(stream);
+    while let Some(piece) = stream.next().await {
+        let piece = piece?;
+        if piece.len() > total - count {
+            return Err(Error::bad("blob exceeds declared length"));
+        }
+        file.write_all(&piece).await?;
+        count += piece.len();
+    }
+    if count != total {
+        return Err(Error::conflict("blob transfer incomplete"));
+    }
+    file.flush().await?;
+    let mut file = file.into_std().await;
+    let permit = budget(total)?;
+    let worker = HASH_WORKERS
+        .acquire()
+        .await
+        .map_err(|_| Error::internal("hash worker stopped"))?;
+    tokio::task::spawn_blocking(move || {
+        let _worker = worker;
+        file.rewind()?;
+        let mut bytes = vec![0; total];
+        file.read_exact(&mut bytes)?;
+        let blob = seal(vec![Bytes::from(bytes)], total, permit);
+        if blob.hash() != &hash {
+            return Err(Error::bad("transferred bytes differ from declared digest"));
+        }
+        Ok(blob)
+    })
+    .await
+    .map_err(|e| Error::internal(e.to_string()))?
+}
+
 pub async fn prepare_chunks(
     chunks: Vec<Bytes>,
     expected_hash: [u8; 32],
@@ -500,6 +556,7 @@ pub fn put_ref(
             "revision" | "message_part" | "snapshot" | "plan",
             "workspace"
         ) | ("ext_file", "catalog" | "local")
+            | ("epoch", "local")
     ) {
         return Err(Error::bad("invalid durable blob owner or scope"));
     }
@@ -546,12 +603,15 @@ pub(crate) fn insert_ref(
         .exists(params![kind,owner,slot,&blob.hash,blob.byte_len,&blob.mime_type,&blob.filename,scope,expires,creator])? {
         return Err(Error::conflict("blob reference slot is already bound"));
     }
+    if changed != 0 && scope == "workspace" && kind != "revision" {
+        tx.record(crate::cluster::ops::Record::BlobRef, &[kind, owner, slot])?;
+    }
     tx.staged.attachment_presence_changed |= !present && changed != 0;
     Ok(())
 }
 
 pub fn has_missing_blobs(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM blob_refs r WHERE (r.expires_at IS NULL OR r.expires_at>?1)
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_revision_bytes LIMIT 1) OR EXISTS(SELECT 1 FROM blob_refs r WHERE (r.expires_at IS NULL OR r.expires_at>?1)
         AND NOT EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len))")?
         .query_row([crate::utc::now_ms()], |row| row.get(0))
 }

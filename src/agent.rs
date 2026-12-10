@@ -8,7 +8,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     sync::{Arc, Mutex},
@@ -39,6 +39,26 @@ struct StartRunBody {
     #[serde(default)]
     preview_fingerprint: Option<String>,
 }
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct RunAnchor {
+    head: Option<MessageId>,
+    pending: Vec<crate::id::InboxId>,
+    selection: String,
+    destination: String,
+}
+impl RunAnchor {
+    pub fn read(conn: &rusqlite::Connection, bid: BranchId) -> Result<Self> {
+        let (selection,destination):(String,String)=conn.query_row("SELECT json_array(b.selection_ts,b.attached_extensions_ts,b.directory_ts,m.id,m.model_key,p.protocol),p.base_url FROM branches b JOIN llm_models m ON m.id=b.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE b.id=? AND b.deleted=0 AND p.archived_at IS NULL AND m.archived_at IS NULL",[bid],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        Ok(Self {
+            head: crate::graph::single_head(conn, bid)?,
+            pending: store::pending_ids(conn, bid)?,
+            selection,
+            destination: blake3::hash(destination.as_bytes()).to_hex().to_string(),
+        })
+    }
+}
+tokio::task_local! {pub(crate) static REMOTE_ANCHOR:RunAnchor;}
+
 #[derive(Clone)]
 struct StartIntent {
     selection: crate::plans::Selection,
@@ -166,7 +186,7 @@ impl App {
                                 s.status(bid, "paused", &msg)?;
                             } else if s.presence.remote_owner(bid).is_none() {
                                 let now = crate::utc::now_ms();
-                                let _ = s.tx().set_branch_local_status(bid, "paused", &msg, now);
+                                let _ = s.transaction(|tx|tx.set_branch_local_status(bid, "paused", &msg, now));
                                 s.refresh_local_presence_with(
                                     bid,
                                     BranchStatus::Paused,
@@ -250,6 +270,7 @@ impl App {
         };
         let review_fingerprint = prepared.as_ref().map(|plan| plan.fingerprint().to_owned());
         let ceiling = self.cluster.net.local_cap_ceiling().clone();
+        let anchor = REMOTE_ANCHOR.try_with(Clone::clone).ok();
         let requested_by = principal.clone();
         let worker = self.clone();
         let result = self
@@ -258,6 +279,11 @@ impl App {
                 bid,
                 ticket,
                 move |conn, active| {
+                    if let Some(anchor) = anchor
+                        && anchor != RunAnchor::read(conn, bid)?
+                    {
+                        return Err(Error::conflict("remote input changed since start request"));
+                    }
                     if verify_standalone {
                         let has_peers: bool = conn.query_row(
                             "SELECT EXISTS(SELECT 1 FROM cluster_peers)",
@@ -483,6 +509,7 @@ fn persist_step_state(
              WHERE id=?1",
         )?
         .execute((bid, state, now, status_ts, err_override))?;
+        conn.record(crate::cluster::ops::Record::Branch, &[bid.as_str()])?;
         conn.stage_catalog();
     } else {
         conn.set_branch_local_status(bid, "running", "", now)?;
@@ -521,13 +548,15 @@ async fn finish_fallback_report(
     if let Some(report) = report {
         let _ = db
             .call(move |s| {
-                report.lock().unwrap().finish(
-                    &mut s.tx(),
-                    call_id,
-                    "error",
-                    Some("upstream completed but local output did not commit"),
-                    finished_at,
-                )
+                s.transaction(|tx| {
+                    report.lock().unwrap().finish(
+                        tx,
+                        call_id,
+                        "error",
+                        Some("upstream completed but local output did not commit"),
+                        finished_at,
+                    )
+                })
             })
             .await;
     }
@@ -567,6 +596,9 @@ pub async fn pause(
     Path(bid): Path<BranchId>,
     Query(q): Query<Pause>,
 ) -> Result<Json<Branch>> {
+    if !crate::delegation::current()?.can_exec_control {
+        return Err(Error::forbidden("exec.control required"));
+    }
     app.exec
         .pause_run(&app, bid, matches!(q.mode, PauseMode::Hard))
         .await
@@ -764,7 +796,7 @@ impl App {
                 if self.exec.presence().has_null_attachments() {
                     self.cluster.ensure_branch_blobs(bid).await?;
                 }
-                crate::vfs::ensure_skills_md_blobs(self).await;
+                crate::vfs::ensure_skills_md_blobs(self).await?;
                 let direct = crate::plans::Selection::default();
                 let mut round = 0;
                 loop {
@@ -861,7 +893,9 @@ impl App {
                 };
                 self.db
                     .call(move |s| {
-                        report.finish(&mut s.tx(), call_id, status, reason.as_deref(), finished_at)
+                        s.transaction(|tx| {
+                            report.finish(tx, call_id, status, reason.as_deref(), finished_at)
+                        })
                     })
                     .await?;
                 None

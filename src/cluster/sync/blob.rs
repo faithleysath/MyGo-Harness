@@ -1,5 +1,4 @@
-use axum::body::Bytes;
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, stream};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +31,7 @@ impl ScopedBlobRef {
 
     // A reference can precede its owner during sync. Only a live, exportable owner is proof.
     fn check_owner(&self, conn: &Connection, principal: &str) -> Result<()> {
+        if matches!(self.scope.as_str(),"workspace"|"catalog") && conn.prepare_cached("SELECT 1 FROM blob_refs r INDEXED BY blob_refs_by_hash WHERE r.blob_hash=?1 AND r.owner_kind IN ('op','epoch_source') AND r.scope=?2 AND r.byte_len=?3 AND r.slot=json_array(?4,?5,?6) LIMIT 1")?.exists(params![self.hash,self.scope,self.byte_len,self.source.owner_kind,self.source.owner_id,self.source.slot])? {return Ok(());}
         if matches!(self.source.owner_kind.as_str(), "message_part" | "revision") {
             let owner = blobs::resolve_source(conn, &self.source, principal)?;
             if self.scope != "workspace"
@@ -108,6 +108,115 @@ impl SyncEngine {
             .await
     }
 
+    // A replicated source may name bytes previously known only to this receiver. Require the
+    // authenticated writer to demonstrate possession before making the new source readable.
+    pub(super) async fn verify_source_bytes(
+        &self,
+        peer: &str,
+        mgen: i64,
+        source: blobs::BlobSource,
+        scope: &str,
+        hash: [u8; 32],
+        byte_len: i64,
+    ) -> Result<blobs::PreparedBlob> {
+        if !(0..=blobs::MAX_BLOB_BYTES as i64).contains(&byte_len) {
+            return Err(Error::bad("invalid revision size"));
+        }
+        let total = byte_len as usize;
+        let units = (total + total.min(RPC_BODY_MAX * MAX_CHUNK_CONCURRENCY))
+            .div_ceil(RPC_BYTE_UNIT)
+            .max(1);
+        let _budget = self
+            .acquire_staging_budget(units as u32, "revision")
+            .await?;
+        let proof = ScopedBlobRef {
+            source,
+            hash,
+            scope: scope.into(),
+            byte_len,
+        };
+        let chunks = ordered_chunks(total, |offset, len| {
+            let proof = proof.clone();
+            async move {
+                let (reply, bytes) = self
+                    .rpc(
+                        peer,
+                        mgen,
+                        &RpcReq::GetBlobChunk {
+                            proof,
+                            offset: offset as u64,
+                            len: len as u32,
+                        },
+                        RPC_TIMEOUT_DATA,
+                    )
+                    .await?;
+                if !matches!(reply, RpcResp::BlobChunk) {
+                    return Err(Error::bad("unexpected blob response"));
+                }
+                Ok(bytes)
+            }
+        });
+        blobs::prepare_transfer(chunks, hash, byte_len).await
+    }
+
+    pub(crate) async fn hydrate_pending_revision(
+        &self,
+        rev: crate::id::RevisionId,
+        principal: String,
+    ) -> Result<()> {
+        let hash=self.db.call(move|s|{blobs::require_workspace_read(&s.conn,&principal)?;Ok(s.conn.prepare_cached("SELECT p.blob_hash FROM pending_revision_bytes p JOIN entry_revisions r ON r.id=p.revision_id JOIN entries e ON e.id=r.entry_id WHERE p.revision_id=? AND e.deleted=0")?.query_row([rev],|r|r.get::<_,[u8;32]>(0)).optional()?)}).await?;
+        if let Some(hash) = hash {
+            self.ensure_blob_ref("revision", rev.as_str(), "", hash)
+                .await?;
+        }
+        Ok(())
+    }
+    async fn materialize_revision(
+        &self,
+        rev: crate::id::RevisionId,
+        hash: [u8; 32],
+        mgen: i64,
+    ) -> Result<bool> {
+        let pending=self.db.call(move |s|Ok(s.conn.prepare_cached("SELECT source_node_id,byte_len,mime_type,filename FROM pending_revision_bytes WHERE revision_id=? AND blob_hash=?")?.query_row((rev,hash),|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?)).await?;
+        let Some((writer, byte_len, mime_type, filename)) = pending else {
+            return Ok(false);
+        };
+        let mut peers = self.net.online_peer_ids();
+        peers.sort_by_key(|p| *p != writer);
+        for peer in peers {
+            let (local, remote) = self.load_peer_sync_scopes(&peer, mgen).await?;
+            if !local.sessions_read || !remote.sessions_read {
+                continue;
+            }
+            let Ok(bytes) = self
+                .verify_source_bytes(
+                    &peer,
+                    mgen,
+                    blobs::BlobSource::revision(rev),
+                    "workspace",
+                    hash,
+                    byte_len,
+                )
+                .await
+            else {
+                continue;
+            };
+            let ceiling = self.net.local_cap_ceiling().clone();
+            return self.db.write(move|tx|{
+                assert_membership_gen(tx,mgen)?;
+                let (local,remote)=super::catalog_scopes(tx,&peer,&ceiling)?;
+                if !local.sessions_read || !remote.sessions_read{return Err(Error::forbidden("workspace scope revoked during hydration"));}
+                if tx.execute("DELETE FROM pending_revision_bytes WHERE revision_id=? AND blob_hash=?",(rev,hash))?!=1 {return Err(Error::conflict("pending revision changed"));}
+                blobs::store_prepared(tx,&bytes)?;
+                blobs::put_ref(tx,"revision",rev.as_str(),"",&blobs::ResolvedBlobRef{hash,byte_len,mime_type,filename},"workspace")?;
+                tx.staged.attachment_presence_changed=true;Ok(true)
+            },|_,v|Ok(v)).await;
+        }
+        Err(Error::conflict(
+            "no online holder supplied the authorized revision bytes",
+        ))
+    }
+
     pub async fn ensure_blob_ref(
         &self,
         owner_kind: &str,
@@ -125,6 +234,14 @@ impl SyncEngine {
             .get_or_insert_with(&hash, || tokio::sync::Mutex::new(()));
         let _guard = lock.lock().await;
         let mgen = self.net.membership_gen();
+        if owner_kind == "revision"
+            && slot.is_empty()
+            && self
+                .materialize_revision(owner_id.parse().map_err(Error::bad)?, hash, mgen)
+                .await?
+        {
+            return Ok(());
+        }
         let missing = self.db.call(move |s| {
             assert_membership_gen(&s.conn, mgen)?;
             let (scope, byte_len): (String, i64) = s.conn.prepare_cached(
@@ -210,11 +327,8 @@ impl SyncEngine {
                 }
                 Err(Error::conflict("blob source unavailable during transfer"))
             }
-        })
-        .map_ok(Bytes::from)
-        .try_collect::<Vec<_>>()
-        .await?;
-        let prepared = blobs::prepare_chunks(chunks, hash, proof.byte_len).await?;
+        });
+        let prepared = blobs::prepare_transfer(chunks, hash, proof.byte_len).await?;
         let ceiling = self.net.local_cap_ceiling().clone();
         self.db
             .write(

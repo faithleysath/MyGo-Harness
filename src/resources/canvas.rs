@@ -241,6 +241,7 @@ pub fn create_placement(tx: &mut DbTx<'_>, input: &PlacementInput) -> Result<Pla
         "INSERT INTO placements(id,directory_id,target_kind,target_id,x,y,w,h,collapsed,color,hlc_ts)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
     )?.execute(params![id,directory_key(&input.directory_id),input.target_kind,input.target_id,input.x,input.y,input.w,input.h,input.collapsed,input.color,ts])?;
+    tx.record(crate::cluster::ops::Record::Placement, &[id.as_str()])?;
     placement(tx.conn, id)
 }
 
@@ -317,6 +318,7 @@ async fn patch_placement(
                     p.color,
                     p.hlc_ts
                 ])?;
+                tx.record(crate::cluster::ops::Record::Placement, &[id.as_str()])?;
                 Ok(p)
             },
             publish_placement,
@@ -340,6 +342,7 @@ async fn delete_placement(
                     "UPDATE placements SET deleted=1,hlc_ts=?2 WHERE id=?1 AND deleted=0",
                 )?
                 .execute(params![id, ts])?;
+                tx.record(crate::cluster::ops::Record::Placement, &[id.as_str()])?;
                 Ok(p)
             },
             publish_placement,
@@ -413,6 +416,7 @@ async fn post_link(
                 "INSERT INTO canvas_links(id,directory_id,from_placement_id,to_placement_id,label,hlc_ts)
                  VALUES(?1,?2,?3,?4,?5,?6)",
             )?.execute(params![id, dir, input.from_placement_id, input.to_placement_id, input.label, ts])?;
+            tx.record(crate::cluster::ops::Record::Link,&[id.as_str()])?;
             link(tx.conn, id)
         },
         publish_link,
@@ -451,6 +455,7 @@ async fn patch_link(
                     "UPDATE canvas_links SET label=?2,hlc_ts=?3 WHERE id=?1 AND deleted=0",
                 )?
                 .execute(params![id, edge.label, edge.hlc_ts])?;
+                tx.record(crate::cluster::ops::Record::Link, &[id.as_str()])?;
                 Ok(edge)
             },
             publish_link,
@@ -474,6 +479,7 @@ async fn delete_link(
                     "UPDATE canvas_links SET deleted=1,hlc_ts=?2 WHERE id=?1 AND deleted=0",
                 )?
                 .execute(params![id, ts])?;
+                tx.record(crate::cluster::ops::Record::Link, &[id.as_str()])?;
                 Ok(edge)
             },
             publish_link,

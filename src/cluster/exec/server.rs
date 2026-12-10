@@ -227,6 +227,48 @@ impl ExecServer {
                     );
                     Self::send_reply(&mut send, &ExecResp::Ack).await;
                 }
+                ExecReq::StartRun {
+                    branch_id,
+                    target,
+                    anchor,
+                    mut delegation,
+                } => {
+                    let result = async {
+                        if !peer_acl.exec.control
+                            || !self_acl.exec.run
+                            || !peer_acl.data.sessions_read
+                            || !peer_acl.data.sessions_write
+                            || !self_acl.data.sessions_read
+                            || !self_acl.data.sessions_write
+                            || target != self.app.cluster.net.local_node_id()
+                            || delegation.is_remote()
+                            || delegation.target_node_id != from_peer
+                        {
+                            return Err(Error::forbidden("remote execution not authorized"));
+                        }
+                        delegation.target_node_id = target;
+                        delegation.intersect(crate::delegation::current()?.as_ref())?;
+                        let delegation = delegation.checked(&self.app).await?;
+                        delegation.require_exec()?;
+                        self.app.cluster.sync.catch_up(&from_peer).await?;
+                        let principal = peer_media_principal(&from_peer).0;
+                        crate::delegation::scope(
+                            std::sync::Arc::new(delegation),
+                            crate::agent::REMOTE_ANCHOR.scope(
+                                anchor,
+                                crate::agent::start_branch_as(
+                                    &self.app, branch_id, None, principal,
+                                ),
+                            ),
+                        )
+                        .await
+                    }
+                    .await;
+                    Self::send_result(&mut send, result, |branch| ExecResp::Branch {
+                        branch: json!(branch),
+                    })
+                    .await;
+                }
                 ExecReq::PauseRun { branch_id, hard } => {
                     if !peer_acl.exec.control {
                         Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;

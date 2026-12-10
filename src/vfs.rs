@@ -13,6 +13,7 @@ use crate::{
 use blobs::{PreparedBlob, ResolvedBlobRef};
 use projection::{Location, Node, child, children, is_dir, locate};
 
+mod merge;
 mod mount;
 mod projection;
 mod routes;
@@ -178,7 +179,7 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
         updated_at: 0,
     };
     let Some(id) = loc.id() else { return Ok(out) };
-    let mut stmt = conn.prepare_cached("SELECT e.parent_id,e.kind,e.place_ts,e.updated_at,e.mime_type,CASE WHEN length(CAST(e.meta_json AS BLOB))<=65536 THEN e.meta_json END,h.revision_id,r.blob_hash,r.byte_len,r.mime_type,EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len) FROM entries e LEFT JOIN entry_heads h ON h.entry_id=e.id LEFT JOIN entry_revisions r ON r.id=h.revision_id AND r.entry_id=e.id WHERE e.id=?1 AND e.deleted=0 ORDER BY h.revision_id LIMIT ?2")?;
+    let mut stmt = conn.prepare_cached("SELECT e.parent_id,e.kind,e.place_ts,e.updated_at,e.mime_type,CASE WHEN length(CAST(e.meta_json AS BLOB))<=65536 THEN e.meta_json END,h.revision_id,r.blob_hash,r.byte_len,r.mime_type,EXISTS(SELECT 1 FROM blob_refs proof JOIN blobs b ON b.content_hash=proof.blob_hash AND b.byte_len=proof.byte_len WHERE proof.owner_kind='revision' AND proof.owner_id=r.id AND proof.slot='' AND proof.scope='workspace' AND proof.blob_hash=r.blob_hash AND proof.byte_len=r.byte_len) FROM entries e LEFT JOIN entry_heads h ON h.entry_id=e.id LEFT JOIN entry_revisions r ON r.id=h.revision_id AND r.entry_id=e.id WHERE e.id=?1 AND e.deleted=0 ORDER BY h.revision_id LIMIT ?2")?;
     let mut rows = stmt.query(params![id, MAX_HEADS as i64 + 1])?;
     let r = rows
         .next()?
@@ -287,6 +288,7 @@ fn insert_entry(
     let ts = tx.tick_hlc()?;
     let now = crate::utc::now_ms();
     tx.prepare_cached("INSERT INTO entries(id,parent_id,name,place_ts,kind,mime_type,meta_json,meta_ts,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?4,?8,?8)")?.execute(params![id,parent.id(),name,ts,kind,mime,meta,now])?;
+    tx.record(crate::cluster::ops::Record::Entry, &[id.as_str()])?;
     tx.stage_catalog();
     Ok(id)
 }
@@ -360,6 +362,7 @@ fn append_revision(
         .execute(params![id, rev])?;
     tx.prepare_cached("UPDATE entries SET updated_at=max(updated_at,?2) WHERE id=?1")?
         .execute(params![id, now])?;
+    tx.record(crate::cluster::ops::Record::Revision, &[rev.as_str()])?;
     tx.stage_catalog();
     Ok(rev)
 }
@@ -640,6 +643,11 @@ pub fn remove(tx: &mut DbTx<'_>, raw: &str, recursive: bool) -> Result<usize> {
     let ts = tx.tick_hlc()?;
     let count=tx.prepare_cached("UPDATE entries SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3) WHERE id IN (SELECT value FROM json_each(?1)) AND deleted=0")?
         .execute(params![json!(targets),ts,crate::utc::now_ms()])?;
+    if tx.recording()? {
+        for id in targets {
+            tx.record(crate::cluster::ops::Record::Entry, &[id.as_str()])?;
+        }
+    }
     tx.stage_catalog();
     Ok(count)
 }
@@ -666,6 +674,7 @@ pub fn move_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize> {
     let (id, parent, name) = destination(tx, &from, &to)?;
     let ts = tx.tick_hlc()?;
     let count=tx.prepare_cached("UPDATE entries SET parent_id=?1,name=?2,place_ts=?3,updated_at=max(updated_at,?4) WHERE id=?5 AND deleted=0")?.execute(params![parent.id(),name,ts,crate::utc::now_ms(),id])?;
+    tx.record(crate::cluster::ops::Record::Entry, &[id.as_str()])?;
     tx.stage_catalog();
     Ok(count)
 }

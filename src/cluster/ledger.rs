@@ -22,22 +22,11 @@ macro_rules! observe_hlcs {
 }
 
 macro_rules! provider_wire_sql {
-    ($from:literal) => { concat!("SELECT llm_providers.id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,archived_at,archived_ts,sync_rev", $from) };
+    ($from:literal) => { concat!("SELECT llm_providers.id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,archived_at,archived_ts", $from) };
 }
 
 macro_rules! model_wire_sql {
-    ($from:literal) => { concat!("SELECT llm_models.id,provider_id,model_key,identity_ts,context_window_tokens,context_window_ts,max_output_tokens,max_output_ts,input_modalities,input_modalities_ts,reasoning_efforts,reasoning_efforts_ts,cache_ttls,cache_ttls_ts,pricing,pricing_ts,archived_at,archived_ts,sync_rev", $from) };
-}
-
-macro_rules! size_sql {
-    ($available:expr, $sql:literal) => {{
-        static LEGACY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        if $available {
-            $sql
-        } else {
-            LEGACY.get_or_init(|| legacy_byte_lengths($sql)).as_str()
-        }
-    }};
+    ($from:literal) => { concat!("SELECT llm_models.id,provider_id,model_key,identity_ts,context_window_tokens,context_window_ts,max_output_tokens,max_output_ts,input_modalities,input_modalities_ts,reasoning_efforts,reasoning_efforts_ts,cache_ttls,cache_ttls_ts,pricing,pricing_ts,archived_at,archived_ts", $from) };
 }
 
 mod catalog;

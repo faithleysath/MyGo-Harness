@@ -167,6 +167,46 @@ fn restore_projection(tx: &mut DbTx<'_>, bid: BranchId, ids: &[MessageId]) -> Re
     Ok(())
 }
 
+pub(crate) fn apply_head_change(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    remove: Option<MessageId>,
+    add: Option<MessageId>,
+) -> Result<()> {
+    if let Some(id) = remove {
+        tx.execute(
+            "DELETE FROM branch_heads WHERE branch_id=? AND message_id=?",
+            (bid, id),
+        )?;
+    }
+    if let Some(id) = add {
+        let ts = tx.tick_hlc()?;
+        tx.execute("INSERT INTO branch_heads(branch_id,message_id,hlc_ts) VALUES(?,?,?) ON CONFLICT(branch_id,message_id) DO NOTHING",(bid,id,ts))?;
+    }
+    let heads = crate::cluster::ledger::probe_heads(tx, bid)?;
+    if let [head] = heads.as_slice() {
+        let latest:Option<MessageId>=tx.prepare_cached("SELECT message_id FROM branch_context WHERE branch_id=? ORDER BY position DESC LIMIT 1")?.query_row([bid],|r|r.get(0)).optional()?;
+        let (parent, kind, obs): (Option<MessageId>, String, String) = tx.query_row(
+            "SELECT parent_id,kind,observations_json FROM messages WHERE id=?",
+            [head],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if latest == parent && kind != "checkpoint" {
+            tx.execute("INSERT INTO branch_context(branch_id,position,message_id) SELECT ?1,coalesce(max(position),0)+1,?2 FROM branch_context WHERE branch_id=?1",(bid,head))?;
+            let obs: Vec<Observation> =
+                serde_json::from_str(&obs).map_err(|_| Error::bad("invalid observations"))?;
+            fold_observations(tx, bid, &obs)?;
+        } else if latest != Some(*head) {
+            let ids = prefix(tx, *head)?;
+            restore_projection(tx, bid, &ids)?;
+        }
+    } else {
+        reset_projection(tx, bid)?;
+    }
+    tx.invalidate_validation(bid);
+    Ok(())
+}
+
 pub fn set_head(tx: &mut DbTx<'_>, bid: BranchId, head: Option<MessageId>) -> Result<()> {
     let old = single_head(tx, bid)?;
     if old == head {
@@ -206,6 +246,13 @@ fn replace_head(
         "UPDATE branches SET updated_at=max(updated_at,?2) WHERE id=?1 AND deleted=0",
     )?
     .execute((bid, crate::utc::now_ms()))?;
+    if tx.recording()? {
+        tx.append_op(
+            "workspace",
+            "branch.head_set",
+            &serde_json::json!({"branch_id":bid,"remove":parent,"add":head}),
+        )?;
+    }
     tx.stage_graph();
     Ok(())
 }
@@ -263,6 +310,7 @@ pub(crate) fn append_prepared(
         msg.send_to_llm,
         crate::utc::now_ms(),
     ])?;
+    tx.record(crate::cluster::ops::Record::Message, &[msg.id.as_str()])?;
     if msg.kind == "checkpoint" {
         reset_projection(tx, bid)?;
         tx.invalidate_validation(bid);

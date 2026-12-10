@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{body::Bytes, http::StatusCode};
+use axum::body::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -22,10 +22,7 @@ use crate::{
             purge_peer_local_records, sample_peers_for_pex, self_peer_info, upsert_peer_if_gen,
             upsert_peer_if_gen_with_live,
         },
-        ledger::{
-            self, CatalogDelta, McpServerWire, apply_catalog_delta, merge_mcp_server_wire,
-            read_catalog_delta,
-        },
+        ledger::{McpServerWire, merge_mcp_server_wire},
         net::{
             ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
             RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
@@ -38,8 +35,14 @@ use crate::{
     store::Db,
 };
 
+pub(super) mod barrier;
 mod blob;
+mod config_records;
+mod dialogue;
+mod metadata;
+mod operations;
 use blob::ScopedBlobRef;
+use operations::{Operation, Scope};
 
 const MAX_CHUNK_CONCURRENCY: usize = 4;
 const MAX_ATT_BYTE_PERMITS: usize = 128 * 1024 * 1024 / RPC_BYTE_UNIT;
@@ -69,11 +72,33 @@ enum RpcReq {
         catalog: bool,
         graph: bool,
     },
-    CatalogSync {
-        peer_db_epoch: String,
-        since_rev: i64,
-        catalog: bool,
-        secrets: bool,
+    PrepareBarrier(Box<barrier::SignedBarrier>),
+    AbortBarrier {
+        nonce: String,
+    },
+    PullJournal,
+    EpochManifest {
+        scope: Scope,
+    },
+    BaselineChunk {
+        scope: Scope,
+        hash: [u8; 32],
+        offset: u32,
+        len: u32,
+        import: bool,
+    },
+    JournalStatus {
+        scope: Scope,
+    },
+    MessageChunk {
+        id: crate::id::MessageId,
+        offset: u32,
+        len: u32,
+    },
+    ReadOps {
+        scope: Scope,
+        epoch: i64,
+        after: i64,
     },
     HasBlob {
         proof: ScopedBlobRef,
@@ -118,7 +143,16 @@ enum RpcResp {
         observed_addr: Option<String>,
     },
     Ack,
-    CatalogDelta(CatalogDelta),
+    Operations(Vec<Operation>),
+    EpochManifest(Option<operations::EpochManifest>),
+    BaselineChunk,
+    JournalStatus {
+        epoch: i64,
+        tip: i64,
+        applied: i64,
+        baseline: Option<[u8; 32]>,
+    },
+    MessageChunk,
     BlobAvailable,
     BlobChunk,
     McpServerPresence {
@@ -166,7 +200,7 @@ pub(crate) struct OAuthRefreshOutcome {
 enum InboundWork {
     Gov { mgen: i64, peer_id: String },
     Catalog { mgen: i64, peer_id: String },
-    Graph { mgen: i64 },
+    Graph { mgen: i64, peer_id: String },
 }
 
 #[derive(Default)]
@@ -186,14 +220,6 @@ struct RetryState {
     graph_dirty: bool,
     attempts: u32,
     due: Option<Instant>,
-}
-
-#[derive(Clone, Default)]
-struct CatalogCursor {
-    membership_gen: i64,
-    scopes: (gov::DataScopes, gov::DataScopes),
-    epoch: String,
-    rev: i64,
 }
 
 // Each in-flight response owns exactly one disjoint range, in offset order.
@@ -229,8 +255,7 @@ pub struct SyncEngine {
     net: Arc<ClusterNet>,
     signal: Arc<ClusterSignal>,
     gov_locks: WeakMap<String, AsyncMutex<()>>,
-    catalog_locks: WeakMap<String, AsyncMutex<()>>,
-    catalog_cursors: Mutex<HashMap<String, CatalogCursor>>,
+    operation_locks: WeakMap<String, AsyncMutex<()>>,
     mcp_locks: WeakMap<McpServerId, AsyncMutex<()>>,
     att_locks: WeakMap<[u8; 32], AsyncMutex<()>>,
     att_byte_budget: Arc<Semaphore>,
@@ -259,8 +284,7 @@ impl SyncEngine {
             net,
             signal,
             gov_locks: WeakMap::default(),
-            catalog_locks: WeakMap::default(),
-            catalog_cursors: Mutex::new(HashMap::new()),
+            operation_locks: WeakMap::default(),
             mcp_locks: WeakMap::default(),
             att_locks: WeakMap::default(),
             att_byte_budget: Arc::new(Semaphore::new(MAX_ATT_BYTE_PERMITS)),
@@ -275,21 +299,6 @@ impl SyncEngine {
             sync_now_gate: AsyncMutex::new(()),
             peer_sync: Mutex::default(),
         })
-    }
-
-    pub(super) fn catalog_cursor_rev(
-        &self,
-        peer_id: &str,
-        generation: i64,
-        local: &gov::DataScopes,
-        peer: &gov::DataScopes,
-    ) -> Option<i64> {
-        let cursors = self.catalog_cursors.lock().unwrap();
-        let cursor = cursors.get(peer_id)?;
-        (cursor.membership_gen == generation
-            && &cursor.scopes.0 == local
-            && &cursor.scopes.1 == peer)
-            .then_some(cursor.rev)
     }
 
     pub fn peer_sync_stats(&self, peer_id: &str) -> Option<PeerSyncStats> {
@@ -340,7 +349,6 @@ impl SyncEngine {
         drop(st);
         self.outbound_retries.lock().unwrap().clear();
         self.gov_locks.clear();
-        self.catalog_cursors.lock().unwrap().clear();
     }
 
     async fn run_blocking<F, R>(&self, f: F) -> Result<R>
@@ -364,7 +372,7 @@ impl SyncEngine {
 
     async fn encode_resp_owned(&self, resp: RpcResp) -> Result<Vec<u8>> {
         let needs_offload = match &resp {
-            RpcResp::CatalogDelta(_) => true,
+            RpcResp::Operations(_) => true,
             RpcResp::OAuthRefreshResult {
                 server: Some(s), ..
             } => {
@@ -563,7 +571,7 @@ impl SyncEngine {
         }
         if let Some((mgen, peer_id)) = st.graph_fifo.pop_front() {
             st.graph_peers.remove(&(mgen, peer_id.clone()));
-            return Some(InboundWork::Graph { mgen });
+            return Some(InboundWork::Graph { mgen, peer_id });
         }
         None
     }
@@ -587,7 +595,7 @@ impl SyncEngine {
                 if mgen != cur_mgen {
                     return;
                 }
-                if let Ok((rows, _)) = self.pull_catalog_from_peer(&peer_id, mgen).await
+                if let Ok((rows, _)) = self.pull_operations_from_peer(&peer_id, mgen).await
                     && rows > 0
                     && self.net.membership_gen() == cur_mgen
                 {
@@ -595,10 +603,11 @@ impl SyncEngine {
                         .await;
                 }
             }
-            InboundWork::Graph { mgen } => {
+            InboundWork::Graph { mgen, peer_id } => {
                 if mgen != cur_mgen {
                     return;
                 }
+                let _ = self.pull_operations_from_peer(&peer_id, mgen).await;
                 let _ = self
                     .db
                     .call(|s| {
@@ -617,10 +626,7 @@ impl SyncEngine {
         req: &RpcReq,
         timeout: Duration,
     ) -> Result<(RpcResp, Vec<u8>)> {
-        let _slots = if matches!(
-            req,
-            RpcReq::GetBlobChunk { .. } | RpcReq::CatalogSync { .. }
-        ) {
+        let _slots = if matches!(req, RpcReq::GetBlobChunk { .. } | RpcReq::ReadOps { .. }) {
             let per_peer = self
                 .peer_data_slots
                 .get_or_insert_with(peer_id, || Semaphore::new(8));
@@ -911,48 +917,57 @@ impl SyncEngine {
                 );
                 Ok((RpcResp::Ack, None))
             }
-            RpcReq::CatalogSync {
-                peer_db_epoch,
-                since_rev,
-                catalog,
-                secrets,
-            } => {
-                let ceiling = self.net.local_cap_ceiling().clone();
-                let peer = from_peer.to_owned();
-                let delta = self
-                    .db
-                    .call(move |s| {
-                        assert_membership_gen(&s.conn, conn_gen)?;
-                        let (local, remote) = catalog_scopes(&s.conn, &peer, &ceiling)?;
-                        let share_catalog =
-                            remote.catalog_read && local.catalog_read && local.catalog_write;
-                        let share_secrets =
-                            remote.secrets_read && local.secrets_read && local.secrets_write;
-                        if (catalog && !share_catalog) || (secrets && !share_secrets) {
-                            return Err(Error::forbidden(
-                                "requested catalog scopes are unavailable",
-                            ));
-                        }
-                        let visible = gov::DataScopes {
-                            catalog_read: catalog,
-                            secrets_read: secrets,
-                            ..Default::default()
-                        };
-                        let epoch: String = s.conn.query_row(
-                            "SELECT db_epoch FROM local_node WHERE id=1",
-                            [],
-                            |r| r.get(0),
-                        )?;
-                        let since = if peer_db_epoch == epoch {
-                            since_rev.max(0)
-                        } else {
-                            0
-                        };
-                        read_catalog_delta(&s.conn, s.has_octet_length, since, &visible)
-                    })
-                    .await?;
-                Ok((RpcResp::CatalogDelta(delta), None))
+            RpcReq::MessageChunk { id, offset, len } => Ok((
+                RpcResp::MessageChunk,
+                Some(
+                    self.message_chunk(from_peer.to_owned(), conn_gen, id, offset, len)
+                        .await?,
+                ),
+            )),
+            RpcReq::PrepareBarrier(proposal) => {
+                self.accept_barrier(from_peer, conn_gen, *proposal).await?;
+                Ok((RpcResp::Ack, None))
             }
+            RpcReq::AbortBarrier { nonce } => {
+                self.release_barrier(from_peer.to_owned(), conn_gen, nonce)
+                    .await?;
+                Ok((RpcResp::Ack, None))
+            }
+            RpcReq::PullJournal => {
+                self.pull_operations_from_peer(from_peer, conn_gen).await?;
+                Ok((RpcResp::Ack, None))
+            }
+            RpcReq::EpochManifest { scope } => Ok((
+                RpcResp::EpochManifest(self.epoch_manifest(from_peer, conn_gen, scope).await?),
+                None,
+            )),
+            RpcReq::BaselineChunk {
+                scope,
+                hash,
+                offset,
+                len,
+                import,
+            } => Ok((
+                RpcResp::BaselineChunk,
+                Some(
+                    self.baseline_chunk(from_peer, conn_gen, scope, hash, (offset, len), import)
+                        .await?,
+                ),
+            )),
+            RpcReq::JournalStatus { scope } => {
+                Ok((self.journal_status(from_peer, conn_gen, scope).await?, None))
+            }
+            RpcReq::ReadOps {
+                scope,
+                epoch,
+                after,
+            } => Ok((
+                RpcResp::Operations(
+                    self.serve_ops(from_peer, conn_gen, scope, epoch, after)
+                        .await?,
+                ),
+                None,
+            )),
             RpcReq::HasBlob { proof } => self.serve_blob(from_peer, conn_gen, proof, None).await,
             RpcReq::GetBlobChunk { proof, offset, len } => {
                 self.serve_blob(from_peer, conn_gen, proof, Some((offset, len)))
@@ -1212,9 +1227,13 @@ impl SyncEngine {
             .await;
     }
 
-    async fn pull_catalog_from_peer(&self, peer: &str, mgen: i64) -> Result<(usize, bool)> {
+    async fn pull_operations_from_peer(&self, peer: &str, mgen: i64) -> Result<(usize, bool)> {
         let started = Instant::now();
-        let result = self.pull_catalog_from_peer_inner(peer, mgen).await;
+        let lock = self
+            .operation_locks
+            .get_or_insert_with(peer, || AsyncMutex::new(()));
+        let _permit = lock.lock().await;
+        let result = self.pull_ops(peer, mgen).await;
         self.record_peer_sync(
             peer,
             started.elapsed().as_millis() as i64,
@@ -1327,152 +1346,9 @@ impl SyncEngine {
         Ok(total_inserted)
     }
 
-    async fn pull_catalog_from_peer_inner(&self, peer: &str, mgen: i64) -> Result<(usize, bool)> {
-        let lock = self
-            .catalog_locks
-            .get_or_insert_with(peer, || AsyncMutex::new(()));
-        let _guard = lock.lock().await;
-        let scopes = self.load_peer_sync_scopes(peer, mgen).await?;
-        let can_catalog = scopes.0.catalog_read && scopes.1.catalog_read && scopes.1.catalog_write;
-        let can_secrets = scopes.0.secrets_read && scopes.1.secrets_read && scopes.1.secrets_write;
-        if !can_catalog && !can_secrets {
-            return Ok((0, true));
-        }
-        let cursor = self
-            .catalog_cursors
-            .lock()
-            .unwrap()
-            .get(peer)
-            .filter(|c| c.membership_gen == mgen && c.scopes == scopes)
-            .cloned()
-            .unwrap_or_default();
-        let (mut epoch, mut rev) = (cursor.epoch, cursor.rev);
-        let mut changed_rows = 0;
-        for _ in 0..1024 {
-            let req = RpcReq::CatalogSync {
-                peer_db_epoch: epoch.clone(),
-                since_rev: rev,
-                catalog: can_catalog,
-                secrets: can_secrets,
-            };
-            let (RpcResp::CatalogDelta(mut delta), body) =
-                self.rpc(peer, mgen, &req, RPC_TIMEOUT_DATA).await?
-            else {
-                return Err(Error::bad("unexpected catalog response"));
-            };
-            let base = if delta.db_epoch == epoch { rev } else { 0 };
-            if !body.is_empty()
-                || delta.db_epoch.is_empty()
-                || delta.db_epoch.len() > 128
-                || delta.next_rev < base
-                || (delta.has_more && delta.next_rev == base)
-                || delta.row_count() > ledger::DELTA_PAGE_LIMIT
-            {
-                return Err(Error::bad("invalid catalog page or cursor"));
-            }
-            let has_catalog_rows = !delta.models.is_empty()
-                || !delta.extensions.is_empty()
-                || !delta.extension_files.is_empty()
-                || !delta.ext_kv.is_empty();
-            let has_secrets = !delta.mcp_servers.is_empty()
-                || delta
-                    .providers
-                    .iter()
-                    .any(|provider| provider.api_key.is_some());
-            if (has_catalog_rows && !can_catalog) || (has_secrets && !can_secrets) {
-                return Err(Error::forbidden(
-                    "catalog page contains data outside the requested scopes",
-                ));
-            }
-            let row_count = delta.row_count();
-            let has_more = delta.has_more;
-            epoch = delta.db_epoch.clone();
-            rev = delta.next_rev;
-            let mut verified = Vec::new();
-            if can_catalog {
-                for file in &mut delta.extension_files {
-                    let blob = match (file.deleted, file.data.take()) {
-                        (true, None) => None,
-                        (false, Some(bytes))
-                            if bytes.len() as i64 == file.byte_len
-                                && bytes.len() <= RPC_BODY_MAX =>
-                        {
-                            let blob = crate::blobs::prepare(Bytes::from(bytes)).await?;
-                            if blob.hash() != &file.content_hash {
-                                return Err(Error::bad("catalog file hash mismatch"));
-                            }
-                            Some(blob)
-                        }
-                        _ => return Err(Error::bad("catalog file content or length mismatch")),
-                    };
-                    verified.push(blob);
-                }
-            }
-            let ceiling = self.net.local_cap_ceiling().clone();
-            let peer_id = peer.to_owned();
-            let expected = scopes.clone();
-            let authorized = gov::DataScopes {
-                catalog_write: can_catalog,
-                secrets_write: can_secrets,
-                ..Default::default()
-            };
-            let changed = self
-                .db
-                .call(move |s| {
-                    assert_membership_gen(&s.conn, mgen)?;
-                    if catalog_scopes(&s.conn, &peer_id, &ceiling)? != expected {
-                        return Err(Error::conflict("catalog permissions changed during sync"));
-                    }
-                    if row_count == 0 {
-                        return Ok(false);
-                    }
-                    let outcome = s.transaction_silent(|tx| {
-                        apply_catalog_delta(tx, &delta, &verified, &authorized)
-                    })?;
-                    for change in outcome.mcp_changes {
-                        s.mcp.apply_sync_change(change);
-                        s.publish_global("mcp.updated", json!({"id": change.id}));
-                    }
-                    if outcome.catalog_changed {
-                        s.publish_global("catalog.updated", json!({}));
-                    }
-                    if outcome.extensions_changed {
-                        s.publish_global("extension.updated", json!({}));
-                    }
-                    Ok(outcome.changed)
-                })
-                .await?;
-            if changed {
-                changed_rows += row_count;
-            }
-            {
-                let mut cursors = self.catalog_cursors.lock().unwrap();
-                if self.net.membership_gen() != mgen {
-                    return Err(Error::conflict("membership changed during catalog sync"));
-                }
-                if cursors.len() >= super::identity::MAX_CLUSTER_PEERS
-                    && !cursors.contains_key(peer)
-                {
-                    cursors.retain(|id, _| self.net.is_peer_online(id));
-                }
-                if cursors.contains_key(peer) || cursors.len() < super::identity::MAX_CLUSTER_PEERS
-                {
-                    cursors.insert(
-                        peer.to_owned(),
-                        CatalogCursor {
-                            membership_gen: mgen,
-                            scopes: scopes.clone(),
-                            epoch: epoch.clone(),
-                            rev,
-                        },
-                    );
-                }
-            }
-            if !has_more {
-                return Ok((changed_rows, true));
-            }
-        }
-        Ok((changed_rows, false))
+    pub(super) async fn catch_up(&self, peer: &str) -> Result<()> {
+        self.sync_with_peers(Some(peer)).await?;
+        self.finish_peer_sync(peer, self.net.membership_gen()).await
     }
 
     async fn sync_with_peers(&self, specific_peer: Option<&str>) -> Result<SyncSummary> {
@@ -1486,20 +1362,18 @@ impl SyncEngine {
         let mut pulls = stream::iter(peers)
             .map(|peer| async move {
                 self.pull_gov_from_peer(&peer, mgen).await?;
-                match self.pull_catalog_from_peer(&peer, mgen).await? {
-                    (n, true) => Ok(n),
-                    (_, false) => Err(Error::new(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "catalog sync truncated before catching up".into(),
-                    )),
-                }
+                self.pull_operations_from_peer(&peer, mgen).await
             })
             .buffer_unordered(4);
         let mut rows = 0;
+        let mut workspace = false;
         let mut error = None;
         while let Some(res) = pulls.next().await {
             match res {
-                Ok(n) => rows += n,
+                Ok((n, changed)) => {
+                    rows += n;
+                    workspace |= changed;
+                }
                 Err(e) => {
                     error.get_or_insert(e);
                 }
@@ -1511,19 +1385,24 @@ impl SyncEngine {
         Ok(SyncSummary {
             peers_queried,
             catalog_rows_updated: rows,
-            graph_updated: false,
+            graph_updated: workspace,
         })
+    }
+
+    async fn finish_peer_sync(&self, peer: &str, mgen: i64) -> Result<()> {
+        let (resp, body) = self
+            .rpc(peer, mgen, &RpcReq::PullJournal, RPC_TIMEOUT_DATA)
+            .await?;
+        if !matches!(resp, RpcResp::Ack) || !body.is_empty() {
+            return Err(Error::bad("expected operation pull acknowledgement"));
+        }
+        self.check_peer_journals(peer, mgen).await
     }
 
     async fn check_workspace_sync(&self) -> Result<()> {
         let mgen = self.net.membership_gen();
         for peer in self.net.online_peer_ids() {
-            let (local, remote) = self.load_peer_sync_scopes(&peer, mgen).await?;
-            if (local.sessions_read && remote.sessions_write)
-                || (local.sessions_write && remote.sessions_read)
-            {
-                return Err(workspace_sync_unavailable());
-            }
+            self.finish_peer_sync(&peer, mgen).await?;
         }
         Ok(())
     }
@@ -1709,22 +1588,15 @@ impl SyncEngine {
         if let Some(peer) = priority_peer
             && self.net.is_peer_online(peer)
         {
-            let _ = self.pull_catalog_from_peer(peer, mgen).await;
+            let _ = self.pull_operations_from_peer(peer, mgen).await;
         }
         let peers = self.net.online_peer_ids();
         stream::iter(peers)
             .for_each_concurrent(4, |peer| async move {
-                let _ = self.pull_catalog_from_peer(&peer, mgen).await;
+                let _ = self.pull_operations_from_peer(&peer, mgen).await;
             })
             .await;
     }
-}
-
-pub(super) fn workspace_sync_unavailable() -> Error {
-    Error::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "workspace replication is unavailable on this wire version".into(),
-    )
 }
 
 fn catalog_scopes(

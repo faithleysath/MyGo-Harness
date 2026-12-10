@@ -5,12 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{
-    Error, Result,
-    cluster::{gov::LocalCapCeiling, ledger::next_catalog_rev},
-    id::BranchId,
-    store::DbTx,
-};
+use crate::{Error, Result, cluster::gov::LocalCapCeiling, id::BranchId, store::DbTx};
 
 pub(crate) use super::files::sync_file_refs;
 use super::{
@@ -308,7 +303,11 @@ impl From<&LoadedExtension> for ExtensionSummary {
             enabled: ext.enabled && ext.is_trusted(),
             auto_attach: ext.auto_attach,
             pin_node_id: ext.pin_node_id.clone(),
-            config: ext.config.clone(),
+            config: if crate::delegation::current().is_ok_and(|c| !c.data_scopes.secrets_read) {
+                serde_json::json!({})
+            } else {
+                ext.config.clone()
+            },
             is_builtin: ext.is_builtin,
             has_builtin: find_builtin(&ext.id).is_some(),
             trust_status: ext.trust_status.clone(),
@@ -351,15 +350,11 @@ pub(super) fn encode_file_value(bytes: &[u8]) -> Value {
     }
 }
 
-pub(super) fn scope_sync_rev(conn: &Connection, scope: &str) -> Result<i64> {
+pub(super) fn check_package_scope(scope: &str) -> Result<()> {
     if scope == "local" && crate::delegation::current().is_ok_and(|ctx| ctx.is_remote()) {
         return Err(Error::forbidden("local package is outside peer scope"));
     }
-    if scope == "cluster" {
-        next_catalog_rev(conn)
-    } else {
-        Ok(0)
-    }
+    Ok(())
 }
 
 fn intersect_approved_perms(
@@ -395,7 +390,7 @@ pub fn resolve_trust(
     let requested: HashSet<String> = manifest.permissions.iter().cloned().collect();
 
     // 2. Check exact match against compile-time builtin package.
-    if builtin_hash(ext_id) == Some(actual_hash) {
+    if scope == "local" && builtin_hash(ext_id) == Some(actual_hash) {
         let mut eff = requested;
         apply_local_ceiling(&mut eff, ceiling);
         return Ok((TrustStatus::Builtin, eff, true));
@@ -454,17 +449,18 @@ pub(super) fn write_builtin(tx: &mut DbTx<'_>, package: &Package, reset: bool) -
         .optional()?
         .unwrap_or_else(|| "local".into());
     let ts = tx.tick_hlc()?;
-    let rev = scope_sync_rev(tx, &scope)?;
+    check_package_scope(&scope)?;
     tx.prepare_cached(
-        "INSERT INTO extensions(id,scope,content_hash,manifest_json,enabled,auto_attach,pin_node_id,config_json,deleted,hlc_ts,sync_rev)
-         VALUES(?1,?2,?3,?4,?5,?6,'','{}',0,?7,?8) ON CONFLICT(id) DO UPDATE SET
+        "INSERT INTO extensions(id,scope,content_hash,manifest_json,enabled,auto_attach,pin_node_id,config_json,deleted,hlc_ts)
+         VALUES(?1,?2,?3,?4,?5,?6,'','{}',0,?7) ON CONFLICT(id) DO UPDATE SET
            content_hash=excluded.content_hash,manifest_json=excluded.manifest_json,
-           enabled=CASE WHEN ?9 THEN excluded.enabled ELSE extensions.enabled END,
-           auto_attach=CASE WHEN ?9 THEN excluded.auto_attach ELSE extensions.auto_attach END,
-           pin_node_id=CASE WHEN ?9 THEN '' ELSE extensions.pin_node_id END,
-           config_json=CASE WHEN ?9 THEN '{}' ELSE extensions.config_json END,
-           deleted=0,hlc_ts=excluded.hlc_ts,sync_rev=excluded.sync_rev",
-    )?.execute(params![manifest.id,scope,package.hash,package.manifest_json,manifest.enabled,manifest.auto_attach,ts,rev,reset])?;
+           enabled=CASE WHEN ?8 THEN excluded.enabled ELSE extensions.enabled END,
+           auto_attach=CASE WHEN ?8 THEN excluded.auto_attach ELSE extensions.auto_attach END,
+           pin_node_id=CASE WHEN ?8 THEN '' ELSE extensions.pin_node_id END,
+           config_json=CASE WHEN ?8 THEN '{}' ELSE extensions.config_json END,
+           deleted=0,hlc_ts=excluded.hlc_ts",
+    )?.execute(params![manifest.id,scope,package.hash,package.manifest_json,manifest.enabled,manifest.auto_attach,ts,reset])?;
+    tx.record(crate::cluster::ops::Record::Extension, &[&manifest.id])?;
     replace_files(tx, &manifest.id, &scope, &ts, &package.files)?;
     if scope == "cluster" {
         tx.stage_catalog();
@@ -751,7 +747,7 @@ pub(super) fn upsert_extension(
         _ => (),
     }
     let ts = tx.tick_hlc()?;
-    let rev = scope_sync_rev(tx, scope)?;
+    check_package_scope(scope)?;
     let enabled = enabled_opt.unwrap_or(manifest.enabled);
     let auto_attach = auto_attach_opt.unwrap_or(manifest.auto_attach);
     let pin = pin_node_id.unwrap_or("");
@@ -763,8 +759,8 @@ pub(super) fn upsert_extension(
     }
 
     tx.prepare_cached(
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)
+        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)
          ON CONFLICT(id) DO UPDATE SET
            scope=excluded.scope,
            content_hash=excluded.content_hash,
@@ -774,8 +770,7 @@ pub(super) fn upsert_extension(
            pin_node_id=CASE WHEN excluded.pin_node_id != '' THEN excluded.pin_node_id ELSE extensions.pin_node_id END,
            config_json=excluded.config_json,
            deleted=0,
-           hlc_ts=excluded.hlc_ts,
-           sync_rev=excluded.sync_rev",
+           hlc_ts=excluded.hlc_ts",
     )?
     .execute(params![
         manifest.id,
@@ -787,9 +782,10 @@ pub(super) fn upsert_extension(
         pin,
         cfg,
         ts,
-        rev
+
     ])?;
 
+    tx.record(crate::cluster::ops::Record::Extension, &[&manifest.id])?;
     replace_files(tx, &manifest.id, scope, &ts, &package.files)?;
 
     if scope == "cluster" {

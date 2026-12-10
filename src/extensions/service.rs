@@ -42,6 +42,7 @@ pub struct ServiceStatusView {
 }
 
 struct RunningService {
+    delegation: Arc<crate::delegation::DelegationContext>,
     ext_id: String,
     name: String,
     program: String,
@@ -135,16 +136,31 @@ impl ServiceManager {
         }
     }
 
-    pub fn active_ext_ids(&self) -> Vec<String> {
-        let map = self.services.lock().unwrap();
-        let mut ids: Vec<String> = map
-            .iter()
-            .filter(|&(_, entry)| entry.lock().unwrap().running)
-            .map(|((eid, _), _)| eid.clone())
+    pub async fn reconcile(&self, app: &App) {
+        let active: Vec<_> = self
+            .services
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|entry| {
+                let s = entry.lock().unwrap();
+                s.running
+                    .then(|| (entry.clone(), s.ext_id.clone(), s.delegation.clone()))
+            })
             .collect();
-        ids.sort();
-        ids.dedup();
-        ids
+        if active.is_empty() {
+            return;
+        }
+        let ceiling = app.cluster.net.local_cap_ceiling().clone();
+        let node = app.cluster.net.local_node_id().to_owned();
+        let _=app.db.call(move|store|{
+            for (entry,id,ctx) in active {
+                let mut ctx=(*ctx).clone();
+                let allowed=ctx.refresh(&store.conn,&ceiling).is_ok() && ctx.effective_caps.proc && store.conn.prepare_cached("SELECT 1 FROM extensions WHERE id=? AND deleted=0 AND enabled=1 AND (pin_node_id='' OR pin_node_id=?)")?.exists((&id,&node))?;
+                if !allowed {entry.lock().unwrap().stop();}
+            }
+            Ok(())
+        }).await;
     }
 
     pub fn stop_ext(&self, ext_id: &str) -> usize {
@@ -178,6 +194,31 @@ impl ServiceManager {
     }
 
     pub async fn start(
+        self: &Arc<Self>,
+        app: &App,
+        ext: &super::registry::LoadedExtension,
+        name: String,
+        spec: StartServiceSpec,
+    ) -> Result<Value> {
+        let parent = crate::delegation::current()?;
+        let ctx = if matches!(&parent.actor,crate::delegation::ActorKind::Extension{ext_id,content_hash,..} if ext_id==&ext.id && content_hash==&ext.actual_hash)
+        {
+            parent
+        } else {
+            let actor = crate::delegation::ActorKind::Extension {
+                ext_id: ext.id.clone(),
+                content_hash: ext.actual_hash.clone(),
+                approved_perms: vec!["proc.service".into()],
+            };
+            Arc::new(parent.narrow(actor, &crate::delegation::extension_caps(ext), None)?)
+        };
+        crate::delegation::scope(
+            ctx,
+            self.start_authorized(app, ext.id.clone(), &ext.pin_node_id, name, spec),
+        )
+        .await
+    }
+    async fn start_authorized(
         self: &Arc<Self>,
         app: &App,
         ext_id: String,
@@ -255,6 +296,7 @@ impl ServiceManager {
             .await?;
 
         let entry = Arc::new(Mutex::new(RunningService {
+            delegation: crate::delegation::current()?,
             ext_id: ext_id.clone(),
             name: name.clone(),
             program: spec.program.clone(),
@@ -303,7 +345,7 @@ impl ServiceManager {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let mgr = Arc::clone(self);
-        app.workers.clone().spawn(async move {
+        app.workers.clone().spawn(crate::delegation::inherit(async move {
             let stdin_cancel = cancel.clone();
             let stdin_task = tokio::spawn(async move {
                 loop {
@@ -366,13 +408,11 @@ impl ServiceManager {
                                     "service": name,
                                     "payload": payload,
                                 });
-                                let app_c = app.clone();
-                                let eid_c = ext_id.clone();
-                                tokio::spawn(async move {
-                                    if let Err(e) = app_c.extensions.dispatch_event(&app_c, &eid_c, ev).await {
-                                        tracing::warn!(ext_id = %eid_c, error = %e, "ext service on_event failed");
-                                    }
-                                });
+                                let result = tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    res = app.extensions.dispatch_event(&app,&ext_id,ev) => res,
+                                };
+                                if let Err(e)=result {tracing::warn!(ext_id=%ext_id,error=%e,"ext service on_event failed");}
                             }
                             Ok(None) => break,
                             Err(e) => {
@@ -394,7 +434,7 @@ impl ServiceManager {
             if let Some(entry) = mgr.services.lock().unwrap().get(&(ext_id, name)).cloned() {
                 entry.lock().unwrap().running = false;
             }
-        });
+        }));
     }
 
     #[cfg(unix)]

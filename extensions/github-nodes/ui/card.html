@@ -214,7 +214,7 @@
         const unsubNode = sdk.subscribeNode((n, nid) => {
           setNode(n || null);
           setNodeId(nid || null);
-          const d = (n && (n.props || n.data)) || {};
+          const d = n?.props || {};
           const curRef = d.ref || (d.owner && d.repo && d.number ? `${d.owner}/${d.repo}#${d.number}` : "");
           if (curRef) setRefInput(curRef);
         });
@@ -228,7 +228,7 @@
       }, []);
 
       const L = STR[locale] || STR.en;
-      const data = (node && (node.props || node.data)) || {};
+      const data = node?.props || {};
       const isPr = node && String(node.kind || "").endsWith(":pr");
       const hasTarget = Boolean(data.owner && data.repo && data.number);
       const state = String(data.state || "").toLowerCase();
@@ -251,15 +251,16 @@
 
       const handleSetRef = async (e) => {
         e.preventDefault();
-        if (!nodeId || !refInput.trim() || busy) return;
+        if (!nodeId || !node?.revision_id || !refInput.trim() || busy) return;
         setBusy(true);
         setErr("");
         try {
-          const res = await sdk.mygo(`/blocks/${encodeURIComponent(nodeId)}/action`, {
+          const res = await sdk.mygo(`/entries/${encodeURIComponent(nodeId)}/actions/set_ref`, {
             method: "POST",
-            body: { action: "set_ref", args: { ref: refInput.trim(), refresh: true } },
+            body: { base_revision: node.revision_id, args: { ref: refInput.trim(), refresh: true } },
           });
-          if (res && res.warning) setErr(res.warning);
+          setNode(current => current?.revision_id === node.revision_id ? res.node : current);
+          if (res.result?.warning) setErr(res.result.warning);
           setEditingRef(false);
           sdk.notify(L.updatedToast, "ok");
         } catch (ex) {
@@ -270,11 +271,15 @@
       };
 
       const handleRefresh = async () => {
-        if (!nodeId || busy) return;
+        if (!nodeId || !node?.revision_id || busy) return;
         setBusy(true);
         setErr("");
         try {
-          await sdk.mygo(`/blocks/${encodeURIComponent(nodeId)}/refresh`, { method: "POST" });
+          const res = await sdk.mygo(`/entries/${encodeURIComponent(nodeId)}/actions/refresh`, {
+            method: "POST",
+            body: { base_revision: node.revision_id },
+          });
+          setNode(current => current?.revision_id === node.revision_id ? res.node : current);
           sdk.notify(L.syncedToast, "ok");
         } catch (ex) {
           setErr(ex && ex.message ? ex.message : String(ex));

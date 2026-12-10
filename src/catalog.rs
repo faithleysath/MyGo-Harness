@@ -94,7 +94,7 @@ async fn set_archived<K: Prefix>(
             move |tx| {
                 let timestamp = archive.then(crate::utc::now_ms);
                 let ts = tx.tick_hlc()?;
-                let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
+
                 let clash_sql = match table {
                     "llm_providers" => {
                         "SELECT EXISTS(
@@ -111,18 +111,31 @@ async fn set_archived<K: Prefix>(
                     }
                     _ => unreachable!("unknown catalog table {table}"),
                 };
-                if !archive && tx.prepare_cached(clash_sql)?.query_row([id], |r| r.get::<_, bool>(0))? {
+                if !archive
+                    && tx
+                        .prepare_cached(clash_sql)?
+                        .query_row([id], |r| r.get::<_, bool>(0))?
+                {
                     return Err(Error::conflict(
                         "name is already in use by an active catalog entry",
                     ));
                 }
-                let val_sql = if archive { "coalesce(archived_at, ?1)" } else { "?1" };
-                let sql = format!(
-                    "UPDATE {table} SET archived_at={val_sql}, archived_ts=?2, sync_rev=?3 WHERE id=?4"
-                );
-                if tx.execute(&sql, params![timestamp, ts, rev, id])? == 0 {
+                let val_sql = if archive {
+                    "coalesce(archived_at, ?1)"
+                } else {
+                    "?1"
+                };
+                let sql =
+                    format!("UPDATE {table} SET archived_at={val_sql}, archived_ts=?2 WHERE id=?3");
+                if tx.execute(&sql, params![timestamp, ts, id])? == 0 {
                     return Err(rusqlite::Error::QueryReturnedNoRows.into());
                 }
+                let kind = if table == "llm_models" {
+                    crate::cluster::ops::Record::Model
+                } else {
+                    crate::cluster::ops::Record::Provider
+                };
+                tx.record(kind, &[id.as_str()])?;
                 tx.stage_catalog();
                 Ok(())
             },
@@ -449,23 +462,22 @@ fn save_provider(
         }
     }
     let ts = tx.tick_hlc()?;
-    let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
+
     let api_key = provider.api_key.filter(|k| !k.is_empty());
     let name_ts = (old.is_none() || has_name).then_some(ts.as_str());
     let endpoint_ts = (old.is_none() || has_base_url || has_api_key).then_some(ts.as_str());
     let protocol_ts = (old.is_none() || has_protocol).then_some(ts.as_str());
     let id: ProviderId = tx.query_row(
-        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,sync_rev)
-         VALUES(?1,?2,?3,?4,?5,?3,?6,?3,?7)
+        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts)
+         VALUES(?1,?2,?3,?4,?5,?3,?6,?3)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name,
-           name_ts=coalesce(?8, llm_providers.name_ts),
+           name_ts=coalesce(?7, llm_providers.name_ts),
            base_url=excluded.base_url,
            api_key=excluded.api_key,
-           endpoint_ts=coalesce(?9, llm_providers.endpoint_ts),
+           endpoint_ts=coalesce(?8, llm_providers.endpoint_ts),
            protocol=excluded.protocol,
-           protocol_ts=coalesce(?10, llm_providers.protocol_ts),
-           sync_rev=excluded.sync_rev
+           protocol_ts=coalesce(?9, llm_providers.protocol_ts)
          RETURNING id",
         params![
             id,
@@ -474,13 +486,14 @@ fn save_provider(
             provider.base_url,
             api_key,
             provider.protocol,
-            rev,
+
             name_ts,
             endpoint_ts,
             protocol_ts
         ],
         |r| r.get(0),
     )?;
+    tx.record(crate::cluster::ops::Record::Provider, &[id.as_str()])?;
     tx.stage_catalog();
     record(tx, PROVIDER, id, public_provider)
 }
@@ -526,6 +539,28 @@ fn string_array(row: &Row, index: usize) -> rusqlite::Result<Vec<String>> {
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e)))
 }
 
+pub(crate) fn validate_synced_model(m: &crate::cluster::ledger::ModelWire) -> Result<()> {
+    let strings = |s: &str| {
+        serde_json::from_str::<Vec<String>>(s)
+            .map_err(|_| Error::bad("invalid replicated model capabilities"))
+    };
+    Model {
+        provider_id: m.provider_id,
+        model_key: m.model_key.clone(),
+        context_window_tokens: m.context_window_tokens,
+        max_output_tokens: m.max_output_tokens,
+        input_modalities: strings(&m.input_modalities)?,
+        reasoning_efforts: strings(&m.reasoning_efforts)?,
+        cache_ttls: strings(&m.cache_ttls)?,
+        pricing: m
+            .pricing
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| Error::bad("invalid replicated model pricing"))?,
+    }
+    .validate()
+}
 impl Model {
     fn read(row: &Row) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -755,7 +790,7 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
         }
     }
     let ts = tx.tick_hlc()?;
-    let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
+
     let is_new = old.is_none();
     let id_ts = (is_new || has_identity).then_some(ts.as_str());
     let cw_ts = (is_new || has_cw).then_some(ts.as_str());
@@ -772,25 +807,24 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
             input_modalities,input_modalities_ts,
             reasoning_efforts,reasoning_efforts_ts,
             cache_ttls,cache_ttls_ts,
-            pricing,pricing_ts,sync_rev
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+            pricing,pricing_ts
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
          ON CONFLICT(id) DO UPDATE SET
            provider_id=excluded.provider_id,
            model_key=excluded.model_key,
-           identity_ts=coalesce(?18, llm_models.identity_ts),
+           identity_ts=coalesce(?17, llm_models.identity_ts),
            context_window_tokens=excluded.context_window_tokens,
-           context_window_ts=coalesce(?19, llm_models.context_window_ts),
+           context_window_ts=coalesce(?18, llm_models.context_window_ts),
            max_output_tokens=excluded.max_output_tokens,
-           max_output_ts=coalesce(?20, llm_models.max_output_ts),
+           max_output_ts=coalesce(?19, llm_models.max_output_ts),
            input_modalities=excluded.input_modalities,
-           input_modalities_ts=coalesce(?21, llm_models.input_modalities_ts),
+           input_modalities_ts=coalesce(?20, llm_models.input_modalities_ts),
            reasoning_efforts=excluded.reasoning_efforts,
-           reasoning_efforts_ts=coalesce(?22, llm_models.reasoning_efforts_ts),
+           reasoning_efforts_ts=coalesce(?21, llm_models.reasoning_efforts_ts),
            cache_ttls=excluded.cache_ttls,
-           cache_ttls_ts=coalesce(?23, llm_models.cache_ttls_ts),
+           cache_ttls_ts=coalesce(?22, llm_models.cache_ttls_ts),
            pricing=excluded.pricing,
-           pricing_ts=coalesce(?24, llm_models.pricing_ts),
-           sync_rev=excluded.sync_rev
+           pricing_ts=coalesce(?23, llm_models.pricing_ts)
          RETURNING id",
         params![
             id,
@@ -809,7 +843,6 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
             ts,
             model.pricing,
             ts,
-            rev,
             id_ts,
             cw_ts,
             max_output_ts,
@@ -820,6 +853,7 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
         ],
         |r| r.get(0),
     )?;
+    tx.record(crate::cluster::ops::Record::Model, &[id.as_str()])?;
     tx.stage_catalog();
     record(tx, MODEL, id, public_model)
 }

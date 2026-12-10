@@ -58,6 +58,12 @@ enum ExecReq {
         holder_node_id: String,
         claim_id: String,
     },
+    StartRun {
+        branch_id: BranchId,
+        target: String,
+        anchor: crate::agent::RunAnchor,
+        delegation: Box<crate::delegation::DelegationContext>,
+    },
     PauseRun {
         branch_id: BranchId,
         hard: bool,

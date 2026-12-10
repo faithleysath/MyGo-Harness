@@ -1,12 +1,15 @@
 pub mod api;
+mod baseline;
 pub mod cap;
 pub mod crypto;
 pub mod dns;
 pub mod exec;
 pub mod gov;
+pub(crate) mod history_gc;
 pub mod identity;
 pub mod ledger;
 pub mod net;
+pub(crate) mod ops;
 pub mod portmap;
 pub mod punch;
 pub mod relay;
@@ -371,7 +374,9 @@ impl Cluster {
         let iroh_id = local.iroh_endpoint_id.clone();
         let now = crate::utc::now_ms();
 
-        let (cluster_id, root_pk, vault_rec, events, mnemonic) =
+        let mut baseline = baseline::Baseline::capture(&self.db, false).await?;
+        baseline.for_genesis();
+        let (cluster_id, root_pk, vault_rec, events, mnemonic, baseline, certificates) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let entropy = generate_random_32()?;
                 let mnemonic = entropy_to_mnemonic(&entropy);
@@ -413,6 +418,7 @@ impl Cluster {
                         expires_at: None,
                     },
                 )?;
+                let certificates = baseline.certify(&admin_kp, &cluster_id, &node_id)?;
                 let ev3 = sign_gov_event_root(
                     &root_kp,
                     cluster_id.clone(),
@@ -436,7 +442,15 @@ impl Cluster {
                     next_admin_seq: 1,
                     created_at: now,
                 };
-                Ok((cluster_id, root_pk, vault, vec![ev1, ev2, ev3], mnemonic))
+                Ok((
+                    cluster_id,
+                    root_pk,
+                    vault,
+                    vec![ev1, ev2, ev3],
+                    mnemonic,
+                    baseline,
+                    certificates,
+                ))
             })
             .await
             .map_err(|e| Error::internal(format!("cluster init crypto task failed: {e}")))??;
@@ -448,7 +462,14 @@ impl Cluster {
         let (next_gen, _updated) = self
             .db
             .write(
-                move |tx| identity::apply_init_cluster(tx, cid_db, rpk_db, vault_rec, &events),
+                move |tx| {
+                    baseline.check_cut(tx)?;
+                    let signer = vault_rec.admin_key_id.clone();
+                    let result =
+                        identity::apply_init_cluster(tx, cid_db, rpk_db, vault_rec, &events)?;
+                    baseline.store(tx, &signer, certificates)?;
+                    Ok(result)
+                },
                 move |s, res| {
                     presence.clear_all_remote();
                     s.publish_global("cluster.updated", serde_json::json!({}));
@@ -467,6 +488,117 @@ impl Cluster {
             admin_key_id,
             mnemonic: (*mnemonic).clone(),
         })
+    }
+
+    pub async fn compact_epoch(&self, passphrase: Option<Zeroizing<String>>) -> Result<i64> {
+        let _guard = self.join_gate.lock().await;
+        let (local, peers) = self
+            .db
+            .call(|s| {
+                Ok((
+                    identity::load_local_node(&s.conn)?,
+                    baseline::compaction_members(&s.conn, &s.local_node_id)?,
+                ))
+            })
+            .await?;
+        let mgen = local.membership_gen;
+        if peers.iter().any(|p| !self.net.is_peer_online(&p.node_id)) {
+            return Err(Error::conflict("an active writer is offline"));
+        }
+        for p in &peers {
+            self.sync.catch_up(&p.node_id).await?;
+        }
+        let expected_writers: Vec<_> = peers
+            .iter()
+            .map(|p| (p.node_id.clone(), p.last_event_id.clone()))
+            .collect();
+        let (signer, seed) = if local.is_clustered() {
+            let (_, vault, seed, _) = self
+                .unlock_local_admin(passphrase.ok_or_else(|| {
+                    Error::forbidden("cluster compaction requires admin_passphrase")
+                })?)
+                .await?;
+            (vault.admin_key_id, seed)
+        } else {
+            (local.node_id.clone(), Zeroizing::new(local.node_pq_seed))
+        };
+        let snapshot = baseline::Baseline::capture(&self.db, true).await?;
+        let aid = signer.clone();
+        let (snapshot, certs, proposals) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let key = MlDsaKeyPair::from_seed(&seed)?;
+            let certs = snapshot.certify(&key, &local.cluster_id, &local.node_id)?;
+            let nonce = crate::blobs::hex_encode(generate_random_32()?.as_slice());
+            let proposals = peers
+                .iter()
+                .map(|p| {
+                    sync::barrier::SignedBarrier::sign(
+                        &local.cluster_id,
+                        &local.node_id,
+                        &aid,
+                        &key,
+                        &nonce,
+                        p,
+                        snapshot.epoch(),
+                        &snapshot.vectors,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((snapshot, certs, proposals))
+        })
+        .await
+        .map_err(|e| Error::internal(e.to_string()))??;
+        self.sync.prepare_barriers(mgen, &proposals).await?;
+        let result = self
+            .db
+            .write(
+                move |tx| {
+                    snapshot.check_cut(tx)?;
+                    let writers: Vec<_> = baseline::compaction_members(tx, tx.node_id)?
+                        .into_iter()
+                        .map(|p| (p.node_id, p.last_event_id))
+                        .collect();
+                    if writers != expected_writers
+                        || tx
+                            .prepare_cached("SELECT 1 FROM epoch_barriers LIMIT 1")?
+                            .exists([])?
+                    {
+                        return Err(Error::conflict("membership or epoch proposal changed"));
+                    }
+                    if signer != tx.node_id
+                        && !gov::list_gov_admins(tx)?.iter().any(|a| {
+                            a.admin_key_id == signer
+                                && !a.revoked
+                                && a.expires_at.is_none_or(|t| t > crate::utc::now_ms())
+                        })
+                    {
+                        return Err(Error::forbidden("admin approval expired"));
+                    }
+                    let epoch = snapshot.epoch();
+                    history_gc::Retention::inspect(tx)?.prune(tx)?;
+                    snapshot.store(tx, &signer, certs)?;
+                    tx.execute("DELETE FROM blob_refs WHERE owner_kind='op' AND owner_id IN (SELECT op_id FROM ops WHERE epoch<?1)",[epoch])?;
+                    tx.execute("DELETE FROM blob_refs WHERE owner_kind='epoch_source' AND owner_id<>CAST(?1 AS TEXT)||':'||scope",[epoch])?;
+                    tx.execute("DELETE FROM ops WHERE epoch<?1", [epoch])?;
+                    tx.execute("DELETE FROM sync_watermarks WHERE epoch<?1", [epoch])?;
+                    tx.execute("DELETE FROM sync_epochs WHERE epoch<?1", [epoch])?;
+                    tx.execute(
+                        "DELETE FROM blob_refs WHERE owner_kind='epoch' AND slot<>?1",
+                        [epoch.to_string()],
+                    )?;
+                    Ok(epoch)
+                },
+                |s, epoch| {
+                    s.publish_global("cluster.updated", serde_json::json!({"epoch":epoch}));
+                    Ok(epoch)
+                },
+            )
+            .await;
+        if result.is_err() {
+            self.sync.abort_barriers(mgen, &proposals).await;
+        } else {
+            self.sync.announce_epoch(mgen, &proposals).await;
+        }
+        result
     }
 
     async fn unlock_local_admin(
@@ -837,6 +969,7 @@ impl Cluster {
         &self,
         token: String,
         force: bool,
+        import_existing: bool,
     ) -> Result<identity::JoinOutcome> {
         let trimmed = token.trim().to_owned();
         let (db, net, sync, join_gate, presence) = (
@@ -907,10 +1040,17 @@ impl Cluster {
                     };
 
                 let (cid_sw, rpk_sw) = (cid.clone(), rpk.clone());
-                let (changed, next_gen, outcome) = db
-                    .write(
+                let (changed, next_gen, outcome) = loop {
+                    let snapshot = if import_existing {
+                        match baseline::Baseline::capture(&db,false).await {Err(e) if baseline::cut_changed(&e)=>continue,other=>Some(other?)}
+                    } else {None};
+                    let (cid,rpk,issuer_peer,bootstrap_peers,gov_events,occupied) = (cid.clone(),rpk.clone(),issuer_peer.clone(),bootstrap_peers.clone(),gov_events.clone(),occupied.clone());
+                    let presence=presence.clone();
+                    let ceiling=net.local_cap_ceiling().clone();
+                    let joined = db.write(
                         move |tx| {
-                            identity::apply_join_cluster(
+                            if let Some(ref snapshot)=snapshot {snapshot.check_cut(tx)?;}
+                            let result=identity::apply_join_cluster(
                                 tx,
                                 cid,
                                 rpk,
@@ -919,7 +1059,9 @@ impl Cluster {
                                 &gov_events,
                                 occupied.as_ref(),
                                 force,
-                            )
+                            )?;
+                            if result.0 && let Some(snapshot)=snapshot {let acl=gov::self_effective_acl(tx,&ceiling)?;snapshot.import_existing(tx,&acl.data)?;}
+                            Ok(result)
                         },
                         move |s, (changed, next_gen, outcome)| {
                             if changed {
@@ -938,7 +1080,9 @@ impl Cluster {
                             Ok((changed, next_gen, outcome))
                         },
                     )
-                    .await?;
+                    .await;
+                    match joined { Err(e) if baseline::cut_changed(&e)=>continue, result=>break result?, }
+                };
                 if ensure_ep {
                     net.ensure_endpoint().await?;
                 }

@@ -163,6 +163,7 @@ fn append_revision(
         .execute(params![id, rev])?;
     tx.prepare_cached("UPDATE entries SET updated_at=max(updated_at,?2) WHERE id=?1")?
         .execute(params![id, now])?;
+    tx.record(crate::cluster::ops::Record::Revision, &[rev.as_str()])?;
     tx.stage_catalog();
     node_at(tx.conn, id, rev)
 }
@@ -209,6 +210,7 @@ async fn create_node(
             "INSERT INTO entries(id,kind,parent_id,name,place_ts,mime_type,meta_json,meta_ts,created_at,updated_at)
              VALUES(?1,'ext',?2,?3,?4,'application/json',?5,?4,?6,?6)",
         )?.execute(params![id, input.parent_id, input.name, ts, json!({"ext_kind":input.ext_kind}), now])?;
+        tx.record(crate::cluster::ops::Record::Entry,&[id.as_str()])?;
         append_revision(tx, id, &[], &raw, &principal)
     }, publish_node).await?;
     Ok((StatusCode::CREATED, Json(node)))

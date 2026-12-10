@@ -210,6 +210,7 @@ enum CapServerMsg {
         stdout_len: usize,
         stderr_len: usize,
         truncated: bool,
+        vfs_sync: Option<Value>,
     },
     Reply {
         value: Value,
@@ -844,7 +845,7 @@ impl CapServer {
         call_cancel: CancellationToken,
     ) {
         let (stdin_vec, _stdin_permit) = unzip_permitted(stdin);
-        let (program, argv, cwd) = match cm_io::validate_command(&self.app, &args) {
+        let (program, argv, mut cwd) = match cm_io::validate_command(&self.app, &args) {
             Ok(validated) => validated,
             Err(e) => {
                 Self::send_err(&mut send, HostError::from(e)).await;
@@ -878,13 +879,35 @@ impl CapServer {
                 .await;
                 return;
             }
-            Self::send_err(
-                &mut send,
-                HostError::coded("ENOTSUP", "remote vfsMount requires workspace replication"),
-            )
-            .await;
-            return;
+            let Ok(ctx) = crate::delegation::current() else {
+                Self::send_err(&mut send, "missing mount delegation").await;
+                return;
+            };
+            let crate::delegation::OriginPrincipal::RemoteNode { node_id } = &ctx.origin else {
+                Self::send_err(&mut send, "missing remote mount origin").await;
+                return;
+            };
+            if let Err(e) = self.app.cluster.sync.catch_up(node_id).await {
+                Self::send_err(&mut send, e.to_string()).await;
+                return;
+            }
         }
+        let mut effective_args = args.clone();
+        let mount = match cm_io::prepare_vfs_mount(
+            &self.app,
+            &args,
+            &mut cwd,
+            &mut effective_args,
+            &call_cancel,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                Self::send_err(&mut send, e).await;
+                return;
+            }
+        };
         let cwd_str = cwd.to_string_lossy().into_owned();
         if write_cap_frame(
             &mut send,
@@ -916,13 +939,23 @@ impl CapServer {
         let progress = Arc::new(RemoteCommandProgress::default());
         let cmd_progress = progress.clone();
         let cmd_cancel = call_cancel.clone();
-        let mut cmd_handle = self.app.workers.spawn(async move {
-            let preview = CommandPreview::Remote(&cmd_progress);
-            cm_io::execute_command_validated(
-                &program, &argv, &cwd, &args, stdin_vec, cmd_cancel, &preview,
-            )
-            .await
-        });
+        let app = self.app.clone();
+        let mut cmd_handle = self
+            .app
+            .workers
+            .spawn(crate::delegation::inherit(async move {
+                let preview = CommandPreview::Remote(&cmd_progress);
+                cm_io::execute_command_validated(
+                    &app,
+                    (&program, &argv),
+                    &cwd,
+                    &effective_args,
+                    stdin_vec,
+                    cmd_cancel,
+                    &preview,
+                )
+                .await
+            }));
 
         let cmd_res = loop {
             tokio::select! {
@@ -970,7 +1003,13 @@ impl CapServer {
             Err(e) => Err(HostError::from(format!("proc.exec worker panicked: {e}"))),
         };
         match result {
-            Ok(val) => {
+            Ok(mut val) => {
+                if let Err(e) =
+                    cm_io::finalize_vfs_mount(&self.app, mount, &mut val, &call_cancel).await
+                {
+                    Self::send_err(&mut send, e).await;
+                    return;
+                }
                 let stdout_bytes = val
                     .get("stdout")
                     .and_then(Value::as_str)
@@ -996,6 +1035,7 @@ impl CapServer {
                         .unwrap_or(false),
                     stdout_len: stdout_bytes.len(),
                     stderr_len: stderr_bytes.len(),
+                    vfs_sync: val.get("vfs_sync").cloned(),
                     truncated: val
                         .get("truncated")
                         .and_then(Value::as_bool)
@@ -1825,6 +1865,7 @@ async fn execute_remote_proc(
                             stdout_len,
                             stderr_len,
                             truncated,
+                            vfs_sync,
                         },
                         body,
                     )) => {
@@ -1842,9 +1883,10 @@ async fn execute_remote_proc(
                         let stdout = String::from_utf8_lossy(&bytes[..stdout_len]).into_owned();
                         let stderr =
                             String::from_utf8_lossy(&bytes[stdout_len..expected_total]).into_owned();
-                        let out_val = cm_io::command_output(
+                        let mut out_val = cm_io::command_output(
                             exit_code, signal, timed_out, stdout, stderr, truncated,
                         );
+                        if let Some(report)=vfs_sync {out_val["vfs_sync"]=report;}
                         return Ok(Reply::value(out_val));
                     }
                     Ok((CapServerMsg::Reply { value, has_data }, body)) => {

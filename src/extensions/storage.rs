@@ -8,7 +8,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 
-use crate::{Error, Result, cluster::ledger::next_catalog_rev, id::BranchId, store::Db};
+use crate::{Error, Result, id::BranchId, store::Db};
 
 const MAX_SCRATCH_ENTRY_BYTES: usize = 64 * 1024;
 const MAX_SCRATCH_KEYS_PER_BUCKET: usize = 128;
@@ -107,18 +107,18 @@ pub async fn kv_set(db: &Db, ext_id: String, key: String, value: Value) -> Resul
                 .optional()?;
             let is_cluster = scope.as_deref() == Some("cluster");
             let ts = tx.tick_hlc()?;
-            let rev = if is_cluster { next_catalog_rev(tx)? } else { 0 };
+
             tx.prepare_cached(
-                "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts, sync_rev)
-                 VALUES(?1, ?2, ?3, 0, ?4, ?5)
+                "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts)
+                 VALUES(?1, ?2, ?3, 0, ?4)
                  ON CONFLICT(ext_id, key) DO UPDATE SET
                    value_json=excluded.value_json,
                    deleted=0,
-                   hlc_ts=excluded.hlc_ts,
-                   sync_rev=excluded.sync_rev",
+                   hlc_ts=excluded.hlc_ts",
             )?
-            .execute(params![ext_id, key, encoded, ts, rev])?;
+            .execute(params![ext_id, key, encoded, ts])?;
             if is_cluster {
+                tx.record(crate::cluster::ops::Record::ExtKv, &[&ext_id, &key])?;
                 tx.stage_catalog();
             }
             Ok(())
@@ -137,18 +137,18 @@ pub async fn kv_delete(db: &Db, ext_id: String, key: String) -> Result<()> {
                 .optional()?;
             let is_cluster = scope.as_deref() == Some("cluster");
             let ts = tx.tick_hlc()?;
-            let rev = if is_cluster { next_catalog_rev(tx)? } else { 0 };
+
             tx.prepare_cached(
-                "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts, sync_rev)
-                 VALUES(?1, ?2, 'null', 1, ?3, ?4)
+                "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts)
+                 VALUES(?1, ?2, 'null', 1, ?3)
                  ON CONFLICT(ext_id, key) DO UPDATE SET
                    value_json='null',
                    deleted=1,
-                   hlc_ts=excluded.hlc_ts,
-                   sync_rev=excluded.sync_rev",
+                   hlc_ts=excluded.hlc_ts",
             )?
-            .execute(params![ext_id, key, ts, rev])?;
+            .execute(params![ext_id, key, ts])?;
             if is_cluster {
+                tx.record(crate::cluster::ops::Record::ExtKv, &[&ext_id, &key])?;
                 tx.stage_catalog();
             }
             Ok(())
@@ -238,13 +238,22 @@ impl PrivateDbManager {
             .map_err(|e| Error::internal(format!("ext.db worker failed: {e}")))?
     }
 
-    pub fn remove_db(&self, ext_id: &str) {
+    pub fn remove_db(&self, ext_id: &str) -> Result<()> {
         let lock = self.ext_lock(ext_id);
         let _guard = lock.lock().unwrap();
         let path = self.db_path(ext_id);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        for file in [
+            &path,
+            &path.with_extension("sqlite3-wal"),
+            &path.with_extension("sqlite3-shm"),
+        ] {
+            match std::fs::remove_file(file) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     fn open_conn(&self, ext_id: &str, check_quota: bool) -> Result<Connection> {

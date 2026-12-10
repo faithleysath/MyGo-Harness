@@ -331,6 +331,7 @@ async fn create_branch(
                          status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,attached_extensions_json,attached_extensions_ts)
                      VALUES(?1,?2,?3,?4,?3,?5,?5,?3,?6,?7,?8,?3,?9,?3)",
                 )?.execute(params![id, directory, ts, title, now, model, next.reasoning_effort, next.cache_ttl, json!(extensions)])?;
+                tx.record(crate::cluster::ops::Record::Branch,&[id.as_str()])?;
                 if head.is_some() {
                     crate::graph::set_head(tx, id, head)?;
                     let end = store::max_context_position(tx, id)?;
@@ -434,6 +435,7 @@ pub(crate) async fn patch_branch_local(
                          directory_id=coalesce(?9,directory_id), directory_ts=CASE WHEN ?9 IS NULL THEN directory_ts ELSE ?6 END,
                          updated_at=max(updated_at,?10) WHERE id=?1 AND deleted=0",
                 )?.execute(params![bid, model, next.reasoning_effort, next.cache_ttl, has_selection, ts, title, extensions, directory, now])?;
+                tx.record(crate::cluster::ops::Record::Branch,&[bid.as_str()])?;
                 tx.stage_graph();
                 Ok((branch(tx, bid)?, switched))
             },
@@ -550,6 +552,9 @@ async fn kill_task(
     State(app): State<App>,
     Path((bid, tid)): Path<(BranchId, String)>,
 ) -> Result<Json<Value>> {
+    if !crate::delegation::current()?.can_exec_control {
+        return Err(Error::forbidden("exec.control required"));
+    }
     app.exec.kill_task(bid, tid).await.map(Json)
 }
 
@@ -667,16 +672,12 @@ pub async fn read_host_node_file(app: &App, target: &str, path: &str) -> Result<
                 return Err(Error::bad("host file exceeds maximum preview size"));
             }
             capacity = BYTES.try_acquire_many(len as u32).map_err(busy)?;
-            let mut buf = Vec::with_capacity(len as usize);
-            let mut limited = (&mut file).take(len + 1);
-            limited
-                .read_to_end(&mut buf)
+            let mut buf = vec![0; len as usize];
+            file.read_exact(&mut buf)
                 .await
-                .map_err(|e| Error::bad(format!("failed reading local file: {e}")))?;
-            if buf.len() as u64 > len {
-                return Err(Error::bad(format!(
-                    "file exceeds maximum preview size ({max_bytes} bytes)"
-                )));
+                .map_err(|e| Error::conflict(format!("file changed or could not be read: {e}")))?;
+            if file.read(&mut [0]).await? != 0 {
+                return Err(Error::conflict("file grew during read"));
             }
             buf
         }

@@ -629,6 +629,7 @@ impl ExtRunner {
                 .saturating_sub(crate::utc::now_ms())
                 .max(0) as u64,
         );
+        let deadline = Instant::now() + timeout;
         let _permit = if depth > 0 {
             self.semaphore.clone().try_acquire_owned().map_err(|_| {
                 Error::new(
@@ -646,7 +647,7 @@ impl ExtRunner {
         let (nid, name) = app.cluster.presence.local_node_identity();
         let meta_json = serde_json::to_string(&json!({
             "id": ext.id,
-            "config": ext.config,
+            "config": if delegated.data_scopes.secrets_read {&ext.config} else {&Value::Null},
             "node": {
                 "node_id": nid,
                 "name": name,
@@ -662,9 +663,12 @@ impl ExtRunner {
         let cache_key = (ext.id.clone(), ext.content_hash.clone());
         let cached_compiled = self.bytecode_cache.lock().unwrap().get(&cache_key).cloned();
         let source_files = if cached_compiled.is_none() {
-            tokio::time::timeout(timeout, ext.read_files(app, &format!("ext:{}", ext.id)))
-                .await
-                .map_err(|_| Error::conflict("extension file read timed out"))??
+            tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                ext.read_files(app, &format!("ext:{}", ext.id)),
+            )
+            .await
+            .map_err(|_| Error::conflict("extension file read timed out"))??
         } else {
             BTreeMap::new()
         };
@@ -681,7 +685,6 @@ impl ExtRunner {
         });
         let handle = tokio::runtime::Handle::current();
         let cancel = app.stopping.clone();
-        let deadline = Instant::now() + timeout;
 
         tokio::task::spawn_blocking(move || -> Result<Value> {
             let _permit = _permit;
@@ -1401,6 +1404,7 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
 #[inline(never)]
 async fn dispatch_service_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result<Value> {
     ctx.require_perm("proc.service")?;
+    crate::delegation::current()?.require_cap(crate::cluster::gov::CapPrimitive::Proc)?;
     let services = &ctx.app.extensions.services;
     match op {
         "service.start" => {
@@ -1408,15 +1412,7 @@ async fn dispatch_service_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
             let spec: StartServiceSpec =
                 serde_json::from_value(args.get("spec").cloned().unwrap_or_else(|| json!({})))
                     .map_err(|e| Error::bad(format!("invalid service spec: {e}")))?;
-            services
-                .start(
-                    &ctx.app,
-                    ctx.ext.id.clone(),
-                    &ctx.ext.pin_node_id,
-                    name,
-                    spec,
-                )
-                .await
+            services.start(&ctx.app, &ctx.ext, name, spec).await
         }
         "service.stop" => {
             let stopped = services.stop(&ctx.ext.id, req_str(&args, "name", op)?);

@@ -178,17 +178,3 @@ impl HlcClock {
         Ok(())
     }
 }
-
-pub fn current_catalog_rev(conn: &Connection) -> Result<i64> {
-    Ok(conn
-        .prepare_cached("SELECT catalog_rev FROM local_node WHERE id=1")?
-        .query_row([], |r| r.get(0))?)
-}
-
-pub fn next_catalog_rev(conn: &Connection) -> Result<i64> {
-    Ok(conn
-        .prepare_cached(
-            "UPDATE local_node SET catalog_rev = catalog_rev + 1 WHERE id=1 RETURNING catalog_rev",
-        )?
-        .query_row([], |r| r.get(0))?)
-}
