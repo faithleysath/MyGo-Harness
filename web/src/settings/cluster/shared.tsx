@@ -8,7 +8,6 @@ import type { ToastItem } from "../../ui.tsx";
 export type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
 export type RunBusyOpts = {
-  reload?: boolean;
   notifyCluster?: boolean;
   toast?: Msg;
   onError?: (ex: unknown) => void;

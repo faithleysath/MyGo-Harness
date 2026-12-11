@@ -1,3 +1,5 @@
+import type { TextAnchor } from "./documentText.ts";
+
 export interface PriceRates {
   input?: string | null;
   output?: string | null;
@@ -90,10 +92,10 @@ export interface VfsEntryInfo {
   path: string;
   parent_dir: string;
   name: string;
-  entry_type: "file" | "dir" | string;
+  entry_type: "file" | "dir" | "ext";
   mime_type: string;
   byte_len: number;
-  content_hash?: string | null;
+  content_hash: string | null;
   local_present: boolean;
   updated_at: number;
 }
@@ -107,6 +109,8 @@ export interface VfsReadResp {
 }
 
 export interface SkillSummary {
+  display_name?: string;
+  skill_md_hash: string;
   name: string;
   description: string;
   path: string;
@@ -188,7 +192,7 @@ export interface ExtensionUiMount {
   slot: "sidebar" | "branch_action" | "item_card" | string;
   label: string;
   path: string;
-  icon?: string | null;
+  icon: string | null;
 }
 
 export interface ExtensionSummary {
@@ -201,33 +205,37 @@ export interface ExtensionSummary {
   enabled: boolean;
   auto_attach: boolean;
   pin_node_id: string;
-  config: Record<string, unknown>;
+  config: unknown;
   is_builtin: boolean;
   has_builtin: boolean;
   trust_status: "builtin" | "trusted_gov" | "trusted_local" | "pending_approval" | "hash_mismatch" | "revoked" | string;
   requested_permissions: string[];
   effective_permissions: string[];
   entry: {
-    tools?: string | null;
-    hooks?: string | null;
-    routes?: string | null;
-    ui?: string | null;
-    nodes?: string | null;
+    tools: string | null;
+    hooks: string | null;
+    routes: string | null;
+    ui: string | null;
+    nodes: string | null;
   };
-  node_kinds?: Array<{
+  node_kinds: Array<{
     kind: string;
     label: string;
-    icon?: string | null;
-    color?: string | null;
-    card_ui?: string | null;
+    icon: string | null;
+    color: string | null;
+    card_ui: string | null;
+    default_w: number | null;
+    default_h: number | null;
+    schema: unknown;
   }>;
-  services: Array<{ name: string; description: string; default_pin_node?: string | null }>;
+  services: Array<{ name: string; description: string; default_pin_node: string | null }>;
   crons: Array<{ name: string; interval_secs: number }>;
   ui_mounts: ExtensionUiMount[];
   files: string[];
 }
 
 export interface ExtensionFilesResp {
+  auto_attach: boolean;
   ext_id: string;
   scope: string;
   content_hash: string;
@@ -251,10 +259,10 @@ export interface BranchInfo {
   updated_at: number;
   status: BranchStatus;
   reasoning_effort: string | null;
-  cache_ttl?: string | null;
+  cache_ttl: string | null;
   last_error: string;
   model_id: string;
-  extensions?: BranchExtensionEntry[];
+  extensions: BranchExtensionEntry[];
   heads: string[];
   head_message_id: string | null;
   runner_node_id: string | null;
@@ -297,10 +305,10 @@ export interface SelfNetReport {
   preferred_relay: string | null;
   relay_latencies: RelayLatencyView[];
   captive_portal: boolean | null;
-  nat4_profile?: string | null;
-  nat_filter?: "nat1_full_cone" | "nat2_addr_restricted" | "nat3_port_restricted" | string | null;
-  witness_capable?: boolean;
-  port_map?: PortMapView | null;
+  nat4_profile: string | null;
+  nat_filter: "nat1_full_cone" | "nat2_addr_restricted" | "nat3_port_restricted" | string | null;
+  witness_capable: boolean;
+  port_map: PortMapView | null;
 }
 
 export interface IrohMetricsSnapshot {
@@ -364,7 +372,7 @@ export interface PeerConnectionInfo {
   congestion_events: number;
   spurious_congestion_events: number;
   connected_since: number;
-  nat4_strategy?: string | null;
+  nat4_strategy: string | null;
   paths: PeerPathView[];
 }
 
@@ -457,7 +465,7 @@ export interface SelfNodeStatus {
   bound_addrs: string[];
   public_addrs: string[];
   local_only: boolean;
-  hlc_drift_ms?: number;
+  hlc_drift_ms: number;
   preset: AclPreset;
   acl: NodeAcl;
   expires_at: number | null;
@@ -466,8 +474,8 @@ export interface SelfNodeStatus {
   local_admin_key_id: string | null;
   is_active_admin: boolean;
   cap_ceiling: LocalCapCeiling;
-  net?: SelfNetReport | null;
-  iroh_metrics?: IrohMetricsSnapshot | null;
+  net: SelfNetReport | null;
+  iroh_metrics: IrohMetricsSnapshot | null;
 }
 
 export interface ClusterPeerView {
@@ -488,11 +496,11 @@ export interface ClusterPeerView {
   revoked: boolean;
   expired: boolean;
   is_admin: boolean;
-  can_proxy_api?: boolean;
-  net?: PeerNetSummary | null;
-  connection?: PeerConnectionInfo | null;
-  workload?: PeerWorkload;
-  sync?: PeerSyncView;
+  can_proxy_api: boolean;
+  net: PeerNetSummary | null;
+  connection: PeerConnectionInfo | null;
+  workload: PeerWorkload;
+  sync: PeerSyncView;
 }
 
 export interface ClusterStatus {
@@ -653,20 +661,19 @@ export interface CallsSummary {
   input_uncached_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
-  cache_write_1h_tokens?: number;
+  cache_write_1h_tokens: number;
   output_tokens: number;
-  reasoning_tokens?: number;
+  reasoning_tokens: number;
   cost_nano_usd: number;
-  cache_saved_nano_usd?: number;
+  cache_saved_nano_usd: number;
   unpriced_succeeded_count: number;
   last_input_tokens: number | null;
-  total_request_bytes?: number;
-  total_response_bytes?: number;
-  avg_ttfb_ms?: number | null;
-  avg_ttft_ms?: number | null;
-  avg_duration_ms?: number | null;
-  avg_net_tps?: number | null;
-  retry_total?: number;
+  total_request_bytes: number;
+  total_response_bytes: number;
+  avg_ttfb_ms: number | null;
+  avg_ttft_ms: number | null;
+  avg_net_tps: number | null;
+  retry_count: number;
 }
 
 export interface CallRetryRecord {
@@ -717,13 +724,13 @@ export interface LlmCallInfo {
   id: string;
   branch_id: string | null;
   model_id: string;
-  origin_node_id?: string;
+  origin_node_id: string;
   reasoning_effort: string | null;
-  cache_ttl?: string | null;
+  cache_ttl: string | null;
   input_end_position: number | null;
   started_at: number;
   finished_at: number | null;
-  duration_ms?: number | null;
+  duration_ms: number | null;
   outcome: RunOutcome;
   plan_id: string;
   attempt_no: number;
@@ -733,25 +740,27 @@ export interface LlmCallInfo {
   input_uncached_tokens: number | null;
   cache_read_tokens: number | null;
   cache_write_tokens: number | null;
-  cache_write_1h_tokens?: number | null;
+  cache_write_1h_tokens: number | null;
   output_tokens: number | null;
-  reasoning_tokens?: number | null;
+  reasoning_tokens: number | null;
   cost_nano_usd: number | null;
-  request_bytes?: number | null;
-  response_bytes?: number | null;
-  ttfb_ms?: number | null;
-  ttft_ms?: number | null;
-  retry_count?: number;
-  net_tps?: number | null;
-  effective_tps?: number | null;
-  tx_bytes_per_sec?: number | null;
-  rx_bytes_per_sec?: number | null;
-  cache_hit_ratio?: number | null;
-  cache_saved_nano_usd?: number | null;
-  metrics?: CallMetrics | null;
-  raw_usage?: unknown;
-  pricing_snapshot?: unknown;
+  request_bytes: number | null;
+  response_bytes: number | null;
+  ttfb_ms: number | null;
+  ttft_ms: number | null;
+  retry_count: number;
+  net_tps: number | null;
+  effective_tps: number | null;
+  tx_bytes_per_sec: number | null;
+  rx_bytes_per_sec: number | null;
+  cache_hit_ratio: number | null;
+  cache_saved_nano_usd: number | null;
+  metrics: CallMetrics | null;
+  raw_usage: unknown;
+  pricing_snapshot: unknown;
 }
+
+export type ComposerInputPart = { type: "text"; text: string } | { type: ComposerAttachment["kind"]; upload_id: string };
 
 export interface ContentBlock {
   type?: string;
@@ -1135,6 +1144,11 @@ export interface UpdateJobStatus {
   updated_at: number;
 }
 
+export interface ReleaseSettings {
+  release_channel: "stable" | "prerelease";
+  release_source: string;
+}
+
 export interface SystemInfo {
   version: string;
   release_version: string;
@@ -1233,4 +1247,97 @@ export interface MacSetupSigningResult {
   signing: MacSigningInfo;
   restarting: boolean;
   message: string;
+}
+
+export interface CommandReceipt {
+  entry_id: string;
+  command_id: string;
+  new_revision: string;
+  commit_cursor: number;
+  directory_id: string;
+}
+
+export interface MergeOverlap {
+  base_revision: string;
+  heads: string[];
+  left: { start: number; end: number; replacement: string[] };
+  right: { start: number; end: number; replacement: string[] };
+}
+
+
+export interface SkillIssue { path: string; entry_id: string; reason: string }
+export interface SkillCatalog { skills: SkillSummary[]; conflicts: SkillIssue[]; fingerprint: string }
+export interface EntryQuery extends VfsEntryInfo { commit_cursor: number }
+export interface MergeResult extends VfsEntryInfo { new_revision: string }
+export type FileWriteReceipt = VfsEntryInfo & Omit<CommandReceipt, "command_id"> & { command_id: string | null };
+export interface VfsListing { entries: VfsEntryInfo[]; directory_id: string | null; commit_cursor: number }
+export interface PrepareAdminRequest { admin_passphrase: string; cluster_id?: string | null; label?: string | null; force?: boolean }
+export interface ClusterJoinResult {
+  joined: boolean;
+  cluster_id: string;
+  preset: AclPreset;
+  acl: NodeAcl;
+  expires_at: number | null;
+  peer: Pick<ClusterPeerView, "node_id" | "iroh_endpoint_id" | "name" | "description" | "os" | "arch">;
+  renamed: {
+    node: { from: string; to: string } | null;
+    providers: Array<{ id: string; from: string; to: string }>;
+    mcp_servers: Array<{ id: string; from: string; to: string }>;
+  };
+}
+
+export type ExtNode = { id: string; parent_id: string | null; name: string; revision_id: string; kind: string; title: string; props: Record<string, unknown> };
+
+export interface Placement {
+  id: string;
+  directory_id: string;
+  target_kind: "entry" | "branch" | "revision" | "run";
+  target_id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  collapsed: boolean;
+  color: string;
+  hlc_ts: string;
+}
+
+export interface CanvasLink {
+  id: string;
+  directory_id: string;
+  from_placement_id: string;
+  to_placement_id: string;
+  label: string;
+  hlc_ts: string;
+}
+
+export type CanvasBranch = Pick<BranchInfo, "id" | "title" | "heads"> & { heads_truncated: boolean };
+export interface CanvasPage {
+  directory_id: string;
+  entries: { id: string; name: string; kind: VfsEntryInfo["entry_type"]; heads: string[]; heads_truncated: boolean }[];
+  commit_cursor: number;
+  branches: CanvasBranch[];
+  placements: Placement[];
+  links: CanvasLink[];
+  next: Record<"after_entry" | "after_branch" | "after_placement" | "after_link", string | null>;
+}
+
+
+export interface SavedMediaFile extends VfsEntryInfo {
+  entry_id: string;
+  entry_type: "file";
+  revision_id: string;
+  content_hash: string;
+  heads: [string];
+  heads_truncated: false;
+}
+
+export interface ClusterInitRequest { admin_passphrase: string; import_existing?: boolean; label?: string | null }
+export interface ClusterTicket { ticket_id: string; ticket: string; preset: AclPreset; acl: NodeAcl; node_expires_at: number | null; ticket_expires_at: number }
+export interface ClusterGrant { target_node_id: string; grant: string; preset: AclPreset; acl: NodeAcl; expires_at: number | null }
+export interface HeadChange { head_message_id: string; appended: number }
+
+export interface EntryComment {
+  id: string; entry_id: string; revision_id: string; anchor: Partial<TextAnchor>;
+  body: string; reply: string; author: string; status: string; created_at: number; updated_at: number; hlc_ts: string; resolved_by_message_id: string | null;
 }

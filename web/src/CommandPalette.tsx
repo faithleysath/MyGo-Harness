@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "./api.ts";
+import { errorMessage } from "./api.ts";
 import { formatRelTimeLoc, useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
 import type { BranchInfo, SkillSummary } from "./types.ts";
 import { EmptyState, ModalDialog, SkeletonLines, useImeGuard } from "./ui.tsx";
 import { useDirectoryEntries } from "./useDirectoryEntries.ts";
-import { listenWorkspace } from "./useVfsListing.ts";
+import { listenWorkspace } from "./eventsBus.ts";
 import { classifyVfsEntry } from "./vfsUtils.ts";
+import * as skillsApi from "./api/skills.ts";
 
 export interface CommandPaletteAction {
   id: string;
@@ -78,13 +79,13 @@ export function CommandPalette({
       const ctrl = new AbortController();
       request = ctrl;
       setSkillError("");
-      apiFetch<{ skills: SkillSummary[] }>("/skills", { signal: ctrl.signal })
+      skillsApi.listVfsSkills({ signal: ctrl.signal })
         .then((res) => { if (!ctrl.signal.aborted) setSkills(res.skills); })
         .catch((e) => { if (!ctrl.signal.aborted) setSkillError(errorMessage(e)); });
     };
     setSkills([]);
     loadSkills();
-    const stop = listenWorkspace((name) => {
+    const stop = listenWorkspace((...[name]) => {
       if (name === "skills.updated" || name === "resync") loadSkills();
     });
     return () => { cancelAnimationFrame(frame); stop(); request?.abort(); };

@@ -6,7 +6,7 @@ import type {
   BranchStatusEvent,
   ComposerAttachment,
   ComposerDraft,
-  ContentBlock,
+  ComposerInputPart,
   DraftDeltaEvent,
   DraftStartedEvent,
   HistoryItem,
@@ -49,8 +49,8 @@ export function reconcileSubmittedComposer(
 }
 
 
-export function buildContentBlocks(draft: ComposerDraft): ContentBlock[] {
-  const parts: ContentBlock[] = [];
+export function buildContentBlocks(draft: ComposerDraft): ComposerInputPart[] {
+  const parts: ComposerInputPart[] = [];
   if (draft.text.trim()) parts.push({ type: "text", text: draft.text });
   for (const file of draft.attachments) parts.push({ type: file.kind, upload_id: file.id });
   return parts;

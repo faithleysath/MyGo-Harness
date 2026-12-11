@@ -10,6 +10,200 @@
     "version": "0.2.1"
   },
   "paths": {
+    "/": {
+      "get": {
+        "summary": "WebUI",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "WebUI",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/nodes/{node_id}": {
+      "get": {
+        "summary": "WebUI for a proxied node",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "WebUI for a proxied node",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Invalid node ID"
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/nodes/{node_id}/": {
+      "get": {
+        "summary": "WebUI for a proxied node",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "WebUI for a proxied node",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Invalid node ID"
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/ui/app.js": {
+      "get": {
+        "summary": "WebUI JavaScript",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "WebUI JavaScript",
+            "content": {
+              "application/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ui/app.css": {
+      "get": {
+        "summary": "WebUI styles",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "WebUI styles",
+            "content": {
+              "text/css": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ui/ext-sdk/preact.mjs": {
+      "get": {
+        "summary": "Extension Preact module",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Extension Preact module",
+            "content": {
+              "application/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ui/ext-sdk/sdk.mjs": {
+      "get": {
+        "summary": "Extension SDK module",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Extension SDK module",
+            "content": {
+              "application/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/docs": {
+      "get": {
+        "summary": "Interactive API documentation",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Interactive API documentation",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Documentation is available on loopback only"
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "OpenAPI document",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OpenAPI document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Documentation is available on loopback only"
+          }
+        }
+      }
+    },
     "/branches": {
       "get": {
         "operationId": "list_branches",
@@ -3665,7 +3859,7 @@
         }
       ]
     },
-    "/ext/{ext_id}/api/{path}": {
+    "/ext/{ext_id}/api/{rest}": {
       "get": {
         "tags": [
           "扩展"
@@ -3684,7 +3878,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "description": "扩展内部路由路径",
             "required": true,
@@ -3738,7 +3932,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "description": "扩展内部路由路径",
             "required": true,
@@ -3801,7 +3995,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "description": "扩展内部路由路径",
             "required": true,
@@ -3864,7 +4058,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "description": "扩展内部路由路径",
             "required": true,
@@ -3927,7 +4121,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "description": "扩展内部路由路径",
             "required": true,
@@ -3990,7 +4184,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "description": "扩展内部路由路径",
             "required": true,
@@ -4044,7 +4238,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "description": "扩展内部路由路径",
             "required": true,
@@ -4098,7 +4292,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "description": "扩展内部路由路径",
             "required": true,
@@ -4570,7 +4764,9 @@
     },
     "/extensions/publish-from-vfs": {
       "post": {
-        "tags": ["扩展"],
+        "tags": [
+          "扩展"
+        ],
         "summary": "从 VFS 目录发布扩展包",
         "operationId": "publish_extension_from_vfs",
         "description": "Select a physical workspace directory outside /_recovered by exactly one of entry_id or path. Its root manifest.json supplies the manifest. Other files retain their relative paths and exact bytes. Publishing requires sessions_read and catalog_write. A remote caller may target only cluster scope. Original names must be unambiguous along the source path and within the subtree. The subtree may contain only directories and regular files, each file with one revision head and all bytes present locally. The server freezes and installs the package in one transaction under the standard size limits and trust checks. The installed extension starts disabled.",
@@ -4581,13 +4777,36 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["scope"],
+                "required": [
+                  "scope"
+                ],
                 "properties": {
-                  "entry_id": {"$ref": "#/components/schemas/VfsEntryId"},
-                  "path": {"$ref": "#/components/schemas/VfsInputPath"},
-                  "scope": {"type": "string", "enum": ["local", "cluster"]}
+                  "entry_id": {
+                    "$ref": "#/components/schemas/VfsEntryId"
+                  },
+                  "path": {
+                    "$ref": "#/components/schemas/VfsInputPath"
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "local",
+                      "cluster"
+                    ]
+                  }
                 },
-                "oneOf": [{"required": ["entry_id"]}, {"required": ["path"]}]
+                "oneOf": [
+                  {
+                    "required": [
+                      "entry_id"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "path"
+                    ]
+                  }
+                ]
               }
             }
           }
@@ -4595,24 +4814,232 @@
         "responses": {
           "201": {
             "description": "Installed package and effective trust status",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExtensionSummary"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtensionSummary"
+                }
+              }
+            }
           },
-          "400": {"$ref": "#/components/responses/Error400"},
-          "401": {"$ref": "#/components/responses/Error401"},
-          "403": {"$ref": "#/components/responses/Error403"},
-          "404": {"$ref": "#/components/responses/Error404"},
-          "409": {"$ref": "#/components/responses/Error409"},
-          "413": {"$ref": "#/components/responses/Error413"},
-          "415": {"$ref": "#/components/responses/Error415"},
-          "422": {"$ref": "#/components/responses/Error422"},
-          "429": {"$ref": "#/components/responses/Error429"},
-          "500": {"$ref": "#/components/responses/Error500"}
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
         }
       },
       "parameters": [
-        {"$ref": "#/components/parameters/ExtensionIdHeader"},
-        {"$ref": "#/components/parameters/ExtensionHashHeader"}
-      ]
+        {
+          "$ref": "#/components/parameters/ExtensionIdHeader"
+        },
+        {
+          "$ref": "#/components/parameters/ExtensionHashHeader"
+        }
+      ],
+      "get": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "获取扩展详情与源码文件 (extension ID publish-from-vfs)",
+        "operationId": "get_extensionPublishFromVfsId",
+        "parameters": [],
+        "responses": {
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "200": {
+            "description": "扩展详情",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtensionDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "不存在"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "卸载扩展并停止其受管子进程 (extension ID publish-from-vfs)",
+        "description": "卸载扩展并立刻停止该扩展运行中的所有受管子进程；传入 purge_db=true 时一并清理其本机私有 SQLite 文件。",
+        "operationId": "delete_extensionPublishFromVfsId",
+        "parameters": [
+          {
+            "name": "purge_db",
+            "in": "query",
+            "description": "是否同时删除扩展私有 SQLite 库文件",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "已卸载"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "修改扩展配置、默认开关或 pin_node (extension ID publish-from-vfs)",
+        "operationId": "patch_extensionPublishFromVfsId",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "auto_attach": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "pin_node_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "config": {
+                    "anyOf": [
+                      {
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "200": {
+            "description": "更新后的扩展摘要",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtensionSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      }
     },
     "/extensions/{id}": {
       "get": {
@@ -6738,7 +7165,7 @@
         }
       ]
     },
-    "/nodes/{node_id}/api/{path}": {
+    "/nodes/{node_id}/api/{rest}": {
       "get": {
         "tags": [
           "集群"
@@ -6757,7 +7184,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "required": true,
             "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
@@ -6838,7 +7265,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "required": true,
             "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
@@ -6984,7 +7411,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "required": true,
             "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
@@ -7051,7 +7478,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "required": true,
             "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
@@ -7118,7 +7545,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "required": true,
             "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
@@ -7191,7 +7618,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "required": true,
             "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
@@ -7272,7 +7699,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "required": true,
             "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
@@ -7353,7 +7780,7 @@
             }
           },
           {
-            "name": "path",
+            "name": "rest",
             "in": "path",
             "required": true,
             "description": "Business API path on the target daemon. A proxy is mounted only on its outer router. Direct-administrator operations require local administrative authority.",
@@ -14136,7 +14563,7 @@
           "422": {"$ref": "#/components/responses/Error422"},
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"},
-          "200": {"description": "Entry view after the merge. new_revision identifies the revision created from this pair.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VfsEntryInfo", "required": ["new_revision"]}}}},
+          "200": {"description": "Entry view after the merge. new_revision identifies the revision created from this pair.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MergeResult"}}}},
           "400": {"description": "Invalid UTF-8, non-text file, invalid request, or merge budget exceeded"},
           "403": {"description": "Workspace read and write permission required"},
           "404": {"description": "File or revision unavailable"},
@@ -17511,7 +17938,8 @@
           "target_node_id",
           "grant",
           "preset",
-          "acl"
+          "acl",
+          "expires_at"
         ],
         "properties": {
           "target_node_id": {
@@ -17727,7 +18155,8 @@
           "preset",
           "acl",
           "peer",
-          "renamed"
+          "renamed",
+          "expires_at"
         ],
         "properties": {
           "joined": {
@@ -17825,7 +18254,10 @@
           "is_admin",
           "workload",
           "sync",
-          "can_proxy_api"
+          "can_proxy_api",
+          "connection",
+          "expires_at",
+          "net"
         ],
         "properties": {
           "node_id": {
@@ -18185,7 +18617,8 @@
           "ticket",
           "preset",
           "acl",
-          "ticket_expires_at"
+          "ticket_expires_at",
+          "node_expires_at"
         ],
         "properties": {
           "ticket_id": {
@@ -18690,7 +19123,9 @@
           "alg",
           "label",
           "revoked",
-          "granted_root_seq"
+          "granted_root_seq",
+          "expires_at",
+          "valid_through_seq"
         ],
         "properties": {
           "admin_key_id": {
@@ -21686,7 +22121,12 @@
           "revoked",
           "has_admin_vault",
           "is_active_admin",
-          "cap_ceiling"
+          "cap_ceiling",
+          "expires_at",
+          "iroh_metrics",
+          "local_admin_key_id",
+          "net",
+          "p2p_port"
         ],
         "properties": {
           "node_id": {
@@ -25073,11 +25513,127 @@
           }
         ]
       },
+      "MergeResult": {
+        "type": "object",
+        "properties": {
+          "heads_truncated": {
+            "$ref": "#/components/schemas/HeadsTruncated"
+          },
+          "entry_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsEntryId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stable identity, or null for a virtual directory."
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsEntryId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stored parent identity. Null means a child of the root or a virtual directory."
+          },
+          "path": {
+            "$ref": "#/components/schemas/VfsAbsolutePath"
+          },
+          "parent_dir": {
+            "$ref": "#/components/schemas/VfsAbsolutePath"
+          },
+          "name": {
+            "type": "string"
+          },
+          "entry_type": {
+            "$ref": "#/components/schemas/VfsKind"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "revision_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsRevisionId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The unambiguous current head, when available."
+          },
+          "heads": {
+            "$ref": "#/components/schemas/VfsHeads"
+          },
+          "content_hash": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VfsContentHash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "byte_len": {
+            "type": "integer",
+            "minimum": 0,
+            "format": "int64"
+          },
+          "local_present": {
+            "type": "boolean"
+          },
+          "place_ts": {
+            "type": "string",
+            "description": "Placement HLC. Virtual directories have an empty timestamp."
+          },
+          "meta_json": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix epoch milliseconds."
+          },
+          "new_revision": {
+            "$ref": "#/components/schemas/VfsRevisionId",
+            "description": "Returned by a text merge to identify the newly written revision."
+          }
+        },
+        "required": [
+          "entry_id",
+          "parent_id",
+          "path",
+          "parent_dir",
+          "name",
+          "entry_type",
+          "mime_type",
+          "revision_id",
+          "heads",
+          "content_hash",
+          "byte_len",
+          "local_present",
+          "place_ts",
+          "meta_json",
+          "updated_at",
+          "heads_truncated",
+          "new_revision"
+        ],
+        "additionalProperties": false
+      },
       "VfsEntryInfo": {
         "type": "object",
         "properties": {
           "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
-          "new_revision": { "$ref": "#/components/schemas/VfsRevisionId", "description": "Returned by a text merge to identify the newly written revision." },
           "entry_id": {
             "anyOf": [
               {
@@ -26221,6 +26777,9 @@
               "config": {
                 "type": "object",
                 "description": "Changes require secrets_write. Returned to secrets_read callers in branch management responses. Omitted from workspace events."
+              },
+              "enabled": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -29602,7 +30161,14 @@
             "type": "boolean"
           },
           "entry": {
-            "$ref": "#/components/schemas/ExtensionEntryPoints"
+            "$ref": "#/components/schemas/ExtensionEntryPoints",
+            "required": [
+              "tools",
+              "hooks",
+              "routes",
+              "ui",
+              "nodes"
+            ]
           },
           "services": {
             "type": "array",
@@ -29627,7 +30193,9 @@
                 }
               },
               "required": [
-                "name"
+                "name",
+                "description",
+                "default_pin_node"
               ]
             }
           },
@@ -29645,7 +30213,8 @@
                 }
               },
               "required": [
-                "name"
+                "name",
+                "interval_secs"
               ]
             }
           },
@@ -29681,7 +30250,8 @@
               "required": [
                 "slot",
                 "label",
-                "path"
+                "path",
+                "icon"
               ]
             }
           },
@@ -29751,7 +30321,13 @@
               },
               "required": [
                 "kind",
-                "label"
+                "label",
+                "icon",
+                "color",
+                "card_ui",
+                "default_w",
+                "default_h",
+                "schema"
               ]
             }
           },

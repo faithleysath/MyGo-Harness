@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, copyText, errorMessage } from "./api.ts";
+import { copyText, errorMessage } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import type { Msg } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { SkillEditor } from "./SkillEditor.tsx";
 import type { SkillSummary } from "./types.ts";
-import { listenWorkspace } from "./useVfsListing.ts";
+import { listenWorkspace } from "./eventsBus.ts";
 import {
   ConfirmDialog,
   ContextMenu,
@@ -16,6 +16,7 @@ import {
 } from "./ui.tsx";
 import type { ContextMenuState } from "./ui.tsx";
 import { VfsExplorer } from "./VfsExplorer.tsx";
+import * as skillsApi from "./api/skills.ts";
 
 export interface LibraryViewProps {
   tab: "skills" | "vfs";
@@ -145,7 +146,7 @@ export function LibraryView({
     skillsRequest.current = request;
     setSkillsLoading(true);
     try {
-      const { skills: list, conflicts } = await apiFetch<{ skills: SkillSummary[]; conflicts: typeof issues }>("/skills", { signal: request.signal });
+      const { skills: list, conflicts } = await skillsApi.listVfsSkills({ signal: request.signal });
       if (request.signal.aborted) return;
       setSkills(list);
       setIssues(conflicts);
@@ -209,10 +210,7 @@ export function LibraryView({
     const content = tpl.content.replace(/^name:\s*.+$/m, `name: ${clean}`);
     creating.current = true;
     try {
-      const created = await apiFetch<SkillSummary>("/skills", {
-        method: "POST",
-        body: { name: clean, description: tpl.description, content },
-      });
+      const created = await skillsApi.createVfsSkill({ name: clean, description: tpl.description, content });
       setCreatingSkill(false);
       setNewSkillName("");
       setSkills((current) => [...current.filter((s) => s.name !== created.name), created]);
@@ -237,7 +235,7 @@ export function LibraryView({
       danger: true,
       onConfirm: async () => {
         try {
-          await apiFetch(`/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
+          await skillsApi.deleteVfsSkill(name);
           if (selectedSkill === name) { setSkillDirty(false); setSelectedSkill(null); }
           setConfirmState(null);
           await loadSkills();

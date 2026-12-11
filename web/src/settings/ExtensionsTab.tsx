@@ -1,12 +1,15 @@
+import { formatBytes } from "../format.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { TargetedKeyboardEvent } from "preact";
-import { apiFetch, errorMessage } from "../api.ts";
-import { invalidateExtensionFrames, SAFE_MODE, safeModeUrl } from "../ExtHost.tsx";
+import { errorMessage } from "../api.ts";
+import { invalidateExtensionFrames } from "../extensionSecurity.ts";
+import { SAFE_MODE, safeModeUrl } from "../ExtHost.tsx";
 import { useI18n } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
-import type { ClusterStatus, ExtensionFilesResp, ExtensionSummary } from "../types.ts";
+import type { ClusterStatus, ExtensionSummary } from "../types.ts";
 import { ActionMenu, InlineConfirm, MenuSelect } from "../ui.tsx";
 import type { ActionMenuItem, MenuSelectOption, ToastItem } from "../ui.tsx";
+import * as extensionsApi from "../api/extensions.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
@@ -53,11 +56,6 @@ interface BinaryFileEntry {
 }
 type EditorFileEntry = FileEntry | BinaryFileEntry;
 
-function formatByteLen(s: string): string {
-  const n = new TextEncoder().encode(s).length;
-  if (n < 1024) return `${n} B`;
-  return `${(n / 1024).toFixed(1)} KB`;
-}
 
 function ExtensionCodeEditor({
   ext,
@@ -86,7 +84,7 @@ function ExtensionCodeEditor({
     setLoading(true);
     setErr("");
     try {
-      const resp = await apiFetch<ExtensionFilesResp>(`/extensions/${encodeURIComponent(ext.id)}/files`);
+      const resp = await extensionsApi.getExtensionFiles(ext.id);
       let prettyManifest = resp.manifest_json || "";
       try {
         prettyManifest = JSON.stringify(JSON.parse(prettyManifest || JSON.stringify(resp.manifest)), null, 2);
@@ -150,13 +148,14 @@ function ExtensionCodeEditor({
   const handleSave = async () => {
     if (saving) return;
     setErr("");
-    let parsedManifest: Record<string, unknown>;
+    let parsedManifest: extensionsApi.ExtensionManifest;
     try {
       const raw = JSON.parse(manifestText);
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
         throw new Error(t("manifest.json must be a JSON object"));
       }
-      parsedManifest = raw as Record<string, unknown>;
+      if (typeof raw.id !== "string") throw new Error("Expected an extension ID");
+      parsedManifest = raw;
     } catch (e) {
       setErr(`${t("Invalid manifest.json")}: ${errorMessage(e)}`);
       setActiveFile(MANIFEST_TAB);
@@ -170,10 +169,7 @@ function ExtensionCodeEditor({
 
     setSaving(true);
     try {
-      const updated = await apiFetch<ExtensionSummary>(`/extensions/${encodeURIComponent(ext.id)}/files`, {
-        method: "PUT",
-        body: { manifest: parsedManifest, files: outFiles },
-      });
+      const updated = await extensionsApi.putExtensionFiles(ext.id, { manifest: parsedManifest, files: outFiles });
       if (updated.content_hash !== ext.content_hash) invalidateExtensionFrames(ext.id);
       await onSaved();
       onToast?.(
@@ -402,7 +398,7 @@ function ExtensionCodeEditor({
         {activeEntry?.kind === "text" && (
           <>
             <span>{lineCount} {t("lines")}</span>
-            <span>{formatByteLen(activeText)}</span>
+            <span>{formatBytes(new TextEncoder().encode(activeText).length)}</span>
           </>
         )}
         <span style="margin-left:auto">⌘S {t("to save")}</span>
@@ -483,10 +479,7 @@ export function ExtensionsTab({
       void runAction(
         ext.id,
         async () => {
-          await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/disable`, {
-            method: "POST",
-            body: {},
-          });
+          await extensionsApi.disableExtension(ext.id, {});
           invalidateExtensionFrames(ext.id);
         },
         t("Extension disabled")
@@ -496,7 +489,7 @@ export function ExtensionsTab({
 
     if (["builtin", "trusted_local", "trusted_gov"].includes(ext.trust_status)) {
       void runAction(ext.id, async () => {
-        await apiFetch("/extensions/" + encodeURIComponent(ext.id) + "/enable", { method: "POST", body: {} });
+        await extensionsApi.enableExtension(ext.id, {});
       }, t("Extension enabled"));
       return;
     }
@@ -530,15 +523,12 @@ export function ExtensionsTab({
         entry: { tools: "tools.js" },
       };
       const starterJs = `export async function hello(name = "world") {\n  return { message: \`Hello, \${name}!\` };\n}\n`;
-      await apiFetch<ExtensionSummary>("/extensions", {
-        method: "POST",
-        body: {
+      await extensionsApi.installExtension({
           manifest,
           files: { "tools.js": starterJs },
           scope: "local",
           auto_attach: false,
-        },
-      });
+        });
       await onRefresh();
       setCreating(false);
       setNewExtId("");
@@ -584,9 +574,7 @@ export function ExtensionsTab({
           void runAction(
             ext.id,
             async () => {
-              await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/reset`, {
-                method: "POST",
-              });
+              await extensionsApi.resetExtension(ext.id);
               invalidateExtensionFrames(ext.id);
             },
             t("Extension reset to built-in")
@@ -669,9 +657,7 @@ export function ExtensionsTab({
                   void runAction(
                     ext.id,
                     async () => {
-                      await apiFetch(`/extensions/${encodeURIComponent(ext.id)}?purge_db=true`, {
-                        method: "DELETE",
-                      });
+                      await extensionsApi.deleteExtension(ext.id, "purge_db=true");
                       invalidateExtensionFrames(ext.id);
                     },
                     t("Extension deleted")
@@ -695,7 +681,7 @@ export function ExtensionsTab({
             };
             setAdminPass("");
             void runAction(review.id, async () => {
-              await apiFetch("/extensions/" + encodeURIComponent(review.id) + "/enable", { method: "POST", body });
+              await extensionsApi.enableExtension(review.id, body);
               setReview(null);
             }, t("Extension approved"));
           }}>
@@ -781,10 +767,7 @@ export function ExtensionsTab({
                     void runAction(
                       ext.id,
                       async () => {
-                        await apiFetch(`/extensions/${encodeURIComponent(ext.id)}`, {
-                          method: "PATCH",
-                          body: { auto_attach: checked },
-                        });
+                        await extensionsApi.patchExtension(ext.id, { auto_attach: checked });
                       },
                       checked
                         ? locale === "zh"
@@ -811,10 +794,7 @@ export function ExtensionsTab({
                   ariaLabel={t("Pin to node")}
                   onChange={(val) =>
                     void runAction(ext.id, async () => {
-                      await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/pin`, {
-                        method: "POST",
-                        body: { pin_node_id: val },
-                      });
+                      await extensionsApi.pinExtension(ext.id, { pin_node_id: val });
                     })
                   }
                 />

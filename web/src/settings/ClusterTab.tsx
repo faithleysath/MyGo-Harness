@@ -1,9 +1,9 @@
 import type { TargetedSubmitEvent } from "preact";
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { PROXIED_NODE_ID, apiFetch, errorMessage, formatBytesCompact } from "../api.ts";
+import { useRef, useState } from "preact/hooks";
+import { PROXIED_NODE_ID, errorMessage, formatBytesCompact } from "../api.ts";
 import { useI18n } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
-import type { ClusterStatus, ClusterSyncSummary } from "../types.ts";
+import type { ClusterStatus } from "../types.ts";
 import { CopyBtn, InlineConfirm } from "../ui.tsx";
 import {
   AddDeviceDrawer,
@@ -14,7 +14,7 @@ import {
 } from "./cluster/EnrollAndJoin.tsx";
 import { ClusterGovernancePanel } from "./cluster/GovernancePanel.tsx";
 import { ClusterPeerRow } from "./cluster/PeerRow.tsx";
-import { listenWorkspace } from "../useVfsListing.ts";
+import { refreshClusterAfterMutation, refreshClusterBadge, useAppSelector } from "../appStore.ts";
 import {
   HelpTip,
   Kv,
@@ -29,6 +29,7 @@ import {
   type RunBusyFn,
   type ToastFn,
 } from "./cluster/shared.tsx";
+import * as clusterApi from "../api/cluster.ts";
 
 function SelfEditForm({
   self,
@@ -61,10 +62,7 @@ function SelfEditForm({
     await runBusy(
       "save",
       async () => {
-        await apiFetch("/cluster/self", {
-          method: "PATCH",
-          body: patch,
-        });
+        await clusterApi.patchClusterSelf(patch);
         onClose();
       },
       { toast: "Node info saved" }
@@ -320,7 +318,8 @@ export function ClusterTab({
   onToast?: ToastFn;
 }) {
   const { locale, t } = useI18n();
-  const [status, setStatus] = useState<ClusterStatus | null>(null);
+  const clusterError = useAppSelector(s => s.clusterError);
+  const status = useAppSelector(s => s.clusterStatus);
   const [createdMnemonic, setCreatedMnemonic] = useState("");
   const [showAddDevice, setShowAddDevice] = useState(false);
   const [issued, setIssued] = useState<IssuedTokenInfo | null>(null);
@@ -331,28 +330,7 @@ export function ClusterTab({
   const [notice, setNotice] = useState("");
   const [err, setErr] = useState("");
 
-  const loading = useRef<AbortController | null>(null);
   const operation = useRef<string | null>(null);
-  const load = useCallback(async () => {
-    loading.current?.abort();
-    const ctrl = new AbortController();
-    loading.current = ctrl;
-    try {
-      const result = await apiFetch<ClusterStatus>("/cluster", { signal: ctrl.signal });
-      if (!ctrl.signal.aborted) setStatus(result);
-    } catch (e) {
-      if (!ctrl.signal.aborted) setErr(errorMessage(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    const stop = listenWorkspace((name) => {
-      if (name === "cluster.updated" || name === "resync") void load();
-    });
-    return () => { stop(); loading.current?.abort(); };
-  }, [load]);
-
   const runBusy: RunBusyFn = async (key, fn, opts) => {
     if (operation.current) return;
     operation.current = key;
@@ -361,7 +339,7 @@ export function ClusterTab({
     setBusyKey(key);
     try {
       await fn();
-      if (opts?.reload !== false) await load();
+      await refreshClusterAfterMutation();
       if (opts?.notifyCluster !== false) onClusterChanged();
       if (opts?.toast) onToast?.(t(opts.toast), "ok");
     } catch (ex) {
@@ -376,7 +354,7 @@ export function ClusterTab({
   const copyMyIdentity = async () => {
     setErr("");
     try {
-      const res = await apiFetch<{ identity: string }>("/cluster/identity");
+      const res = await clusterApi.clusterIdentity();
       await navigator.clipboard.writeText(res.identity);
       onToast?.(t("Copied device ID code"), "ok");
     } catch (ex) {
@@ -386,7 +364,7 @@ export function ClusterTab({
 
   const triggerSync = () =>
     runBusy("sync", async () => {
-      const res = await apiFetch<ClusterSyncSummary>("/cluster/sync", { method: "POST", body: {} });
+      const res = await clusterApi.clusterSync({});
       onToast?.(
         locale === "zh"
           ? `已与 ${res.peers_queried} 个节点对账，更新了 ${res.catalog_rows_updated} 条目录及密钥记录。`
@@ -399,15 +377,14 @@ export function ClusterTab({
     runBusy(
       "leave",
       async () => {
-        setStatus(await apiFetch<ClusterStatus>("/cluster/leave", { method: "POST" }));
+        await clusterApi.leaveCluster();
         setIssued(null);
         setShowAddDevice(false);
         setShowSwitchBox(false);
         setPeerAction(null);
         setConfirmLeave(false);
         setNotice(t("Left cluster and returned to standalone mode."));
-      },
-      { reload: false }
+      }
     );
 
   const busyLeave = busyKey === "leave";
@@ -419,7 +396,7 @@ export function ClusterTab({
 
   return (
     <div class="tab-stack">
-      {err && <div class="err-inline">{err}</div>}
+      {(err || clusterError) && <div class="err-inline">{err || clusterError}</div>}
       {notice && <div class="probe-box probe-ok small">{notice}</div>}
 
       {createdMnemonic && (
@@ -486,7 +463,7 @@ export function ClusterTab({
                 <span class="pill mono">{onlineCount + 1}/{activePeers.length + 1} {t("online")}</span>
               </div>
               <div class="row gap-1" style="flex-wrap:wrap">
-                <button type="button" class="btn-ghost btn-xs" disabled={busyKey !== null} onClick={() => void load()}>
+                <button type="button" class="btn-ghost btn-xs" disabled={busyKey !== null} onClick={() => void refreshClusterBadge()}>
                   <Icon n="refresh" s={12} />{t("Refresh")}
                 </button>
                 {!PROXIED_NODE_ID && status.self.is_active_admin && (

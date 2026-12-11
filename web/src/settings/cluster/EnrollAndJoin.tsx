@@ -1,6 +1,6 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useState } from "preact/hooks";
-import { ApiError, apiFetch } from "../../api.ts";
+import { ApiError } from "../../api.ts";
 import { useI18n } from "../../i18n.ts";
 import type { AclPreset, NodeAcl } from "../../types.ts";
 import { CopyBtn } from "../../ui.tsx";
@@ -16,6 +16,7 @@ import {
   presetLabelKey,
   type RunBusyFn,
 } from "./shared.tsx";
+import * as clusterApi from "../../api/cluster.ts";
 
 export interface IssuedTokenInfo {
   token: string;
@@ -49,20 +50,7 @@ export function JoinClusterForm({
     runBusy(
       "join",
       async () => {
-        const res = await apiFetch<{
-          joined: boolean;
-          cluster_id: string;
-          preset: AclPreset;
-          peer: { name: string; node_id: string };
-          renamed?: {
-            node: { from: string; to: string } | null;
-            providers: Array<{ id: string; from: string; to: string }>;
-            mcp_servers: Array<{ id: string; from: string; to: string }>;
-          };
-        }>("/cluster/join", {
-          method: "POST",
-          body: force ? { token: tok, force: true } : { token: tok },
-        });
+        const res = await clusterApi.joinCluster(force ? { token: tok, force: true } : { token: tok });
         setJoinToken("");
         setPendingForceToken("");
         onSuccess?.();
@@ -189,13 +177,7 @@ export function StandalonePanel({
     e.preventDefault();
     if (!passphrase) return;
     await runBusy("init", async () => {
-      const res = await apiFetch<{ cluster_id: string; admin_key_id: string; mnemonic: string }>(
-        "/cluster/init",
-        {
-          method: "POST",
-          body: { admin_passphrase: passphrase, label: label.trim() || null },
-        }
-      );
+      const res = await clusterApi.initCluster({ admin_passphrase: passphrase, label: label.trim() || null });
       setPassphrase("");
       setLabel("");
       onCreatedMnemonic(res.mnemonic);
@@ -301,28 +283,22 @@ export function AddDeviceDrawer({
     await runBusy("enroll", async () => {
       const expSecs = parseExpirySecs(enrollExpiry);
       if (enrollKind === "ticket") {
-        const res = await apiFetch<{ ticket: string }>("/cluster/tickets", {
-          method: "POST",
-          body: {
+        const res = await clusterApi.createClusterTicket({
             admin_passphrase: enrollPassphrase,
             preset: enrollPreset,
             acl: enrollAcl,
             node_expires_in_secs: expSecs,
             ticket_ttl_secs: ticketTtlSecs,
-          },
-        });
+          });
         onIssued({ token: res.ticket, kind: "ticket", ttlMin: Math.round(ticketTtlSecs / 60) });
       } else {
-        const res = await apiFetch<{ grant: string }>("/cluster/grants", {
-          method: "POST",
-          body: {
+        const res = await clusterApi.createClusterGrant({
             admin_passphrase: enrollPassphrase,
             target_identity: grantTargetIdentity.trim(),
             preset: enrollPreset,
             acl: enrollAcl,
             node_expires_in_secs: expSecs,
-          },
-        });
+          });
         onIssued({ token: res.grant, kind: "grant", ttlMin: 0 });
         setGrantTargetIdentity("");
       }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "./api.ts";
+import { errorMessage } from "./api.ts";
 import { canvasCards, extendCanvas, moreLayout, readCanvas } from "./canvasData.ts";
 import type { CanvasCard, CanvasData, Placement } from "./canvasData.ts";
 import { CanvasActionDialog, duplicateEntry } from "./CanvasModals.tsx";
@@ -12,7 +12,9 @@ import type { CardAction } from "./LiveNodeCard.tsx";
 import type { BranchInfo, ExtensionSummary, Theme, VfsEntryInfo } from "./types.ts";
 import { EmptyState, ModalDialog, Spinner } from "./ui.tsx";
 import { classifyVfsEntry } from "./vfsUtils.ts";
-import { listenWorkspace } from "./useVfsListing.ts";
+import { listenWorkspace } from "./eventsBus.ts";
+import * as resourcesApi from "./api/resources.ts";
+import * as branchesApi from "./api/branches.ts";
 
 export interface CanvasViewProps {
   canvasId: string | null;
@@ -152,8 +154,8 @@ function DirectoryCanvas({ canvasId, branches, theme, extensions, activeBranch, 
     const task = (async () => {
       const existing = (previous ? await previous : undefined) ?? card.placement ?? materialized.current.get(card.key);
       if (existing && !Object.keys(patch).length) return existing;
-      const placement = existing ? await apiFetch<Placement>(`/placements/${encodeURIComponent(existing.id)}`, { method: "PATCH", body: patch })
-        : await apiFetch<Placement>("/placements", { method: "POST", body: { directory_id: canvasId, target_kind: card.kind, target_id: card.target, x: card.x, y: card.y, w: card.w, h: card.h, ...patch } });
+      const placement = existing ? await resourcesApi.patchPlacement(existing.id, patch)
+        : await resourcesApi.createPlacement({ directory_id: canvasId, target_kind: card.kind, target_id: card.target, x: card.x, y: card.y, w: card.w, h: card.h, ...patch });
       if (!life.current.signal.aborted) {
         if (!card.placement) materialized.current.set(card.key, placement);
         // The SSE reload can already include a newer remote move or deletion.
@@ -174,7 +176,7 @@ function DirectoryCanvas({ canvasId, branches, theme, extensions, activeBranch, 
     try {
       if (action === "open" && card.kind === "branch") onOpenBranchChat(card.target);
       else if (action === "open" && card.kind === "run") {
-        const plan = await apiFetch(`/runs/${encodeURIComponent(card.target)}/plan`, { signal: life.current.signal });
+        const plan = await branchesApi.getRunPlan(card.target, { signal: life.current.signal });
         if (!life.current.signal.aborted) setRunPlan(plan);
       } else if (action === "open" && card.entry) {
         const e = card.entry;

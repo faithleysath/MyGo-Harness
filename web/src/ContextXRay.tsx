@@ -1,10 +1,12 @@
+import { listenWorkspace } from "./eventsBus.ts";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, apiFetch, errorMessage, formatAbsTime, formatBytesCompact, formatTokens } from "./api.ts";
+import { ApiError, errorMessage, formatAbsTime, formatBytesCompact, formatTokens } from "./api.ts";
 import { onSubmitComposer, selectFrozenPlan, sendFrozenPlan, useAppSelector } from "./appStore.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type { ContextPreviewResp, ContextPreviewSegment } from "./types.ts";
 import { CopyBtn, ModalDialog } from "./ui.tsx";
+import * as branchesApi from "./api/branches.ts";
 
 export interface ContextXRayModalProps {
   branchId: string;
@@ -79,8 +81,7 @@ function PlanDialog({ branchId, runId, planId, onClose, onOpenBlock, onJumpToIte
   const request = useRef<AbortController | null>(null);
   const writing = useRef(false);
   const staged = useRef<ContextPreviewResp | null>(null);
-  const path = runId ? `/runs/${encodeURIComponent(runId)}/plan` : (planId || selected)
-    ? `/plans/${encodeURIComponent((planId || selected)!)}` : `/branches/${encodeURIComponent(branchId)}/context-preview`;
+  const frozenId = planId || selected;
   const live = !history && !selected;
   const showError = (error: unknown) => {
     const changed = error instanceof ApiError ? (error.data as { changed_dependencies?: string[] } | null)?.changed_dependencies : null;
@@ -103,12 +104,15 @@ function PlanDialog({ branchId, runId, planId, onClose, onOpenBlock, onJumpToIte
     setConflict(false);
     setData(null);
     setLimit(PAGE);
-    apiFetch<ContextPreviewResp>(path, { signal: ctrl.signal }).then((value) => {
+    const options = { signal: ctrl.signal };
+    const read = runId ? branchesApi.getRunPlan(runId, options)
+      : frozenId ? branchesApi.getPlan(frozenId, options) : branchesApi.previewBranchContext(branchId, options);
+    read.then((value) => {
       if (!ctrl.signal.aborted) setData(value);
     }).catch((e) => { if (!ctrl.signal.aborted) showError(e); })
       .finally(() => { if (!ctrl.signal.aborted) setBusy(false); });
     return () => { ctrl.abort(); request.current?.abort(); };
-  }, [path, generation]);
+  }, [runId, frozenId, branchId, generation]);
 
   const watched = useMemo(() => {
     const ids = new Set<string>();
@@ -124,8 +128,7 @@ function PlanDialog({ branchId, runId, planId, onClose, onOpenBlock, onJumpToIte
   useEffect(() => {
     if (!live) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const changed = (evt: Event) => {
-      const { name, data: change } = (evt as CustomEvent).detail;
+    const changed = listenWorkspace((name, change) => {
       if (name === "workspace.changed") {
         const relevant = change.branch_ids?.includes(branchId) || [change.entry_ids, change.directory_ids, change.comment_entry_ids]
           .some((ids: string[] | undefined) => ids?.some((id) => watched.has(id)));
@@ -133,9 +136,8 @@ function PlanDialog({ branchId, runId, planId, onClose, onOpenBlock, onJumpToIte
       } else if (!["resync", "catalog.updated", "extension.updated", "extension.deleted", "skills.updated"].includes(name)) return;
       clearTimeout(timer);
       timer = setTimeout(() => { if (!writing.current) setGeneration((g) => g + 1); }, 150);
-    };
-    window.addEventListener("mygo:workspace", changed);
-    return () => { window.removeEventListener("mygo:workspace", changed); clearTimeout(timer); };
+    });
+    return () => { changed(); clearTimeout(timer); };
   }, [branchId, live, watched]);
 
   const perform = async (action: (signal: AbortSignal) => Promise<void>) => {
@@ -156,9 +158,7 @@ function PlanDialog({ branchId, runId, planId, onClose, onOpenBlock, onJumpToIte
   };
   const freeze = () => perform(async (signal) => {
     if (!data || data.plan_id) return;
-    const frozen = await apiFetch<ContextPreviewResp>(`/branches/${encodeURIComponent(branchId)}/plans`, {
-      method: "POST", body: { preview_fingerprint: data.preview_fingerprint }, signal,
-    });
+    const frozen = await branchesApi.stageBranchPlan(branchId, { preview_fingerprint: data.preview_fingerprint }, { signal });
     if (!signal.aborted && frozen.plan_id) { staged.current = frozen; selectFrozenPlan(branchId, frozen.plan_id); }
   });
   const send = () => perform(async (signal) => {

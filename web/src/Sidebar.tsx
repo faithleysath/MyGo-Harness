@@ -1,24 +1,14 @@
+import { selectHostCluster, renameCanvas as storeRenameCanvas, useAppSelector } from "./appStore.ts";
+import { useNodeNames } from "./shell/useNodeNames.ts";
+import { useShellControls } from "./shell/context.ts";
 import type { VNode } from "preact";
-import type { RefObject } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PROXIED_NODE_ID, formatAbsTime, nodeWebuiUrl } from "./api.ts";
 import { formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
-import type {
-  BranchInfo,
-  CanvasTreeItem,
-  ClusterStatus,
-  SseStatus,
-  ThemePref,
-  UpdateCheck,
-  WorkspaceRoute,
-} from "./types.ts";
-import {
-  ContextMenu,
-  shouldAllowNativeContextMenu,
-  useImeGuard,
-} from "./ui.tsx";
+import type { BranchInfo, CanvasTreeItem } from "./types.ts";
+import { ContextMenu, shouldAllowNativeContextMenu, useImeGuard } from "./ui.tsx";
 import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 
 export const SIDEBAR_DEFAULT_WIDTH = 256;
@@ -39,89 +29,32 @@ export interface SidebarExtMount {
   path: string;
 }
 
-export interface SidebarProps {
-  canvases: CanvasTreeItem[];
-  activeCanvasId: string | null;
-  branches: BranchInfo[];
-  extMounts?: SidebarExtMount[];
-  activeExtKey?: string | null;
-  route: WorkspaceRoute;
-  activeId: string | null;
-  open: boolean;
-  collapsed: boolean;
-  width: number;
-  searchOpen: boolean;
-  clusterStatus: ClusterStatus | null;
-  hostClusterStatus: ClusterStatus | null;
-  globalSseStatus: SseStatus;
-  updateCheck: UpdateCheck | null;
-  nodeNameById?: Map<string, string>;
-  themePref: ThemePref;
-  searchInputRef: RefObject<HTMLInputElement | null>;
-  onSelectBranch: (id: string) => void;
-  onSelectCanvas: (canvasId: string | null, openCanvasView?: boolean) => void;
-  onCreateCanvas: (parentId?: string | null) => void;
-  onRenameCanvas: (canvasId: string, title: string) => void;
-  onRequestDeleteCanvas: (canvas: CanvasTreeItem) => void;
-  onCreateBranchInCanvas?: (canvasId: string) => void;
-  onNavigateRoute: (route: Exclude<WorkspaceRoute, "branch">) => void;
-  onSelectExt?: (mount: SidebarExtMount) => void;
-  onCreate: () => void;
-  onRequestDeleteBranch: (branch: BranchInfo) => void;
-  onRenameBranch?: (id: string, title: string) => void;
-  onForkBranch?: (id: string) => void;
-  onCompactBranch?: (id: string) => void;
-  onLocateBranch?: (id: string) => void;
-  onOpenCommandPalette: () => void;
-  onCycleTheme: () => void;
-  onOpenSettingsTab: (tab: SettingsTabId) => void;
-  onToggleCollapse: () => void;
-  onChangeWidth: (width: number) => void;
-  onSetSearchOpen: (open: boolean) => void;
-  onClose: () => void;
-}
 
-export function Sidebar({
-  canvases,
-  activeCanvasId,
-  branches,
-  extMounts,
-  activeExtKey,
-  route,
-  activeId,
-  open,
-  collapsed,
-  width,
-  searchOpen,
-  clusterStatus,
-  hostClusterStatus,
-  globalSseStatus,
-  updateCheck,
-  nodeNameById,
-  themePref,
-  searchInputRef,
-  onSelectBranch,
-  onSelectCanvas,
-  onCreateCanvas,
-  onRenameCanvas,
-  onRequestDeleteCanvas,
-  onCreateBranchInCanvas,
-  onNavigateRoute,
-  onSelectExt,
-  onCreate,
-  onRequestDeleteBranch,
-  onRenameBranch,
-  onForkBranch,
-  onCompactBranch,
-  onLocateBranch,
-  onOpenCommandPalette,
-  onCycleTheme,
-  onOpenSettingsTab,
-  onToggleCollapse,
-  onChangeWidth,
-  onSetSearchOpen,
-  onClose,
-}: SidebarProps) {
+export function Sidebar() {
+  const {
+    themePref, route, setActiveExtMount, activeExtMount, sidebarOpen: open, setSidebarOpen, searchOpen,
+    setSearchOpen: onSetSearchOpen, setPaletteOpen, sidebarWidth: width, sidebarCollapsed: collapsed, searchInputRef, guardNavigation,
+    navigateRoute: onNavigateRoute, cycleTheme: onCycleTheme, toggleSidebarCollapse: onToggleCollapse, handleChangeSidebarWidth: onChangeWidth, openSettings,
+    handleOpenBranch: onSelectBranch, handleCreateBranch, handleForkBranch: onForkBranch, handleSelectCanvas: onSelectCanvas, handleCreateCanvas: onCreateCanvas,
+    handleRequestDeleteCanvas: onRequestDeleteCanvas, handleCreateBranchInCanvas: onCreateBranchInCanvas, handleRenameBranch: onRenameBranch, handleRequestDeleteBranch: onRequestDeleteBranch,
+    handleLocateBranchOnCanvas: onLocateBranch, handleCompactBranch: onCompactBranch, sidebarExtMounts: extMounts
+  } = useShellControls();
+  const nodeNameById = useNodeNames();
+  const canvases = useAppSelector(s => s.canvases);
+  const activeCanvasId = useAppSelector(s => s.activeCanvasId);
+  const branches = useAppSelector(s => s.branches);
+  const activeId = useAppSelector(s => s.activeId);
+  const clusterStatus = useAppSelector(s => s.clusterStatus);
+  const hostClusterStatus = useAppSelector(selectHostCluster);
+  const globalSseStatus = useAppSelector(s => s.globalSseStatus);
+  const updateCheck = useAppSelector(s => s.updateCheck);
+  const activeExtKey = activeExtMount?.key ?? null;
+  const onRenameCanvas = (cid: string, nextTitle: string) => void storeRenameCanvas(cid, nextTitle);
+  const onSelectExt = (m: SidebarExtMount) => guardNavigation(() => setActiveExtMount(m));
+  const onCreate = () => guardNavigation(() => void handleCreateBranch());
+  const onOpenCommandPalette = () => setPaletteOpen(true);
+  const onOpenSettingsTab = (tab: SettingsTabId) => openSettings(tab);
+  const onClose = () => setSidebarOpen(false);
   const { locale, t } = useI18n();
   const zh = locale === "zh";
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -369,24 +302,18 @@ export function Sidebar({
 
   const buildBranchContextItems = (b: BranchInfo, occupied: boolean): ContextMenuItem[] => {
     const items: ContextMenuItem[] = [];
-    if (onRenameBranch) {
-      items.push({ key: "rename", label: t("Rename"), icon: "pencil", onSelect: () => startRename(b) });
-    }
-    if (onForkBranch) {
-      items.push({ key: "fork", label: t("Fork branch"), icon: "gitBranch", onSelect: () => onForkBranch(b.id) });
-    }
-    if (onLocateBranch) {
-      items.push({
-        key: "locate",
-        label: t("Locate on Canvas"),
-        icon: "crosshair",
-        onSelect: () => {
-          onLocateBranch(b.id);
-          onClose();
-        },
-      });
-    }
-    if (onCompactBranch && b.head_message_id) {
+    items.push({ key: "rename", label: t("Rename"), icon: "pencil", onSelect: () => startRename(b) });
+    items.push({ key: "fork", label: t("Fork branch"), icon: "gitBranch", onSelect: () => onForkBranch(b.id) });
+    items.push({
+      key: "locate",
+      label: t("Locate on Canvas"),
+      icon: "crosshair",
+      onSelect: () => {
+        onLocateBranch(b.id);
+        onClose();
+      },
+    });
+    if (b.head_message_id) {
       items.push({ key: "compact", label: t("Compact"), icon: "layers", onSelect: () => onCompactBranch(b.id) });
     }
     items.push({ type: "separator", key: "sep-del" });

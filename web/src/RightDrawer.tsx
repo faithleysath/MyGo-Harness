@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { apiFetch, downloadAuthPath, entryRawPath, errorMessage, formatBytesCompact } from "./api.ts";
+import { downloadAuthPath, entryRawPath, errorMessage, formatBytesCompact } from "./api.ts";
 import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { formatRelTimeLoc, useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
@@ -10,6 +10,7 @@ import { ContextMenu, EmptyState, SkeletonLines, shouldAllowNativeContextMenu } 
 import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 import { useDirectoryEntries } from "./useDirectoryEntries.ts";
 import { classifyVfsEntry } from "./vfsUtils.ts";
+import * as vfsApi from "./api/vfs.ts";
 
 export const RIGHT_DRAWER_DEFAULT_WIDTH = 420;
 export const RIGHT_DRAWER_MIN_WIDTH = 320;
@@ -54,15 +55,12 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
   useEffect(() => {
     const ctrl = new AbortController();
     setError("");
-    const path = encodeURIComponent(entry.path);
     const read = async () => {
       if (entry.entry_type === "ext" && entry.entry_id && entry.revision_id) {
-        const node = await apiFetch<{ title: string; props: unknown }>(
-          `/entries/${encodeURIComponent(entry.entry_id)}/ext?rev=${encodeURIComponent(entry.revision_id)}`, { signal: ctrl.signal }
-        );
+        const node = await vfsApi.getResourceExtNode(entry.entry_id, entry.revision_id, { signal: ctrl.signal });
         if (!ctrl.signal.aborted) setExtension(node);
       } else if (entry.entry_type === "file" && info.isTextPreferred && !multiHead) {
-        const result = await apiFetch<VfsReadResp>(`/vfs/file?path=${path}&max_bytes=65536`, { signal: ctrl.signal });
+        const result = await vfsApi.previewVfsFile(entry.path, 65536, { signal: ctrl.signal });
         if (ctrl.signal.aborted) return;
         if (result.entry.entry_id !== entry.entry_id || result.entry.revision_id !== entry.revision_id) {
           setError(locale === "zh" ? "文件已变更。请在文件中查看当前版本。" : "The file changed. Open it in Files to see its current revision.");

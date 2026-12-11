@@ -1,29 +1,25 @@
 import type { ComponentChildren, TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { PROXIED_NODE_ID, apiFetch, errorMessage, formatBytesCompact, formatDuration, formatUptime, getRuntime } from "../api.ts";
 import {
-  checkForUpdates,
-  refreshSystemInfo,
-  triggerSystemRestart,
-  triggerSystemUpdate,
-} from "../appStore.ts";
+  PROXIED_NODE_ID,
+  errorMessage,
+  formatBytesCompact,
+  formatDuration,
+  formatUptime,
+  getRuntime,
+} from "../api.ts";
+import { checkForUpdates, refreshSystemInfo, triggerSystemRestart, triggerSystemUpdate } from "../appStore.ts";
 import { formatRelTimeLoc, useI18n } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import { CopyBtn, InlineConfirm } from "../ui.tsx";
-import type {
-  RuntimeSnapshot,
-  SystemInfo,
-  UpdateCheck,
-} from "../types.ts";
+import type { RuntimeSnapshot, ReleaseSettings, SystemInfo, UpdateCheck } from "../types.ts";
 import type { ToastItem } from "../ui.tsx";
+import * as systemApi from "../api/system.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
-interface ReleaseSettings {
-  release_channel: "stable" | "prerelease";
-  release_source: string;
-}
+
 
 function SoftwareUpdatesPanel({
   systemInfo,
@@ -54,7 +50,7 @@ function SoftwareUpdatesPanel({
     setLoading(true);
     setError("");
     try {
-      const data = await apiFetch<ReleaseSettings>("/settings/release");
+      const data = await systemApi.getReleaseSettings();
       setSettings(data);
       setSavedSnapshot(data);
     } catch (err) {
@@ -82,10 +78,7 @@ function SoftwareUpdatesPanel({
     setSaving(true);
     setError("");
     try {
-      const updated = await apiFetch<ReleaseSettings>("/settings/release", {
-        method: "PUT",
-        body: { ...settings, release_source: settings.release_source.trim() },
-      });
+      const updated = await systemApi.putReleaseSettings({ ...settings, release_source: settings.release_source.trim() });
       setSettings(updated);
       setSavedSnapshot(updated);
       onToast?.(t("Release settings saved"), "ok");

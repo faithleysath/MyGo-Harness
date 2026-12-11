@@ -1,12 +1,11 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "../api.ts";
+import { errorMessage } from "../api.ts";
 import { useI18n } from "../i18n.ts";
 import type {
   McpFormState,
   McpOAuthAction,
   McpOAuthLoginInfo,
-  McpOAuthStatusResponse,
   McpProbeResult,
   McpSecretAction,
   McpServerInfo,
@@ -15,6 +14,7 @@ import type {
 } from "../types.ts";
 import { ActionMenu, InlineConfirm, useImeGuard } from "../ui.tsx";
 import type { ToastItem } from "../ui.tsx";
+import * as mcpApi from "../api/mcp.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
@@ -85,7 +85,7 @@ function sameAllowedTools(a: string[] | null, b: string[] | null): boolean {
   return a.every((x) => setB.has(x));
 }
 
-function buildMcpPayload(f: McpFormState): Record<string, unknown> {
+function buildMcpPayload(f: McpFormState): Partial<mcpApi.CreateServerInput> {
   let nextAllowed: string[] | null = null;
   if (f.toolPolicy === "none") {
     nextAllowed = [];
@@ -106,7 +106,7 @@ function buildMcpPayload(f: McpFormState): Record<string, unknown> {
   }
 
   if (!f.id || !f.orig) {
-    const body: Record<string, unknown> = {
+    const body: Partial<mcpApi.CreateServerInput> = {
       name: f.name,
       description: f.description,
       enabled: f.enabled,
@@ -131,7 +131,7 @@ function buildMcpPayload(f: McpFormState): Record<string, unknown> {
   }
 
   const orig = f.orig;
-  const body: Record<string, unknown> = {};
+  const body: Partial<mcpApi.CreateServerInput> = {};
   if (f.description !== orig.description) body.description = f.description;
   if (f.enabled !== orig.enabled) body.enabled = f.enabled;
   if (f.shared !== orig.shared) body.shared = f.shared;
@@ -207,13 +207,13 @@ export function McpTab({
   }, [form, onEditingChange]);
 
   const load = async () => {
-    const list = await apiFetch<McpServerInfo[]>("/mcp/servers");
+    const list = await mcpApi.listServers();
     setServers(list);
     const settled = await Promise.allSettled(
       list
         .filter((s) => s.has_oauth)
         .map(async (s) => {
-          const info = await apiFetch<McpOAuthStatusResponse>(`/mcp/servers/${s.id}/oauth`);
+          const info = await mcpApi.status(s.id);
           return [s.id, info.status] as const;
         })
     );
@@ -243,7 +243,7 @@ export function McpTab({
   const save = (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!form || saving) return;
-    let body: Record<string, unknown>;
+    let body: Partial<mcpApi.CreateServerInput>;
     try {
       body = buildMcpPayload(form);
     } catch (ex) {
@@ -258,8 +258,8 @@ export function McpTab({
     setSaving(true);
     void run(async () => {
       try {
-        if (targetId) await apiFetch(`/mcp/servers/${targetId}`, { method: "PATCH", body });
-        else await apiFetch("/mcp/servers", { method: "POST", body });
+        if (targetId) await mcpApi.patchServer(targetId, body);
+        else await mcpApi.createServer({ ...body, name: form.name });
         setForm(null);
         onToast?.(t("MCP server saved"), "ok");
       } finally {
@@ -581,7 +581,7 @@ export function McpTab({
                       cancelLabel={t("Cancel")}
                       onConfirm={() => {
                         setConfirmDelId(null);
-                        void run(() => apiFetch(`/mcp/servers/${s.id}`, { method: "DELETE" }).then(() => undefined));
+                        void run(() => mcpApi.deleteServer(s.id).then(() => undefined));
                       }}
                       onCancel={() => setConfirmDelId(null)}
                     />
@@ -595,7 +595,7 @@ export function McpTab({
                           setBusyTestId(s.id);
                           void run(async () => {
                             try {
-                              const res = await apiFetch<McpProbeResult>(`/mcp/servers/${s.id}/test`, { method: "POST" });
+                              const res = await mcpApi.testServer(s.id);
                               setProbe((p) => ({ ...p, [s.id]: res }));
                             } finally {
                               setBusyTestId(null);
@@ -611,9 +611,7 @@ export function McpTab({
                           class="btn-ghost btn-xs"
                           onClick={() =>
                             void run(async () => {
-                              const res = await apiFetch<McpOAuthLoginInfo>(`/mcp/servers/${s.id}/oauth/login`, {
-                                method: "POST",
-                              });
+                              const res = await mcpApi.login(s.id);
                               setLoginInfo((l) => ({ ...l, [s.id]: res }));
                             })
                           }
@@ -632,7 +630,7 @@ export function McpTab({
                                 {
                                   label: t("Logout"),
                                   onClick: () =>
-                                    void run(() => apiFetch(`/mcp/servers/${s.id}/oauth`, { method: "DELETE" }).then(() => undefined)),
+                                    void run(() => mcpApi.logout(s.id).then(() => undefined)),
                                 },
                               ]
                             : []),
@@ -688,10 +686,7 @@ export function McpTab({
                       class="btn-primary btn-xs"
                       onClick={() =>
                         void run(async () => {
-                          await apiFetch(`/mcp/servers/${s.id}/oauth/callback`, {
-                            method: "POST",
-                            body: { url: callbackUrl[s.id] || "" },
-                          });
+                          await mcpApi.callback(s.id, { url: callbackUrl[s.id] || "" });
                           setLoginInfo((l) => ({ ...l, [s.id]: null }));
                         })
                       }

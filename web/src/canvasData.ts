@@ -1,43 +1,14 @@
-import { apiFetch } from "./api.ts";
-import type { BranchInfo, VfsEntryInfo } from "./types.ts";
-
-export interface Placement {
-  id: string;
-  directory_id: string;
-  target_kind: "entry" | "branch" | "revision" | "run";
-  target_id: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  collapsed: boolean;
-  color: string;
-  hlc_ts: string;
-}
-
-export interface CanvasLink {
-  id: string;
-  directory_id: string;
-  from_placement_id: string;
-  to_placement_id: string;
-  label: string;
-}
-
-type Branch = Pick<BranchInfo, "id" | "title" | "heads"> & { heads_truncated: boolean };
-interface CanvasPage {
-  commit_cursor: number;
-  branches: Branch[];
-  placements: Placement[];
-  links: CanvasLink[];
-  next: Record<"after_entry" | "after_branch" | "after_placement" | "after_link", string | null>;
-}
+import type { CanvasBranch, Placement, CanvasLink, CanvasPage, BranchInfo, VfsEntryInfo } from "./types.ts";
+import * as resourcesApi from "./api/resources.ts";
+export type { Placement, CanvasLink } from "./types.ts";
+import * as vfsApi from "./api/vfs.ts";
 
 export interface CanvasData {
   cursor: number;
   next: CanvasPage["next"];
   directory: VfsEntryInfo | null;
   entries: VfsEntryInfo[];
-  branches: Branch[];
+  branches: CanvasBranch[];
   placements: Placement[];
   links: CanvasLink[];
 }
@@ -61,7 +32,7 @@ function layoutPage(id: string | null, signal: AbortSignal, after?: CanvasPage["
   const params = new URLSearchParams({ limit: "128" });
   if (id) params.set("directory_id", id);
   if (after) for (const [key, value] of Object.entries(after)) if (value) params.set(key, value);
-  return apiFetch<CanvasPage>(`/canvas?${params}`, { signal });
+  return resourcesApi.getCanvas(params, signal);
 }
 
 export function moreLayout(data: CanvasData): boolean {
@@ -88,8 +59,8 @@ export async function extendCanvas(data: CanvasData, signal: AbortSignal): Promi
 
 export async function readCanvas(id: string | null, signal: AbortSignal, pages: number): Promise<CanvasData> {
   const [directory, listing, first] = await Promise.all([
-    id ? apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(id)}`, { signal }) : null,
-    apiFetch<{ entries: VfsEntryInfo[]; commit_cursor: number }>(id ? `/vfs?directory_id=${encodeURIComponent(id)}` : "/vfs?path=/", { signal }),
+    id ? vfsApi.getVfsEntry(id, { signal }) : null,
+    vfsApi.listVfsEntries(id ? { directory_id: id } : { path: "/" }, { signal }),
     layoutPage(id, signal),
   ]);
   // The VFS listing owns projected names (including conflicts and the virtual recovery folder).

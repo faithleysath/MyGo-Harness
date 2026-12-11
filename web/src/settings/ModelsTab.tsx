@@ -1,14 +1,22 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage, formatTokens } from "../api.ts";
+import { errorMessage, formatTokens } from "../api.ts";
 import { useI18n } from "../i18n.ts";
 import { ModelImport } from "../ModelImport.tsx";
 import { PricingEditor } from "../PricingEditor.tsx";
 import type { PriceBook } from "../PricingEditor.tsx";
-import { matchingPresets, modelMetadata, presetKey, protocols, providerPresets, uniqueBestPreset } from "../providerPresets.ts";
+import {
+  matchingPresets,
+  modelMetadata,
+  presetKey,
+  protocols,
+  providerPresets,
+  uniqueBestPreset,
+} from "../providerPresets.ts";
 import type { ModelInfo, PresetCatalog, PresetProvider, ProviderInfo, ProviderProtocol } from "../types.ts";
 import { ActionMenu, MenuSelect } from "../ui.tsx";
 import type { MenuSelectOption, ToastItem } from "../ui.tsx";
+import * as modelsApi from "../api/models.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
@@ -105,7 +113,7 @@ export function ModelsTab({
     if (catalogRequest.current) return catalogRequest.current;
     if (!refresh && catalogCache.current) return Promise.resolve(catalogCache.current);
     setCatalogLoading(true);
-    const request = apiFetch<PresetCatalog>(`/catalog/presets${refresh ? "?refresh=1" : ""}`)
+    const request = modelsApi.catalogPresets(refresh)
       .then((data) => {
         catalogCache.current = data;
         setCatalog(data);
@@ -188,7 +196,7 @@ export function ModelsTab({
     e.preventDefault();
     const f = provForm;
     if (!f || provSaveLock.current) return;
-    const body: Record<string, unknown> = {};
+    const body: Parameters<typeof modelsApi.patchProvider>[1] = {};
     if (f.name !== f.original?.name) body.name = f.name;
     if (f.protocol !== f.original?.protocol) body.protocol = f.protocol;
     // Bind a replacement key to the endpoint shown in the form.
@@ -199,8 +207,8 @@ export function ModelsTab({
     setProvSaving(true);
     void run(async () => {
       try {
-        if (!f.original) await apiFetch("/providers", { method: "POST", body });
-        else if (Object.keys(body).length) await apiFetch(`/providers/${f.original.id}`, { method: "PATCH", body });
+        if (!f.original) await modelsApi.createProvider({ ...body, base_url: f.base_url, name: f.name });
+        else if (Object.keys(body).length) await modelsApi.patchProvider(f.original.id, body);
         setProvForm(null);
         onToast?.(t("Provider saved"), "ok");
       } finally {
@@ -245,8 +253,8 @@ export function ModelsTab({
     setModelSaving(true);
     void run(async () => {
       try {
-        if (f.id) await apiFetch(`/models/${f.id}`, { method: "PATCH", body: patch || body });
-        else await apiFetch("/models", { method: "POST", body });
+        if (f.id) await modelsApi.patchModel(f.id, patch || body);
+        else await modelsApi.createModel(body);
         if (formSequence.current === f.instance) closeModelForm();
         onToast?.(t("Model saved"), "ok");
       } finally {
@@ -412,12 +420,12 @@ export function ModelsTab({
                     p.archived_at
                       ? {
                           label: t("Restore"),
-                          onClick: () => void run(() => apiFetch(`/providers/${p.id}/restore`, { method: "POST" }).then(() => undefined)),
+                          onClick: () => void run(() => modelsApi.restoreProvider(p.id).then(() => undefined)),
                         }
                       : {
                           label: t("Archive"),
                           danger: true,
-                          onClick: () => void run(() => apiFetch(`/providers/${p.id}`, { method: "DELETE" }).then(() => undefined)),
+                          onClick: () => void run(() => modelsApi.archiveProvider(p.id).then(() => undefined)),
                         },
                   ]}
                 />
@@ -605,12 +613,12 @@ export function ModelsTab({
                       m.archived_at
                         ? {
                             label: t("Restore"),
-                            onClick: () => void run(() => apiFetch(`/models/${m.id}/restore`, { method: "POST" }).then(() => undefined)),
+                            onClick: () => void run(() => modelsApi.restoreModel(m.id).then(() => undefined)),
                           }
                         : {
                             label: t("Archive"),
                             danger: true,
-                            onClick: () => void run(() => apiFetch(`/models/${m.id}`, { method: "DELETE" }).then(() => undefined)),
+                            onClick: () => void run(() => modelsApi.archiveModel(m.id).then(() => undefined)),
                           },
                     ]}
                   />

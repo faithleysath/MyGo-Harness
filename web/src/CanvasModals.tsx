@@ -1,12 +1,15 @@
+import type { EntryComment, ExtensionSummary, VfsEntryInfo } from "./types.ts";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { apiFetch, entryRawPath, downloadAuthPath, errorMessage, makeIdempotencyKey } from "./api.ts";
+import { entryRawPath, downloadAuthPath, errorMessage, makeIdempotencyKey } from "./api.ts";
 import type { CanvasCard, CanvasData, CanvasLink, Placement } from "./canvasData.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import type { ExtensionSummary, VfsEntryInfo } from "./types.ts";
 import { ModalDialog, useImeGuard } from "./ui.tsx";
 import { joinVfsPath, parentVfsDir, uniqueVfsName, validateSingleSegmentName } from "./vfsUtils.ts";
-import { listenWorkspace } from "./useVfsListing.ts";
+import { listenWorkspace } from "./eventsBus.ts";
+import * as branchesApi from "./api/branches.ts";
+import * as resourcesApi from "./api/resources.ts";
+import * as vfsApi from "./api/vfs.ts";
 
 export type CanvasDialog =
   | { type: "create" }
@@ -17,31 +20,30 @@ export type Layout = Partial<Pick<Placement, "x" | "y" | "w" | "h" | "collapsed"
 function EntryComments({ card }: { card: CanvasCard }) {
   const { t, locale } = useI18n();
   const ime = useImeGuard();
-  const [comments, setComments] = useState<{ id: string; body: string; status: string; revision_id: string; author: string; reply: string }[]>([]);
+  const [comments, setComments] = useState<EntryComment[]>([]);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
   const [busy, setBusy] = useState(false);
   const [after, setAfter] = useState("");
   const [next, setNext] = useState<string | null>(null);
-  const endpoint = `/entries/${encodeURIComponent(card.target)}/comments`;
   useEffect(() => listenWorkspace((name, data) => {
     if (name === "resync" || name === "ready" || (name === "workspace.changed" && data.comment_entry_ids?.includes(card.target))) setVersion(v => v + 1);
   }), [card.target]);
   useEffect(() => {
     const ac = new AbortController();
-    void apiFetch<{ comments: typeof comments; next: string | null }>(`${endpoint}?limit=64${after ? `&after=${encodeURIComponent(after)}` : ""}`, { signal: ac.signal })
+    void resourcesApi.entryComments(card.target, after, ac.signal)
       .then(page => { if (!ac.signal.aborted) { setComments(page.comments); setNext(page.next); setError(""); } })
       .catch(e => { if (!ac.signal.aborted) setError(errorMessage(e)); });
     return () => ac.abort();
-  }, [endpoint, after, version]);
+  }, [card.target, after, version]);
   const revision = card.entry?.revision_id;
   const action = async (id?: string, status?: string) => {
     if (busy) return;
     setBusy(true);
     try {
-      if (id) await apiFetch(`/comments/${encodeURIComponent(id)}`, { method: "PATCH", body: { status } });
-      else { await apiFetch(endpoint, { method: "POST", body: { revision_id: revision, body: text } }); setText(""); }
+      if (id) await resourcesApi.updateResourceComment(id, { status });
+      else { await resourcesApi.createComment(card.target, revision, text); setText(""); }
       setVersion(v => v + 1);
     } catch (e) { setError(errorMessage(e)); }
     finally { setBusy(false); }
@@ -100,15 +102,15 @@ export function CanvasActionDialog({ dialog, cards, data, extensions, persist, o
         if (validateSingleSegmentName(file)) throw new Error(t("Invalid file or folder name"));
         const path = joinVfsPath(dirPath, file);
         if (dialog.type === "rename" && card?.entry) {
-          await apiFetch("/vfs/move", { method: "POST", body: { from: card.entry.path, to: joinVfsPath(card.entry.parent_dir, file) } });
+          await vfsApi.moveVfsTree({ from: card.entry.path, to: joinVfsPath(card.entry.parent_dir, file) });
         } else if (createKind === "dir") {
           if (data.entries.some(e => e.name === file)) throw new Error(t("An item with this name already exists"));
-          await apiFetch("/vfs/mkdir", { method: "POST", body: { path } });
+          await vfsApi.makeVfsDirectory({ path });
         } else if (createKind.startsWith("ext:")) {
-          await apiFetch("/entries/ext", { method: "POST", body: { parent_id: dir, name: file, ext_kind: createKind, props: JSON.parse(propsText) } });
+          await vfsApi.createResourceExtNode({ parent_id: dir, name: file, ext_kind: createKind, props: JSON.parse(propsText) });
         } else {
           const content = createKind === "csv" ? "Name,Value\n" : createKind === "tsv" ? "Name\tValue\n" : createKind === "html" ? "<!doctype html>\n<html><head><meta charset=\"utf-8\"></head><body></body></html>\n" : "";
-          const entry = await apiFetch<VfsEntryInfo>("/vfs/file", { method: "PUT", body: { command_id: makeIdempotencyKey(), path, content } });
+          const entry = await vfsApi.writeVfsFile({ command_id: makeIdempotencyKey(), path, content });
           if (createKind === "doc" && entry.entry_id) onOpenDoc(entry.entry_id);
         }
       } else if (dialog.type === "layout") {
@@ -119,19 +121,19 @@ export function CanvasActionDialog({ dialog, cards, data, extensions, persist, o
         const to = cards.find(c => c.key === target);
         if (!to || to.key === dialog.card.key) throw new Error(zh ? "请选择另一张卡片" : "Choose another card");
         const [from, dest] = await Promise.all([persist(dialog.card), persist(to)]);
-        await apiFetch("/canvas/links", { method: "POST", body: { directory_id: dir, from_placement_id: from.id, to_placement_id: dest.id, label: name } });
+        await resourcesApi.createResourceCanvasLink({ directory_id: dir, from_placement_id: from.id, to_placement_id: dest.id, label: name });
       } else if (dialog.type === "link") {
-        await apiFetch(`/canvas/links/${encodeURIComponent(dialog.link.id)}`, removeLink ? { method: "DELETE" } : { method: "PATCH", body: { label: name } });
+        await resourcesApi.updateLink(dialog.link.id, removeLink ? null : name);
       } else if (dialog.type === "remove" && dialog.card.placement) {
-        await apiFetch(`/placements/${encodeURIComponent(dialog.card.placement.id)}`, { method: "DELETE" });
+        await resourcesApi.deleteResourcePlacement(dialog.card.placement.id);
       } else if (dialog.type === "delete" && dialog.card.entry?.entry_id) {
         const entry = dialog.card.entry;
-        await apiFetch(`/vfs/file?path=${encodeURIComponent(entry.path)}&recursive=${entry.entry_type === "dir"}`, { method: "DELETE" });
+        await vfsApi.deleteVfsEntry(entry.path, entry.entry_type === "dir");
       } else if (dialog.type === "merge") {
         if (dialog.card.kind === "branch") {
-          await apiFetch(`/branches/${encodeURIComponent(dialog.card.target)}/merge`, { method: "POST", body: { target_head: targetHead, source_head: sourceHead } });
+          await branchesApi.mergeBranch(dialog.card.target, { target_head: targetHead, source_head: sourceHead });
         } else {
-          await apiFetch(`/entries/${encodeURIComponent(dialog.card.target)}/merge`, { method: "POST", body: { parent_ids: [targetHead, sourceHead] } });
+          await vfsApi.mergeEntryText(dialog.card.target, { parent_ids: [targetHead, sourceHead] });
         }
       }
       onChanged();
@@ -176,7 +178,7 @@ export function CanvasActionDialog({ dialog, cards, data, extensions, persist, o
 
 export async function duplicateEntry(entry: VfsEntryInfo) {
   const parent = parentVfsDir(entry.path);
-  const { entries } = await apiFetch<{ entries: VfsEntryInfo[] }>(`/vfs?path=${encodeURIComponent(parent)}`);
+  const { entries } = await vfsApi.listVfsEntries({ path: parent });
   const name = uniqueVfsName(entry.name, new Set(entries.map(e => e.name)), entry.entry_type === "dir");
-  return apiFetch("/vfs/copy", { method: "POST", body: { from: entry.path, to: joinVfsPath(parent, name) } });
+  return vfsApi.copyVfsTree({ from: entry.path, to: joinVfsPath(parent, name) });
 }

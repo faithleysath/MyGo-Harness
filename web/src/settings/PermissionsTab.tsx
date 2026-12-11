@@ -1,18 +1,13 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { PROXIED_NODE_ID, apiFetch, errorMessage } from "../api.ts";
+import { PROXIED_NODE_ID, errorMessage } from "../api.ts";
 import { notifyServiceRestarting, triggerSystemRestart } from "../appStore.ts";
 import { useI18n } from "../i18n.ts";
 import type { Msg } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
-import type {
-  MacPermissionEntry,
-  MacPermissionsSnapshot,
-  MacRequestPermissionsResult,
-  MacSetupSigningResult,
-  SystemInfo,
-} from "../types.ts";
+import type { MacPermissionEntry, MacPermissionsSnapshot, SystemInfo } from "../types.ts";
 import type { ToastItem } from "../ui.tsx";
+import * as systemApi from "../api/system.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
@@ -85,7 +80,7 @@ export function PermissionsTab({
   const load = async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const data = await apiFetch<MacPermissionsSnapshot>("/system/permissions");
+      const data = await systemApi.getSystemPermissions();
       setSnap(data);
       if (!silent) setError("");
     } catch (err) {
@@ -119,9 +114,7 @@ export function PermissionsTab({
     setError("");
     setNotice(t("Local signing enabled. Confirm Touch ID / password on Mac if prompted."));
     try {
-      const res = await apiFetch<MacSetupSigningResult>("/system/permissions/setup-signing", {
-        method: "POST",
-      });
+      const res = await systemApi.setupSystemPermissionSigning();
       setNotice(res.message);
       onToast?.(res.message, "ok");
       if (res.restarting) {
@@ -143,9 +136,7 @@ export function PermissionsTab({
     setBusyId(label);
     setError("");
     try {
-      const res = await apiFetch<MacRequestPermissionsResult>("/system/permissions/request", {
-        method: "POST",
-        body: {
+      const res = await systemApi.requestSystemPermissions({
           ids,
           automation_targets: automationTargets,
           open_settings: true,
@@ -154,8 +145,7 @@ export function PermissionsTab({
             ids.includes("full_disk_access") ||
             ids.includes("developer_tools") ||
             ids.includes("app_management"),
-        },
-      });
+        });
       setSnap(res.snapshot);
       armPolling();
       const noteText =
@@ -184,10 +174,7 @@ export function PermissionsTab({
     setBusyId(`open:${id}`);
     setError("");
     try {
-      await apiFetch<void>("/system/permissions/open-settings", {
-        method: "POST",
-        body: { id, reveal_app: revealApp },
-      });
+      await systemApi.openSystemPermissionSettings({ id, reveal_app: revealApp });
       armPolling();
       onToast?.(
         id === "reveal_app" ? t("Revealed MyGo Harness.app in Finder") : t("Opened System Settings"),

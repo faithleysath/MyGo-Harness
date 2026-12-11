@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage, formatAbsTime } from "./api.ts";
+import { errorMessage, formatAbsTime } from "./api.ts";
 import { useAppSelector } from "./appStore.ts";
 import { formatShortTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type { BranchInfo, HistoryItem, LlmCallInfo } from "./types.ts";
+import * as branchesApi from "./api/branches.ts";
 
 const EMPTY_PREFIX: HistoryItem[] = [];
 
@@ -23,7 +24,7 @@ export function useHeadHistory(head: string | null) {
     let next: string | null = from;
     try {
       for (let i = 0; i < 16 && next; i++) {
-        const { inbox_id, ...row } = await apiFetch<HistoryItem>(`/messages/${encodeURIComponent(next)}`, { signal: ctrl.signal });
+        const { inbox_id, ...row } = await branchesApi.getMessage(next, { signal: ctrl.signal });
         if (ctrl.signal.aborted) return;
         rows.push({ ...row, consumed_inbox_id: inbox_id });
         next = row.parent_id;
@@ -66,7 +67,7 @@ function RunAttempts({ branch, inspect }: { branch: BranchInfo; inspect: (id: st
     if (after.length) query.set("after", after[after.length - 1]);
     setBusy(true);
     setErr("");
-    apiFetch<LlmCallInfo[]>(`/runs?${query}`, { signal: ctrl.signal }).then((value) => {
+    branchesApi.listRuns(query, { signal: ctrl.signal }).then((value) => {
       if (!ctrl.signal.aborted) setRuns(value);
     }).catch((e) => { if (!ctrl.signal.aborted) setErr(errorMessage(e)); })
       .finally(() => { if (!ctrl.signal.aborted) setBusy(false); });
@@ -112,9 +113,7 @@ export function BranchHistoryControls({ branch, head, selectHead, fork, inspect,
     lock.current = true;
     setBusy(true); setError("");
     try {
-      await apiFetch(`/branches/${encodeURIComponent(branch.id)}/merge`, {
-        method: "POST", body: { source_head: source, target_head: target },
-      });
+      await branchesApi.mergeBranch(branch.id, { source_head: source, target_head: target });
       if (active.current) { setSource(""); setShowMerge(false); }
     } catch (e) { if (active.current) setError(errorMessage(e)); }
     finally { lock.current = false; if (active.current) setBusy(false); }

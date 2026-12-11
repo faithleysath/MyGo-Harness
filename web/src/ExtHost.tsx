@@ -3,7 +3,6 @@ import { API_BASE, ApiError, apiFetchWithHeaders, errorMessage } from "./api.ts"
 import { extensionApiUrl, extensionPagePath, requestExtensionApi, watchExtensionFrame } from "./extensionSecurity.ts";
 import { useI18n } from "./i18n.ts";
 
-export { invalidateExtensionFrames } from "./extensionSecurity.ts";
 
 export const SAFE_MODE: boolean =
   typeof location !== "undefined" &&

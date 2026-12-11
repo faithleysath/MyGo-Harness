@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
-  apiFetch,
   errorMessage,
   formatBytesCompact,
   formatCost,
@@ -15,6 +14,7 @@ import { Icon } from "./Icons.tsx";
 import type { BranchInfo, CallsSummary, LlmCallInfo, ModelInfo } from "./types.ts";
 import { EmptyState, MenuSelect, SkeletonLines, Spinner } from "./ui.tsx";
 import type { MenuSelectOption } from "./ui.tsx";
+import * as branchesApi from "./api/branches.ts";
 
 type TimeRange = "all" | "today" | "7d" | "30d";
 
@@ -80,7 +80,6 @@ export function UsageView({
     const sumParams = new URLSearchParams();
     if (bid) sumParams.set("branch_id", bid);
     if (since != null) sumParams.set("since", String(since));
-    const sumQ = sumParams.toString() ? `?${sumParams.toString()}` : "";
 
     const params = new URLSearchParams({ limit: "50" });
     if (bid) params.set("branch_id", bid);
@@ -88,8 +87,8 @@ export function UsageView({
     if (after) params.set("after", after);
     try {
       const [sum, list] = await Promise.all([
-        apiFetch<CallsSummary>(`/runs/summary${sumQ}`, { signal: ctrl.signal }),
-        apiFetch<LlmCallInfo[]>(`/runs?${params.toString()}`, { signal: ctrl.signal }),
+        branchesApi.summarizeRuns(sumParams, { signal: ctrl.signal }),
+        branchesApi.listRuns(params, { signal: ctrl.signal }),
       ]);
       if (ctrl.signal.aborted) return;
       setSummary(sum);
@@ -202,8 +201,8 @@ export function UsageView({
                   {summary.failed_count > 0 && (
                     <span class="err-text">{summary.failed_count} {t("err")}</span>
                   )}
-                  {(summary.retry_total ?? 0) > 0 && (
-                    <span class="muted xs">{summary.retry_total} {t("retries")}</span>
+                  {(summary.retry_count ?? 0) > 0 && (
+                    <span class="muted xs">{summary.retry_count} {t("retries")}</span>
                   )}
                 </span>
                 <strong class="mono">{summary.succeeded_count} / {summary.call_count}</strong>
@@ -238,11 +237,6 @@ export function UsageView({
                 {summary.avg_net_tps != null && (
                   <span>
                     <span class="muted">{t("Avg Speed")}</span> {formatTps(summary.avg_net_tps)}
-                  </span>
-                )}
-                {summary.avg_duration_ms != null && (
-                  <span>
-                    <span class="muted">{t("Avg Duration")}</span> {formatDuration(summary.avg_duration_ms)}
                   </span>
                 )}
                 {((summary.total_request_bytes ?? 0) > 0 || (summary.total_response_bytes ?? 0) > 0) && (

@@ -1,13 +1,6 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useState } from "preact/hooks";
-import {
-  PROXIED_NODE_ID,
-  apiFetch,
-  formatBytesCompact,
-  formatDuration,
-  formatRate,
-  nodeWebuiUrl,
-} from "../../api.ts";
+import { PROXIED_NODE_ID, formatBytesCompact, formatDuration, formatRate, nodeWebuiUrl } from "../../api.ts";
 import { formatRelTimeLoc, formatShortTimeLoc, useI18n } from "../../i18n.ts";
 import { Icon } from "../../Icons.tsx";
 import type { AclPreset, ClusterPeerView, ClusterStatus, NodeAcl } from "../../types.ts";
@@ -27,6 +20,7 @@ import {
   presetPillCls,
   type RunBusyFn,
 } from "./shared.tsx";
+import * as clusterApi from "../../api/cluster.ts";
 
 function PeerAclForm({
   peer,
@@ -51,7 +45,7 @@ function PeerAclForm({
     await runBusy(
       "acl",
       async () => {
-        const body: Record<string, unknown> = {
+        const body: Parameters<typeof clusterApi.updateClusterNodeAcl>[1] = {
           admin_passphrase: passphrase,
           preset,
           acl,
@@ -59,10 +53,7 @@ function PeerAclForm({
         if (expiry === "keep") body.expires_at = peer.expires_at;
         else if (expiry === "never") body.expires_at = null;
         else body.expires_in_secs = parseExpirySecs(expiry);
-        await apiFetch(`/cluster/nodes/${encodeURIComponent(peer.node_id)}/acl`, {
-          method: "PATCH",
-          body,
-        });
+        await clusterApi.updateClusterNodeAcl(peer.node_id, body);
         onClose();
       },
       { toast: "Permissions updated" }
@@ -138,10 +129,7 @@ function PeerRevokeForm({
     await runBusy(
       "revoke",
       async () => {
-        await apiFetch(`/cluster/nodes/${encodeURIComponent(nodeId)}`, {
-          method: "DELETE",
-          body: { admin_passphrase: passphrase, reason: reason.trim() },
-        });
+        await clusterApi.revokeClusterNode(nodeId, { admin_passphrase: passphrase, reason: reason.trim() });
         onClose();
       },
       { toast: "Device removed" }

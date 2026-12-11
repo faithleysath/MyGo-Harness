@@ -1,8 +1,8 @@
+import { listenWorkspace } from "./eventsBus.ts";
 import type { TargetedClipboardEvent, TargetedDragEvent, TargetedKeyboardEvent } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   PROXIED_NODE_ID,
-  apiFetch,
   errorMessage,
   formatBytesCompact,
   formatCost,
@@ -19,7 +19,6 @@ import { useAppSelector } from "./appStore.ts";
 import { SavePart } from "./MessagePart.tsx";
 import { CopyBtn, MenuSelect, Spinner, useImeGuard } from "./ui.tsx";
 import type { MenuSelectOption } from "./ui.tsx";
-
 import type {
   ActiveTask,
   BranchDiagnostics,
@@ -32,9 +31,10 @@ import type {
   LlmCallInfo,
   ModelInfo,
   ProviderInfo,
-  SkillSummary,
-  VfsEntryInfo,
 } from "./types.ts";
+import * as skillsApi from "./api/skills.ts";
+import * as vfsApi from "./api/vfs.ts";
+
 
 function formatRem(sec: number | null | undefined): string {
   if (sec == null) return "";
@@ -207,10 +207,10 @@ export function Composer({
       try {
         let options: MentionOption[];
         if (menuKind === "/") {
-          const { skills } = await apiFetch<{ skills: SkillSummary[] }>("/skills", { signal: ctrl.signal });
+          const { skills } = await skillsApi.listVfsSkills({ signal: ctrl.signal });
           options = skills.map((s) => ({ kind: "skill", key: s.path, name: s.name, subtitle: s.description || s.path }));
         } else {
-          const { entries } = await apiFetch<{ entries: VfsEntryInfo[] }>("/vfs?recursive=true", { signal: ctrl.signal });
+          const { entries } = await vfsApi.listVfsEntries({ recursive: true }, { signal: ctrl.signal });
           options = entries.flatMap((entry) => entry.entry_id ? [{ kind: "entry", key: entry.entry_id,
             node: { id: entry.entry_id, title: entry.name, kind: entry.entry_type }, subtitle: entry.path }] : []);
         }
@@ -221,14 +221,12 @@ export function Composer({
         if (!ctrl.signal.aborted) setMentionLoading(false);
       }
     };
-    const invalidate = (event: Event) => {
-      const { name, data } = (event as CustomEvent).detail;
+    const invalidate = listenWorkspace((name, data) => {
       if (name === "resync" || (menuKind === "/" ? name === "skills.updated" : name === "workspace.changed" && data.directory_ids?.length)) void load();
-    };
+    });
     setCandidates([]);
     void load();
-    window.addEventListener("mygo:workspace", invalidate);
-    return () => { request.abort(); window.removeEventListener("mygo:workspace", invalidate); };
+    return () => { request.abort(); invalidate(); };
   }, [menuKind, branch.id]);
 
   const mentionOptions = useMemo(() => {

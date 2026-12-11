@@ -1,5 +1,6 @@
+import { saveMediaPart } from "./api/media.ts";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { acquireMessagePartUrl, acquireUploadUrl, apiFetch, downloadAuthPath, errorMessage } from "./api.ts";
+import { acquireMessagePartUrl, acquireUploadUrl, downloadAuthPath, errorMessage } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type { ContentBlock } from "./types.ts";
@@ -22,8 +23,8 @@ export function SavePart({ path, filename }: { path: string; filename: string })
     setBusy(true);
     setStatus("");
     try {
-      const saved = await apiFetch<{ path: string }>(path + "/save", { method: "POST", body: { path: dest } });
-      setStatus((zh ? "已保存至 " : "Saved to ") + saved.path);
+      const saved = await saveMediaPart(path, dest);
+      setStatus((zh ? "已保存至 " : "Saved to ") + saved.entry.path);
       setOpen(false);
     } catch (e) { setStatus(errorMessage(e)); }
     finally { lock.current = false; setBusy(false); }

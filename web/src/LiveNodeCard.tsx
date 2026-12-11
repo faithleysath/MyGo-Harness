@@ -1,16 +1,16 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { apiFetch, errorMessage, formatBytesCompact } from "./api.ts";
+import { errorMessage, formatBytesCompact } from "./api.ts";
 import type { CanvasCard } from "./canvasData.ts";
 import { ExtFrame, SAFE_MODE } from "./ExtHost.tsx";
 import { Icon } from "./Icons.tsx";
 import { useI18n } from "./i18n.ts";
-import type { ExtensionSummary, Theme, VfsEntryInfo, VfsReadResp } from "./types.ts";
+import type { ExtensionSummary, Theme, VfsEntryInfo, ExtNode } from "./types.ts";
 import { ActionMenu } from "./ui.tsx";
 import type { ActionMenuItem } from "./ui.tsx";
 import { classifyVfsEntry, isTabularFile, parseCsv, tabularFormatMeta } from "./vfsUtils.ts";
+import * as vfsApi from "./api/vfs.ts";
 
 export type CardAction = "open" | "merge" | "connect" | "layout" | "remove" | "comments" | "reference" | "duplicate" | "rename" | "delete";
-type ExtNode = { id: string; revision_id: string; kind: string; title: string; props: Record<string, unknown> };
 
 function ExtensionBody({ entry, extensions, branchId, theme, onToast }: {
   entry: VfsEntryInfo; extensions: ExtensionSummary[]; branchId: string | null; theme: Theme;
@@ -25,7 +25,7 @@ function ExtensionBody({ entry, extensions, branchId, theme, onToast }: {
     setNode(null);
     setError("");
     if (!entry.entry_id || !entry.revision_id) return;
-    void apiFetch<ExtNode>(`/entries/${encodeURIComponent(entry.entry_id)}/ext?rev=${encodeURIComponent(entry.revision_id)}`, { signal: ac.signal })
+    void vfsApi.getResourceExtNode(entry.entry_id, entry.revision_id, { signal: ac.signal })
       .then(value => { if (!ac.signal.aborted) setNode(value); })
       .catch(err => { if (!ac.signal.aborted) setError(errorMessage(err)); });
     return () => ac.abort();
@@ -38,7 +38,7 @@ function ExtensionBody({ entry, extensions, branchId, theme, onToast }: {
     if (busy) return;
     setBusy(true);
     try {
-      await apiFetch(`/entries/${encodeURIComponent(node.id)}/actions/refresh`, { method: "POST", body: { base_revision: node.revision_id } });
+      await vfsApi.refreshExtNode(node.id, node.revision_id);
     } catch (e) { onToast(errorMessage(e), "danger"); }
     finally { setBusy(false); }
   };
@@ -61,7 +61,7 @@ function FileExcerpt({ entry }: { entry: VfsEntryInfo }) {
     const ac = new AbortController();
     setText("");
     if (!entry.revision_id || !entry.local_present || !info.isTextPreferred) return;
-    void apiFetch<VfsReadResp>(`/vfs/file?path=${encodeURIComponent(entry.path)}&max_bytes=1024`, { signal: ac.signal })
+    void vfsApi.previewVfsFile(entry.path, 1024, { signal: ac.signal })
       .then(res => { if (!ac.signal.aborted && res.entry.entry_id === entry.entry_id && res.entry.revision_id === entry.revision_id) setText(res.content || ""); })
       .catch(() => {});
     return () => ac.abort();
@@ -86,7 +86,7 @@ export function LiveNodeCard({ card, selected, dragging, compact, extensions, br
   useEffect(() => {
     if (card.kind !== "entry" || card.entry) return;
     const ac = new AbortController();
-    void apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(card.target)}`, { signal: ac.signal })
+    void vfsApi.getVfsEntry(card.target, { signal: ac.signal })
       .then(entry => { if (!ac.signal.aborted) setExternal(entry); }).catch(() => {});
     return () => ac.abort();
   }, [card.kind, card.target, card.entry]);

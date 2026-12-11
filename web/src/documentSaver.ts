@@ -1,15 +1,18 @@
-import { API_BASE, ApiError, apiFetch, entryRawPath, errorMessage, getToken, makeIdempotencyKey, type ApiFetchOptions } from "./api.ts";
-import type { VfsEntryInfo } from "./types.ts";
+import type { CommandReceipt, MergeOverlap, EntryQuery, MergeResult } from "./types.ts";
+import { listenWorkspace } from "./eventsBus.ts";
+import {
+  API_BASE,
+  ApiError,
+  apiFetch,
+  entryRawPath,
+  errorMessage,
+  getToken,
+  makeIdempotencyKey,
+  type ApiFetchOptions,
+} from "./api.ts";
 import { applyEditorInput, editorText } from "./documentText.ts";
 
-export type DocumentEntry = VfsEntryInfo & { entry_id: string };
-export interface CommandReceipt {
-  entry_id: string;
-  command_id: string;
-  new_revision: string;
-  commit_cursor: number;
-  directory_id?: string;
-}
+export type DocumentEntry = EntryQuery & { entry_id: string };
 interface SaveCommand {
   id: string;
   seq: number;
@@ -17,12 +20,6 @@ interface SaveCommand {
   mime: string;
   parents: string[];
   content: string;
-}
-export interface MergeOverlap {
-  base_revision: string;
-  heads: string[];
-  left: { start: number; end: number; replacement: string[] };
-  right: { start: number; end: number; replacement: string[] };
 }
 
 export function documentScope(): string { return location.origin + API_BASE; }
@@ -35,7 +32,7 @@ function canWriteHeads(heads: string[], parents: string[]): boolean {
 }
 function isReceipt(value: unknown): value is CommandReceipt {
   const r = value as Partial<CommandReceipt> | null;
-  return !!r && typeof r.entry_id === "string" && typeof r.command_id === "string" &&
+  return !!r && typeof r.directory_id === "string" && typeof r.entry_id === "string" && typeof r.command_id === "string" &&
     typeof r.new_revision === "string" && Number.isSafeInteger(r.commit_cursor) && r.commit_cursor! >= 0;
 }
 
@@ -59,10 +56,7 @@ let listening = false;
 export function getDocumentSaver(id: string, scope = documentScope()): DocumentSaver {
   if (!listening && typeof window !== "undefined") {
     listening = true;
-    window.addEventListener("mygo:workspace", event => {
-      const detail = (event as CustomEvent<{name: string; data: unknown}>).detail;
-      if (detail) applyDocumentWorkspaceEvent(detail.name, detail.data);
-    });
+    listenWorkspace((name, data) => applyDocumentWorkspaceEvent(name, data));
     window.addEventListener("pagehide", () => { for (const doc of savers.values()) doc.persist(); });
   }
   const key = keyFor(scope, id);
@@ -243,7 +237,7 @@ export class DocumentSaver {
       }
       if (this.overlap && !canWriteHeads(entry.heads, this.overlap.heads)) this.overlap = null;
       if (!this.dirty && !this.conflict) this.saveError = "";
-      if (cursor !== undefined) this.queriedCursor = Math.max(this.queriedCursor, cursor);
+      this.queriedCursor = Math.max(this.queriedCursor, entry.commit_cursor);
     } catch (error) {
       if (!load.signal.aborted) this.readError = errorMessage(error);
     } finally {
@@ -357,8 +351,9 @@ export class DocumentSaver {
     this.overlap = null;
     const heads = this.entry?.heads ?? [];
     if (this.entry && own.parents.length === 1 && newer && !this.verifyReceipt && receipt.commit_cursor >= this.changeCursor &&
+        receipt.commit_cursor === this.entry.commit_cursor + 1 &&
         (sameHeads(heads, own.parents) || sameHeads(heads, [receipt.new_revision]))) {
-      this.entry = { ...this.entry, revision_id: receipt.new_revision, heads: [receipt.new_revision], heads_truncated: false };
+      this.entry = { ...this.entry, commit_cursor: receipt.commit_cursor, revision_id: receipt.new_revision, heads: [receipt.new_revision], heads_truncated: false };
     } else {
       // A merge may leave unseen siblings. A delayed receipt may also precede a newer commit.
       void this.refresh().then(() => {
@@ -388,7 +383,7 @@ export class DocumentSaver {
     this.saveError = "";
     this.notify();
     try {
-      await this.request<DocumentEntry>(`${this.entryPath}/merge`, { method: "POST", body: { parent_ids: heads, allow_conflicts: allowConflicts } });
+      await this.request<MergeResult>(`${this.entryPath}/merge`, { method: "POST", body: { parent_ids: heads, allow_conflicts: allowConflicts } });
       this.overlap = null;
     } catch (error) {
       this.saveError = errorMessage(error);

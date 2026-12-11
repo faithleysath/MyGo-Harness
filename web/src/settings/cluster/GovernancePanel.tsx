@@ -1,17 +1,12 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { PROXIED_NODE_ID, apiFetch, nodeWebuiUrl } from "../../api.ts";
+import { PROXIED_NODE_ID, nodeWebuiUrl } from "../../api.ts";
 import { useI18n } from "../../i18n.ts";
 import { Icon } from "../../Icons.tsx";
 import type { AclPreset, ClusterPeerView, ClusterStatus } from "../../types.ts";
 import { CopyBtn } from "../../ui.tsx";
-import {
-  HelpTip,
-  LabelWithTip,
-  SegBar,
-  presetLabelKey,
-  type RunBusyFn,
-} from "./shared.tsx";
+import { HelpTip, LabelWithTip, SegBar, presetLabelKey, type RunBusyFn } from "./shared.tsx";
+import * as clusterApi from "../../api/cluster.ts";
 
 function PrepareAdminForm({ busy, runBusy }: { busy: boolean; runBusy: RunBusyFn }) {
   const { t } = useI18n();
@@ -26,10 +21,7 @@ function PrepareAdminForm({ busy, runBusy }: { busy: boolean; runBusy: RunBusyFn
     await runBusy(
       "prep",
       async () => {
-        const res = await apiFetch<{ admin_request: string }>("/cluster/admin/prepare", {
-          method: "POST",
-          body: { admin_passphrase: passphrase, label: label.trim() || null, force },
-        });
+        const res = await clusterApi.prepareClusterAdmin({ admin_passphrase: passphrase, label: label.trim() || null, force });
         setPassphrase("");
         setLabel("");
         setForce(false);
@@ -95,10 +87,7 @@ function RootGrantAdminForm({ busy, runBusy }: { busy: boolean; runBusy: RunBusy
     await runBusy(
       "grantAdmin",
       async () => {
-        await apiFetch("/cluster/root/grant-admin", {
-          method: "POST",
-          body: { mnemonic: mnemonic.trim(), admin_request: adminReq.trim() },
-        });
+        await clusterApi.rootGrantClusterAdmin({ mnemonic: mnemonic.trim(), admin_request: adminReq.trim() });
         setAdminReq("");
         setMnemonic("");
       },
@@ -168,16 +157,13 @@ function RootRevokeAdminForm({
     await runBusy(
       "revokeAdmin",
       async () => {
-        await apiFetch("/cluster/root/revoke-admin", {
-          method: "POST",
-          body: {
+        await clusterApi.rootRevokeClusterAdmin({
             mnemonic: mnemonic.trim(),
             admin_key_id: adminId,
             valid_through_seq: scope === "all" ? 0 : null,
             reason: reason.trim(),
             also_revoke_node: alsoNode,
-          },
-        });
+          });
         setMnemonic("");
         setReason("");
         setAdminId("");
@@ -268,16 +254,13 @@ function RootOverrideForm({
     await runBusy(
       "override",
       async () => {
-        await apiFetch("/cluster/root/override-node", {
-          method: "POST",
-          body: {
+        await clusterApi.rootOverrideClusterNode({
             mnemonic: mnemonic.trim(),
             node_id: nodeId,
             action,
-            preset: action === "set_acl" ? preset : null,
+            ...(action === "set_acl" ? { preset } : {}),
             reason: reason.trim(),
-          },
-        });
+          });
         setMnemonic("");
         setReason("");
       },

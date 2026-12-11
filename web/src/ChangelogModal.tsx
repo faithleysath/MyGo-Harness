@@ -1,10 +1,11 @@
 import { useEffect, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "./api.ts";
+import { errorMessage } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import type { ChangelogEntry, ChangelogResponse, UpdateCheck } from "./types.ts";
 import { ModalDialog } from "./ui.tsx";
+import * as systemApi from "./api/system.ts";
 
 export function ChangelogModal({
   open,
@@ -30,7 +31,7 @@ export function ChangelogModal({
     if (embedded) return;
     setLoading(true);
     setErr("");
-    apiFetch<ChangelogResponse>("/system/changelog")
+    systemApi.getSystemChangelog()
       .then((data) => setEmbedded(data))
       .catch((e) => setErr(errorMessage(e)))
       .finally(() => setLoading(false));

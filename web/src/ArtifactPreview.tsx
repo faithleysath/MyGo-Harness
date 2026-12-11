@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "./api.ts";
+import { errorMessage } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Markdown } from "./markdown.tsx";
-import type { VfsEntryInfo, VfsReadResp } from "./types.ts";
+import * as vfsApi from "./api/vfs.ts";
 
 export interface ArtifactPreviewProps {
   vfsDir: string;
@@ -186,10 +186,7 @@ export function ArtifactPreview({
     setLoading(true);
     (async () => {
       try {
-        const listRes = await apiFetch<{ entries: VfsEntryInfo[] }>(
-          `/vfs?path=${encodeURIComponent(vfsDir)}&recursive=true`,
-          { signal: ctrl.signal }
-        );
+        const listRes = await vfsApi.listVfsEntries({ path: vfsDir, recursive: true }, { signal: ctrl.signal });
         const prefix = `${vfsDir.replace(/\/+$/, "")}/`;
         const fileEntries = (listRes.entries || [])
           .filter((e) => e.entry_type === "file" && e.revision_id && /\.(?:html?|css|js|mjs|svg|md|markdown|json|txt)$/i.test(e.name))
@@ -198,7 +195,7 @@ export function ArtifactPreview({
         const out: Record<string, string> = Object.create(null);
         await Promise.all(
           fileEntries.map(async (e) => {
-            const r = await apiFetch<VfsReadResp>(`/vfs/file?path=${encodeURIComponent(e.path)}&max_bytes=262144`, { signal: ctrl.signal });
+            const r = await vfsApi.previewVfsFile(e.path, 262144, { signal: ctrl.signal });
             if (r.entry.entry_id !== e.entry_id || r.entry.revision_id !== e.revision_id) throw new Error("Artifact revision changed");
             if (r.truncated) throw new Error(`File exceeds the preview limit: ${e.name}`);
             if (!r.is_binary && typeof r.content === "string") {

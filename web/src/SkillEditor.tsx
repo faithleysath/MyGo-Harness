@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "./api.ts";
+import { errorMessage } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import type { SkillDetailResp, SkillFileDetail, SkillSummary, VfsReadResp } from "./types.ts";
+import type { SkillDetailResp, SkillFileDetail } from "./types.ts";
 import { ConfirmDialog, SkeletonLines, Spinner, useImeGuard } from "./ui.tsx";
 import { MAX_INLINE_TEXT_BYTES, validateSingleSegmentName } from "./vfsUtils.ts";
+import * as skillsApi from "./api/skills.ts";
+import * as vfsApi from "./api/vfs.ts";
 
 // The skill detail response contains bounded, possibly lossy text previews.
 function editableFile(file?: SkillFileDetail): boolean {
@@ -47,7 +49,7 @@ export function SkillEditor({ name, catalogHash, onDirtyChange, onOpenVfsPath, o
     setLoading(true);
     setError("");
     try {
-      const body = await apiFetch<SkillDetailResp>(`/skills/${encodeURIComponent(name)}`, { signal: ctrl.signal });
+      const body = await skillsApi.getVfsSkill(name, { signal: ctrl.signal });
       if (ctrl.signal.aborted || (!discardDraft && current.current.dirty)) return;
       setBase(body);
       setDraft(new Map());
@@ -117,8 +119,7 @@ export function SkillEditor({ name, catalogHash, onDirtyChange, onOpenVfsPath, o
     setLoading(true);
     setError("");
     try {
-      const params = new URLSearchParams({ path: file.path, max_bytes: String(file.byte_len) });
-      const full = await apiFetch<VfsReadResp>(`/vfs/file?${params}`, { signal: ctrl.signal });
+      const full = await vfsApi.previewVfsFile(file.path, file.byte_len, { signal: ctrl.signal });
       if (ctrl.signal.aborted) return;
       if (full.entry.entry_id !== file.entry_id || full.entry.revision_id !== file.revision_id) {
         throw new Error(zh ? "文件已更新，请重新载入技能。" : "The file changed. Reload the skill to read its new revision.");
@@ -154,10 +155,7 @@ export function SkillEditor({ name, catalogHash, onDirtyChange, onOpenVfsPath, o
     setSaving(true);
     setError("");
     try {
-      await apiFetch<SkillSummary>(`/skills/${encodeURIComponent(name)}/files`, {
-        method: "PUT",
-        body: { files: Object.fromEntries(files), base_revisions: Object.fromEntries(revisions), delete_missing: deleting },
-      });
+      await skillsApi.updateVfsSkillFiles(name, { files: Object.fromEntries(files), base_revisions: Object.fromEntries(revisions), delete_missing: deleting });
       if (!mounted.current) return;
       setNeedsBase(true);
       onToast(t("Skill saved & synced to VFS"), "ok");

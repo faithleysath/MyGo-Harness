@@ -1,38 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "./api.ts";
-import type { VfsEntryInfo } from "./types.ts";
+import { errorMessage } from "./api.ts";
+import type { VfsEntryInfo, VfsListing } from "./types.ts";
 import { parentVfsDir } from "./vfsUtils.ts";
+import { listenWorkspace, type WorkspaceChange } from "./eventsBus.ts";
+import * as vfsApi from "./api/vfs.ts";
 
-export interface WorkspaceChange {
-  commit_cursor?: number;
-  comment_entry_ids?: string[];
-  entry_ids?: string[];
-  directory_ids?: string[];
-  canvas_directory_ids?: string[];
-  branch_ids?: string[];
-  snapshot_entry_ids?: string[];
-  snapshot_paths?: string[];
-}
 
-export function listenWorkspace(handler: (name: string, data: WorkspaceChange) => void) {
-  const listener = (event: Event) => {
-    const detail = (event as CustomEvent).detail;
-    if (detail?.name) handler(detail.name, detail.data || {});
-  };
-  window.addEventListener("mygo:workspace", listener);
-  return () => window.removeEventListener("mygo:workspace", listener);
-}
 
-interface Listing {
-  commit_cursor: number;
-  directory_id: string | null;
-  entries: VfsEntryInfo[];
-}
 interface Query { path: string; recursive: boolean }
 const queryKey = (q: Query) => `${q.recursive ? "tree" : "dir"}:${q.path}`;
 
 export function useVfsListing(currentDir: string, expanded: Set<string>, treeOpen: boolean, fullTree: boolean, inspected: Set<string> | null) {
-  const cached = useRef(new Map<string, Listing>());
+  const cached = useRef(new Map<string, VfsListing>());
   const [allEntries, setAllEntries] = useState<VfsEntryInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -84,9 +63,8 @@ export function useVfsListing(currentDir: string, expanded: Set<string>, treeOpe
       for (let i = 0; i < needed.length; i += 4) {
         const batch = await Promise.all(needed.slice(i, i + 4).map(async q => {
           const id = ids.get(q.path);
-          const params = new URLSearchParams(id ? { directory_id: id } : { path: q.path });
-          if (q.recursive) params.set("recursive", "true");
-          return [queryKey(q), await apiFetch<Listing>(`/vfs?${params}`, { signal: controller.signal })] as const;
+          const params = id ? { directory_id: id, recursive: q.recursive } : q;
+          return [queryKey(q), await vfsApi.listVfsEntries(params, { signal: controller.signal })] as const;
         }));
         if (controller.signal.aborted) return;
         for (const [key, listing] of batch) cached.current.set(key, listing);

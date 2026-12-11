@@ -1,13 +1,9 @@
 import { useEffect, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "./api.ts";
+import { errorMessage } from "./api.ts";
 import type { VfsEntryInfo } from "./types.ts";
-import { listenWorkspace } from "./useVfsListing.ts";
+import { listenWorkspace } from "./eventsBus.ts";
+import * as vfsApi from "./api/vfs.ts";
 
-interface Listing {
-  directory_id: string | null;
-  commit_cursor: number;
-  entries: VfsEntryInfo[];
-}
 
 const empty: VfsEntryInfo[] = [];
 
@@ -17,7 +13,7 @@ export function useDirectoryEntries(path: string | null, recursive = false, dela
   useEffect(() => {
     if (path === null) { setResult(null); return; }
     const ctrl = new AbortController();
-    const params = new URLSearchParams({ path, recursive: String(recursive) });
+    const params = { path, recursive };
     let ids = new Set<string>();
     let directoryId: string | null = path === "/" ? "" : null;
     let cursor = -1;
@@ -30,7 +26,7 @@ export function useDirectoryEntries(path: string | null, recursive = false, dela
       busy = true;
       pending = false;
       try {
-        const listing = await apiFetch<Listing>(`/vfs?${params}`, { signal: ctrl.signal });
+        const listing = await vfsApi.listVfsEntries(params, { signal: ctrl.signal });
         if (ctrl.signal.aborted) return;
         ids = new Set(listing.entries.flatMap((entry) => entry.entry_id ? [entry.entry_id] : []));
         directoryId = listing.directory_id;

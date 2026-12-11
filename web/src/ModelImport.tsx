@@ -1,8 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, apiFetch, errorMessage, formatTokens } from "./api.ts";
+import { ApiError, errorMessage, formatTokens } from "./api.ts";
 import { useI18n } from "./i18n.ts";
-import { activeModelKeys, deduplicateModels, existingModelKeys, modelMetadata, presetKey, uniqueBestPreset } from "./providerPresets.ts";
-import type { ModelInfo, PresetCatalog, ProviderInfo, RemoteModel, RemoteModels } from "./types.ts";
+import {
+  activeModelKeys,
+  deduplicateModels,
+  existingModelKeys,
+  modelMetadata,
+  presetKey,
+  uniqueBestPreset,
+} from "./providerPresets.ts";
+import type { ModelInfo, PresetCatalog, ProviderInfo, RemoteModel } from "./types.ts";
+import * as modelsApi from "./api/models.ts";
 
 const PAGE_SIZE = 75;
 
@@ -43,7 +51,7 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
     const load = async () => {
       try {
         if (source === "remote") {
-          const data = await apiFetch<RemoteModels>(`/providers/${encodeURIComponent(provider.id)}/remote-models`, { signal: controller.signal });
+          const data = await modelsApi.remoteModels(provider.id, { signal: controller.signal });
           if (!current) return;
           setRemote(deduplicateModels(data.models));
           setWarning(data.warning || "");
@@ -105,10 +113,7 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
       while (next < selectedModels.length) {
         const model = selectedModels[next++];
         try {
-          await apiFetch("/models", {
-            method: "POST",
-            body: { provider_id: provider.id, model_key: model.model_key, ...modelMetadata(model, provider.protocol) },
-          });
+          await modelsApi.createModel({ provider_id: provider.id, model_key: model.model_key, ...modelMetadata(model, provider.protocol) });
           succeeded.add(model.model_key);
         } catch (error) {
           if (error instanceof ApiError && error.status === 409) conflicts.set(model.model_key, errorMessage(error));
@@ -121,7 +126,7 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
       await Promise.all(Array.from({ length: Math.min(4, selectedModels.length) }, worker));
       if (conflicts.size) {
         try {
-          const latest = await apiFetch<ModelInfo[]>("/models?include_archived=true");
+          const latest = await modelsApi.listModels(true);
           const latestKeys = activeModelKeys(latest, provider.id);
           skipped = new Set([...conflicts.keys()].filter((key) => latestKeys.has(key)));
         } catch {

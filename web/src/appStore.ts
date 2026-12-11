@@ -1,37 +1,7 @@
-import { useEffect, useRef, useState } from "preact/hooks";
-import {
-  ApiError,
-  PROXIED_NODE_ID,
-  apiFetch,
-  apiFetchWithHeaders,
-  connectSse,
-  errorMessage,
-  getToken,
-  makeIdempotencyKey,
-  persistHashToken,
-  resolveApiPath,
-  scopedStorageKey,
-  setToken,
-  setUnauthorizedHandler,
-} from "./api.ts";
-import { invalidateExtensionFrames } from "./ExtHost.tsx";
-import { tr } from "./i18n.ts";
-import type { Locale, Msg } from "./i18n.ts";
-import {
-  applyBranchEvent,
-  applyDraftDelta,
-  applyDraftStarted,
-  applyLocalPatch,
-  buildContentBlocks,
-  createBranchSync,
-  createGlobalBranchSync,
-  dropDraftForSaved,
-  emptyComposer,
-  mergeItems,
-  reconcileSubmittedComposer,
-} from "./state.ts";
-import type { BranchSync, GlobalBranchSync } from "./state.ts";
+import { uploadFile } from "./api/media.ts";
+import { publishWorkspace, SSE, type WorkspaceChange } from "./eventsBus.ts";
 import type {
+  CommandReceipt,
   ActiveDraft,
   ActiveTask,
   BranchDeletedEvent,
@@ -39,7 +9,6 @@ import type {
   BranchStatusEvent,
   CallsSummary,
   CanvasTreeItem,
-  VfsEntryInfo,
   ClusterStatus,
   ComposerAttachment,
   ComposerDraft,
@@ -59,7 +28,44 @@ import type {
   UpdateCheck,
   UpdateJobStatus,
 } from "./types.ts";
+import { useEffect, useRef, useState } from "preact/hooks";
+import {
+  ApiError,
+  PROXIED_NODE_ID,
+  connectSse,
+  errorMessage,
+  getToken,
+  makeIdempotencyKey,
+  persistHashToken,
+  resolveApiPath,
+  scopedStorageKey,
+  setToken,
+  setUnauthorizedHandler,
+} from "./api.ts";
+import { invalidateExtensionFrames } from "./extensionSecurity.ts";
+import { tr } from "./i18n.ts";
+import type { Locale, Msg } from "./i18n.ts";
+import {
+  applyBranchEvent,
+  applyDraftDelta,
+  applyDraftStarted,
+  applyLocalPatch,
+  buildContentBlocks,
+  createBranchSync,
+  createGlobalBranchSync,
+  dropDraftForSaved,
+  emptyComposer,
+  mergeItems,
+  reconcileSubmittedComposer,
+} from "./state.ts";
+import type { BranchSync, GlobalBranchSync } from "./state.ts";
 import type { ToastItem } from "./ui.tsx";
+import * as branchesApi from "./api/branches.ts";
+import * as clusterApi from "./api/cluster.ts";
+import * as extensionsApi from "./api/extensions.ts";
+import * as modelsApi from "./api/models.ts";
+import * as systemApi from "./api/system.ts";
+import * as vfsApi from "./api/vfs.ts";
 
 export const EMPTY_ITEMS: HistoryItem[] = [];
 const CALL_BATCH_SIZE = 100;
@@ -77,6 +83,7 @@ export interface AppState {
   activeId: string | null;
   clusterStatus: ClusterStatus | null;
   hostClusterStatus: ClusterStatus | null;
+  clusterError: string;
   runNodeByBid: Record<string, string>;
   mcpRefreshNonce: number;
   itemsState: { bid: string | null; list: HistoryItem[] };
@@ -117,6 +124,7 @@ function initialState(): AppState {
     activeId: null,
     clusterStatus: null,
     hostClusterStatus: null,
+    clusterError: "",
     runNodeByBid: {},
     mcpRefreshNonce: 0,
     itemsState: { bid: null, list: EMPTY_ITEMS },
@@ -239,19 +247,6 @@ export function useDraft(enabled = true): ActiveDraft | null {
   return enabled ? snap : null;
 }
 
-export function useAppState(): AppState {
-  const [snap, setSnap] = useState<AppState>(state);
-  useEffect(() => {
-    const onChange = () => setSnap(state);
-    listeners.add(onChange);
-    if (snap !== state) setSnap(state);
-    return () => {
-      listeners.delete(onChange);
-    };
-  }, []);
-  return snap;
-}
-
 export function useAppSelector<T>(selector: (store: AppState) => T): T {
   const read = useRef(selector);
   read.current = selector;
@@ -345,9 +340,9 @@ function syncTaskPolling(): void {
   taskPollKey = nextKey;
   if (!shouldPoll || !bid) return;
 
-  const query = state.tasksOpen ? "?include_output=true" : "";
+  const includeOutput = state.tasksOpen;
   taskPollTimer = setInterval(() => {
-    apiFetch<ActiveTask[]>(`/branches/${bid}/tasks${query}`)
+    branchesApi.listBranchTasks(bid, includeOutput)
       .then((list) => {
         if (state.activeId === bid) {
           patchState({ tasks: list });
@@ -358,22 +353,37 @@ function syncTaskPolling(): void {
   }, 2000);
 }
 
-export async function refreshClusterBadge(): Promise<void> {
-  if (!PROXIED_NODE_ID) {
-    try {
-      const status = await apiFetch<ClusterStatus>("/cluster");
-      patchState({ clusterStatus: status, hostClusterStatus: status });
-    } catch {}
-    return;
+export const selectHostCluster = (s: AppState) => PROXIED_NODE_ID ? s.hostClusterStatus : s.clusterStatus;
+
+let clusterRead: Promise<void> | null = null;
+let clusterEpoch = 0;
+export function refreshClusterBadge(): Promise<void> {
+  if (!clusterRead) {
+    const epoch = clusterEpoch;
+    clusterRead = readCluster(epoch).finally(() => {
+      if (epoch === clusterEpoch) clusterRead = null;
+    });
   }
-  const [viewRes, hostRes] = await Promise.allSettled([
-    apiFetch<ClusterStatus>("/cluster"),
-    apiFetch<ClusterStatus>("/cluster", { scope: "host" }),
+  return clusterRead;
+}
+
+export async function refreshClusterAfterMutation(): Promise<void> {
+  const epoch = clusterEpoch;
+  if (clusterRead) await clusterRead;
+  if (epoch === clusterEpoch) await refreshClusterBadge();
+}
+
+async function readCluster(epoch: number): Promise<void> {
+  const [view, host] = await Promise.allSettled([
+    clusterApi.clusterStatus(),
+    PROXIED_NODE_ID ? clusterApi.clusterStatus({ scope: "host" }) : null,
   ]);
-  const delta: Partial<AppState> = {};
-  if (viewRes.status === "fulfilled") delta.clusterStatus = viewRes.value;
-  if (hostRes.status === "fulfilled") delta.hostClusterStatus = hostRes.value;
-  if (delta.clusterStatus || delta.hostClusterStatus) patchState(delta);
+  if (epoch !== clusterEpoch) return;
+  patchState({
+    clusterError: view.status === "rejected" ? errorMessage(view.reason) : "",
+    ...(view.status === "fulfilled" && { clusterStatus: view.value }),
+    ...(host.status === "fulfilled" && host.value && { hostClusterStatus: host.value }),
+  });
 }
 
 let restartPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -446,7 +456,7 @@ function beginRestartRecovery(targetVersion: string | null): void {
 
 export async function refreshSystemInfo(): Promise<SystemInfo | null> {
   try {
-    const info = await apiFetch<SystemInfo>("/system/info");
+    const info = await systemApi.getSystemInfo();
     patchState({ systemInfo: info });
     return info;
   } catch {
@@ -457,7 +467,7 @@ export async function refreshSystemInfo(): Promise<SystemInfo | null> {
 export async function checkForUpdates(refresh = false, silent = false): Promise<UpdateCheck | null> {
   if (!silent) patchState({ updateChecking: true, updateCheckErr: "" });
   try {
-    const data = await apiFetch<UpdateCheck>(`/system/updates${refresh ? "?refresh=1" : ""}`);
+    const data = await systemApi.checkSystemUpdates(refresh);
     patchState({ updateCheck: data, updateCheckErr: "" });
     return data;
   } catch (e) {
@@ -469,14 +479,14 @@ export async function checkForUpdates(refresh = false, silent = false): Promise<
 }
 
 export async function triggerSystemUpdate(): Promise<void> {
-  const status = await apiFetch<UpdateJobStatus>("/system/update", { method: "POST" });
+  const status = await systemApi.startSystemUpdate();
   patchState((cur) => ({
     systemInfo: cur.systemInfo ? { ...cur.systemInfo, update_status: status } : cur.systemInfo,
   }));
 }
 
 export async function triggerSystemRestart(): Promise<void> {
-  const status = await apiFetch<UpdateJobStatus>("/system/restart", { method: "POST" });
+  const status = await systemApi.restartSystemService();
   patchState((cur) => ({
     systemInfo: cur.systemInfo ? { ...cur.systemInfo, update_status: status } : cur.systemInfo,
   }));
@@ -489,9 +499,9 @@ export function notifyServiceRestarting(): void {
 
 export async function loadCatalog(): Promise<void> {
   const [providers, models, extensions] = await Promise.all([
-    apiFetch<ProviderInfo[]>("/providers?include_archived=true"),
-    apiFetch<ModelInfo[]>("/models?include_archived=true"),
-    apiFetch<ExtensionSummary[]>("/extensions").catch(() => [] as ExtensionSummary[]),
+    modelsApi.listProviders(true),
+    modelsApi.listModels(true),
+    extensionsApi.listExtensions().catch(() => [] as ExtensionSummary[]),
   ]);
   patchState({ providers, models, extensions });
 }
@@ -503,9 +513,7 @@ export async function refreshCanvases(): Promise<CanvasTreeItem[]> {
     const list: CanvasTreeItem[] = [];
     let after: string | null = null;
     do {
-      const q = new URLSearchParams({ directory_index: "true" });
-      if (after) q.set("after", after);
-      const page: { entries: VfsEntryInfo[]; next: string | null } = await apiFetch(`/vfs?${q}`);
+      const page = await vfsApi.directoryIndex(after);
       if (request !== directoryRequest) return state.canvases;
       for (const entry of page.entries) {
         if (entry.entry_id) list.push({ id: entry.entry_id, title: entry.name, path: entry.path,
@@ -541,10 +549,8 @@ function childPath(parent: string, name: string): string {
 export async function createCanvas(title: string, parentId?: string | null): Promise<CanvasTreeItem | null> {
   setBannerErr("");
   try {
-    const parent = parentId ? await apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(parentId)}`) : null;
-    const entry = await apiFetch<VfsEntryInfo>("/vfs/mkdir", {
-      method: "POST", body: { path: childPath(parent?.path || "/", title.trim()) },
-    });
+    const parent = parentId ? await vfsApi.getVfsEntry(parentId) : null;
+    const entry = await vfsApi.makeVfsDirectory({ path: childPath(parent?.path || "/", title.trim()) });
     const list = await refreshCanvases();
     selectCanvas(entry.entry_id);
     return list.find((c) => c.id === entry.entry_id) || null;
@@ -559,8 +565,8 @@ export async function renameCanvas(canvasId: string, title: string): Promise<voi
   if (!clean) return;
   setBannerErr("");
   try {
-    const current = await apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(canvasId)}`);
-    await apiFetch("/vfs/move", { method: "POST", body: { from: current.path, to: childPath(current.parent_dir, clean) } });
+    const current = await vfsApi.getVfsEntry(canvasId);
+    await vfsApi.moveVfsTree({ from: current.path, to: childPath(current.parent_dir, clean) });
     await refreshCanvases();
   } catch (e) {
     setBannerErr(errorMessage(e));
@@ -570,8 +576,8 @@ export async function renameCanvas(canvasId: string, title: string): Promise<voi
 export async function deleteCanvas(canvasId: string): Promise<void> {
   setBannerErr("");
   try {
-    const current = await apiFetch<VfsEntryInfo>(`/entries/${encodeURIComponent(canvasId)}`);
-    await apiFetch(`/vfs/file?${new URLSearchParams({ path: current.path, recursive: "true" })}`, { method: "DELETE" });
+    const current = await vfsApi.getVfsEntry(canvasId);
+    await vfsApi.deleteVfsEntry(current.path, true);
     await refreshCanvases();
   } catch (e) {
     setBannerErr(errorMessage(e));
@@ -587,7 +593,7 @@ async function fetchAllBranches(): Promise<BranchInfo[]> {
   let after = "";
   while (true) {
     const q = after ? `after=${encodeURIComponent(after)}&limit=200` : "limit=200";
-    const page = await apiFetch<BranchInfo[]>(`/branches?${q}`);
+    const page = await branchesApi.listBranches(q);
     all.push(...page);
     if (page.length < 200) break;
     after = page[page.length - 1].id;
@@ -630,7 +636,7 @@ async function syncVisibleCalls(
         ids: chunk.join(","),
       });
       try {
-        const batch = await apiFetch<LlmCallInfo[]>(`/runs?${params.toString()}`);
+        const batch = await branchesApi.listRuns(params.toString());
         if (branchEpoch !== epoch || state.activeId !== bid) return;
         const found = new Set<string>();
         for (const call of batch) {
@@ -716,11 +722,7 @@ function startActiveBranch(bid: string | null): void {
       const ids = new Set<string>();
       let after: string | null = null;
       do {
-        const q = new URLSearchParams({ status: "queued", limit: "200" });
-        if (after) q.set("after", after);
-        const page: { items: { id: string }[]; next: string | null } = await apiFetch(
-          "/branches/" + bid + "/inbox?" + q, { signal: ctrl.signal }
-        );
+        const page = await branchesApi.getQueuedInbox(bid, after, ctrl.signal);
         if (!isCurrent() || version !== inboxVersion) return;
         for (const item of page.items) ids.add(item.id);
         after = page.next;
@@ -746,8 +748,8 @@ function startActiveBranch(bid: string | null): void {
     void (async () => {
       try {
         const [sum, tlist] = await Promise.all([
-          apiFetch<CallsSummary>(`/runs/summary?branch_id=${encodeURIComponent(bid)}`, { signal: ctrl.signal }),
-          apiFetch<ActiveTask[]>(`/branches/${bid}/tasks${state.tasksOpen ? "?include_output=true" : ""}`, { signal: ctrl.signal }),
+          branchesApi.summarizeRuns(`branch_id=${encodeURIComponent(bid)}`, { signal: ctrl.signal }),
+          branchesApi.listBranchTasks(bid, state.tasksOpen, { signal: ctrl.signal }),
         ]);
         if (disposed || branchEpoch !== epoch || state.activeId !== bid) return;
         patchState({ summary: sum, tasks: tlist });
@@ -769,21 +771,19 @@ function startActiveBranch(bid: string | null): void {
   const closedItems = new Set<string>();
   const isCallClosed = (callId: string) => closedCalls.has(callId);
 
-  const fetchHistoryPage = async (url: string, signal?: AbortSignal) => {
-    const { data, headers } = await apiFetchWithHeaders<HistoryItem[]>(url, { signal: signal ?? ctrl.signal });
-    return { items: data, view: headers.get("X-History-View") || "" };
-  };
+  const fetchHistoryPage = (query: string | URLSearchParams, signal = ctrl.signal) =>
+    branchesApi.getBranchHistory(bid, query, signal);
 
   const sync = createBranchSync({
-    fetchInitial: () => fetchHistoryPage(`/branches/${bid}/history?tail=true&limit=50`),
+    fetchInitial: () => fetchHistoryPage("tail=true&limit=50"),
     fetchAfter: (afterId, expectedView) => {
       const params = new URLSearchParams({ limit: "200", view: expectedView });
       if (afterId) params.set("after", afterId);
-      return fetchHistoryPage(`/branches/${bid}/history?${params.toString()}`);
+      return fetchHistoryPage(params);
     },
     fetchBefore: (beforeId, expectedView, signal) => {
       const params = new URLSearchParams({ before: beforeId, limit: "50", view: expectedView });
-      return fetchHistoryPage(`/branches/${bid}/history?${params.toString()}`, signal);
+      return fetchHistoryPage(params, signal);
     },
     onLoadingOlder: (loadingMore) => {
       if (state.activeId === bid && branchEpoch === epoch) patchState({ loadingMore });
@@ -822,7 +822,7 @@ function startActiveBranch(bid: string | null): void {
     },
     onEvent: (name, data) => {
       if (state.activeId !== bid || branchEpoch !== epoch) return;
-      if (name === "ready") {
+      if (name === SSE.ready) {
         const br = data as BranchInfo;
         globalSync?.touchBranch(bid);
         setDraft(null, true);
@@ -832,7 +832,7 @@ function startActiveBranch(bid: string | null): void {
         }));
         syncTaskPolling();
         sync.onReady(sseView);
-      } else if (name === "stream.snapshot") {
+      } else if (name === SSE.streamSnapshot) {
         const snap = data as ActiveDraft;
         if (!isCallClosed(snap.run_id)) {
           const liveItems = Array.isArray(snap.items)
@@ -840,16 +840,16 @@ function startActiveBranch(bid: string | null): void {
             : [];
           setDraft(liveItems.length ? { run_id: snap.run_id, items: liveItems } : null, true);
         }
-      } else if (name === "message.started") {
+      } else if (name === SSE.messageStarted) {
         const ev = data as DraftStartedEvent;
         if (isCallClosed(ev.run_id) || closedItems.has(`${ev.run_id}:${ev.output_index}`)) return;
         setDraft(applyDraftStarted(draftState, ev), true);
-      } else if (name === "message.delta") {
+      } else if (name === SSE.messageDelta) {
         const ev = data as DraftDeltaEvent;
         if (isCallClosed(ev.run_id) || closedItems.has(`${ev.run_id}:${ev.output_index}`)) return;
         if (state.retryNotice !== null) patchState({ retryNotice: null });
         setDraft(applyDraftDelta(draftState, ev), false);
-      } else if (name === "stream.clear") {
+      } else if (name === SSE.streamClear) {
         const ev = data as { run_id?: string } | null;
         const clearId = ev?.run_id;
         if (clearId != null) {
@@ -858,14 +858,14 @@ function startActiveBranch(bid: string | null): void {
             setDraft(null, true);
           }
         }
-      } else if (name === "attempt.retry") {
+      } else if (name === SSE.attemptRetry) {
         const ev = data as RetryNotice;
         if (draftState?.run_id != null) {
           rememberBounded(closedCalls, draftState.run_id, MAX_CLOSED_CALLS);
         }
         setDraft(null, true);
         patchState({ retryNotice: ev });
-      } else if (name === "message.saved" || name === "inbox.saved") {
+      } else if (name === SSE.messageSaved || name === SSE.inboxSaved) {
         const item = data as HistoryItem;
         if (item.inbox_id) {
           inboxVersion++;
@@ -889,15 +889,15 @@ function startActiveBranch(bid: string | null): void {
         }
         if (next !== draftState) setDraft(next, true);
         if (!item.inbox_id && item.run_id) triggerSidecars();
-        window.dispatchEvent(new CustomEvent("mygo:workspace", { detail: { name: "branch.input", data: { branch_id: bid } } }));
-      } else if (name === "inbox.withdrawn") {
+        publishWorkspace("branch.input", { branch_id: bid });
+      } else if (name === SSE.inboxWithdrawn) {
         const ev = data as { id: string; inbox_id: string; view?: string };
         inboxVersion++;
         sync.onWithdrawal(ev.id, ev.view);
         const remaining = new Set(state.queuedIds);
         remaining.delete(ev.inbox_id);
         patchState({ queuedIds: remaining, itemsState: { bid, list: state.itemsState.list.filter((row) => row.id !== ev.id) } });
-      } else if (name === "branch.status") {
+      } else if (name === SSE.branchStatus) {
         const ev = data as BranchStatusEvent;
         if (ev.status === "idle" || ev.status === "paused") {
           if (draftState?.run_id != null) {
@@ -922,17 +922,17 @@ function startActiveBranch(bid: string | null): void {
         }));
         syncTaskPolling();
         triggerSidecars();
-      } else if (name === "branch.updated") {
-        globalSync?.onEvent("branch.updated", data as BranchInfo);
+      } else if (name === SSE.branchUpdated) {
+        globalSync?.onEvent(SSE.branchUpdated, data as BranchInfo);
         syncTaskPolling();
-      } else if (name === "branch.reset") {
+      } else if (name === SSE.branchReset) {
         closedCalls.clear();
         closedItems.clear();
         setDraft(null, true);
         patchState({ retryNotice: null });
         void globalSync?.refreshBranch(bid);
         sync.onReset();
-      } else if (name === "resync") {
+      } else if (name === SSE.resync) {
         patchState({ retryNotice: null });
         const evView =
           data && typeof data === "object" && typeof (data as { view?: unknown }).view === "string"
@@ -1001,7 +1001,7 @@ function startGlobal(): void {
 
   const sync = createGlobalBranchSync({
     fetchBranches: fetchAllBranches,
-    fetchBranch: (id) => apiFetch<BranchInfo>(`/branches/${id}`),
+    fetchBranch: (id) => branchesApi.getBranch(id),
     getBranch: (id) => state.branches.find((b) => b.id === id),
     onSnapshot: (merged) => {
       if (!alive) return;
@@ -1062,8 +1062,6 @@ function startGlobal(): void {
   let invalidateTimer: ReturnType<typeof setTimeout> | null = null;
   const changedBranches = new Set<string>();
   let directoryTreeChanged = false;
-  const dispatchWorkspace = (name: string, data: unknown) =>
-    window.dispatchEvent(new CustomEvent("mygo:workspace", { detail: { name, data } }));
 
   const flushChanges = () => {
     invalidateTimer = null;
@@ -1096,19 +1094,19 @@ function startGlobal(): void {
     },
     onEvent: (name, data) => {
       if (!alive) return;
-      if (name === "ready" || name === "resync") {
+      if (name === SSE.ready || name === SSE.resync) {
         invalidateExtensionFrames();
-        dispatchWorkspace("resync", data);
+        publishWorkspace(SSE.resync, data as { commit_cursor?: number });
         void sync.sync();
         void refreshCanvases();
         void refreshClusterBadge();
         void loadCatalog().catch(() => {});
-      } else if (name === "command.committed") {
+      } else if (name === SSE.commandCommitted) {
 
-        dispatchWorkspace(name, data);
-      } else if (name === "workspace.changed") {
-        dispatchWorkspace(name, data);
-        const change = data as { entry_ids: string[]; directory_ids: string[]; branch_ids: string[] };
+        publishWorkspace(name, data as CommandReceipt);
+      } else if (name === SSE.workspaceChanged) {
+        const change = data as WorkspaceChange;
+        publishWorkspace(name, change);
         // Structural directory changes include the directory itself and its old/new parents.
         const directories = new Set(change.directory_ids);
         if (change.entry_ids?.some((id) => directories.has(id))) directoryTreeChanged = true;
@@ -1119,28 +1117,28 @@ function startGlobal(): void {
         if (!invalidateTimer && (changedBranches.size || directoryTreeChanged || needsBranchList)) {
           invalidateTimer = setTimeout(() => void flushChanges(), 25);
         }
-      } else if (name === "branch.created" || name === "branch.updated") {
+      } else if (name === SSE.branchCreated || name === SSE.branchUpdated) {
         sync.onEvent(name, data as BranchInfo);
-      } else if (name === "branch.status") {
+      } else if (name === SSE.branchStatus) {
         sync.onEvent(name, data as BranchStatusEvent);
-      } else if (name === "branch.deleted") {
+      } else if (name === SSE.branchDeleted) {
         sync.onEvent(name, data as BranchDeletedEvent);
-      } else if (name === "skills.updated") {
-        dispatchWorkspace(name, data);
-      } else if (name === "extension.updated" || name === "extension.deleted") {
+      } else if (name === SSE.skillsUpdated) {
+        publishWorkspace(name, data);
+      } else if (name === SSE.extensionUpdated || name === SSE.extensionDeleted) {
         invalidateExtensionFrames((data as { id?: string }).id);
-        dispatchWorkspace(name, data);
+        publishWorkspace(name, data);
         void loadCatalog().catch(() => {});
-      } else if (name === "catalog.updated") {
-        dispatchWorkspace(name, data);
+      } else if (name === SSE.catalogUpdated) {
+        publishWorkspace(name, data);
         void loadCatalog().catch(() => {});
-      } else if (name === "cluster.updated") {
+      } else if (name === SSE.clusterUpdated) {
         invalidateExtensionFrames();
-        dispatchWorkspace(name, data);
+        publishWorkspace(name, data);
         void refreshClusterBadge();
-      } else if (name === "mcp.updated") {
+      } else if (name === SSE.mcpUpdated) {
         patchState((cur) => ({ mcpRefreshNonce: cur.mcpRefreshNonce + 1 }));
-      } else if (name === "system.update") {
+      } else if (name === SSE.systemUpdate) {
         const status = data as UpdateJobStatus;
         patchState((cur) => ({
           systemInfo: cur.systemInfo ? { ...cur.systemInfo, update_status: status } : cur.systemInfo,
@@ -1174,8 +1172,11 @@ export function setAuthed(authed: boolean): void {
   } else {
     invalidateExtensionFrames();
     stopGlobal();
+    clusterEpoch++;
+    clusterRead = null;
     setDraft(null, true);
     patchState({
+      clusterStatus: null, hostClusterStatus: null, clusterError: "",
       itemsState: { bid: null, list: EMPTY_ITEMS },
       retryNotice: null,
       queuedIds: new Set(),
@@ -1204,11 +1205,11 @@ export function initAuth(): void {
   });
   const token = getToken();
   if (PROXIED_NODE_ID) {
-    void apiFetch<ClusterStatus>("/cluster", { token, scope: "host" })
+    void clusterApi.clusterStatus({ token, scope: "host" })
       .then((hostStatus) => patchState({ hostClusterStatus: hostStatus }))
       .catch(() => {});
   }
-  apiFetch<ClusterStatus>("/cluster", { token })
+  clusterApi.clusterStatus({ token })
     .then((status) => {
       persistHashToken();
       if (!PROXIED_NODE_ID) {
@@ -1220,10 +1221,8 @@ export function initAuth(): void {
             return;
           }
         } catch {}
-        patchState({ clusterStatus: status, hostClusterStatus: status });
-      } else {
-        patchState({ clusterStatus: status });
       }
+      patchState({ clusterStatus: status });
       setAuthed(true);
     })
     .catch((e) => {
@@ -1249,7 +1248,7 @@ export function onToggleTasksOpen(open: boolean): void {
   syncTaskPolling();
   const bid = state.activeId;
   if (open && bid) {
-    apiFetch<ActiveTask[]>(`/branches/${bid}/tasks?include_output=true`)
+    branchesApi.listBranchTasks(bid, true)
       .then((list) => {
         if (state.activeId === bid) {
           patchState({ tasks: list });
@@ -1276,7 +1275,7 @@ export async function createBranch(
 ): Promise<{ status: "ok"; branch: BranchInfo } | { status: "no_models" | "error" }> {
   setBannerErr("");
   try {
-    const body: Record<string, unknown> = {};
+    const body: Parameters<typeof branchesApi.createBranch>[0] = {};
     if (opts?.title) body.title = opts.title;
     if (opts?.directory_id !== undefined) body.directory_id = opts.directory_id || "";
     else if (!opts?.from_branch_id) body.directory_id = state.activeCanvasId || "";
@@ -1312,7 +1311,7 @@ export async function createBranch(
       }
     }
 
-    const br = await apiFetch<BranchInfo>("/branches", { method: "POST", body });
+    const br = await branchesApi.createBranch(body);
     try {
       localStorage.setItem(scopedStorageKey("mygo_last_model_id"), br.model_id);
       if (br.reasoning_effort) localStorage.setItem(scopedStorageKey("mygo_last_reasoning_effort"), br.reasoning_effort);
@@ -1320,7 +1319,7 @@ export async function createBranch(
     } catch {}
     const added = globalSync
       ? globalSync.onLocalCreated(br)
-      : (patchState((cur) => ({ branches: applyBranchEvent(cur.branches, "branch.created", br) })), true);
+      : (patchState((cur) => ({ branches: applyBranchEvent(cur.branches, SSE.branchCreated, br) })), true);
     if (added && opts?.select !== false) selectBranch(br.id);
     return { status: "ok", branch: br };
   } catch (e) {
@@ -1332,12 +1331,12 @@ export async function createBranch(
 export async function deleteBranch(bid: string): Promise<void> {
   setBannerErr("");
   try {
-    await apiFetch(`/branches/${bid}`, { method: "DELETE" });
+    await branchesApi.deleteBranch(bid);
     if (globalSync) {
-      globalSync.onEvent("branch.deleted", { id: bid });
+      globalSync.onEvent(SSE.branchDeleted, { id: bid });
     } else {
       cleanupComposer(bid);
-      patchState((cur) => ({ branches: applyBranchEvent(cur.branches, "branch.deleted", { id: bid }) }));
+      patchState((cur) => ({ branches: applyBranchEvent(cur.branches, SSE.branchDeleted, { id: bid }) }));
       if (state.activeId === bid) selectBranch(null);
     }
 
@@ -1348,23 +1347,12 @@ export async function deleteBranch(bid: string): Promise<void> {
 
 export async function patchBranch(
   bid: string,
-  patch: Partial<
-    Pick<
-      BranchInfo,
-      | "title"
-      | "directory_id"
-      | "model_id"
-      | "reasoning_effort"
-      | "cache_ttl"
-      | "head_message_id"
-      | "extensions"
-    >
-  >
+  patch: branchesApi.PatchBranchInput
 ): Promise<void> {
   setBannerErr("");
   const baseVersion = globalSync?.getBranchVersion(bid) ?? 0;
   try {
-    const updated = await apiFetch<BranchInfo>(`/branches/${bid}`, { method: "PATCH", body: patch });
+    const updated = await branchesApi.patchBranch(bid, patch);
     if (patch.model_id !== undefined || patch.reasoning_effort !== undefined || patch.cache_ttl !== undefined) {
       try {
         localStorage.setItem(scopedStorageKey("mygo_last_model_id"), updated.model_id);
@@ -1400,7 +1388,7 @@ export async function loadMore(): Promise<void> {
 export function withdrawActiveMsg(inboxId: string): void {
   const bid = state.activeId;
   if (!bid) return;
-  void apiFetch(`/branches/${bid}/inbox/${encodeURIComponent(inboxId)}`, { method: "DELETE" })
+  void branchesApi.withdrawBranchInput(bid, inboxId)
     .then(() => showToast(msg("Message withdrawn")))
     .catch((e) => setBannerErr(errorMessage(e)));
 }
@@ -1412,20 +1400,17 @@ export function resumeBranch(bid: string): void {
     return;
   }
   const targetNode = state.runNodeByBid[bid];
-  void apiFetch(`/branches/${bid}/run`, {
-    method: "POST",
-    ...(targetNode ? { body: { node: targetNode } } : {}),
-  }).catch((e) => setBannerErr(errorMessage(e)));
+  void branchesApi.postBranchRun(bid, targetNode ? { node: targetNode } : {}).catch((e) => setBannerErr(errorMessage(e)));
 }
 
 export function pauseBranch(bid: string, mode: "soft" | "hard"): void {
-  void apiFetch(`/branches/${bid}/run?mode=${mode}`, { method: "DELETE" }).catch((e) =>
+  void branchesApi.pauseBranchRun(bid, `mode=${mode}`).catch((e) =>
     setBannerErr(errorMessage(e))
   );
 }
 
 export function killTask(bid: string, tid: string): void {
-  void apiFetch(`/branches/${bid}/tasks/${tid}`, { method: "DELETE" }).catch((e) =>
+  void branchesApi.stopBranchTask(bid, tid).catch((e) =>
     setBannerErr(errorMessage(e))
   );
 }
@@ -1504,19 +1489,7 @@ export async function onUploadFiles(
   try {
     for (const file of list) {
       const mime = file.type || "application/octet-stream";
-      const q = new URLSearchParams({
-        filename: file.name || "upload.bin",
-
-      }).toString();
-      const res = await apiFetch<{
-        upload_id: string;
-        mime_type: string;
-        filename: string;
-      }>(`/uploads?${q}`, {
-        method: "POST",
-        headers: { "Content-Type": mime },
-        body: file,
-      });
+      const res = await uploadFile(file, mime);
       const major = (res.mime_type || mime).split("/")[0];
       const kind: MediaKind | "file" =
         major === "image" || major === "audio" || major === "video" ? (major as MediaKind) : "file";
@@ -1562,9 +1535,7 @@ export async function onUploadFiles(
 export async function sendFrozenPlan(bid: string, planId: string): Promise<void> {
   const node = state.runNodeByBid[bid];
   const version = globalSync?.getBranchVersion(bid) ?? 0;
-  const updated = await apiFetch<BranchInfo>(`/branches/${encodeURIComponent(bid)}/run`, {
-    method: "POST", body: { plan_id: planId, ...(node ? { node } : {}) },
-  });
+  const updated = await branchesApi.postBranchRun(bid, { plan_id: planId, ...(node ? { node } : {}) });
   globalSync?.onLocalPatch(updated, version);
   if (state.frozenPlans[bid] === planId) selectFrozenPlan(bid, null);
 }
@@ -1599,9 +1570,7 @@ export async function onSubmitComposer(bid: string, startRun: boolean): Promise<
         attachmentIds: new Set(draft.attachments.map((a) => a.id)), nodeRefIds: new Set(entryIds),
       };
       updateComposer(bid, (c) => ({ ...c, pending: { key, contentJson: signature } }));
-      await apiFetch(`/branches/${encodeURIComponent(bid)}/inbox`, {
-        method: "POST", headers: { "Idempotency-Key": key }, body,
-      });
+      await branchesApi.enqueueBranchInput(bid, body, { headers: { "Idempotency-Key": key } });
       if (!stillExists()) return false;
       queued = true;
       updateComposer(bid, (c) => {
@@ -1614,7 +1583,7 @@ export async function onSubmitComposer(bid: string, startRun: boolean): Promise<
       if (reviewed) await sendFrozenPlan(bid, reviewed);
       else {
         const node = state.runNodeByBid[bid];
-        await apiFetch(`/branches/${encodeURIComponent(bid)}/run`, { method: "POST", body: node ? { node } : {} });
+        await branchesApi.postBranchRun(bid, node ? { node } : {});
       }
     }
     return true;
