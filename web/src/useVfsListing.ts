@@ -1,17 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { errorMessage } from "./api.ts";
-import type { VfsEntryInfo, VfsListing } from "./types.ts";
+import type { VfsEntryInfo } from "./types.ts";
 import { parentVfsDir } from "./vfsUtils.ts";
-import { listenWorkspace, type WorkspaceChange } from "./eventsBus.ts";
-import * as vfsApi from "./api/vfs.ts";
-
-
+import type { WorkspaceChange } from "./eventsBus.ts";
+import { directoryInvalidated, listenDirectories, readDirectory } from "./useDirectoryEntries.ts";
 
 interface Query { path: string; recursive: boolean }
 const queryKey = (q: Query) => `${q.recursive ? "tree" : "dir"}:${q.path}`;
 
 export function useVfsListing(currentDir: string, expanded: Set<string>, treeOpen: boolean, fullTree: boolean, inspected: Set<string> | null) {
-  const cached = useRef(new Map<string, VfsListing>());
+  const cached = useRef(new Map<string, Awaited<ReturnType<typeof readDirectory>>>());
   const [allEntries, setAllEntries] = useState<VfsEntryInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -33,21 +31,10 @@ export function useVfsListing(currentDir: string, expanded: Set<string>, treeOpe
     const { plan, ids } = current.current;
     const keys = new Set(plan.map(queryKey));
     for (const key of cached.current.keys()) if (!keys.has(key)) cached.current.delete(key);
-    const dirIds = new Set(change?.directory_ids);
-    const entryIds = new Set(change?.entry_ids);
-    const changed = (q: Query) => {
+    const selected = plan.filter(q => {
       const old = cached.current.get(queryKey(q));
-      if (!old) return true;
-      if (missingOnly) return false;
-      if (!change) return true;
-      if (change.commit_cursor !== undefined && change.commit_cursor <= old.commit_cursor) return false;
-      if (q.path === "/_recovered" && dirIds.size) return true;
-      const id = old.directory_id ?? ids.get(q.path) ?? "";
-      if (dirIds.has(id) || entryIds.has(id)) return true;
-      if (q.recursive && q.path === "/") return dirIds.size > 0 || entryIds.size > 0;
-      return old.entries.some(e => e.entry_id && (entryIds.has(e.entry_id) || (q.recursive && dirIds.has(e.entry_id))));
-    };
-    const selected = plan.filter(changed);
+      return !old || (!missingOnly && (!change || directoryInvalidated(old, q.path, q.recursive, change, ids.get(q.path) ?? "")));
+    });
     if (change && !selected.length) return;
     // A later invalidation includes all pending queries. A canceled read must never
     // turn a second, unrelated directory change into a lost first invalidation.
@@ -64,7 +51,7 @@ export function useVfsListing(currentDir: string, expanded: Set<string>, treeOpe
         const batch = await Promise.all(needed.slice(i, i + 4).map(async q => {
           const id = ids.get(q.path);
           const params = id ? { directory_id: id, recursive: q.recursive } : q;
-          return [queryKey(q), await vfsApi.listVfsEntries(params, { signal: controller.signal })] as const;
+          return [queryKey(q), await readDirectory(params, controller.signal)] as const;
         }));
         if (controller.signal.aborted) return;
         for (const [key, listing] of batch) cached.current.set(key, listing);
@@ -83,9 +70,6 @@ export function useVfsListing(currentDir: string, expanded: Set<string>, treeOpe
     void load(false, undefined, true);
     return () => request.current?.abort();
   }, [planKey, load]);
-  useEffect(() => listenWorkspace((name, data) => {
-    if (name === "workspace.changed") void load(true, data);
-    else if (name === "ready" || name === "resync") void load(true);
-  }), [load]);
+  useEffect(() => listenDirectories(change => void load(true, change)), [load]);
   return { allEntries, loading, loadError, load, fullTree, lists: cached.current };
 }

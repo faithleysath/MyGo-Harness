@@ -336,21 +336,27 @@ impl SseDecoder {
     }
 }
 
-enum IncomingRpc {
-    Response(Result<Value, McpError>),
-    ServerRequest { id: Value, method: String },
+pub(super) enum IncomingRpc {
+    Response { id: Option<u64>, message: Value },
+    Reply(Value),
     Ignore,
 }
 
-fn match_rpc_message(msg: Value, expected_id: u64, cache_epoch: &AtomicU64) -> IncomingRpc {
-    if let Some(method) = msg.get("method").and_then(Value::as_str) {
-        if let Some(id) = msg.get("id")
-            && !id.is_null()
-        {
-            return IncomingRpc::ServerRequest {
-                id: id.clone(),
-                method: method.to_owned(),
+impl IncomingRpc {
+    pub(super) fn classify(message: Value, epoch: &AtomicU64) -> Self {
+        let Some(method) = message["method"].as_str() else {
+            return Self::Response {
+                id: message["id"].as_u64(),
+                message,
             };
+        };
+        if !message["id"].is_null() {
+            let id = &message["id"];
+            return Self::Reply(if method == "ping" {
+                json!({"jsonrpc":"2.0","id":id,"result":{}})
+            } else {
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}})
+            });
         }
         if matches!(
             method,
@@ -358,14 +364,20 @@ fn match_rpc_message(msg: Value, expected_id: u64, cache_epoch: &AtomicU64) -> I
                 | "notifications/prompts/list_changed"
                 | "notifications/resources/list_changed"
         ) {
-            cache_epoch.fetch_add(1, Ordering::Release);
+            epoch.fetch_add(1, Ordering::Release);
         }
-        return IncomingRpc::Ignore;
+        Self::Ignore
     }
-    match msg.get("id").and_then(Value::as_u64) {
-        Some(id) if id == expected_id => IncomingRpc::Response(parse_rpc_message(msg)),
-        None if msg.get("error").is_some() => IncomingRpc::Response(parse_rpc_message(msg)),
-        _ => IncomingRpc::Ignore,
+
+    fn http_response(self, expected: u64) -> Option<Result<Value, McpError>> {
+        match self {
+            Self::Response { id, message }
+                if id == Some(expected) || (id.is_none() && message.get("error").is_some()) =>
+            {
+                Some(parse_rpc_message(message))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -475,20 +487,14 @@ impl HttpTransport {
         msg: Value,
         expected_id: u64,
     ) -> Option<Result<Value, McpError>> {
-        match match_rpc_message(msg, expected_id, &self.inner.cache_epoch) {
-            IncomingRpc::Response(res) => Some(res),
-            IncomingRpc::ServerRequest { id, method } => {
-                let reply = if method == "ping" {
-                    json!({"jsonrpc":"2.0","id":id,"result":{}})
-                } else {
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}})
-                };
+        match IncomingRpc::classify(msg, &self.inner.cache_epoch) {
+            IncomingRpc::Reply(reply) => {
                 if let Ok(bytes) = serde_json::to_vec(&reply) {
                     self.post_reply(bytes).await;
                 }
                 None
             }
-            IncomingRpc::Ignore => None,
+            other => other.http_response(expected_id),
         }
     }
 
@@ -576,12 +582,10 @@ impl HttpTransport {
             let body = read_bounded(response).await?;
             let msg =
                 serde_json::from_slice::<Value>(&body).map_err(|_| McpError::InvalidResponse)?;
-            return match match_rpc_message(msg, expected_id, &self.inner.cache_epoch) {
-                IncomingRpc::Response(res) => res.map(Some),
-                IncomingRpc::ServerRequest { .. } | IncomingRpc::Ignore => {
-                    Err(McpError::InvalidResponse)
-                }
-            };
+            return IncomingRpc::classify(msg, &self.inner.cache_epoch)
+                .http_response(expected_id)
+                .unwrap_or(Err(McpError::InvalidResponse))
+                .map(Some);
         }
 
         if is_sse {

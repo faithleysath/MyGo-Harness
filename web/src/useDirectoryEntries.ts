@@ -1,9 +1,35 @@
 import { useEffect, useState } from "preact/hooks";
 import { errorMessage } from "./api.ts";
 import type { VfsEntryInfo } from "./types.ts";
-import { listenWorkspace } from "./eventsBus.ts";
-import * as vfsApi from "./api/vfs.ts";
+import { listenWorkspace, type WorkspaceChange } from "./eventsBus.ts";
+import { listVfsEntries } from "./api/vfs.ts";
 
+export async function readDirectory(query: Parameters<typeof listVfsEntries>[0], signal: AbortSignal) {
+  const listing = await listVfsEntries(query, { signal });
+  signal.throwIfAborted();
+  return { ...listing, members: new Set(listing.entries.map(entry => entry.entry_id)) };
+}
+type DirectoryPage = Awaited<ReturnType<typeof readDirectory>>;
+
+// Both the single directory reader and the expanded tree ignore events already
+// reflected in a listing. A recovered directory has no physical directory id.
+export function directoryInvalidated(list: DirectoryPage, path: string, recursive: boolean, change: WorkspaceChange, fallbackId?: string | null) {
+  if (change.commit_cursor <= list.commit_cursor) return false;
+  const dirs = change.directory_ids ?? [];
+  const entries = change.entry_ids ?? [];
+  if (!dirs.length && !entries.length) return false;
+  if ((recursive && path === "/") || (path === "/_recovered" && dirs.length)) return true;
+  const id = list.directory_id ?? fallbackId;
+  if (id == null || dirs.includes(id) || entries.includes(id)) return true;
+  return entries.some(key => list.members.has(key)) || (recursive && dirs.some(key => list.members.has(key)));
+}
+
+export function listenDirectories(refresh: (change?: WorkspaceChange) => void) {
+  return listenWorkspace((name, change) => {
+    if (name === "workspace.changed") refresh(change);
+    else if (name === "resync" || name === "ready") refresh();
+  });
+}
 
 const empty: VfsEntryInfo[] = [];
 
@@ -14,9 +40,7 @@ export function useDirectoryEntries(path: string | null, recursive = false, dela
     if (path === null) { setResult(null); return; }
     const ctrl = new AbortController();
     const params = { path, recursive };
-    let ids = new Set<string>();
-    let directoryId: string | null = path === "/" ? "" : null;
-    let cursor = -1;
+    let last: DirectoryPage | undefined;
     let busy = false;
     let pending = false;
     let timer: number | undefined;
@@ -26,30 +50,19 @@ export function useDirectoryEntries(path: string | null, recursive = false, dela
       busy = true;
       pending = false;
       try {
-        const listing = await vfsApi.listVfsEntries(params, { signal: ctrl.signal });
+        last = await readDirectory(params, ctrl.signal);
         if (ctrl.signal.aborted) return;
-        ids = new Set(listing.entries.flatMap((entry) => entry.entry_id ? [entry.entry_id] : []));
-        directoryId = listing.directory_id;
-        cursor = listing.commit_cursor;
-        if (!pending) setResult({ path, recursive, entries: listing.entries, cursor, error: "" });
+        if (!pending) setResult({ path, recursive, entries: last.entries, cursor: last.commit_cursor, error: "" });
       } catch (e) {
-        if (!ctrl.signal.aborted && !pending) setResult({ path, recursive, entries: empty, cursor, error: errorMessage(e) });
+        if (!ctrl.signal.aborted && !pending) setResult({ path, recursive, entries: empty, cursor: last?.commit_cursor ?? -1, error: errorMessage(e) });
       } finally {
         busy = false;
         if (pending && !ctrl.signal.aborted) timer = window.setTimeout(load, 0);
       }
     };
     timer = window.setTimeout(load, delay);
-    const stop = listenWorkspace((name, change) => {
-      if (name === "workspace.changed") {
-        if ("commit_cursor" in change && typeof change.commit_cursor === "number" && change.commit_cursor <= cursor) return;
-        const dirs = change.directory_ids || [];
-        const entries = change.entry_ids || [];
-        if (!dirs.length && !entries.length) return;
-        if (cursor >= 0 && directoryId !== null && !(recursive && path === "/") &&
-          !dirs.some((id) => id === directoryId || (recursive && ids.has(id))) &&
-          !entries.some((id) => id === directoryId || ids.has(id))) return;
-      } else if (name !== "resync" && name !== "ready") return;
+    const stop = listenDirectories(change => {
+      if (change && last && !directoryInvalidated(last, path, recursive, change)) return;
       if (busy) pending = true;
       else if (timer === undefined) timer = window.setTimeout(load, 20);
     });

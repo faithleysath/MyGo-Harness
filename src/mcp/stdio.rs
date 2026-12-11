@@ -1,4 +1,4 @@
-use super::client::McpError;
+use super::client::{IncomingRpc, McpError, parse_rpc_message};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
@@ -393,15 +393,8 @@ async fn run_reader(
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                if let Some(req_id) = msg.get("id")
-                    && !req_id.is_null()
-                {
-                    let reply = if method == "ping" {
-                        json!({"jsonrpc":"2.0","id":req_id,"result":{}})
-                    } else {
-                        json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32601,"message":"method not found"}})
-                    };
+            match IncomingRpc::classify(msg, &cache_epoch) {
+                IncomingRpc::Reply(reply) => {
                     if let Ok(mut bytes) = serde_json::to_vec(&reply) {
                         bytes.push(b'\n');
                         let frame = WriteFrame { bytes, ack: None };
@@ -412,21 +405,17 @@ async fn run_reader(
                             sent = writer_tx.send(frame) => if sent.is_err() { break },
                         }
                     }
-                } else if matches!(
-                    method,
-                    "notifications/tools/list_changed"
-                        | "notifications/prompts/list_changed"
-                        | "notifications/resources/list_changed"
-                ) {
-                    cache_epoch.fetch_add(1, Ordering::Release);
                 }
-                continue;
-            }
-            if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                let res = super::client::parse_rpc_message(msg);
-                if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                    let _ = tx.send(res);
+                IncomingRpc::Response {
+                    id: Some(id),
+                    message,
+                } => {
+                    let waiter = pending.lock().unwrap().remove(&id);
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(parse_rpc_message(message));
+                    }
                 }
+                _ => (),
             }
         }
     }

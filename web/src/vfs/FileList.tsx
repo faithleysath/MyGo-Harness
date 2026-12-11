@@ -1,3 +1,4 @@
+import type { VfsEntryInfo } from "../types.ts";
 import { formatAbsTime, formatBytesCompact } from "../api.ts";
 import { Icon } from "../Icons.tsx";
 import { EmptyState, SkeletonLines, Spinner } from "../ui.tsx";
@@ -32,6 +33,81 @@ export function FileList({ explorer }: { explorer: Explorer }) {
     handleRowDragStart, handleRowDragEnd, handleDirDragOver, handleDirDrop, downloadEntries,
     openEntryMenuAt, openEntryContextMenu, openBlankContextMenu
   } = explorer.explorerInteractions;
+  function entryView(ent: VfsEntryInfo) {
+    const grid = viewMode === "grid";
+    const cls = classifyVfsEntry(ent);
+    const isDir = ent.entry_type === "dir";
+    const isSelected = selectedPaths.has(ent.path);
+    const isFocused = focusedPath === ent.path;
+    const isRenaming = renamingPath === ent.path;
+    const isCut = Boolean(cutSet?.has(ent.path));
+    const isDrop = isDir && dragTargetPath === ent.path;
+    const dirCount = isDir
+      ? (folderStatsByPath.get(ent.path)?.directCount ?? 0)
+      : 0;
+    const events = {
+      "data-vfs-path": ent.path,
+      class: `${grid ? "vfs-card" : "vfs-row"} ${isSelected ? "is-selected" : ""} ${isFocused ? "is-focused" : ""} ${isCut ? "is-cut" : ""} ${isDrop ? "is-drop-target" : ""}`,
+      draggable: !isRenaming,
+      onDragStart: (e: DragEvent) => handleRowDragStart(e, ent),
+      onDragEnd: handleRowDragEnd,
+      onDragOver: isDir ? (e: DragEvent) => handleDirDragOver(e, ent.path) : undefined,
+      onDragLeave: isDrop ? () => setDragTargetPath(null) : undefined,
+      onDrop: isDir ? (e: DragEvent) => void handleDirDrop(e, ent.path) : undefined,
+      onClick: (e: MouseEvent) => { if (!isRenaming) selectEntryClick(ent, e); },
+      onDblClick: () => { if (!isRenaming) openEntry(ent, false); },
+      onContextMenu: (e: MouseEvent) => openEntryContextMenu(e, ent),
+    };
+    const checkbox = (
+      <input
+        type="checkbox"
+        checked={isSelected}
+        aria-label={`${t("Select")} ${ent.name}`}
+        onChange={() => toggleCheckboxSelection(ent.path)}
+      />
+    );
+    const moreActions = (
+      <button
+        type="button"
+        class={grid ? "btn-icon btn-xs" : "btn-icon btn-xs vfs-row-more"}
+        aria-label={`${t("Actions for")} ${ent.name}`}
+        title={t("Actions")}
+        aria-haspopup="menu"
+        onClick={(e) => {
+          e.stopPropagation();
+          const r = e.currentTarget.getBoundingClientRect();
+          openEntryMenuAt(r.right, r.bottom + 4, ent);
+        }}
+      >
+        <Icon n="more" s={13} />
+      </button>
+    );
+    const renameInput = isRenaming ? (
+      <input
+        ref={renameInputRef}
+        type="text"
+        class={`vfs-rename-input mono${grid ? " xs" : ""}`}
+        value={renameDraft}
+        onClick={(e) => e.stopPropagation()}
+        onDblClick={(e) => e.stopPropagation()}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
+        onInput={(e) => setRenameDraft(e.currentTarget.value)}
+        onBlur={() => void commitInlineRename()}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.key === "Escape" && !ime.isImeEnter(e)) {
+            renameSession.current = null;
+            setRenamingPath(null);
+          } else if (e.key === "Enter" && !ime.isImeEnter(e)) {
+            e.preventDefault();
+            void commitInlineRename();
+          }
+        }}
+      />
+    ) : null;
+    return { events, checkbox, moreActions, renameInput, cls, isDir, dirCount };
+  }
   return (<>
     {/* Main Scrollable File Area */}
     <div
@@ -256,55 +332,18 @@ export function FileList({ explorer }: { explorer: Explorer }) {
             </thead>
             <tbody>
               {pageEntries.map((ent) => {
-                const cls = classifyVfsEntry(ent);
-                const isDir = ent.entry_type === "dir";
-                const isSelected = selectedPaths.has(ent.path);
-                const isFocused = focusedPath === ent.path;
-                const isRenaming = renamingPath === ent.path;
-                const isCut = Boolean(cutSet?.has(ent.path));
-                const isDrop = isDir && dragTargetPath === ent.path;
-                const dirCount = isDir
-                  ? (folderStatsByPath.get(ent.path)?.directCount ?? 0)
-                  : 0;
-
+                const { events, checkbox, moreActions, renameInput, cls, isDir, dirCount } = entryView(ent);
                 return (
                   <tr
                     key={ent.path}
-                    data-vfs-path={ent.path}
-                    class={`vfs-row ${isSelected ? "is-selected" : ""} ${isFocused ? "is-focused" : ""} ${isCut ? "is-cut" : ""} ${isDrop ? "is-drop-target" : ""}`}
-                    draggable={!isRenaming}
-                    onDragStart={(e) => handleRowDragStart(e, ent)}
-                    onDragEnd={handleRowDragEnd}
-                    onDragOver={isDir ? (e) => handleDirDragOver(e, ent.path) : undefined}
-                    onDragLeave={
-                      isDir
-                        ? () => {
-                            if (dragTargetPath === ent.path) setDragTargetPath(null);
-                          }
-                        : undefined
-                    }
-                    onDrop={isDir ? (e) => void handleDirDrop(e, ent.path) : undefined}
-                    onClick={(e) => {
-                      if (isRenaming) return;
-                      selectEntryClick(ent, e);
-                    }}
-                    onDblClick={() => {
-                      if (isRenaming) return;
-                      openEntry(ent, false);
-                    }}
-                    onContextMenu={(e) => openEntryContextMenu(e, ent)}
+                    {...events}
                   >
                     <td
                       class="vfs-col-check"
                       onClick={(e) => e.stopPropagation()}
                       onDblClick={(e) => e.stopPropagation()}
                     >
-                      <input
-                        type="checkbox"
-                        checked={isSelected}
-                        aria-label={`${t("Select")} ${ent.name}`}
-                        onChange={() => toggleCheckboxSelection(ent.path)}
-                      />
+                      {checkbox}
                     </td>
                     <td class="vfs-col-name">
                       <div class="vfs-name-cell">
@@ -315,30 +354,7 @@ export function FileList({ explorer }: { explorer: Explorer }) {
                           <Icon n={cls.icon} s={14} />
                         </span>
                         <div class="vfs-name-copy">
-                          {isRenaming ? (
-                            <input
-                              ref={renameInputRef}
-                              type="text"
-                              class="vfs-rename-input mono"
-                              value={renameDraft}
-                              onClick={(e) => e.stopPropagation()}
-                              onDblClick={(e) => e.stopPropagation()}
-                              onCompositionStart={ime.onCompositionStart}
-                              onCompositionEnd={ime.onCompositionEnd}
-                              onInput={(e) => setRenameDraft(e.currentTarget.value)}
-                              onBlur={() => void commitInlineRename()}
-                              onKeyDown={(e) => {
-                                e.stopPropagation();
-                                if (e.key === "Escape" && !ime.isImeEnter(e)) {
-                                  renameSession.current = null;
-                                  setRenamingPath(null);
-                                } else if (e.key === "Enter" && !ime.isImeEnter(e)) {
-                                  e.preventDefault();
-                                  void commitInlineRename();
-                                }
-                              }}
-                            />
-                          ) : (
+                          {renameInput ?? (
                             <>
                               <span class="vfs-entry-name truncate" title={ent.name}>
                                 {ent.name}
@@ -374,20 +390,7 @@ export function FileList({ explorer }: { explorer: Explorer }) {
                       onClick={(e) => e.stopPropagation()}
                       onDblClick={(e) => e.stopPropagation()}
                     >
-                      <button
-                        type="button"
-                        class="btn-icon btn-xs vfs-row-more"
-                        aria-label={`${t("Actions for")} ${ent.name}`}
-                        title={t("Actions")}
-                        aria-haspopup="menu"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const r = e.currentTarget.getBoundingClientRect();
-                          openEntryMenuAt(r.right, r.bottom + 4, ent);
-                        }}
-                      >
-                        <Icon n="more" s={13} />
-                      </button>
+                      {moreActions}
                     </td>
                   </tr>
                 );
@@ -399,104 +402,31 @@ export function FileList({ explorer }: { explorer: Explorer }) {
         <div class="vfs-grid-wrap vfs-blank-area">
           <div class="vfs-grid">
             {pageEntries.map((ent) => {
-              const cls = classifyVfsEntry(ent);
-              const isDir = ent.entry_type === "dir";
-              const isSelected = selectedPaths.has(ent.path);
-              const isFocused = focusedPath === ent.path;
-              const isRenaming = renamingPath === ent.path;
-              const isCut = Boolean(cutSet?.has(ent.path));
-              const isDrop = isDir && dragTargetPath === ent.path;
-              const dirCount = isDir
-                ? (folderStatsByPath.get(ent.path)?.directCount ?? 0)
-                : 0;
-
+              const { events, checkbox, moreActions, renameInput, cls, isDir, dirCount } = entryView(ent);
               return (
                 <div
                   key={ent.path}
-                  data-vfs-path={ent.path}
-                  class={`vfs-card ${isSelected ? "is-selected" : ""} ${isFocused ? "is-focused" : ""} ${isCut ? "is-cut" : ""} ${isDrop ? "is-drop-target" : ""}`}
-                  draggable={!isRenaming}
-                  onDragStart={(e) => handleRowDragStart(e, ent)}
-                  onDragEnd={handleRowDragEnd}
-                  onDragOver={isDir ? (e) => handleDirDragOver(e, ent.path) : undefined}
-                  onDragLeave={
-                    isDir
-                      ? () => {
-                          if (dragTargetPath === ent.path) setDragTargetPath(null);
-                        }
-                      : undefined
-                  }
-                  onDrop={isDir ? (e) => void handleDirDrop(e, ent.path) : undefined}
-                  onClick={(e) => {
-                    if (isRenaming) return;
-                    selectEntryClick(ent, e);
-                  }}
-                  onDblClick={() => {
-                    if (isRenaming) return;
-                    openEntry(ent, false);
-                  }}
-                  onContextMenu={(e) => openEntryContextMenu(e, ent)}
+                  {...events}
                 >
                   <div
                     class="vfs-card-check"
                     onClick={(e) => e.stopPropagation()}
                     onDblClick={(e) => e.stopPropagation()}
                   >
-                    <input
-                      type="checkbox"
-                      checked={isSelected}
-                      aria-label={`${t("Select")} ${ent.name}`}
-                      onChange={() => toggleCheckboxSelection(ent.path)}
-                    />
+                    {checkbox}
                   </div>
                   <div
                     class="vfs-card-more"
                     onClick={(e) => e.stopPropagation()}
                     onDblClick={(e) => e.stopPropagation()}
                   >
-                    <button
-                      type="button"
-                      class="btn-icon btn-xs"
-                      aria-label={`${t("Actions for")} ${ent.name}`}
-                      title={t("Actions")}
-                      aria-haspopup="menu"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const r = e.currentTarget.getBoundingClientRect();
-                        openEntryMenuAt(r.right, r.bottom + 4, ent);
-                      }}
-                    >
-                      <Icon n="more" s={13} />
-                    </button>
+                    {moreActions}
                   </div>
 
                   <VfsThumb entry={ent} />
 
                   <div class="vfs-card-foot">
-                    {isRenaming ? (
-                      <input
-                        ref={renameInputRef}
-                        type="text"
-                        class="vfs-rename-input mono xs"
-                        value={renameDraft}
-                        onClick={(e) => e.stopPropagation()}
-                        onDblClick={(e) => e.stopPropagation()}
-                        onCompositionStart={ime.onCompositionStart}
-                        onCompositionEnd={ime.onCompositionEnd}
-                        onInput={(e) => setRenameDraft(e.currentTarget.value)}
-                        onBlur={() => void commitInlineRename()}
-                        onKeyDown={(e) => {
-                          e.stopPropagation();
-                          if (e.key === "Escape" && !ime.isImeEnter(e)) {
-                            renameSession.current = null;
-                            setRenamingPath(null);
-                          } else if (e.key === "Enter" && !ime.isImeEnter(e)) {
-                            e.preventDefault();
-                            void commitInlineRename();
-                          }
-                        }}
-                      />
-                    ) : (
+                    {renameInput ?? (
                       <div class="vfs-card-name truncate" title={ent.name}>
                         {ent.name}
                       </div>

@@ -3596,83 +3596,6 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   cursor: pointer;
 }
 
-/* Floating Bottom-Center Creation Dock (Figma / Affine / tldraw aesthetic) */
-.node-dock {
-  position: absolute;
-  bottom: 18px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 14;
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  padding: 5px 6px;
-  max-width: calc(100% - 260px);
-  overflow-x: auto;
-  background: var(--surface-glass);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: var(--hairline) solid var(--border-strong);
-  border-radius: 14px;
-  box-shadow: var(--shadow-float);
-}
-.dock-sep {
-  width: 1px;
-  height: 20px;
-  background: var(--border-strong);
-  margin: 0 3px;
-  flex-shrink: 0;
-  opacity: 0.7;
-}
-.palette-node {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 11px;
-  border-radius: 9px;
-  background: transparent;
-  border: 1px solid transparent;
-  cursor: grab;
-  font-size: var(--text-sm);
-  font-weight: 500;
-  color: var(--ink);
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: background 0.12s, color 0.12s, transform 0.1s;
-  user-select: none;
-}
-.palette-node svg { color: var(--muted); transition: color 0.12s; }
-.palette-node:hover {
-  background: var(--hover);
-}
-.palette-node:hover svg { color: var(--ink); }
-.palette-node:active { cursor: grabbing; transform: scale(0.97); }
-.palette-node.is-accent {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.palette-node.is-accent svg { color: var(--accent); }
-.palette-node.is-accent:hover {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-}
-
-.palette-ghost {
-  position: fixed;
-  z-index: 95;
-  pointer-events: none;
-  padding: 8px 14px;
-  border-radius: var(--r-md);
-  background: var(--surface-elevated);
-  border: 1.5px solid var(--accent);
-  box-shadow: var(--shadow-lg);
-  opacity: 0.95;
-  transform: translate(-50%, -24px);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 /* Floating Bottom-Right Compact Zoom & View Pill */
 .canvas-controls {
   position: absolute;
@@ -6853,7 +6776,6 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
     border-left: none;
   }
   .vfs-toolbar { flex-wrap: wrap; }
-  .node-dock { max-width: calc(100% - 24px); bottom: 12px; }
   .canvas-controls { bottom: 68px; right: 12px; }
   .status-banner { padding: 8px 12px; }
   .status-banner-row { flex-wrap: wrap; gap: 6px; }
