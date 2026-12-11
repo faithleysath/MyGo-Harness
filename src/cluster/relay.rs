@@ -35,7 +35,7 @@ const OP_FORWARD: u8 = 1;
 const OP_DELIVER: u8 = 2;
 
 const IPV6_RTT_ADVANTAGE: Duration = Duration::from_millis(3);
-const NAT4_CUSTOM_TIEBREAK: Duration = Duration::from_millis(1);
+
 const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 
 #[derive(Debug)]
@@ -511,16 +511,14 @@ impl CustomSender for PeerRelaySender {
     }
 }
 
-/// 3-tier path selector:
-/// Tier 0 (Primary): Direct IPv6 (-3ms preference) and Direct IPv4
-/// Tier 1 (BackupRelay): iroh official Relay (avoids consuming user VPS bandwidth when n0 is healthy)
-/// Tier 2 (BackupPeerRelay): MyGo 1-hop Peer-Relay (automatic failover & holepunching signaling)
+/// Prefer native IP, NAT4 direct, official relay, then peer relay. RTT breaks ties within a tier.
 #[derive(Debug, Default)]
 pub struct ClusterPathSelector;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PathTier {
     PrimaryIp,
+    Nat4Direct,
     BackupOfficialRelay,
     BackupPeerRelay,
 }
@@ -538,7 +536,7 @@ impl ClusterPathSelector {
                 (PathTier::BackupPeerRelay, 0)
             }
             AddrKind::Custom(id) if id == MYGO_NAT4_DIRECT_TRANSPORT_ID => {
-                (PathTier::PrimaryIp, NAT4_CUSTOM_TIEBREAK.as_nanos() as i128)
+                (PathTier::Nat4Direct, 0)
             }
             AddrKind::Custom(_) => (PathTier::PrimaryIp, 0),
         };

@@ -365,6 +365,21 @@ impl RootKeyPair {
     }
 }
 
+// Keep remote proofs and handshakes from filling Tokio's blocking pool. Hold the
+// permit in the job itself so a cancelled handshake cannot release it early.
+pub(super) async fn run_crypto<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let slot = SLOTS.acquire().await.expect("crypto semaphore stays open");
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        job()
+    })
+    .await
+    .map_err(|e| Error::internal(format!("cluster crypto job failed: {e}")))?
+}
+
 pub struct MlDsaKeyPair {
     inner: PqdsaKeyPair,
 }

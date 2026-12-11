@@ -17726,6 +17726,11 @@
           "admin_passphrase"
         ],
         "properties": {
+          "import_existing": {
+            "type": "boolean",
+            "default": true,
+            "description": "建群时发布授权域内的既有记录。设为 false 可将既有对象及其后续修订保留在本机。"
+          },
           "admin_passphrase": {
             "type": "string",
             "minLength": 8

@@ -17,7 +17,7 @@ use crate::{
         },
         gov::{
             self, AclPreset, DataScopes, LocalAdminVaultRecord, LocalCapCeiling, NodeAcl,
-            SignedGovEvent,
+            VerifiedEvents,
         },
     },
     store::DbTx,
@@ -79,7 +79,6 @@ pub struct JoinOutcome {
 pub struct LocalNode {
     pub iroh_secret_key: [u8; 32],
     pub iroh_endpoint_id: String,
-    pub node_pq_seed: [u8; 32],
     pub node_pq_pubkey: TaggedPubKey,
     pub node_id: String,
     pub cluster_id: String,
@@ -338,7 +337,7 @@ pub fn ensure_local_node(conn: &Connection) -> Result<()> {
 
 pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
     conn.query_row(
-        "SELECT iroh_secret_key, iroh_endpoint_id, node_pq_alg, node_pq_seed, node_pq_pubkey,
+        "SELECT iroh_secret_key, iroh_endpoint_id, node_pq_alg, node_pq_pubkey,
                 node_id, cluster_id, root_pubkey_alg, root_pubkey,
                 name, description, domain, last_public_addrs, db_epoch, meta_seq, membership_gen, eager_seed
          FROM local_node WHERE id=1",
@@ -353,21 +352,13 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                 )
             })?;
             let node_pq_alg: i64 = r.get(2)?;
-            let pq_seed_vec: Vec<u8> = r.get(3)?;
-            let node_pq_seed: [u8; 32] = pq_seed_vec.try_into().map_err(|_| {
-                rusqlite::Error::InvalidColumnType(
-                    3,
-                    "node_pq_seed".into(),
-                    rusqlite::types::Type::Blob,
-                )
-            })?;
             let node_pq_pubkey = TaggedPubKey {
                 alg: node_pq_alg as u8,
-                bytes: r.get(4)?,
+                bytes: r.get(3)?,
             };
-            let cluster_id: String = r.get(6)?;
-            let root_alg: i64 = r.get(7)?;
-            let root_bytes: Vec<u8> = r.get(8)?;
+            let cluster_id: String = r.get(5)?;
+            let root_alg: i64 = r.get(6)?;
+            let root_bytes: Vec<u8> = r.get(7)?;
             let root_pubkey = if cluster_id.is_empty() {
                 None
             } else {
@@ -376,7 +367,7 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                     bytes: root_bytes,
                 })
             };
-            let raw_public: String = r.get(12)?;
+            let raw_public: String = r.get(11)?;
             let last_public_addrs = serde_json::from_str::<Vec<String>>(&raw_public)
                 .unwrap_or_default()
                 .into_iter()
@@ -392,19 +383,18 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
             Ok(LocalNode {
                 iroh_secret_key,
                 iroh_endpoint_id: r.get(1)?,
-                node_pq_seed,
                 node_pq_pubkey,
-                node_id: r.get(5)?,
+                node_id: r.get(4)?,
                 cluster_id,
                 root_pubkey,
-                name: r.get(9)?,
-                description: r.get(10)?,
-                domain: r.get(11)?,
+                name: r.get(8)?,
+                description: r.get(9)?,
+                domain: r.get(10)?,
                 last_public_addrs,
-                db_epoch: r.get(13)?,
-                meta_seq: r.get(14)?,
-                membership_gen: r.get(15)?,
-                eager_seed: r.get(16)?,
+                db_epoch: r.get(12)?,
+                meta_seq: r.get(13)?,
+                membership_gen: r.get(14)?,
+                eager_seed: r.get(15)?,
             })
         },
     )
@@ -820,8 +810,7 @@ fn resolve_join_collisions(
 }
 
 fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
-    // Capture any pending changes while their origin proofs still match this membership.
-    super::records::flush(tx)?;
+    super::records::reset(tx)?;
     let conn = tx.conn;
     for table in [
         "local_admin_vault",
@@ -844,8 +833,6 @@ fn set_record_publication(
     allowed: &DataScopes,
     import_existing: bool,
 ) -> Result<()> {
-    // Include join-time renames and rebound proofs in the keys covered by this decision.
-    super::records::flush(tx)?;
     let sessions = allowed.sessions_read && allowed.sessions_write;
     let scopes = [
         ("workspace", sessions),
@@ -853,19 +840,11 @@ fn set_record_publication(
         ("catalog", allowed.catalog_read && allowed.catalog_write),
         ("secrets", allowed.secrets_read && allowed.secrets_write),
     ];
-    for (scope, can_share) in scopes {
-        if !can_share {
-            super::records::clear_scope(tx, scope)?;
-        }
-    }
-    if import_existing {
-        for (scope, can_share) in scopes {
-            if can_share {
-                super::records::restore_scope(tx, scope)?;
-            }
-        }
-    }
-    Ok(())
+    let shared: Vec<_> = scopes
+        .into_iter()
+        .filter_map(|(scope, allowed)| (import_existing && allowed).then_some(scope))
+        .collect();
+    super::records::initialize(tx, &shared)
 }
 
 pub fn apply_init_cluster(
@@ -873,8 +852,8 @@ pub fn apply_init_cluster(
     cluster_id: String,
     root_pubkey: TaggedPubKey,
     admin_vault: LocalAdminVaultRecord,
-    genesis_events: &[SignedGovEvent],
-    ceiling: &LocalCapCeiling,
+    genesis_events: VerifiedEvents,
+    import_existing: bool,
 ) -> Result<i64> {
     let local = load_local_node(tx.conn)?;
     if local.is_clustered() {
@@ -910,7 +889,7 @@ pub fn apply_init_cluster(
             admin_vault.created_at,
         ],
     )?;
-    gov::verify_and_insert_gov_events(tx, &cluster_id, &root_pubkey, genesis_events)?;
+    gov::insert_verified(tx, genesis_events)?;
     let self_gov = gov::load_gov_node(tx.conn, &local.node_id)?
         .filter(|n| n.is_active())
         .ok_or_else(|| Error::internal("genesis governance failed to admit local node"))?;
@@ -918,11 +897,11 @@ pub fn apply_init_cluster(
         "UPDATE local_node SET effective_read_mask=?1 WHERE id=1",
         [self_gov.acl.data.read_mask()],
     )?;
-    let allowed = ceiling.apply_to_self_acl(&self_gov.acl).data;
+    let allowed = tx.ceiling.apply_to_self_acl(&self_gov.acl).data;
     if allowed.sessions_write {
         super::proofs::bind_local_records(tx)?;
     }
-    set_record_publication(tx, &allowed, false)?;
+    set_record_publication(tx, &allowed, import_existing)?;
     tx.stage_gov();
     tx.stage_peers_changed();
     Ok(next_gen)
@@ -938,7 +917,7 @@ pub fn apply_join_cluster(
     root_pubkey: TaggedPubKey,
     issuer_peer: PeerInfo,
     bootstrap_peers: &[PeerInfo],
-    gov_events: &[SignedGovEvent],
+    gov_events: VerifiedEvents,
     occupied: Option<&OccupiedNames>,
     force: bool,
     import_existing: bool,
@@ -960,11 +939,6 @@ pub fn apply_join_cluster(
     let next_gen = if cluster_changed {
         let next_gen = local.membership_gen + 1;
         clear_cluster_state_tables(tx)?;
-        if local.is_clustered() && import_existing {
-            // Force-switch imports must reproject records signed for the previous cluster.
-            super::records::clear_scope(tx, "workspace")?;
-            super::records::clear_scope(tx, "calls")?;
-        }
         tx.conn.execute(
             "UPDATE local_node
              SET cluster_id=?1, root_pubkey_alg=?2, root_pubkey=?3,
@@ -985,7 +959,7 @@ pub fn apply_join_cluster(
         local.membership_gen
     };
 
-    gov::verify_and_insert_gov_events(tx, &cluster_id, &root_pubkey, gov_events)?;
+    gov::insert_verified(tx, gov_events)?;
     let self_gov = gov::load_gov_node(tx.conn, &local.node_id)?
         .filter(|n| {
             n.is_active()
@@ -994,6 +968,13 @@ pub fn apply_join_cluster(
         })
         .ok_or_else(|| Error::forbidden("governance log does not admit this node identity"))?;
 
+    if !gov::load_gov_node(tx, &issuer_peer.node_id)?
+        .is_some_and(|n| n.is_active() && n.iroh_endpoint_id == issuer_peer.iroh_endpoint_id)
+    {
+        return Err(Error::forbidden(
+            "governance proof does not admit the issuer",
+        ));
+    }
     let renamed = if cluster_changed {
         let effective = ceiling.apply_to_self_acl(&self_gov.acl).data;
         let renamed = if let Some(occ) = occupied {
@@ -1064,7 +1045,6 @@ pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
     )?;
     if local.is_clustered() {
         super::proofs::bind_local_records(tx)?;
-        set_record_publication(tx, &DataScopes::none(), false)?;
     }
     tx.stage_peers_changed();
     let updated = load_local_node(tx.conn)?;

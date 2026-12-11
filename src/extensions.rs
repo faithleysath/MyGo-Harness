@@ -54,6 +54,7 @@ pub struct ExtensionManager {
     pub private_db: Arc<PrivateDbManager>,
     pub services: Arc<ServiceManager>,
     pub runner: Arc<ExtRunner>,
+    cron_running: crate::cluster::WeakMap<(String, String), tokio::sync::Mutex<()>>,
     cron_last_run: Mutex<HashMap<(String, String), Instant>>,
 }
 
@@ -64,6 +65,7 @@ impl ExtensionManager {
             private_db: Arc::new(PrivateDbManager::new(data_dir)),
             services: Arc::new(ServiceManager::default()),
             runner: Arc::new(ExtRunner::default()),
+            cron_running: Default::default(),
             cron_last_run: Mutex::default(),
         }
     }
@@ -171,7 +173,7 @@ impl ExtensionManager {
                     match map.get(&key) {
                         Some(&last) if now.duration_since(last) < interval => false,
                         _ => {
-                            map.insert(key, now);
+                            map.insert(key.clone(), now);
                             true
                         }
                     }
@@ -179,20 +181,27 @@ impl ExtensionManager {
                 if !due {
                     continue;
                 }
+                let Ok(guard) = self
+                    .cron_running
+                    .get_or_insert_with(&key, Default::default)
+                    .try_lock_owned()
+                else {
+                    continue;
+                };
                 let app_c = app.clone();
                 let ext_c = ext.clone();
                 let cname = cron.name.clone();
-                tokio::spawn(crate::delegation::inherit(async move {
+                app.workers.spawn(crate::delegation::inherit(async move {
+                    let _guard = guard;
                     let arg = json!({
                         "cron": cname,
                         "timestamp_ms": crate::utc::now_ms(),
                         "node_id": app_c.cluster.net.local_node_id(),
                     });
-                    let _ = app_c
-                        .extensions
-                        .runner
-                        .call_hook(&app_c, &ext_c, "on_cron", arg, None, DEFAULT_HOOK_TIMEOUT)
-                        .await;
+                    tokio::select! {
+                        _ = app_c.stopping.cancelled() => {},
+                        _ = app_c.extensions.runner.call_hook(&app_c, &ext_c, "on_cron", arg, None, DEFAULT_HOOK_TIMEOUT) => {}
+                    }
                 }));
             }
         }

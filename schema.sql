@@ -573,7 +573,8 @@ CREATE TABLE gov_events (
     sync_rev INTEGER NOT NULL CHECK (sync_rev > 0)
 );
 CREATE INDEX gov_events_by_rev ON gov_events(sync_rev, event_id);
-CREATE INDEX gov_events_by_signer ON gov_events(signer_kind, signer_id, signer_seq);
+CREATE INDEX gov_events_by_signer ON gov_events(signer_kind, signer_id, signer_seq, event_id);
+CREATE INDEX gov_events_by_hlc ON gov_events(hlc_ts, event_id) WHERE signer_kind<>'root';
 
 CREATE TABLE gov_admins (
     admin_key_id TEXT PRIMARY KEY,
@@ -584,6 +585,7 @@ CREATE TABLE gov_admins (
     expires_at INTEGER,
     revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
     valid_through_seq INTEGER,
+    revoked_root_seq INTEGER,
     granted_root_seq INTEGER NOT NULL
 );
 
@@ -598,7 +600,11 @@ CREATE TABLE gov_nodes (
     revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
     root_epoch INTEGER NOT NULL DEFAULT 0,
     last_hlc_ts TEXT NOT NULL DEFAULT '',
-    last_event_id TEXT NOT NULL DEFAULT ''
+    last_event_id TEXT NOT NULL DEFAULT '',
+    admit_event_id TEXT NOT NULL,
+    acl_event_id TEXT NOT NULL,
+    transport_event_id TEXT NOT NULL,
+    root_admit_event_id TEXT
 );
 CREATE INDEX gov_nodes_by_iroh ON gov_nodes(iroh_endpoint_id);
 
@@ -627,4 +633,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 13;
+PRAGMA user_version = 14;

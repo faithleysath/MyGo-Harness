@@ -3,7 +3,6 @@ use crate::{Error, Result, delegation::DelegationContext, store::DbTx};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::Value;
-use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Proof {
@@ -109,8 +108,8 @@ impl Proof {
         self.sign_bound(tx, id, None)
     }
     pub fn sign_bound(self, tx: &DbTx<'_>, id: &str, original_cluster: Option<&str>) -> Result<()> {
-        let (current, key) = signing_key(tx)?;
-        self.seal(tx, id, original_cluster.unwrap_or(&current), &key)
+        let current = signing_cluster(tx)?;
+        self.seal(tx, id, original_cluster.unwrap_or(&current), tx.node_key)
     }
     pub fn verify(
         self,
@@ -170,13 +169,10 @@ fn add_field(hash: &mut blake3::Hasher, value: ValueRef<'_>) -> Result<()> {
     Ok(())
 }
 
-fn signing_key(conn: &Connection) -> Result<(String, crypto::MlDsaKeyPair)> {
-    let (cluster, seed): (String, _) = conn
-        .prepare_cached("SELECT cluster_id,node_pq_seed FROM local_node WHERE id=1")?
-        .query_row([], |r| {
-            Ok((r.get(0)?, Zeroizing::new(r.get::<_, [u8; 32]>(1)?)))
-        })?;
-    Ok((cluster, crypto::MlDsaKeyPair::from_seed(&seed)?))
+fn signing_cluster(conn: &Connection) -> Result<String> {
+    Ok(conn
+        .prepare_cached("SELECT cluster_id FROM local_node WHERE id=1")?
+        .query_row([], |r| r.get(0))?)
 }
 
 /// Finalizing an already issued local attempt must work after a ceiling change or restart.
@@ -270,7 +266,8 @@ fn verify_envelope(
 
 /// Binding is part of the membership transaction. Never attest a replica or an unsigned row.
 pub(crate) fn bind_local_records(tx: &DbTx<'_>) -> Result<()> {
-    let (cluster, key) = signing_key(tx)?;
+    let cluster = signing_cluster(tx)?;
+    let key = tx.node_key;
     let public = key.public_key();
     for kind in [Proof::Inbox, Proof::Message, Proof::Run, Proof::Withdrawal] {
         let mut after = String::new();
@@ -304,7 +301,7 @@ pub(crate) fn bind_local_records(tx: &DbTx<'_>) -> Result<()> {
                     &envelope,
                     kind.stored_digest(tx, &id, previous)?,
                 )?;
-                kind.seal(tx, &id, &cluster, &key)?;
+                kind.seal(tx, &id, &cluster, key)?;
                 after = id;
             }
         }

@@ -12,7 +12,7 @@ pub(crate) use workspace::commit_cursor;
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs::OpenOptions,
     ops::Deref,
     path::{Path, PathBuf},
@@ -24,7 +24,7 @@ use std::{
     time::Instant,
 };
 
-use rusqlite::{Connection, params, types::ValueRef};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -32,7 +32,8 @@ use crate::{
     Error, Result,
     agent::Control,
     cluster::{
-        ClusterSignal, WeakMap,
+        ClusterSignal,
+        crypto::MlDsaKeyPair,
         exec::{BranchOccupancy, PresenceState},
         ledger::{HlcClock, StagedSignals},
     },
@@ -45,6 +46,7 @@ use crate::{
 // Replaces ambient thread-locals so savepoint rollbacks never leak sync signals or cache proofs.
 pub struct DbTx<'a> {
     pub conn: &'a Connection,
+    pub(crate) node_key: &'a MlDsaKeyPair,
     pub node_id: &'a str,
     pub(crate) ceiling: &'a crate::cluster::gov::LocalCapCeiling,
     pub hlc: &'a mut HlcClock,
@@ -64,10 +66,16 @@ impl Deref for DbTx<'_> {
 /// Advance the local capture cursor inside the same transaction as the business mutation.
 pub(crate) fn advance_commit_seq(conn: &Connection, before: u64) -> Result<()> {
     if conn.total_changes() != before {
-        crate::cluster::records::flush(conn)?;
-        let changed=conn.prepare_cached("UPDATE local_node SET local_commit_seq=local_commit_seq+1 WHERE id=1 AND local_commit_seq<9223372036854775807")?.execute([])?;
-        if changed != 1 {
-            return Err(Error::conflict("local commit sequence exhausted"));
+        let clustered: bool = conn
+            .prepare_cached(
+                "UPDATE local_node SET local_commit_seq=local_commit_seq+1
+                WHERE id=1 AND local_commit_seq<9223372036854775807 RETURNING cluster_id<>''",
+            )?
+            .query_row([], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Error::conflict("local commit sequence exhausted"))?;
+        if clustered {
+            crate::cluster::records::flush(conn)?;
         }
     }
     Ok(())
@@ -112,6 +120,7 @@ impl DbTx<'_> {
         let res = {
             let mut child = DbTx {
                 conn: self.conn,
+                node_key: self.node_key,
                 node_id: self.node_id,
                 ceiling: self.ceiling,
                 hlc: self.hlc,
@@ -250,6 +259,7 @@ impl WriterStats {
 
 #[derive(Clone)]
 pub struct Db {
+    pub(crate) node_key: Arc<MlDsaKeyPair>,
     tx: mpsc::Sender<Command>,
     db_path: Arc<PathBuf>,
     writer: Arc<WriterStats>,
@@ -295,8 +305,7 @@ pub struct Store {
     last_marked_changes: u64,
     pub local_node_id: String,
     pub(crate) ceiling: crate::cluster::gov::LocalCapCeiling,
-    pub(crate) graph_sync_pulls: WeakMap<u8, ()>,
-    pub(crate) pending_stream_sync: HashSet<BranchId>,
+    node_key: Arc<MlDsaKeyPair>,
     pub hlc: HlcClock,
     pub(crate) skill_cache: crate::vfs::SkillCache,
     pub validation_cache: ValidationCache,
@@ -367,11 +376,21 @@ impl Db {
         } else {
             crate::id::seed_from_db(&tx)?;
         }
-        crate::cluster::records::install(&tx)?;
         crate::cluster::identity::ensure_local_node(&tx)?;
         let mut hlc = HlcClock::default();
         hlc.seed_from_db(&tx)?;
         let local = crate::cluster::identity::load_local_node(&tx)?;
+        if !local.cluster_id.is_empty() {
+            crate::cluster::records::install(&tx)?;
+        }
+        let node_key = {
+            let seed = zeroize::Zeroizing::new(tx.query_row(
+                "SELECT node_pq_seed FROM local_node WHERE id=1",
+                [],
+                |r| r.get::<_, [u8; 32]>(0),
+            )?);
+            Arc::new(MlDsaKeyPair::from_seed(&seed)?)
+        };
         let local_node_id = local.node_id.clone();
         presence.set_local_node_identity(local_node_id.clone(), local.name.clone());
         let peer_count = crate::cluster::identity::count_peers(&tx)?;
@@ -384,6 +403,7 @@ impl Db {
             let mut db_tx = DbTx {
                 conn: &tx,
                 node_id: &local_node_id,
+                node_key: &node_key,
                 ceiling: &ceiling,
                 hlc: &mut hlc,
                 staged: &mut startup_staged,
@@ -441,6 +461,7 @@ impl Db {
         let writer_ref = writer.clone();
         let (sender, mut receiver) = mpsc::channel::<Command>(64);
         let runtime = tokio::runtime::Handle::current();
+        let store_key = node_key.clone();
         thread::Builder::new()
             .name("sqlite".into())
             .spawn(move || {
@@ -451,8 +472,7 @@ impl Db {
                     last_marked_changes,
                     local_node_id,
                     ceiling,
-                    graph_sync_pulls: WeakMap::default(),
-                    pending_stream_sync: HashSet::new(),
+                    node_key: store_key,
                     hlc,
                     validation_cache,
                     skill_cache,
@@ -508,6 +528,7 @@ impl Db {
             })?;
         Ok(Self {
             tx: sender,
+            node_key,
             db_path,
             writer,
         })
@@ -682,6 +703,7 @@ impl Store {
         let result = f(&mut DbTx {
             conn: &tx,
             node_id: &self.local_node_id,
+            node_key: &self.node_key,
             ceiling: &self.ceiling,
             hlc: &mut self.hlc,
             staged: &mut staged,
@@ -700,19 +722,6 @@ impl Store {
                 self.hlc.invalidate_persisted();
                 self.validation_cache.clear();
             })
-    }
-
-    pub(crate) fn note_graph_sync_hint(&mut self, bid: Option<BranchId>) -> bool {
-        self.graph_sync_pulls.clear();
-        if let Some(bid) = bid {
-            let subscribed = self.streams.has_branch_subscribers(bid);
-            if subscribed {
-                self.pending_stream_sync.insert(bid);
-            }
-            subscribed
-        } else {
-            self.streams.has_global_subscribers()
-        }
     }
 
     pub fn is_local_busy(&self, bid: BranchId) -> bool {
@@ -847,6 +856,7 @@ impl Store {
                     let (ok, reply) = (write.apply)(
                         Ok(&mut DbTx {
                             conn: &tx,
+                            node_key: &self.node_key,
                             node_id: local_node_id,
                             ceiling,
                             hlc,
@@ -872,6 +882,7 @@ impl Store {
                     Ok(sp) => {
                         let mut db_tx = DbTx {
                             conn: sp,
+                            node_key: &self.node_key,
                             node_id: local_node_id,
                             ceiling,
                             hlc,
@@ -1329,7 +1340,7 @@ pub fn mark_settled(tx: &mut DbTx<'_>, bid: BranchId, head: MessageId) -> Result
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

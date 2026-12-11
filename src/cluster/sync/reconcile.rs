@@ -938,9 +938,6 @@ impl SyncEngine {
                     result => result?,
                 };
                 if changed {
-                    if matches!(scope, Scope::Workspace) {
-                        s.note_graph_sync_hint(None);
-                    }
                     if let Some(c) = mcp {
                         s.mcp.apply_sync_change(c);
                         s.publish_global("mcp.updated", json!({"id":c.id}));

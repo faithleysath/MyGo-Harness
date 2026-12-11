@@ -404,63 +404,21 @@ impl SyncEngine {
 
     pub fn spawn_loops(self: &Arc<Self>, stopping: CancellationToken, workers: &TaskTracker) {
         workers.spawn(Arc::clone(self).maintain_eager_seed(stopping.clone()));
-        let out_eng = self.clone();
-        let out_stop = stopping.clone();
-        workers.spawn(async move {
-            let mut next_anti_entropy = Instant::now() + ANTI_ENTROPY_INTERVAL;
-            loop {
-                let next_retry = out_eng.next_retry_deadline();
-                let sleep_until = next_anti_entropy.min(next_retry.unwrap_or(next_anti_entropy));
-                tokio::select! {
-                    _ = out_stop.cancelled() => break,
-                    _ = out_eng.signal.notified() => {
-                        let batch = out_eng.signal.take();
-                        if batch.self_meta {
-                            out_eng.broadcast_peers().await;
-                        }
-                        if batch.full_sync {
-                            let _ = out_eng.sync_with_peers(None, false).await;
-                        } else if batch.gov || batch.catalog || batch.graph {
-                            out_eng
-                                .broadcast_dirty(batch.gov, batch.catalog, batch.graph, None)
-                                .await;
-                        }
-                    }
-                    _ = out_eng.retry_changed.notified() => {}
-                    _ = out_eng.net.wait_peer_connected() => {
-                        let peers = out_eng.net.take_connected_peers();
-                        for peer_id in peers {
-                            let eng = out_eng.clone();
-                            let stop = out_stop.clone();
-                            tokio::select! {
-                                _ = stop.cancelled() => break,
-                                _ = eng.on_peer_connected(&peer_id) => {}
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep_until(sleep_until.into()) => {
-                        let now = Instant::now();
-                        let due = out_eng.take_due_retries(now);
-                        stream::iter(due).for_each_concurrent(8, |((gen_id, peer), state)| {
-                            out_eng.send_dirty(
-                                gen_id,
-                                vec![peer],
-                                state.gov_dirty,
-                                state.catalog_dirty,
-                                state.graph_dirty,
-                                state.attempts,
-                            )
-                        }).await;
-                        if now >= next_anti_entropy {
-                            next_anti_entropy = now + ANTI_ENTROPY_INTERVAL;
-                            if !out_eng.net.online_peer_ids().is_empty() {
-                                let _ = out_eng.sync_with_peers(None, false).await;
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        workers.spawn(
+            stopping
+                .clone()
+                .run_until_cancelled_owned(self.clone().notify_peers()),
+        );
+        workers.spawn(
+            stopping
+                .clone()
+                .run_until_cancelled_owned(self.clone().maintain_peer_sync()),
+        );
+        workers.spawn(
+            stopping
+                .clone()
+                .run_until_cancelled_owned(self.clone().retry_notifications()),
+        );
 
         for _ in 0..INBOUND_WORKERS {
             let eng = self.clone();
@@ -480,6 +438,87 @@ impl SyncEngine {
                     }
                 }
             });
+        }
+    }
+
+    async fn notify_peers(self: Arc<Self>) {
+        loop {
+            self.signal.notified().await;
+            let batch = self.signal.take();
+            let meta = async {
+                if batch.self_meta {
+                    self.broadcast_peers().await;
+                }
+            };
+            tokio::join!(
+                meta,
+                self.broadcast_dirty(batch.gov, batch.catalog, batch.graph, None)
+            );
+        }
+    }
+
+    async fn maintain_peer_sync(self: Arc<Self>) {
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + ANTI_ENTROPY_INTERVAL,
+            ANTI_ENTROPY_INTERVAL,
+        );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending = HashMap::<String, bool>::new();
+        let mut running = HashSet::new();
+        let mut jobs = futures_util::stream::FuturesUnordered::new();
+        loop {
+            while jobs.len() < 4 {
+                let Some(peer) = pending.keys().find(|p| !running.contains(*p)).cloned() else {
+                    break;
+                };
+                let connected = pending.remove(&peer).unwrap_or(false);
+                running.insert(peer.clone());
+                let eng = &self;
+                jobs.push(async move {
+                    if connected {
+                        let _ = eng.on_peer_connected(&peer).await;
+                    } else {
+                        let _ = eng.sync_with_peers(Some(&peer), false).await;
+                    }
+                    peer
+                });
+            }
+            tokio::select! {
+                Some(peer) = jobs.next(), if !jobs.is_empty() => { running.remove(&peer); }
+                _ = self.net.wait_peer_connected() => {
+                    for peer in self.net.take_connected_peers() { pending.insert(peer, true); }
+                }
+                _ = timer.tick() => {
+                    pending.retain(|peer, _| self.net.is_peer_online(peer));
+                    for peer in self.net.online_peer_ids() { pending.entry(peer).or_default(); }
+                }
+            }
+        }
+    }
+
+    async fn retry_notifications(self: Arc<Self>) {
+        loop {
+            let Some(deadline) = self.next_retry_deadline() else {
+                self.retry_changed.notified().await;
+                continue;
+            };
+            tokio::select! {
+                _ = self.retry_changed.notified() => continue,
+                _ = tokio::time::sleep_until(deadline.into()) => {}
+            }
+            let due = self.take_due_retries(Instant::now());
+            stream::iter(due)
+                .for_each_concurrent(8, |((mgen, peer), state)| {
+                    self.send_dirty(
+                        mgen,
+                        vec![peer],
+                        state.gov_dirty,
+                        state.catalog_dirty,
+                        state.graph_dirty,
+                        state.attempts,
+                    )
+                })
+                .await;
         }
     }
 
@@ -1057,7 +1096,7 @@ impl SyncEngine {
         if let Err(e) = self.exchange_peers_with(peer_id).await {
             tracing::warn!(%peer_id, status = %e.0, "peer exchange failed");
         }
-        if let Err(e) = self.sync_with_peers(Some(peer_id), false).await {
+        if let Err(e) = self.pull_records_from_peer(peer_id, mgen).await {
             tracing::warn!(%peer_id, status = %e.0, "initial peer sync failed");
         }
         Ok(())
@@ -1147,9 +1186,11 @@ impl SyncEngine {
 
     pub async fn broadcast_peers(&self) {
         let peers = self.net.online_peer_ids();
-        for peer_id in peers {
-            let _ = self.exchange_peers_with(&peer_id).await;
-        }
+        stream::iter(peers)
+            .for_each_concurrent(4, |peer| async move {
+                let _ = self.exchange_peers_with(&peer).await;
+            })
+            .await;
     }
 
     pub async fn broadcast_dirty(
@@ -1284,6 +1325,12 @@ impl SyncEngine {
                 break;
             }
             let has_more = delta.has_more;
+            let (generation, cid, root, _) = self.net.auth_context();
+            if generation != expected_mgen {
+                break;
+            }
+            let root = root.ok_or_else(|| Error::conflict("missing cluster root"))?;
+            let verified = gov::verify_events(&self.db, &cid, &root, delta.events).await?;
             let pid_w = peer_id.to_owned();
             let (inserted, outcome) = self
                 .db
@@ -1291,16 +1338,7 @@ impl SyncEngine {
                     s.transaction_silent(|tx| {
                         assert_membership_gen(tx, expected_mgen)?;
                         active_peer(tx, &pid_w)?;
-                        let local = load_local_node(tx.conn)?;
-                        let Some(root_pk) = local.root_pubkey else {
-                            return Ok((0usize, gov::ReplayOutcome::default()));
-                        };
-                        let (inserted, outcome) = gov::verify_and_insert_gov_events(
-                            tx,
-                            &local.cluster_id,
-                            &root_pk,
-                            &delta.events,
-                        )?;
+                        let (inserted,outcome) = gov::insert_verified(tx,verified)?;
                         for revoked in &outcome.newly_revoked_peers {
                             let _ = purge_peer_local_records(tx, revoked);
                         }

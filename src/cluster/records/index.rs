@@ -158,10 +158,3 @@ pub(super) fn update(conn: &Connection, scope: &str, key: &str, new: Option<Hash
     }
     Ok(())
 }
-
-pub(crate) fn clear_scope(conn: &Connection, scope: &str) -> Result<()> {
-    conn.execute("INSERT INTO sync_excluded(scope,item_key) SELECT scope,item_key FROM sync_digests WHERE scope=? ON CONFLICT DO NOTHING",[scope])?;
-    conn.execute("DELETE FROM sync_digests WHERE scope=?", [scope])?;
-    conn.execute("DELETE FROM sync_prefixes WHERE scope=?", [scope])?;
-    Ok(())
-}

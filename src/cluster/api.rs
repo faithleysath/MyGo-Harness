@@ -450,7 +450,13 @@ async fn get_identity(State(app): State<App>) -> Result<Json<Value>> {
 #[serde(deny_unknown_fields)]
 struct InitClusterBody {
     admin_passphrase: String,
+    #[serde(default = "init_import_default")]
+    import_existing: bool,
     label: Option<String>,
+}
+
+fn init_import_default() -> bool {
+    true
 }
 
 async fn init_cluster(
@@ -459,7 +465,10 @@ async fn init_cluster(
     Json(body): Json<InitClusterBody>,
 ) -> Result<Response> {
     let passphrase = Zeroizing::new(body.admin_passphrase);
-    let outcome = app.cluster.init_cluster(passphrase, body.label).await?;
+    let outcome = app
+        .cluster
+        .init_cluster(passphrase, body.label, body.import_existing)
+        .await?;
     Ok(no_store_json(StatusCode::CREATED, outcome))
 }
 

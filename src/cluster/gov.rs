@@ -727,7 +727,11 @@ pub struct AdminRequestExport {
 fn encode_prefixed<T: Serialize>(prefix: &str, val: &T) -> Result<String> {
     let raw = postcard::to_allocvec(val)
         .map_err(|e| Error::internal(format!("failed to encode {prefix}: {e}")))?;
-    Ok(format!("{prefix}{}", BASE64_URL_SAFE_NO_PAD.encode(raw)))
+    let encoded = BASE64_URL_SAFE_NO_PAD.encode(raw);
+    if encoded.len() > MAX_WIRE_STR_BYTES {
+        return Err(Error::bad("encoded cluster payload is too large"));
+    }
+    Ok(format!("{prefix}{encoded}"))
 }
 
 fn decode_prefixed<T: for<'de> Deserialize<'de>>(prefix: &str, input: &str) -> Result<T> {
@@ -1162,7 +1166,7 @@ pub fn next_gov_rev(conn: &Connection) -> Result<i64> {
 
 pub fn max_root_seq(conn: &Connection, cluster_id: &str) -> Result<u64> {
     let seq: i64 = conn.query_row(
-        "SELECT coalesce(max(signer_seq), 0) FROM gov_events WHERE cluster_id=?1 AND signer_kind='root'",
+        "SELECT coalesce(max(signer_seq), 0) FROM gov_events WHERE cluster_id=?1 AND signer_kind='root' AND signer_id='root'",
         [cluster_id],
         |r| r.get(0),
     )?;
@@ -1234,157 +1238,187 @@ fn load_cluster_root_binding(
     .map_err(Into::into)
 }
 
-/// Validates cryptographic signatures of incoming events against the cluster root (and any
-/// known or batch-introduced admins) BEFORE inserting into `gov_events`, rejecting spam/forgeries.
-pub fn verify_and_insert_gov_events(
-    tx: &mut DbTx<'_>,
-    expected_cluster_id: &str,
-    expected_root_pk: &TaggedPubKey,
-    events: &[SignedGovEvent],
-) -> Result<(usize, ReplayOutcome)> {
-    if !is_valid_cluster_id(expected_cluster_id) {
-        return Err(Error::bad("invalid cluster_id"));
-    }
-    expected_root_pk.validate_root()?;
-    if derive_cluster_id(expected_root_pk)? != expected_cluster_id {
+struct ParsedEvent {
+    event: SignedGovEvent,
+    body: GovEventBody,
+    signer: (&'static str, String, i64),
+}
+
+// The writer accepts only batches constructed by the verifier.
+pub struct VerifiedEvents {
+    cluster_id: String,
+    known: Vec<String>,
+    rows: Vec<ParsedEvent>,
+}
+
+pub async fn verify_events(
+    db: &crate::store::Db,
+    cluster_id: &str,
+    root: &TaggedPubKey,
+    events: Vec<SignedGovEvent>,
+) -> Result<VerifiedEvents> {
+    let cid = cluster_id.to_owned();
+    if !is_valid_cluster_id(&cid) || derive_cluster_id(root)? != cid {
         return Err(Error::bad("cluster_id does not match root_pubkey"));
     }
     if events.is_empty() {
-        return Ok((0, ReplayOutcome::default()));
+        return Ok(VerifiedEvents {
+            cluster_id: cid,
+            known: Vec::new(),
+            rows: Vec::new(),
+        });
     }
+    let root = root.clone();
+    let (cid, parsed) = super::crypto::run_crypto(move || -> Result<_> {
+        let mut parsed = Vec::with_capacity(events.len());
+        for event in events {
+            if !is_valid_gov_event_id(&event.event_id)
+                || derive_gov_event_id(&event.body_bytes) != event.event_id
+            {
+                return Err(Error::bad("governance event_id hash mismatch"));
+            }
+            let body = decode_gov_body(&event.body_bytes)?;
+            if body.cluster_id != cid {
+                return Err(Error::bad("governance event cluster_id mismatch"));
+            }
+            validate_action(&body.action)?;
+            hlc_wall_ms(&body.hlc_ts)?;
+            let signer = signer_meta(&body)?;
+            parsed.push(ParsedEvent {
+                event,
+                body,
+                signer,
+            });
+        }
+        Ok((cid, parsed))
+    })
+    .await?;
 
-    let mut existing_ids: HashSet<String> = HashSet::new();
+    let (mut batch, mut admin_keys) = db
+        .call(move |s| {
+            let mut batch = VerifiedEvents {
+                cluster_id: cid,
+                known: Vec::new(),
+                rows: Vec::new(),
+            };
+            let mut keys = HashMap::new();
+            let mut existing = s
+                .conn
+                .prepare_cached("SELECT 1 FROM gov_events WHERE event_id=? AND cluster_id=?")?;
+            let mut admin = s.conn.prepare_cached(
+                "SELECT alg,public_key FROM gov_admins WHERE admin_key_id=?
+             AND (SELECT cluster_id FROM local_node WHERE id=1)=?",
+            )?;
+            for row in parsed {
+                if existing.exists((&row.event.event_id, &batch.cluster_id))? {
+                    batch.known.push(row.event.event_id);
+                    continue;
+                }
+                let (kind, id, _) = &row.signer;
+                if *kind != "root" && !keys.contains_key(id) {
+                    let key = admin
+                        .query_row((id, &batch.cluster_id), |r| {
+                            Ok(TaggedPubKey {
+                                alg: r.get(0)?,
+                                bytes: r.get(1)?,
+                            })
+                        })
+                        .optional()?;
+                    if let Some(key) = key {
+                        keys.insert(id.clone(), key);
+                    }
+                }
+                batch.rows.push(row);
+            }
+            Ok((batch, keys))
+        })
+        .await?;
+    if batch.rows.is_empty() {
+        return Ok(batch);
+    }
+    super::crypto::run_crypto(move || {
+        // Store Root grants before their dependents so paginated forwarding preserves that order.
+        batch.rows.sort_by_key(|row| row.signer.0 != "root");
+        for row in &batch.rows {
+            let ev = &row.event;
+            let body = &row.body;
+            match &body.signer {
+                SignerAuthority::Root { .. } => {
+                    verify_tagged(&root, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature)?;
+                    match &body.action {
+                        GovAction::ClusterGenesis { root_pubkey, .. } if root_pubkey != &root => {
+                            return Err(Error::bad("ClusterGenesis root_pubkey mismatch"));
+                        }
+                        GovAction::GrantAdmin {
+                            admin_key_id,
+                            admin_pubkey,
+                            ..
+                        } => {
+                            admin_keys.insert(admin_key_id.clone(), admin_pubkey.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                signer => {
+                    let admin = admin_keys
+                        .get(&row.signer.1)
+                        .ok_or_else(|| Error::bad("unknown governance admin"))?;
+                    if let SignerAuthority::EnrollmentTicket {
+                        auth_body_bytes,
+                        admin_sig,
+                    } = signer
+                    {
+                        let auth = decode_enrollment_auth_body(auth_body_bytes)?;
+                        if auth.cluster_id != batch.cluster_id {
+                            return Err(Error::bad("enrollment auth cluster_id mismatch"));
+                        }
+                        auth.enroll_pubkey.validate_ml_dsa()?;
+                        auth.acl.validate()?;
+                        verify_tagged(admin, ENROLLMENT_AUTH_DOMAIN, auth_body_bytes, admin_sig)?;
+                        verify_tagged(
+                            &auth.enroll_pubkey,
+                            GOV_EVENT_DOMAIN,
+                            &ev.body_bytes,
+                            &ev.signature,
+                        )?;
+                    } else {
+                        verify_tagged(admin, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature)?;
+                    }
+                }
+            }
+        }
+        Ok(batch)
+    })
+    .await
+}
+
+pub fn insert_verified(tx: &mut DbTx<'_>, batch: VerifiedEvents) -> Result<(usize, ReplayOutcome)> {
+    if !tx
+        .prepare_cached("SELECT 1 FROM local_node WHERE id=1 AND cluster_id=?")?
+        .exists([&batch.cluster_id])?
     {
-        let mut stmt = tx
-            .conn
-            .prepare_cached("SELECT event_id FROM gov_events WHERE cluster_id=?1")?;
-        let mut rows = stmt.query([expected_cluster_id])?;
-        while let Some(r) = rows.next()? {
-            existing_ids.insert(r.get(0)?);
+        return Err(Error::conflict("membership changed during verification"));
+    }
+    let mut existing = tx
+        .conn
+        .prepare_cached("SELECT 1 FROM gov_events WHERE event_id=? AND cluster_id=?")?;
+    for id in batch.known {
+        if !existing.exists((&id, &batch.cluster_id))? {
+            return Err(Error::conflict(
+                "governance history changed during verification",
+            ));
         }
     }
-
-    let mut admin_pks: HashMap<String, TaggedPubKey> = HashMap::new();
+    let mut inserted = 0;
+    for ParsedEvent {
+        event: ev,
+        body,
+        signer: (kind, signer_id, signer_seq),
+    } in batch.rows
     {
-        let mut stmt = tx
-            .conn
-            .prepare_cached("SELECT admin_key_id, alg, public_key FROM gov_admins")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let aid: String = r.get(0)?;
-            let alg: i64 = r.get(1)?;
-            let bytes: Vec<u8> = r.get(2)?;
-            admin_pks.insert(
-                aid,
-                TaggedPubKey {
-                    alg: alg as u8,
-                    bytes,
-                },
-            );
-        }
-    }
-
-    // Parse all candidate events and separate Root vs Admin/Ticket so newly granted Admins
-    // in the same batch can immediately verify accompanying Admin/Ticket events.
-    let mut parsed_root = Vec::new();
-    let mut parsed_non_root = Vec::new();
-    let mut seen_in_batch = HashSet::new();
-    for ev in events {
-        if existing_ids.contains(&ev.event_id) || !seen_in_batch.insert(ev.event_id.clone()) {
+        if existing.exists((&ev.event_id, &batch.cluster_id))? {
             continue;
         }
-        if !is_valid_gov_event_id(&ev.event_id) {
-            return Err(Error::bad("invalid governance event_id"));
-        }
-        if derive_gov_event_id(&ev.body_bytes) != ev.event_id {
-            return Err(Error::bad("governance event_id hash mismatch"));
-        }
-        ev.signature.validate()?;
-        let body = decode_gov_body(&ev.body_bytes)?;
-        if body.cluster_id != expected_cluster_id {
-            return Err(Error::bad("governance event cluster_id mismatch"));
-        }
-        validate_action(&body.action)?;
-        let _ = hlc_wall_ms(&body.hlc_ts)?;
-        match &body.signer {
-            SignerAuthority::Root { .. } => parsed_root.push((ev, body)),
-            _ => parsed_non_root.push((ev, body)),
-        }
-    }
-
-    let mut to_insert: Vec<(&SignedGovEvent, GovEventBody)> = Vec::new();
-
-    // 1. Verify Root-signed events first.
-    for (ev, body) in parsed_root {
-        verify_tagged(
-            expected_root_pk,
-            GOV_EVENT_DOMAIN,
-            &ev.body_bytes,
-            &ev.signature,
-        )?;
-        if let GovAction::ClusterGenesis { root_pubkey, .. } = &body.action
-            && root_pubkey != expected_root_pk
-        {
-            return Err(Error::bad("ClusterGenesis root_pubkey mismatch"));
-        }
-        if let GovAction::GrantAdmin {
-            admin_key_id,
-            admin_pubkey,
-            ..
-        } = &body.action
-        {
-            admin_pks.insert(admin_key_id.clone(), admin_pubkey.clone());
-        }
-        to_insert.push((ev, body));
-    }
-
-    // 2. Verify Admin-signed and EnrollmentTicket-signed events.
-    for (ev, body) in parsed_non_root {
-        match &body.signer {
-            SignerAuthority::Admin { admin_key_id, .. } => {
-                let Some(apk) = admin_pks.get(admin_key_id) else {
-                    return Err(Error::bad(format!(
-                        "governance event signed by unknown admin {admin_key_id}"
-                    )));
-                };
-                verify_tagged(apk, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature)?;
-            }
-            SignerAuthority::EnrollmentTicket {
-                auth_body_bytes,
-                admin_sig,
-            } => {
-                let auth = decode_enrollment_auth_body(auth_body_bytes)?;
-                if auth.cluster_id != expected_cluster_id {
-                    return Err(Error::bad("enrollment auth cluster_id mismatch"));
-                }
-                auth.enroll_pubkey.validate_ml_dsa()?;
-                auth.acl.validate()?;
-                let Some(apk) = admin_pks.get(&auth.issuer_admin_key_id) else {
-                    return Err(Error::bad(format!(
-                        "enrollment auth signed by unknown admin {}",
-                        auth.issuer_admin_key_id
-                    )));
-                };
-                verify_tagged(apk, ENROLLMENT_AUTH_DOMAIN, auth_body_bytes, admin_sig)?;
-                verify_tagged(
-                    &auth.enroll_pubkey,
-                    GOV_EVENT_DOMAIN,
-                    &ev.body_bytes,
-                    &ev.signature,
-                )?;
-            }
-            SignerAuthority::Root { .. } => unreachable!(),
-        }
-        to_insert.push((ev, body));
-    }
-
-    if to_insert.is_empty() {
-        return Ok((0, ReplayOutcome::default()));
-    }
-
-    let mut inserted = 0usize;
-    for (ev, body) in to_insert {
-        let (kind, signer_id, signer_seq) = signer_meta(&body)?;
         tx.observe_hlc(&body.hlc_ts)?;
         let rev = next_gov_rev(tx.conn)?;
         let changed = tx.conn.execute(
@@ -1409,11 +1443,12 @@ pub fn verify_and_insert_gov_events(
         inserted += changed;
     }
 
-    let outcome = replay_governance(tx)?;
-    if inserted > 0 {
-        tx.stage_gov();
-        tx.stage_peers_changed();
+    if inserted == 0 {
+        return Ok((0, ReplayOutcome::default()));
     }
+    let outcome = replay_governance(tx)?;
+    tx.stage_gov();
+    tx.stage_peers_changed();
     Ok((inserted, outcome))
 }
 
@@ -1427,6 +1462,7 @@ struct ProjectedAdmin {
     revoked: bool,
     valid_through_seq: Option<u64>,
     granted_root_seq: u64,
+    revoked_root_seq: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1442,6 +1478,9 @@ struct ProjectedNode {
     last_hlc_ts: String,
     last_event_id: String,
     last_is_revoke: bool,
+    admit_event_id: String,
+    acl_event_id: String,
+    transport_event_id: String,
 }
 
 impl ProjectedNode {
@@ -1470,6 +1509,9 @@ impl ProjectedNode {
             revoked: false,
             root_epoch,
             last_hlc_ts: hlc_ts,
+            admit_event_id: event_id.clone(),
+            acl_event_id: event_id.clone(),
+            transport_event_id: event_id.clone(),
             last_event_id: event_id,
             last_is_revoke: false,
         }
@@ -1507,6 +1549,7 @@ impl ProjectedNode {
         event_id: String,
         clear_revoked: bool,
     ) {
+        self.acl_event_id = event_id.clone();
         self.preset = preset;
         self.acl = acl;
         self.expires_at = expires_at;
@@ -1650,7 +1693,13 @@ fn admin_is_valid_for_seq<'a>(
     Some(admin)
 }
 
-pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
+// Signatures were verified before insertion. Stream the two passes in index order.
+fn stored_gov_body(row: &rusqlite::Row<'_>) -> Result<(String, GovEventBody)> {
+    let bytes = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+    Ok((row.get(0)?, decode_gov_body(bytes)?))
+}
+
+fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
     let (cluster_id, root_pk_opt, self_node_id, old_read_mask) =
         load_cluster_root_binding(tx.conn)?;
     if cluster_id.is_empty() {
@@ -1673,55 +1722,23 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
         }
     }
 
-    let mut raw_events: Vec<(SignedGovEvent, GovEventBody)> = Vec::new();
-    {
-        let mut stmt = tx.conn.prepare_cached(
-            "SELECT event_id, body_bytes, sig_alg, sig_bytes
-             FROM gov_events WHERE cluster_id=?1",
-        )?;
-        let mut rows = stmt.query([&cluster_id])?;
-        while let Some(r) = rows.next()? {
-            let ev = signed_gov_event_from_row(r)?;
-            if derive_gov_event_id(&ev.body_bytes) != ev.event_id {
-                continue;
-            }
-            let Ok(body) = decode_gov_body(&ev.body_bytes) else {
-                continue;
-            };
-            if body.cluster_id != cluster_id || validate_action(&body.action).is_err() {
-                continue;
-            }
-            raw_events.push((ev, body));
-        }
-    }
-
-    let mut root_events: Vec<(u64, SignedGovEvent, GovEventBody)> = Vec::new();
-    let mut admin_events: Vec<(String, String, SignedGovEvent, GovEventBody)> = Vec::new();
-    for (ev, body) in raw_events {
-        match &body.signer {
-            SignerAuthority::Root { root_seq } => root_events.push((*root_seq, ev, body)),
-            SignerAuthority::Admin { .. } | SignerAuthority::EnrollmentTicket { .. } => {
-                admin_events.push((body.hlc_ts.clone(), ev.event_id.clone(), ev, body));
-            }
-        }
-    }
-    root_events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.event_id.cmp(&b.1.event_id)));
-    admin_events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
     let mut admins: BTreeMap<String, ProjectedAdmin> = BTreeMap::new();
     let mut nodes: BTreeMap<String, ProjectedNode> = BTreeMap::new();
     let mut ext_approvals: BTreeMap<String, ProjectedExtApproval> = BTreeMap::new();
     let mut consumed_tickets: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut seen_root_seqs: HashSet<u64> = HashSet::new();
+    let mut last_root_seq = 0;
     let mut genesis_ok = false;
 
     // Pass 1: Authoritative Root events in strict root_seq order.
-    for (root_seq, ev, body) in root_events {
-        if verify_tagged(&root_pk, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature).is_err()
-            || !seen_root_seqs.insert(root_seq)
-        {
+    let mut roots = tx.conn.prepare_cached("SELECT event_id,body_bytes,signer_seq FROM gov_events WHERE cluster_id=? AND signer_kind='root' AND signer_id='root' ORDER BY signer_seq,event_id")?;
+    let mut rows = roots.query([&cluster_id])?;
+    while let Some(row) = rows.next()? {
+        let root_seq = row.get::<_, i64>(2)? as u64;
+        if last_root_seq == root_seq {
             continue;
         }
+        last_root_seq = root_seq;
+        let (event_id, body) = stored_gov_body(row)?;
         if let GovAction::ClusterGenesis { root_pubkey, .. } = body.action {
             if root_seq == 1 && root_pubkey == root_pk {
                 genesis_ok = true;
@@ -1751,6 +1768,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                         revoked: false,
                         valid_through_seq: None,
                         granted_root_seq: root_seq,
+                        revoked_root_seq: None,
                     },
                 );
             }
@@ -1761,10 +1779,12 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
             } => {
                 if let Some(a) = admins.get_mut(&admin_key_id) {
                     a.revoked = true;
-                    a.valid_through_seq = Some(
-                        a.valid_through_seq
-                            .map_or(valid_through_seq, |prev| prev.min(valid_through_seq)),
-                    );
+                    if a.valid_through_seq
+                        .is_none_or(|prev| valid_through_seq <= prev)
+                    {
+                        a.valid_through_seq = Some(valid_through_seq);
+                        a.revoked_root_seq = Some(root_seq);
+                    }
                 }
             }
             GovAction::AdmitNode {
@@ -1779,7 +1799,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                 if let Some(tid) = ticket_id {
                     consumed_tickets
                         .entry(tid)
-                        .or_insert_with(|| (node_id.clone(), ev.event_id.clone()));
+                        .or_insert_with(|| (node_id.clone(), event_id.clone()));
                 }
                 nodes.insert(
                     node_id.clone(),
@@ -1792,7 +1812,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                         expires_at,
                         root_seq,
                         body.hlc_ts,
-                        ev.event_id,
+                        event_id,
                     ),
                 );
             }
@@ -1809,7 +1829,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                         expires_at,
                         Some(root_seq),
                         body.hlc_ts,
-                        ev.event_id,
+                        event_id,
                         false,
                     );
                 }
@@ -1819,15 +1839,16 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                 iroh_endpoint_id,
             } => {
                 if let Some(n) = nodes.get_mut(&node_id) {
+                    n.transport_event_id = event_id.clone();
                     n.iroh_endpoint_id = iroh_endpoint_id;
                     n.root_epoch = root_seq;
                     n.last_hlc_ts = body.hlc_ts;
-                    n.last_event_id = ev.event_id;
+                    n.last_event_id = event_id;
                 }
             }
             GovAction::RevokeNode { node_id, .. } => {
                 if let Some(n) = nodes.get_mut(&node_id) {
-                    n.set_revoked(Some(root_seq), body.hlc_ts, ev.event_id);
+                    n.set_revoked(Some(root_seq), body.hlc_ts, event_id);
                 }
             }
             GovAction::RootOverrideNode { node_id, state } => {
@@ -1844,12 +1865,12 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                 expires_at,
                                 Some(root_seq),
                                 body.hlc_ts,
-                                ev.event_id,
+                                event_id,
                                 true,
                             );
                         }
                         RootNodeOverride::Revoke { .. } => {
-                            n.set_revoked(Some(root_seq), body.hlc_ts, ev.event_id);
+                            n.set_revoked(Some(root_seq), body.hlc_ts, event_id);
                         }
                     }
                 }
@@ -1868,7 +1889,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                         revoked: false,
                         root_epoch: root_seq,
                         last_hlc_ts: body.hlc_ts,
-                        last_event_id: ev.event_id,
+                        last_event_id: event_id,
                         last_is_revoke: false,
                     },
                 );
@@ -1890,7 +1911,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                         content_hash,
                         Some(root_seq),
                         body.hlc_ts,
-                        ev.event_id,
+                        event_id,
                     );
                 }
             }
@@ -1906,9 +1927,17 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
             .insert(a.admin_key_id.clone());
     }
 
+    let root_admissions: HashMap<_, _> = nodes
+        .values()
+        .map(|n| (n.node_id.clone(), n.admit_event_id.clone()))
+        .collect();
+
     // Pass 2: Admin & EnrollmentTicket events in deterministic (hlc_ts, event_id) order.
     if genesis_ok {
-        for (_, _, ev, body) in admin_events {
+        let mut events = tx.conn.prepare_cached("SELECT event_id,body_bytes FROM gov_events WHERE cluster_id=? AND signer_kind<>'root' ORDER BY hlc_ts,event_id")?;
+        let mut rows = events.query([&cluster_id])?;
+        while let Some(row) = rows.next()? {
+            let (event_id, body) = stored_gov_body(row)?;
             let Ok(event_wall_ms) = hlc_wall_ms(&body.hlc_ts) else {
                 continue;
             };
@@ -1920,18 +1949,8 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                     admin_seq,
                     base_root_epoch,
                 } => {
-                    let Some(admin) =
-                        admin_is_valid_for_seq(&admins, admin_key_id, *admin_seq, event_wall_i64)
-                    else {
-                        continue;
-                    };
-                    if verify_tagged(
-                        &admin.public_key,
-                        GOV_EVENT_DOMAIN,
-                        &ev.body_bytes,
-                        &ev.signature,
-                    )
-                    .is_err()
+                    if admin_is_valid_for_seq(&admins, admin_key_id, *admin_seq, event_wall_i64)
+                        .is_none()
                     {
                         continue;
                     }
@@ -1963,15 +1982,14 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                         *base_root_epoch,
                                         &body.hlc_ts,
                                         false,
-                                        &ev.event_id,
+                                        &event_id,
                                     )
                                 })
                             {
                                 continue;
                             }
                             if let Some(tid) = ticket_id {
-                                consumed_tickets
-                                    .insert(tid, (node_id.clone(), ev.event_id.clone()));
+                                consumed_tickets.insert(tid, (node_id.clone(), event_id.clone()));
                             }
                             let root_epoch = nodes.get(&node_id).map_or(0, |n| n.root_epoch);
                             nodes.insert(
@@ -1985,7 +2003,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                     expires_at,
                                     root_epoch,
                                     body.hlc_ts,
-                                    ev.event_id,
+                                    event_id,
                                 ),
                             );
                         }
@@ -2001,7 +2019,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                     *base_root_epoch,
                                     &body.hlc_ts,
                                     false,
-                                    &ev.event_id,
+                                    &event_id,
                                 )
                             {
                                 n.set_acl(
@@ -2010,7 +2028,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                     expires_at,
                                     None,
                                     body.hlc_ts,
-                                    ev.event_id,
+                                    event_id,
                                     false,
                                 );
                             }
@@ -2025,12 +2043,13 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                     *base_root_epoch,
                                     &body.hlc_ts,
                                     false,
-                                    &ev.event_id,
+                                    &event_id,
                                 )
                             {
+                                n.transport_event_id = event_id.clone();
                                 n.iroh_endpoint_id = iroh_endpoint_id;
                                 n.last_hlc_ts = body.hlc_ts;
-                                n.last_event_id = ev.event_id;
+                                n.last_event_id = event_id;
                             }
                         }
                         GovAction::RevokeNode { node_id, .. } => {
@@ -2040,10 +2059,10 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                     *base_root_epoch,
                                     &body.hlc_ts,
                                     true,
-                                    &ev.event_id,
+                                    &event_id,
                                 )
                             {
-                                n.set_revoked(None, body.hlc_ts, ev.event_id);
+                                n.set_revoked(None, body.hlc_ts, event_id);
                             }
                         }
                         GovAction::ExtApprove {
@@ -2056,7 +2075,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                     *base_root_epoch,
                                     &body.hlc_ts,
                                     false,
-                                    &ev.event_id,
+                                    &event_id,
                                 )
                             }) {
                                 let root_epoch =
@@ -2070,7 +2089,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                         revoked: false,
                                         root_epoch,
                                         last_hlc_ts: body.hlc_ts,
-                                        last_event_id: ev.event_id,
+                                        last_event_id: event_id,
                                         last_is_revoke: false,
                                     },
                                 );
@@ -2089,7 +2108,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                         *base_root_epoch,
                                         &body.hlc_ts,
                                         true,
-                                        &ev.event_id,
+                                        &event_id,
                                     )
                             }) {
                                 apply_ext_revoke(
@@ -2098,15 +2117,14 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                     content_hash,
                                     None,
                                     body.hlc_ts,
-                                    ev.event_id,
+                                    event_id,
                                 );
                             }
                         }
                     }
                 }
                 SignerAuthority::EnrollmentTicket {
-                    auth_body_bytes,
-                    admin_sig,
+                    auth_body_bytes, ..
                 } => {
                     let Ok(auth) = decode_enrollment_auth_body(auth_body_bytes) else {
                         continue;
@@ -2114,28 +2132,13 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                     if auth.cluster_id != cluster_id || event_wall_i64 > auth.ticket_expires_at {
                         continue;
                     }
-                    let Some(admin) = admin_is_valid_for_seq(
+                    if admin_is_valid_for_seq(
                         &admins,
                         &auth.issuer_admin_key_id,
                         auth.issuer_admin_seq,
                         event_wall_i64,
-                    ) else {
-                        continue;
-                    };
-                    if verify_tagged(
-                        &admin.public_key,
-                        ENROLLMENT_AUTH_DOMAIN,
-                        auth_body_bytes,
-                        admin_sig,
                     )
-                    .is_err()
-                        || verify_tagged(
-                            &auth.enroll_pubkey,
-                            GOV_EVENT_DOMAIN,
-                            &ev.body_bytes,
-                            &ev.signature,
-                        )
-                        .is_err()
+                    .is_none()
                     {
                         continue;
                     }
@@ -2163,13 +2166,13 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                 auth.base_root_epoch,
                                 &body.hlc_ts,
                                 false,
-                                &ev.event_id,
+                                &event_id,
                             )
                         })
                     {
                         continue;
                     }
-                    consumed_tickets.insert(tid, (node_id.clone(), ev.event_id.clone()));
+                    consumed_tickets.insert(tid, (node_id.clone(), event_id.clone()));
                     let root_epoch = nodes.get(&node_id).map_or(0, |n| n.root_epoch);
                     nodes.insert(
                         node_id.clone(),
@@ -2182,7 +2185,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                             expires_at,
                             root_epoch,
                             body.hlc_ts,
-                            ev.event_id,
+                            event_id,
                         ),
                     );
                 }
@@ -2197,8 +2200,8 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
         let mut stmt = tx.conn.prepare_cached(
             "INSERT INTO gov_admins(
                 admin_key_id, bound_node_id, alg, public_key, label,
-                expires_at, revoked, valid_through_seq, granted_root_seq
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                expires_at, revoked, valid_through_seq, granted_root_seq, revoked_root_seq
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         )?;
         for a in admins.values() {
             stmt.execute(params![
@@ -2211,6 +2214,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                 i64::from(a.revoked),
                 a.valid_through_seq.map(|v| v as i64),
                 a.granted_root_seq as i64,
+                a.revoked_root_seq.map(|seq| seq as i64),
             ])?;
         }
     }
@@ -2219,8 +2223,8 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
             "INSERT INTO gov_nodes(
                 node_id, node_pq_alg, node_pq_pubkey, iroh_endpoint_id,
                 preset, acl_json, expires_at, revoked, root_epoch,
-                last_hlc_ts, last_event_id
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                last_hlc_ts, last_event_id, admit_event_id, acl_event_id, transport_event_id, root_admit_event_id
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         )?;
         for n in nodes.values() {
             let acl_json = serde_json::to_string(&n.acl)
@@ -2237,6 +2241,10 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                 n.root_epoch as i64,
                 n.last_hlc_ts,
                 n.last_event_id,
+                n.admit_event_id,
+                n.acl_event_id,
+                n.transport_event_id,
+                root_admissions.get(&n.node_id),
             ])?;
         }
     }
@@ -2353,91 +2361,89 @@ pub fn read_gov_delta(conn: &Connection, since_rev: i64) -> Result<GovDelta> {
     })
 }
 
-pub fn load_all_gov_events(conn: &Connection, cluster_id: &str) -> Result<Vec<SignedGovEvent>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT event_id, body_bytes, sig_alg, sig_bytes
-         FROM gov_events WHERE cluster_id=?1 ORDER BY sync_rev ASC, event_id ASC",
-    )?;
-    let rows = stmt.query_map([cluster_id], signed_gov_event_from_row)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
-
-/// Collects a minimal self-admission proof chain (Genesis + optional GrantAdmin + self AdmitNode)
-/// so a newly admitted peer can authenticate to a peer that has not yet synced `gov_events`.
-pub fn load_self_admission_proof(
+/// Fetch the winning inputs for each node field and their authority by indexed key.
+/// Multiple changes to the same field cost one proof slot regardless of history length.
+pub fn admission_proof(
     conn: &Connection,
     cluster_id: &str,
-    self_node_id: &str,
+    nodes: &[&str],
 ) -> Result<Vec<SignedGovEvent>> {
+    use std::collections::BTreeSet;
     if cluster_id.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(self_node) = load_gov_node(conn, self_node_id)? else {
-        return Ok(Vec::new());
-    };
-    let mut proof = Vec::new();
-    let mut added = HashSet::new();
-
-    let fetch_ev = |eid: &str| -> Result<Option<SignedGovEvent>> {
-        conn.prepare_cached(
-            "SELECT event_id, body_bytes, sig_alg, sig_bytes FROM gov_events WHERE event_id=?1",
+    let mut ids = BTreeSet::<String>::new();
+    let mut epochs = BTreeSet::from([1]);
+    let mut subjects: BTreeSet<String> = nodes.iter().map(|id| (*id).to_owned()).collect();
+    let (latest_id, latest) = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT event_id,body_bytes FROM gov_events
+            WHERE cluster_id=? AND signer_kind='root' AND signer_id='root'
+            ORDER BY signer_seq DESC,event_id LIMIT 1",
+        )?;
+        let mut rows = stmt.query([cluster_id])?;
+        stored_gov_body(
+            rows.next()?
+                .ok_or_else(|| Error::conflict("missing Root epoch"))?,
         )?
-        .query_row([eid], signed_gov_event_from_row)
-        .optional()
-        .map_err(Into::into)
     };
-
-    // 1. Genesis (root_seq = 1).
-    if let Some(gen_id) = conn
-        .prepare_cached(
-            "SELECT event_id FROM gov_events WHERE cluster_id=?1 AND signer_kind='root' AND signer_seq=1 LIMIT 1",
-        )?
-        .query_row([cluster_id], |r| r.get::<_, String>(0))
-        .optional()?
-        && let Some(ev) = fetch_ev(&gen_id)?
-        && added.insert(ev.event_id.clone())
-    {
-        proof.push(ev);
-    }
-
-    // 2. Self's latest governance event (usually AdmitNode) and its signer's GrantAdmin if Admin/Ticket.
-    if let Some(self_ev) = fetch_ev(&self_node.last_event_id)? {
-        if let Ok(body) = decode_gov_body(&self_ev.body_bytes) {
-            let needed_admin: Option<String> = match &body.signer {
-                SignerAuthority::Admin { admin_key_id, .. } => Some(admin_key_id.clone()),
-                SignerAuthority::EnrollmentTicket {
-                    auth_body_bytes, ..
-                } => decode_enrollment_auth_body(auth_body_bytes)
-                    .ok()
-                    .map(|a| a.issuer_admin_key_id),
-                SignerAuthority::Root { .. } => None,
-            };
-            if let Some(aid) = needed_admin
-                && let Some(admin) = list_gov_admins(conn)?
-                    .into_iter()
-                    .find(|a| a.admin_key_id == aid)
-                && let Some(grant_id) = conn
-                    .prepare_cached(
-                        "SELECT event_id FROM gov_events
-                         WHERE cluster_id=?1 AND signer_kind='root' AND signer_seq=?2 LIMIT 1",
-                    )?
-                    .query_row(params![cluster_id, admin.granted_root_seq as i64], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .optional()?
-                && let Some(grant_ev) = fetch_ev(&grant_id)?
-                && added.insert(grant_ev.event_id.clone())
-            {
-                proof.push(grant_ev);
-            }
+    ids.insert(latest_id);
+    // The epoch witness itself can introduce a node or an extension approval. Carry its
+    // current state too, so an unrelated old admission or approval cannot revive on bootstrap.
+    match latest.action {
+        GovAction::AdmitNode { node_id, .. } => {
+            subjects.insert(node_id);
         }
-        if added.insert(self_ev.event_id.clone()) {
-            proof.push(self_ev);
+        GovAction::ExtApprove { ext_id, .. } | GovAction::ExtRevoke { ext_id, .. } => {
+            ids.extend(
+                conn.prepare_cached("SELECT last_event_id FROM gov_ext_approvals WHERE ext_id=?")?
+                    .query_row([ext_id], |r| r.get::<_, String>(0))
+                    .optional()?,
+            );
+        }
+        _ => {}
+    }
+    let mut node = conn.prepare_cached("SELECT admit_event_id,acl_event_id,transport_event_id,last_event_id,root_admit_event_id,root_epoch,revoked,expires_at FROM gov_nodes WHERE node_id=?")?;
+    for id in subjects {
+        let mut rows = node.query([&id])?;
+        let row = rows
+            .next()?
+            .ok_or_else(|| Error::conflict("missing admission proof subject"))?;
+        if nodes.contains(&id.as_str())
+            && (row.get::<_, bool>(6)?
+                || row
+                    .get::<_, Option<i64>>(7)?
+                    .is_some_and(|t| t <= crate::utc::now_ms()))
+        {
+            return Err(Error::forbidden(
+                "admission proof subject is revoked or expired",
+            ));
+        }
+        for i in 0..5 {
+            ids.extend(row.get::<_, Option<String>>(i)?);
+        }
+        epochs.insert(row.get(5)?);
+    }
+    let mut signer = conn.prepare_cached("SELECT a.granted_root_seq,a.revoked_root_seq FROM gov_events e JOIN gov_admins a ON a.admin_key_id=e.signer_id WHERE e.event_id=? AND e.signer_kind<>'root'")?;
+    for id in &ids {
+        if let Some((grant, revoke)) = signer
+            .query_row([id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+            .optional()?
+        {
+            epochs.insert(grant);
+            epochs.extend(revoke);
         }
     }
-
-    Ok(proof)
+    let mut root = conn.prepare_cached("SELECT event_id FROM gov_events WHERE cluster_id=? AND signer_kind='root' AND signer_id='root' AND signer_seq=? ORDER BY event_id LIMIT 1")?;
+    for epoch in epochs.into_iter().filter(|&seq| seq > 0) {
+        ids.insert(root.query_row((cluster_id, epoch), |r| r.get(0))?);
+    }
+    let mut event = conn.prepare_cached("SELECT event_id,body_bytes,sig_alg,sig_bytes FROM gov_events WHERE event_id=? AND cluster_id=?")?;
+    ids.into_iter()
+        .map(|id| Ok(event.query_row((id, cluster_id), signed_gov_event_from_row)?))
+        .collect()
 }
 
 fn row_to_gov_node(r: &rusqlite::Row<'_>) -> rusqlite::Result<GovNodeRecord> {

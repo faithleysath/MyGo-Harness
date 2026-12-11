@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 mod index;
-pub(crate) use index::{clear_scope, leaves, summary};
+pub(crate) use index::{leaves, summary};
 
 struct Projection {
     scope: &'static str,
@@ -353,17 +353,42 @@ pub(crate) fn payload(
     Ok(p.row(conn, keys)?.map(|raw| (p.kind.into(), raw)))
 }
 
-// Called only on explicit import into a new membership. Reproject the current rows.
-pub(crate) fn restore_scope(conn: &Connection, scope: &str) -> Result<()> {
-    for (id, p) in PROJECTIONS
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.scope == scope)
-    {
-        conn.prepare_cached("INSERT INTO sync_dirty SELECT ?, json_remove(item_key,'$[0]') FROM sync_excluded WHERE scope=? AND json_extract(item_key,'$[0]')=? ON CONFLICT DO NOTHING")?.execute(params![id as i64,scope,p.table])?;
+// Decide publication from source keys, including rows that currently have no wire payload.
+// A later edit can make such a row publishable (e.g. adding a provider secret).
+pub(crate) fn initialize(conn: &Connection, shared: &[&str]) -> Result<()> {
+    install(conn)?;
+    for (id, p) in PROJECTIONS.iter().enumerate() {
+        let (table, keys) = (p.table, p.keys);
+        if shared.contains(&p.scope) {
+            conn.execute(
+                &format!(
+                    "INSERT INTO sync_dirty SELECT ?,json_array({keys}) FROM {table} WHERE {}",
+                    p.filter
+                ),
+                [id as i64],
+            )?;
+        } else {
+            conn.execute(
+                &format!(
+                    "INSERT INTO sync_excluded SELECT ?,json_array('{table}',{keys}) FROM {table} WHERE true ON CONFLICT DO NOTHING"
+                ),
+                [p.scope],
+            )?;
+        }
     }
-    conn.execute("DELETE FROM sync_excluded WHERE scope=?", [scope])?;
-    flush(conn)
+    Ok(())
+}
+
+pub(crate) fn reset(conn: &Connection) -> Result<()> {
+    let names = conn
+        .prepare("SELECT name FROM sqlite_temp_schema WHERE type='trigger' AND name GLOB 'sync_*'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for name in names {
+        conn.execute_batch(&format!("DROP TRIGGER temp.{name}"))?;
+    }
+    conn.execute_batch("DROP TABLE IF EXISTS temp.sync_dirty; DELETE FROM sync_digests; DELETE FROM sync_prefixes; DELETE FROM sync_excluded")?;
+    Ok(())
 }
 
 // Triggers capture the affected object keys, including remote merges and bulk writes. The
@@ -381,9 +406,16 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
         }
         install_triggers(conn, id, p.table, p.keys, &columns)?;
         install_owner_guard(conn, id, p)?;
-        if matches!(p.table, "inbox" | "messages" | "runs") {
-            conn.execute_batch(&format!("CREATE TEMP TRIGGER sync_membership_{id} AFTER UPDATE OF cluster_id ON main.local_node WHEN NEW.cluster_id<>OLD.cluster_id BEGIN
-                INSERT INTO sync_dirty SELECT {id},json_remove(item_key,'$[0]') FROM sync_digests WHERE scope='{}' AND json_extract(item_key,'$[0]')='{}' ON CONFLICT DO NOTHING; END",p.scope,p.table))?;
+        if p.table == "blob_refs" {
+            // Media refs can be inserted before their message or inbox row in the same transaction.
+            // When the owner inherits privacy, cover those earlier refs as well.
+            let refs = "FROM blob_refs WHERE owner_id=json_extract(NEW.item_key,'$[1]') AND
+                owner_kind=CASE json_extract(NEW.item_key,'$[0]') WHEN 'messages' THEN 'message_part'
+                    WHEN 'inbox' THEN 'inbox_part' WHEN 'input_plans' THEN 'plan' WHEN 'snapshots' THEN 'snapshot' END";
+            conn.execute_batch(&format!("CREATE TEMP TRIGGER sync_private_media AFTER INSERT ON main.sync_excluded
+                WHEN NEW.scope='workspace' AND json_extract(NEW.item_key,'$[0]') IN ('messages','inbox','input_plans','snapshots') BEGIN
+                INSERT INTO sync_dirty SELECT {id},json_array(owner_kind,owner_id,slot) {refs} ON CONFLICT DO NOTHING;
+                INSERT INTO sync_excluded SELECT 'workspace',json_array('blob_refs',owner_kind,owner_id,slot) {refs} ON CONFLICT DO NOTHING; END"))?;
         }
         if p.table == "mcp_servers" {
             install_triggers(
@@ -453,7 +485,8 @@ fn install_owner_guard(conn: &Connection, id: usize, p: &Projection) -> Result<(
         .join(",");
     for event in ["INSERT", "UPDATE"] {
         conn.execute_batch(&format!("CREATE TEMP TRIGGER sync_private_{id}_{event} AFTER {event} ON main.{table} WHEN EXISTS(SELECT 1 FROM sync_excluded WHERE scope='{scope}' AND item_key IN ({owners})) BEGIN
-            INSERT INTO sync_excluded VALUES('{domain}',json_array('{table}',{keys})) ON CONFLICT DO NOTHING; END",table=p.table,domain=p.scope))?;
+            INSERT INTO sync_excluded VALUES('{domain}',json_array('{table}',{keys})) ON CONFLICT DO NOTHING;
+            INSERT INTO sync_dirty VALUES({id},json_array({keys})) ON CONFLICT DO NOTHING; END",table=p.table,domain=p.scope))?;
     }
     Ok(())
 }

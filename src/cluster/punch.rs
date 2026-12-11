@@ -2693,12 +2693,13 @@ impl Nat4DirectHub {
 
         // Spawn lightweight per-socket listeners pushing valid control packets to one bounded channel.
         let punch_cancel = cancel.child_token();
+        let mut punch_tasks = tokio::task::JoinSet::new();
         let (hit_tx, mut hit_rx) = mpsc::channel::<(usize, u8, SocketAddr)>(128);
         for (slot, sock) in sockets.iter().enumerate() {
             let s = sock.clone();
             let tx = hit_tx.clone();
             let pc = punch_cancel.clone();
-            tokio::spawn(async move {
+            punch_tasks.spawn(async move {
                 let mut buf = [0u8; 64];
                 loop {
                     let recv = tokio::select! {
@@ -2728,7 +2729,7 @@ impl Nat4DirectHub {
         let tx_peer = peer.clone();
         let tx_aff = affinity.clone();
         let tx_hub = self.clone();
-        tokio::spawn(async move {
+        punch_tasks.spawn(async move {
             run_strategy_tx(
                 &tx_hub,
                 strategy,
@@ -2835,6 +2836,7 @@ impl Nat4DirectHub {
 
         // Stop all temporary listener & transmitter tasks immediately.
         punch_cancel.cancel();
+        punch_tasks.shutdown().await;
 
         let Some((win_slot, remote)) = locked else {
             if !cancel.is_cancelled() && own.kind == Nat4WireKind::Stepped {

@@ -176,10 +176,10 @@ async fn lookup_host_ips(host: &str, port: u16) -> Vec<SocketAddr> {
     v6
 }
 
-fn system_nameservers(local_only: bool) -> Vec<SocketAddr> {
+async fn system_nameservers(local_only: bool) -> Vec<SocketAddr> {
     let mut servers = Vec::new();
     #[cfg(unix)]
-    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
+    if let Ok(content) = tokio::fs::read_to_string("/etc/resolv.conf").await {
         for line in content.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             let mut parts = line.split_whitespace();
@@ -260,7 +260,7 @@ fn windows_nameservers() -> Vec<SocketAddr> {
 }
 
 async fn query_srv_records(name: &str, local_only: bool) -> Vec<SrvRecord> {
-    let servers = system_nameservers(local_only);
+    let servers = system_nameservers(local_only).await;
     if servers.is_empty() {
         return Vec::new();
     }
