@@ -788,6 +788,7 @@ const ZH = {
   "Disable admin": "停用管理员",
   "Emergency override": "主密钥强制处置",
   "Preparing…": "生成中…",
+  "Replace the existing admin key for this cluster": "替换本机已有的该集群管理员密钥",
   "Generate request": "生成申请码",
   "Admin request code": "管理员申请码",
   "Paste request code": "粘贴申请码",

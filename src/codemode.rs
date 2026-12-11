@@ -20,7 +20,7 @@ mod windows;
 pub(crate) use windows::{JobProcess, spawn_stdio_in_job};
 
 /// Internal daemon/service markers that must not leak into user commands spawned via `proc.exec`.
-const STRIPPED_ENV: &[&str] = &[
+pub(crate) const STRIPPED_ENV: &[&str] = &[
     "MYGO_DAEMON_CHILD",
     "MYGO_SERVICE_CHILD",
     "MYGO_LAUNCHER_RESTART",

@@ -1228,11 +1228,6 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
 async fn dispatch_ext_http_request(ctx: &ExtHostContext, args: Value) -> Result<Value> {
     ctx.require_perm("http.outbound")?;
     let url = req_str(&args, "url", "http.request")?;
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err(Error::bad(
-            "http.request url must start with http:// or https://",
-        ));
-    }
     let method_str = args
         .get("method")
         .and_then(Value::as_str)
@@ -1247,13 +1242,13 @@ async fn dispatch_ext_http_request(ctx: &ExtHostContext, args: Value) -> Result<
         .unwrap_or(15_000)
         .clamp(500, 30_000);
 
-    let mut req = ctx
-        .app
-        .client
-        .request(method, url)
-        .timeout(Duration::from_millis(timeout_ms));
+    let mut req =
+        crate::outbound::public_request(method, url)?.timeout(Duration::from_millis(timeout_ms));
     if let Some(headers) = args.get("headers").and_then(Value::as_object) {
         for (k, v) in headers {
+            if k.eq_ignore_ascii_case("host") {
+                return Err(Error::bad("outbound Host header is reserved"));
+            }
             if let Some(sv) = v.as_str() {
                 req = req.header(k.as_str(), sv);
             }

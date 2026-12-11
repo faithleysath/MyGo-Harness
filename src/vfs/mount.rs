@@ -379,6 +379,7 @@ fn apply_scan(
     baseline: MountBaseline,
     scan: Scan,
     changed: BTreeMap<String, ResolvedBlobRef>,
+    author: &str,
 ) -> Result<VfsSyncBackReport> {
     let mut out = VfsSyncBackReport {
         skipped: scan.skipped,
@@ -490,7 +491,7 @@ fn apply_scan(
                     Some(&fresh),
                     &json!({}),
                     &fresh.mime_type,
-                    crate::media::LOCAL_PRINCIPAL,
+                    author,
                 )?;
                 out.written += 1;
             }
@@ -511,7 +512,7 @@ fn apply_scan(
                 Some(&fresh),
                 &json!({}),
                 &fresh.mime_type,
-                crate::media::LOCAL_PRINCIPAL,
+                author,
             )?;
             out.written += 1;
         }
@@ -524,6 +525,7 @@ pub async fn sync_back_mount(
     raw: &str,
     dir: &Path,
     baseline: MountBaseline,
+    author: String,
 ) -> Result<VfsSyncBackReport> {
     let permit = SCANS
         .acquire()
@@ -580,7 +582,7 @@ pub async fn sync_back_mount(
     app.db
         .write(
             move |tx| {
-                let report = apply_scan(tx, path, baseline, scan, changed)?;
+                let report = apply_scan(tx, path, baseline, scan, changed, &author)?;
                 tx.prepare_cached(
                     "DELETE FROM blob_refs WHERE owner_kind='in_flight' AND owner_id=?",
                 )?

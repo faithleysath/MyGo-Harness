@@ -32,6 +32,7 @@ mod mcp;
 mod media;
 mod model;
 mod observability;
+mod outbound;
 mod plans;
 mod pricing;
 mod resources;
@@ -1243,22 +1244,22 @@ async fn serve(
         signal,
     } = started;
     tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => return Ok(result?),
-        result = signal => result?,
-    }
-    let (workers, http) = tokio::join!(
-        app.shutdown(),
-        tokio::time::timeout(Duration::from_secs(6), server)
-    );
+    let (exit, workers) = tokio::select! {
+        result = &mut server => (result, app.shutdown().await),
+        signal_result = signal => {
+            let (workers, http) = tokio::join!(app.shutdown(), tokio::time::timeout(Duration::from_secs(6), server));
+            (signal_result.and(http.unwrap_or(Ok(()))), workers)
+        }
+    };
     app.cluster.shutdown().await;
+    let mark = app
+        .db
+        .flush_wal_mark()
+        .await
+        .inspect_err(|err| tracing::warn!(%err, "final WAL sentinel mark failed on shutdown"));
+    exit?;
     workers?;
-    if let Err(err) = app.db.flush_wal_mark().await {
-        tracing::warn!(%err, "final WAL sentinel mark failed on shutdown");
-    }
-    if let Ok(result) = http {
-        result?;
-    }
+    mark?;
     Ok(())
 }
 

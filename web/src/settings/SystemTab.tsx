@@ -1,6 +1,6 @@
 import type { ComponentChildren, TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { apiFetch, errorMessage, formatBytesCompact, formatDuration, formatUptime, getRuntime } from "../api.ts";
+import { PROXIED_NODE_ID, apiFetch, errorMessage, formatBytesCompact, formatDuration, formatUptime, getRuntime } from "../api.ts";
 import {
   checkForUpdates,
   refreshSystemInfo,
@@ -65,7 +65,7 @@ function SoftwareUpdatesPanel({
   };
 
   useEffect(() => {
-    void loadSettings();
+    if (!PROXIED_NODE_ID) void loadSettings();
     void refreshSystemInfo();
   }, []);
 
@@ -168,7 +168,7 @@ function SoftwareUpdatesPanel({
             <span class="pill mono">{systemInfo.os}/{systemInfo.arch}</span>
           </div>
           <div class="row gap-1" style="flex-wrap:wrap">
-            {systemInfo.can_restart ? (
+            {!PROXIED_NODE_ID && (systemInfo.can_restart ? (
               confirmRestart ? (
                 <InlineConfirm
                   confirmLabel={t("Restart")}
@@ -196,7 +196,7 @@ function SoftwareUpdatesPanel({
               )
             ) : (
               <span class="muted small">{t("Managed service required for web restart")}</span>
-            )}
+            ))}
           </div>
         </div>
       )}
@@ -239,7 +239,7 @@ function SoftwareUpdatesPanel({
                   <Icon n="external" s={11} />
                 </a>
               )}
-              {systemInfo?.can_update && latest.has_asset && (
+              {!PROXIED_NODE_ID && systemInfo?.can_update && latest.has_asset && (
                 confirmUpdate ? (
                   <InlineConfirm
                     confirmLabel={systemInfo.can_restart ? t("Update & restart") : t("Install update")}
@@ -279,7 +279,7 @@ function SoftwareUpdatesPanel({
         </div>
       )}
 
-      <details class="release-settings-details">
+      {!PROXIED_NODE_ID && <details class="release-settings-details">
         <summary class="release-settings-summary">
           <Icon n="chevron" s={12} cls="chev" />
           <span>{t("Release channel & source")}</span>
@@ -332,7 +332,7 @@ function SoftwareUpdatesPanel({
             </form>
           )}
         </div>
-      </details>
+      </details>}
     </section>
   );
 }

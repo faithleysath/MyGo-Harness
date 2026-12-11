@@ -36,7 +36,7 @@ export interface ExtFrameProps {
 function rewriteSdkImportMap(html: string, extId: string, proof: string, origin: string): string {
   const sdkRoot = `${origin}/ui/ext-sdk/`;
   const patched = html.replaceAll("./__mygo_sdk/", () => sdkRoot);
-  const bootstrap = `<meta http-equiv="Content-Security-Policy" content="base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; connect-src 'none'; script-src 'unsafe-inline' ${sdkRoot}">
+  const bootstrap = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; connect-src 'none'; script-src 'unsafe-inline' ${sdkRoot}">
 <script>window.__MYGO_EXT_BOOT__={extId:${JSON.stringify(extId)},apiBase:${JSON.stringify(API_BASE)},port:new Promise(resolve=>{
   function receive(event){
     if(event.source!==parent || event.origin!==${JSON.stringify(origin)} || event.data?.type!=='mygo:ext-port' || event.ports.length!==1)return;

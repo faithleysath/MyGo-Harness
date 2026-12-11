@@ -775,7 +775,11 @@ impl CapServer {
             self.handle_proc_call(
                 args,
                 data,
-                (caller_sessions_r, caller_sessions_w),
+                (
+                    caller_sessions_r,
+                    caller_sessions_w,
+                    super::peer_media_principal(&from_peer),
+                ),
                 send,
                 recv,
                 call_cancel,
@@ -839,7 +843,11 @@ impl CapServer {
         &self,
         args: Value,
         stdin: Option<PermittedBytes>,
-        (caller_sessions_r, caller_sessions_w): (bool, bool),
+        (caller_sessions_r, caller_sessions_w, principal): (
+            bool,
+            bool,
+            crate::media::MediaPrincipal,
+        ),
         mut send: SendStream,
         mut recv: RecvStream,
         call_cancel: CancellationToken,
@@ -1005,7 +1013,8 @@ impl CapServer {
         match result {
             Ok(mut val) => {
                 if let Err(e) =
-                    cm_io::finalize_vfs_mount(&self.app, mount, &mut val, &call_cancel).await
+                    cm_io::finalize_vfs_mount(&self.app, principal.0, mount, &mut val, &call_cancel)
+                        .await
                 {
                     Self::send_err(&mut send, e).await;
                     return;

@@ -479,6 +479,7 @@ fn default_ticket_preset() -> AclPreset {
 }
 
 async fn create_ticket(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<CreateTicketBody>,
 ) -> Result<Response> {
@@ -508,6 +509,7 @@ struct CreateGrantBody {
 }
 
 async fn create_grant(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<CreateGrantBody>,
 ) -> Result<Response> {
@@ -589,6 +591,7 @@ fn resolve_expires_at(
 }
 
 async fn update_node_acl(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Path(node_id): Path<String>,
     Json(body): Json<UpdateNodeAclBody>,
@@ -610,6 +613,7 @@ struct RevokeNodeBody {
 }
 
 async fn revoke_node(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Path(node_id): Path<String>,
     Json(body): Json<RevokeNodeBody>,
@@ -624,19 +628,22 @@ async fn revoke_node(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrepareAdminBody {
+    #[serde(default)]
+    force: bool,
     admin_passphrase: String,
     cluster_id: Option<String>,
     label: Option<String>,
 }
 
 async fn prepare_admin(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<PrepareAdminBody>,
 ) -> Result<Response> {
     let passphrase = Zeroizing::new(body.admin_passphrase);
     let outcome = app
         .cluster
-        .prepare_admin_vault(passphrase, body.cluster_id, body.label)
+        .prepare_admin_vault(passphrase, body.cluster_id, body.label, body.force)
         .await?;
     Ok(no_store_json(StatusCode::CREATED, outcome))
 }

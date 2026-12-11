@@ -46,7 +46,7 @@ export function setUnauthorizedHandler(fn: () => void): void {
 export function getToken(): string {
   if (hashToken !== undefined) return hashToken;
   try {
-    return localStorage.getItem(TOKEN_KEY) || "";
+    return sessionStorage.getItem(TOKEN_KEY) || "";
   } catch {
     return "";
   }
@@ -55,14 +55,15 @@ export function getToken(): string {
 export function setToken(token: string): void {
   hashToken = undefined;
   try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
+    if (token) sessionStorage.setItem(TOKEN_KEY, token);
+    else sessionStorage.removeItem(TOKEN_KEY);
   } catch {
-    if (token) hashToken = token;
+    hashToken = token;
   }
 }
 
 export function consumeHashToken(): void {
+  try { localStorage.removeItem(TOKEN_KEY); } catch {}
   const params = new URLSearchParams(location.hash.slice(1));
   if (!params.has("token")) return;
   hashToken = params.get("token") || "";
@@ -73,12 +74,6 @@ export function consumeHashToken(): void {
 
 export function persistHashToken(): void {
   if (hashToken) setToken(hashToken);
-}
-
-export function discardHashToken(): boolean {
-  if (hashToken === undefined) return false;
-  hashToken = "";
-  return true;
 }
 
 export function makeIdempotencyKey(): string {

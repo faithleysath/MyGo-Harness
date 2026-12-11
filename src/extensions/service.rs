@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     future::Future,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +45,7 @@ pub struct ServiceStatusView {
 }
 
 struct RunningService {
+    instance_id: u64,
     delegation: Arc<crate::delegation::DelegationContext>,
     ext_id: String,
     name: String,
@@ -78,14 +82,23 @@ impl RunningService {
 type ServiceRegistryMap = HashMap<(String, String), Arc<Mutex<RunningService>>>;
 
 #[derive(Default)]
+struct ServiceRegistry {
+    entries: ServiceRegistryMap,
+    // Replaced/stopping processes still consume quota until their process group is reaped.
+    live: HashMap<u64, String>,
+}
+
+#[derive(Default)]
 pub struct ServiceManager {
-    services: Mutex<ServiceRegistryMap>,
+    services: Mutex<ServiceRegistry>,
+    sequence: AtomicU64,
 }
 
 impl ServiceManager {
     pub fn list(&self, ext_id: Option<&str>) -> Vec<ServiceStatusView> {
         let map = self.services.lock().unwrap();
         let mut out: Vec<_> = map
+            .entries
             .iter()
             .filter(|((eid, _), _)| ext_id.is_none_or(|filter| eid == filter))
             .map(|(_, entry)| entry.lock().unwrap().view())
@@ -96,7 +109,7 @@ impl ServiceManager {
 
     pub fn status(&self, ext_id: &str, name: &str) -> Option<ServiceStatusView> {
         let map = self.services.lock().unwrap();
-        let entry = map.get(&(ext_id.to_owned(), name.to_owned()))?;
+        let entry = map.entries.get(&(ext_id.to_owned(), name.to_owned()))?;
         Some(entry.lock().unwrap().view())
     }
 
@@ -104,6 +117,7 @@ impl ServiceManager {
         let tx = {
             let map = self.services.lock().unwrap();
             let entry = map
+                .entries
                 .get(&(ext_id.to_owned(), name.to_owned()))
                 .ok_or_else(|| Error::bad(format!("service {ext_id}/{name} is not running")))?;
             let s = entry.lock().unwrap();
@@ -127,6 +141,7 @@ impl ServiceManager {
             .services
             .lock()
             .unwrap()
+            .entries
             .remove(&(ext_id.to_owned(), name.to_owned()));
         if let Some(entry) = removed {
             entry.lock().unwrap().stop();
@@ -141,6 +156,7 @@ impl ServiceManager {
             .services
             .lock()
             .unwrap()
+            .entries
             .values()
             .filter_map(|entry| {
                 let s = entry.lock().unwrap();
@@ -166,6 +182,7 @@ impl ServiceManager {
     pub fn stop_ext(&self, ext_id: &str) -> usize {
         let entries: Vec<_> = {
             let mut map = self.services.lock().unwrap();
+            let map = &mut map.entries;
             let keys: Vec<_> = map
                 .keys()
                 .filter(|(eid, _)| eid == ext_id)
@@ -185,6 +202,7 @@ impl ServiceManager {
             .services
             .lock()
             .unwrap()
+            .entries
             .drain()
             .map(|(_, v)| v)
             .collect();
@@ -200,6 +218,17 @@ impl ServiceManager {
         name: String,
         spec: StartServiceSpec,
     ) -> Result<Value> {
+        let declaration = ext
+            .manifest
+            .services
+            .iter()
+            .find(|service| service.name == name)
+            .ok_or_else(|| Error::bad("service is not declared in the extension manifest"))?;
+        let pin = if ext.pin_node_id.is_empty() {
+            declaration.default_pin_node.as_deref().unwrap_or("")
+        } else {
+            &ext.pin_node_id
+        };
         let parent = crate::delegation::current()?;
         let ctx = if matches!(&parent.actor,crate::delegation::ActorKind::Extension{ext_id,content_hash,..} if ext_id==&ext.id && content_hash==&ext.actual_hash)
         {
@@ -214,7 +243,7 @@ impl ServiceManager {
         };
         crate::delegation::scope(
             ctx,
-            self.start_authorized(app, ext.id.clone(), &ext.pin_node_id, name, spec),
+            self.start_authorized(app, ext.id.clone(), pin, name, spec),
         )
         .await
     }
@@ -243,17 +272,6 @@ impl ServiceManager {
             }));
         }
 
-        // Stop existing service with same key first
-        self.stop(&ext_id, &name);
-
-        {
-            let map = self.services.lock().unwrap();
-            let ext_count = map.keys().filter(|(eid, _)| eid == &ext_id).count();
-            if ext_count >= MAX_SERVICES_PER_EXT || map.len() >= MAX_TOTAL_SERVICES {
-                return Err(Error::bad("managed service quota reached"));
-            }
-        }
-
         let cwd = match spec.cwd {
             Some(ref c) if !c.is_empty() => PathBuf::from(c),
             _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -269,49 +287,71 @@ impl ServiceManager {
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>(64);
         let started_at = crate::utc::now_ms();
 
-        #[cfg(unix)]
-        let pid = self
-            .spawn_unix(
-                app.clone(),
-                ext_id.clone(),
-                name.clone(),
-                spec.clone(),
-                cwd,
-                cancel.clone(),
-                stdin_rx,
-            )
-            .await?;
-
-        #[cfg(windows)]
-        let pid = self
-            .spawn_windows(
-                app.clone(),
-                ext_id.clone(),
-                name.clone(),
-                spec.clone(),
-                cwd,
-                cancel.clone(),
-                stdin_rx,
-            )
-            .await?;
-
+        let instance_id = self
+            .sequence
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::internal("service instance IDs exhausted"))?;
+        let key = (ext_id.clone(), name.clone());
         let entry = Arc::new(Mutex::new(RunningService {
+            instance_id,
             delegation: crate::delegation::current()?,
             ext_id: ext_id.clone(),
             name: name.clone(),
             program: spec.program.clone(),
-            pid,
+            pid: None,
             started_at,
             running: true,
             events_emitted: 0,
             last_error: None,
-            cancel,
+            cancel: cancel.clone(),
             stdin_tx,
         }));
         {
             let mut map = self.services.lock().unwrap();
-            map.insert((ext_id.clone(), name.clone()), entry);
+            if map.live.len() >= MAX_TOTAL_SERVICES
+                || map.live.values().filter(|id| *id == &ext_id).count() >= MAX_SERVICES_PER_EXT
+            {
+                return Err(Error::bad("managed service quota reached"));
+            }
+            // Keep stopped status available until space is needed for another entry.
+            if map.entries.len() >= MAX_TOTAL_SERVICES && !map.entries.contains_key(&key) {
+                map.entries.retain(|_, entry| entry.lock().unwrap().running);
+            }
+            map.live.insert(instance_id, ext_id.clone());
+            if let Some(old) = map.entries.insert(key.clone(), entry.clone()) {
+                old.lock().unwrap().stop();
+            }
         }
+        // The worker owns spawn and cleanup even when the requesting future is dropped.
+        let manager = self.clone();
+        let service_app = app.clone();
+        let pid = app
+            .workers
+            .spawn(crate::delegation::inherit(async move {
+                let result = manager
+                    .spawn_child(service_app, entry.clone(), spec, cwd, cancel, stdin_rx)
+                    .await;
+                match result {
+                    Ok(pid) => {
+                        entry.lock().unwrap().pid = pid;
+                        Ok(pid)
+                    }
+                    Err(err) => {
+                        let mut map = manager.services.lock().unwrap();
+                        map.live.remove(&instance_id);
+                        if map
+                            .entries
+                            .get(&key)
+                            .is_some_and(|e| e.lock().unwrap().instance_id == instance_id)
+                        {
+                            map.entries.remove(&key);
+                        }
+                        Err(err)
+                    }
+                }
+            }))
+            .await
+            .map_err(|e| Error::internal(e.to_string()))??;
 
         Ok(json!({
             "started": true,
@@ -329,8 +369,7 @@ impl ServiceManager {
     fn spawn_service_pump<W, R1, R2, F, Fut>(
         self: &Arc<Self>,
         app: App,
-        ext_id: String,
-        name: String,
+        instance: Arc<Mutex<RunningService>>,
         cancel: CancellationToken,
         mut stdin_rx: mpsc::Receiver<String>,
         mut stdin: W,
@@ -344,6 +383,10 @@ impl ServiceManager {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        let (ext_id, name) = {
+            let s = instance.lock().unwrap();
+            (s.ext_id.clone(), s.name.clone())
+        };
         let mgr = Arc::clone(self);
         app.workers.clone().spawn(crate::delegation::inherit(async move {
             let stdin_cancel = cancel.clone();
@@ -400,9 +443,7 @@ impl ServiceManager {
                                 }
                                 let payload: Value = serde_json::from_str(trimmed)
                                     .unwrap_or_else(|_| json!({ "line": trimmed }));
-                                if let Some(entry) = mgr.services.lock().unwrap().get(&(ext_id.clone(), name.clone())).cloned() {
-                                    entry.lock().unwrap().events_emitted += 1;
-                                }
+                                instance.lock().unwrap().events_emitted += 1;
                                 let ev = json!({
                                     "type": "service.message",
                                     "service": name,
@@ -416,9 +457,7 @@ impl ServiceManager {
                             }
                             Ok(None) => break,
                             Err(e) => {
-                                if let Some(entry) = mgr.services.lock().unwrap().get(&(ext_id.clone(), name.clone())).cloned() {
-                                    entry.lock().unwrap().last_error = Some(e.to_string());
-                                }
+                                instance.lock().unwrap().last_error = Some(e.to_string());
                                 break;
                             }
                         }
@@ -431,22 +470,21 @@ impl ServiceManager {
             stderr_task.abort();
             cleanup().await;
 
-            if let Some(entry) = mgr.services.lock().unwrap().get(&(ext_id, name)).cloned() {
-                entry.lock().unwrap().running = false;
+            let instance_id = instance.lock().unwrap().instance_id;
+            let mut registry = mgr.services.lock().unwrap();
+            registry.live.remove(&instance_id);
+            if let Some(current) = registry.entries.get(&(ext_id, name)) {
+                let mut current = current.lock().unwrap();
+                if current.instance_id == instance_id { current.running = false; }
             }
         }));
     }
 
     #[cfg(unix)]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Unix service spawner passes app, extension metadata, command spec, and lifecycle handles"
-    )]
-    async fn spawn_unix(
+    async fn spawn_child(
         self: &Arc<Self>,
         app: App,
-        ext_id: String,
-        name: String,
+        instance: Arc<Mutex<RunningService>>,
         spec: StartServiceSpec,
         cwd: PathBuf,
         cancel: CancellationToken,
@@ -455,10 +493,17 @@ impl ServiceManager {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
-        let prog = spec.program.clone();
-        let args = spec.args.clone();
-        let env_map = spec.env.clone();
+        let StartServiceSpec {
+            program: prog,
+            args,
+            env: env_map,
+            ..
+        } = spec;
+        let starting = cancel.clone();
         let (mut child, watcher) = tokio::task::spawn_blocking(move || -> Result<_> {
+            if starting.is_cancelled() {
+                return Err(Error::conflict("service start cancelled"));
+            }
             let watcher = crate::codemode::try_watcher();
             let mut cmd = Command::new(&prog);
             cmd.args(&args)
@@ -469,6 +514,9 @@ impl ServiceManager {
                 .process_group(watcher.as_ref().map_or(0, |w| w.group_raw()));
             for (k, v) in env_map {
                 cmd.env(k, v);
+            }
+            for name in crate::codemode::STRIPPED_ENV {
+                cmd.env_remove(name);
             }
             let child = cmd
                 .spawn()
@@ -483,38 +531,25 @@ impl ServiceManager {
             .as_ref()
             .map_or_else(|| rustix::process::Pid::from_child(&child), |w| w.group());
 
-        let stdin_raw = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::internal("missing child stdin"))?;
-        let stdout_raw = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::internal("missing child stdout"))?;
-        let stderr_raw = child
-            .stderr
-            .take()
-            .ok_or_else(|| Error::internal("missing child stderr"))?;
-
-        fn to_tokio_pipe<F: std::os::fd::AsRawFd>(f: &F) -> std::io::Result<()> {
-            // SAFETY: `f` is borrowed for the duration of this call, keeping its raw fd valid.
-            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(f.as_raw_fd()) };
-            let flags = rustix::fs::fcntl_getfl(fd)?;
-            rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)?;
-            Ok(())
-        }
-        to_tokio_pipe(&stdin_raw)?;
-        to_tokio_pipe(&stdout_raw)?;
-        to_tokio_pipe(&stderr_raw)?;
-
-        let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_raw.into())?;
-        let stdout = tokio::net::unix::pipe::Receiver::from_owned_fd(stdout_raw.into())?;
-        let stderr = tokio::net::unix::pipe::Receiver::from_owned_fd(stderr_raw.into())?;
+        let pipes = (|| -> std::io::Result<_> {
+            // All three handles were requested with Stdio::piped at spawn.
+            Ok((
+                tokio::process::ChildStdin::from_std(child.stdin.take().expect("piped stdin"))?,
+                tokio::process::ChildStdout::from_std(child.stdout.take().expect("piped stdout"))?,
+                tokio::process::ChildStderr::from_std(child.stderr.take().expect("piped stderr"))?,
+            ))
+        })();
+        let (stdin, stdout, stderr) = match pipes {
+            Ok(pipes) => pipes,
+            Err(err) => {
+                let _ = crate::codemode::reap_group(child, pgid, watcher).await;
+                return Err(err.into());
+            }
+        };
 
         self.spawn_service_pump(
             app,
-            ext_id,
-            name,
+            instance,
             cancel,
             stdin_rx,
             stdin,
@@ -528,15 +563,10 @@ impl ServiceManager {
     }
 
     #[cfg(windows)]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Windows service spawner passes app, extension metadata, command spec, and lifecycle handles"
-    )]
-    async fn spawn_windows(
+    async fn spawn_child(
         self: &Arc<Self>,
         app: App,
-        ext_id: String,
-        name: String,
+        instance: Arc<Mutex<RunningService>>,
         spec: StartServiceSpec,
         cwd: PathBuf,
         cancel: CancellationToken,
@@ -547,16 +577,20 @@ impl ServiceManager {
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-        let (job, stdin, stdout, stderr) =
+        let starting = cancel.clone();
+        let (job, stdout, stdin, stderr) = tokio::task::spawn_blocking(move || {
+            if starting.is_cancelled() {
+                return Err(Error::conflict("service start cancelled"));
+            }
             crate::codemode::spawn_stdio_in_job(&spec.program, &spec.args, &cwd, env_entries)
-                .map_err(|e| {
-                    Error::bad(format!("failed to spawn service {}: {e}", spec.program))
-                })?;
+                .map_err(|e| Error::bad(format!("failed to spawn service {}: {e}", spec.program)))
+        })
+        .await
+        .map_err(|e| Error::internal(format!("service spawn task failed: {e}")))??;
 
         self.spawn_service_pump(
             app,
-            ext_id,
-            name,
+            instance,
             cancel,
             stdin_rx,
             stdin,

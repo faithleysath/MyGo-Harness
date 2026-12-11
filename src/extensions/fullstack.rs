@@ -28,6 +28,12 @@ pub fn routes() -> Router<App> {
         .route("/ext/{ext_id}/ui", get(handle_ext_ui_root))
         .route("/ext/{ext_id}/ui/", get(handle_ext_ui_root))
         .route("/ext/{ext_id}/ui/{*path}", get(handle_ext_ui))
+        .route_layer(axum::middleware::map_response(|mut response: Response| async move {
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
+            headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            response
+        }))
 }
 
 async fn handle_ext_api_root(
@@ -158,13 +164,15 @@ async fn dispatch_ext_api(
     let mut has_ct = false;
     if let Some(hdrs) = resp_headers {
         for (k, v) in hdrs {
-            if k.eq_ignore_ascii_case("content-type") {
-                has_ct = true;
-            }
-            if let (Ok(hn), Some(vs)) = (HeaderName::from_bytes(k.as_bytes()), v.as_str())
-                && let Ok(hv) = HeaderValue::from_str(vs)
+            if let (Ok(name), Some(value)) = (HeaderName::from_bytes(k.as_bytes()), v.as_str())
+                && matches!(
+                    name.as_str(),
+                    "content-type" | "content-language" | "etag" | "last-modified" | "retry-after"
+                )
+                && let Ok(value) = HeaderValue::from_str(value)
             {
-                builder = builder.header(hn, hv);
+                has_ct |= name == header::CONTENT_TYPE;
+                builder = builder.header(name, value);
             }
         }
     }

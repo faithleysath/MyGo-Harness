@@ -68,7 +68,7 @@ const LABEL_PARAM_DESC: &str =
     "Optional short name shown in task lists and lease warnings (up to 256 bytes).";
 const TRIGGER_CODE_PARAM_DESC: &str = concat!(
     "Optional one-shot nonempty async JS body up to 256 KiB (omit when simply waiting for task completion/events). ",
-    "Same runtime as codemode (vfs, cluster.nodes/node, task.list/status, branch.id/directoryId, URL, URLSearchParams, atob, btoa, sleep; no branch.emit, task.detach, task.kill, or task.renew; task.id is null). ",
+    "Read-only host operations: VFS and filesystem reads, cluster.nodes, mcp.servers, task.list/status, and GET or HEAD HTTP/MyGo requests. task.id is null. ",
     "Not a periodic callback: returning any value (including null/undefined) or reaching the end wakes immediately with reason 'trigger', return value, and console output—write your own loop to poll a custom condition. ",
     "Keep side-effect-free (never recovered or replayed if interrupted). ",
     "Example: while (true) { const s = await task.status('cm_01h455vb4pex5vsknk084sn02q'); if (s.running_commands?.some(c => /ERR/.test(c.stderr))) return s; await sleep(500); }"

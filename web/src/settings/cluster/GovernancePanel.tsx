@@ -8,7 +8,6 @@ import { CopyBtn } from "../../ui.tsx";
 import {
   HelpTip,
   LabelWithTip,
-  RemotePasswordHint,
   SegBar,
   presetLabelKey,
   type RunBusyFn,
@@ -18,6 +17,7 @@ function PrepareAdminForm({ busy, runBusy }: { busy: boolean; runBusy: RunBusyFn
   const { t } = useI18n();
   const [passphrase, setPassphrase] = useState("");
   const [label, setLabel] = useState("");
+  const [force, setForce] = useState(false);
   const [preparedRequest, setPreparedRequest] = useState("");
 
   const submit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
@@ -28,10 +28,11 @@ function PrepareAdminForm({ busy, runBusy }: { busy: boolean; runBusy: RunBusyFn
       async () => {
         const res = await apiFetch<{ admin_request: string }>("/cluster/admin/prepare", {
           method: "POST",
-          body: { admin_passphrase: passphrase, label: label.trim() || null },
+          body: { admin_passphrase: passphrase, label: label.trim() || null, force },
         });
         setPassphrase("");
         setLabel("");
+        setForce(false);
         setPreparedRequest(res.admin_request);
       },
       { notifyCluster: false }
@@ -44,7 +45,6 @@ function PrepareAdminForm({ busy, runBusy }: { busy: boolean; runBusy: RunBusyFn
         <strong>{t("Make this device an admin")}</strong>
         <HelpTip text={t("Gives this device its own password-locked admin key, then outputs a request code to approve with your 24-word recovery phrase.")} />
       </div>
-      <RemotePasswordHint />
       <div class="grid-2">
         <label class="field">
           <span>{t("Admin password")}</span>
@@ -65,6 +65,7 @@ function PrepareAdminForm({ busy, runBusy }: { busy: boolean; runBusy: RunBusyFn
           />
         </label>
       </div>
+      <label><input type="checkbox" checked={force} onChange={e => setForce(e.currentTarget.checked)} /> {t("Replace the existing admin key for this cluster")}</label>
       <div class="row gap-1">
         <button type="submit" class="btn-primary btn-xs" disabled={busy || passphrase.length < 8}>
           {busy ? t("Preparing…") : t("Generate request")}
@@ -359,7 +360,7 @@ export function ClusterGovernancePanel({
   runBusy: RunBusyFn;
 }) {
   const { t } = useI18n();
-  const canPrepare = !status.self.is_active_admin && !status.self.revoked;
+  const canPrepare = !PROXIED_NODE_ID && !status.self.is_active_admin && !status.self.revoked;
   const activeAdmins = status.admins.filter((a) => !a.revoked);
   const [action, setAction] = useState<"prepare" | "approve" | "disable" | "override">(() =>
     canPrepare ? "prepare" : "approve"

@@ -682,31 +682,10 @@ async fn patch_server(
 ) -> Result<Json<McpServerInfo>> {
     app.db
         .call(move |s| {
-            let tx = s.conn.transaction()?;
-            let before = tx.total_changes();
-            let mut staged = crate::cluster::ledger::StagedSignals::default();
-            let res = {
-                let mut db_tx = crate::store::DbTx {
-                    conn: &tx,
-                    node_id: &s.local_node_id,
-                    ceiling: &s.ceiling,
-                    hlc: &mut s.hlc,
-                    staged: &mut staged,
-                    validation_cache: &mut s.validation_cache,
-                };
-                save(&mut db_tx, Some((id, &mut s.mcp)), fields)
-            };
-            let (value, cancel_login) = res
-                .and_then(|v| {
-                    crate::store::advance_commit_seq(&tx, before)?;
-                    tx.commit()?;
-                    Ok(v)
-                })
-                .inspect_err(|_| {
-                    s.hlc.invalidate_persisted();
-                    s.validation_cache.clear();
-                })?;
-            s.staged.merge(staged);
+            let mut connections = std::mem::take(&mut s.mcp);
+            let result = s.transaction(|tx| save(tx, Some((id, &mut connections)), fields));
+            s.mcp = connections;
+            let (value, cancel_login) = result?;
             if cancel_login {
                 s.mcp.oauth().cancel_login(id);
             }

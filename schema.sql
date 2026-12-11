@@ -249,6 +249,8 @@ CREATE TABLE branches (
     selection_ts TEXT NOT NULL DEFAULT '',
     attached_extensions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(attached_extensions_json)='array'),
     attached_extensions_ts TEXT NOT NULL DEFAULT '',
+    extension_configs_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(extension_configs_json)='object'),
+    extension_configs_ts TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle','paused')),
     last_error TEXT NOT NULL DEFAULT '',
     status_ts TEXT NOT NULL DEFAULT '',
@@ -594,4 +596,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 11;
+PRAGMA user_version = 12;

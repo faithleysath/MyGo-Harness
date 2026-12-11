@@ -582,19 +582,6 @@ pub fn verify_ticket_mac(ticket_secret: &[u8; 32], transcript: &[u8], mac: &[u8;
     bool::from(expected.ct_eq(mac))
 }
 
-pub async fn seal_admin_seed_async(
-    cluster_id: String,
-    admin_key_id: String,
-    passphrase: Zeroizing<String>,
-    seed: Zeroizing<[u8; 32]>,
-) -> Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || {
-        seal_admin_seed(&cluster_id, &admin_key_id, &passphrase, &seed)
-    })
-    .await
-    .map_err(|e| Error::internal(format!("vault seal task failed: {e}")))?
-}
-
 pub async fn open_admin_seed_async(
     cluster_id: String,
     admin_key_id: String,

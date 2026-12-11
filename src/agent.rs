@@ -650,7 +650,8 @@ fn request_pause(s: &mut Store, bid: BranchId, hard: bool, reason: &str) -> Resu
 
 impl App {
     pub async fn shutdown(&self) -> Result<()> {
-        self.db
+        let mut stopped = self
+            .db
             .call(|s| {
                 s.closing = true;
                 crate::codemode::shutdown_tasks(s, false)?;
@@ -659,7 +660,7 @@ impl App {
                 }
                 Ok(())
             })
-            .await?;
+            .await;
         self.stopping.cancel();
         self.extensions.shutdown();
         self.workers.close();
@@ -667,15 +668,17 @@ impl App {
             .await
             .is_err()
         {
-            self.db
+            let forced = self
+                .db
                 .call(|s| {
-                    crate::codemode::shutdown_tasks(s, true)?;
+                    let result = crate::codemode::shutdown_tasks(s, true);
                     for c in s.active.values() {
                         c.hard.cancel();
                     }
-                    Ok(())
+                    result
                 })
-                .await?;
+                .await;
+            stopped = stopped.and(forced);
             if tokio::time::timeout(Duration::from_secs(5), self.workers.wait())
                 .await
                 .is_err()
@@ -683,7 +686,7 @@ impl App {
                 tracing::warn!("shutdown deadline reached with unfinished work");
             }
         }
-        crate::mcp::close(&self.db).await
+        stopped.and(crate::mcp::close(&self.db).await)
     }
 
     fn spawn_handoff(&self, bid: BranchId, target_node: String) {

@@ -16,6 +16,14 @@ pub(super) enum ConfigRecord {
     Kv(ExtKvWire),
     ProviderKey(ProviderKey),
     Config(ExtConfig),
+    BranchConfig(BranchConfig),
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BranchConfig {
+    id: BranchId,
+    extension_configs_json: String,
+    extension_configs_ts: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +51,29 @@ fn shared_extension(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
 impl ConfigRecord {
     pub fn apply(self, tx: &mut DbTx<'_>) -> Result<bool> {
         match self {
+            Self::BranchConfig(c) => {
+                let configs = serde_json::from_str::<serde_json::Map<String, Value>>(
+                    &c.extension_configs_json,
+                )
+                .map_err(|_| Error::bad("invalid branch extension configs"))?;
+                if c.extension_configs_json.len() > 65536
+                    || configs.len() > 64
+                    || !configs.values().all(Value::is_object)
+                {
+                    return Err(Error::bad("invalid branch extension configs"));
+                }
+                let Some(ts) = tx
+                    .prepare_cached("SELECT extension_configs_ts FROM branches WHERE id=?")?
+                    .query_row([c.id], |r| r.get::<_, String>(0))
+                    .optional()?
+                else {
+                    return Ok(false);
+                };
+                tx.observe_hlc(&c.extension_configs_ts)?;
+                if ts < c.extension_configs_ts {
+                    tx.execute("UPDATE branches SET extension_configs_json=?, extension_configs_ts=? WHERE id=?", (c.extension_configs_json, c.extension_configs_ts, c.id))?;
+                }
+            }
             Self::Provider(mut p) => {
                 // Moving an endpoint must never send the old destination's key to the new one.
                 p.api_key = None;
@@ -144,6 +175,11 @@ impl ConfigRecord {
             .as_object_mut()
             .ok_or_else(|| Error::bad("invalid configuration object"))?;
         match (scope, kind) {
+            (Scope::Secrets, "branch.config") => {
+                return Ok(Some(Self::BranchConfig(
+                    serde_json::from_value(value).map_err(invalid)?,
+                )));
+            }
             (Scope::Secrets, "ext.upsert") => {
                 return Ok(Some(Self::Config(
                     serde_json::from_value(value).map_err(invalid)?,

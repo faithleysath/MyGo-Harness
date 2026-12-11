@@ -191,6 +191,16 @@ pub fn validate_manifest(m: &ExtensionManifest) -> Result<()> {
     {
         validate_file_path(p)?;
     }
+    let mut names = HashSet::new();
+    for service in &m.services {
+        if service.name.trim().is_empty()
+            || service.name.len() > 64
+            || service.name.chars().any(char::is_control)
+            || !names.insert(&service.name)
+        {
+            return Err(Error::bad("invalid or duplicate service name"));
+        }
+    }
     for nk in &m.node_kinds {
         if nk.kind.is_empty()
             || nk.kind.len() > 48
@@ -625,9 +635,19 @@ pub(super) fn list_packages(
     Ok(out)
 }
 
+pub(crate) fn branch_configs(
+    conn: &Connection,
+    bid: BranchId,
+) -> Result<serde_json::Map<String, Value>> {
+    let raw: String = conn
+        .prepare_cached("SELECT extension_configs_json FROM branches WHERE id=? AND deleted=0")?
+        .query_row([bid], |r| r.get(0))?;
+    serde_json::from_str(&raw)
+        .map_err(|_| Error::internal("invalid stored branch extension configs"))
+}
+
 /// Resolves enabled + trusted extensions attached to a given branch, applying per-branch overrides
-/// from `branches.attached_extensions_json` (supports `["ext_id"]` or
-/// `[{"id":"ext_id","enabled":true|false,"config":{...}}]`).
+/// with configuration from the secrets domain when the caller has read access.
 pub fn resolve_branch_extensions(
     conn: &Connection,
     bid: BranchId,
@@ -659,7 +679,12 @@ pub fn resolve_optional_branch_extensions(
 
     let mut force_enabled: HashSet<String> = HashSet::new();
     let mut force_disabled: HashSet<String> = HashSet::new();
-    let mut config_overrides: BTreeMap<String, Value> = BTreeMap::new();
+    let read_config = crate::delegation::current().is_ok_and(|ctx| ctx.data_scopes.secrets_read);
+    let config_overrides = bid
+        .filter(|_| read_config)
+        .map(|id| branch_configs(conn, id))
+        .transpose()?
+        .unwrap_or_default();
 
     if let Some(arr) = overrides_val.as_array() {
         for item in arr {
@@ -673,11 +698,6 @@ pub fn resolve_optional_branch_extensions(
                     force_enabled.insert(id.to_owned());
                 } else {
                     force_disabled.insert(id.to_owned());
-                }
-                if let Some(cfg) = obj.get("config")
-                    && cfg.is_object()
-                {
-                    config_overrides.insert(id.to_owned(), cfg.clone());
                 }
             }
         }
@@ -699,7 +719,11 @@ pub fn resolve_optional_branch_extensions(
         if !attached {
             continue;
         }
-        if let Some(ov) = config_overrides.get(&ext.id)
+        if !read_config {
+            ext.config = Value::Null;
+        }
+        if force_enabled.contains(&ext.id)
+            && let Some(ov) = config_overrides.get(&ext.id)
             && let (Some(base_map), Some(ov_map)) = (ext.config.as_object_mut(), ov.as_object())
         {
             for (k, v) in ov_map {

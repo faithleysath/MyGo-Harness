@@ -131,6 +131,7 @@ enum Command {
     },
     AdminList,
     AdminPrepare {
+        force: bool,
         label: Option<String>,
         cluster_id: Option<String>,
         passphrase_stdin: bool,
@@ -362,8 +363,8 @@ fn subcommand_help(cmd: &str) {
             s.section("Subcommands:");
             s.row("list", "List all active and revoked admin keys");
             s.row(
-                "prepare [--label <L>] [--cluster-id <ID>]",
-                "Generate a local admin vault and output mygo-admin-req-v1:...",
+                "prepare [--label <L>] [--cluster-id <ID>] [--force]",
+                "Generate a local admin vault (--force replaces the existing key) and output mygo-admin-req-v1:...",
             );
         }
         "root" => {
@@ -1068,6 +1069,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                     Command::AdminList
                 }
                 "prepare" => {
+                    let mut force = false;
                     let (mut label, mut cluster_id, mut passphrase_stdin) = (None, None, false);
                     scan_args(
                         &mut iter,
@@ -1078,6 +1080,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         |flag, inline, it| {
                             match flag {
                                 "--label" => label = Some(take_val(it, flag, inline)?),
+                                "--force" if inline.is_none() => force = true,
                                 "--cluster-id" => cluster_id = Some(take_val(it, flag, inline)?),
                                 "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                                 _ => return Ok(false),
@@ -1087,6 +1090,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         "cluster admin prepare",
                     )?;
                     Command::AdminPrepare {
+                        force,
                         label,
                         cluster_id,
                         passphrase_stdin,
@@ -2255,6 +2259,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             Ok(())
         }
         Command::AdminPrepare {
+            force,
             label,
             cluster_id,
             passphrase_stdin,
@@ -2264,8 +2269,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 true,
                 passphrase_stdin,
             )?;
-            let body =
-                json!({ "admin_passphrase": &*pass, "cluster_id": cluster_id, "label": label });
+            let body = json!({ "admin_passphrase": &*pass, "cluster_id": cluster_id, "label": label, "force": force });
             drop(pass);
             let resp = send_required(
                 &client,

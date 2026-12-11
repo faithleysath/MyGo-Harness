@@ -331,12 +331,29 @@ impl ExecServer {
                     let res = self.handle_withdraw_local(branch_id, inbox_id).await;
                     Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
                 }
-                ExecReq::PatchBranch { branch_id, fields } => {
-                    if !peer_acl.exec.control {
+                ExecReq::PatchBranch {
+                    branch_id,
+                    fields,
+                    mut delegation,
+                } => {
+                    if !peer_acl.exec.control || delegation.target_node_id != from_peer {
                         Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                         return;
                     }
-                    let res = self.handle_patch_local(branch_id, fields).await;
+                    let res = async {
+                        delegation.target_node_id = self.app.cluster.net.local_node_id().to_owned();
+                        delegation.intersect(crate::delegation::current()?.as_ref())?;
+                        let ctx = delegation.checked(&self.app).await?;
+                        if !ctx.data_scopes.sessions_write {
+                            return Err(Error::forbidden("patch requires sessions_write"));
+                        }
+                        crate::delegation::scope(
+                            std::sync::Arc::new(ctx),
+                            self.handle_patch_local(branch_id, fields),
+                        )
+                        .await
+                    }
+                    .await;
                     Self::send_result(&mut send, res, |branch| ExecResp::Branch {
                         branch: json!(branch),
                     })

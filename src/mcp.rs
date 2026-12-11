@@ -611,14 +611,32 @@ pub async fn execute(
     };
     let name = server.to_owned();
     let tool_name = tool.map(str::to_owned);
-    let (slot, endpoint) = app
+    let lookup_name = name.clone();
+    let endpoint = app
         .db
         .call(move |s| {
-            let endpoint = config::endpoint(&s.conn, &name, &mut s.mcp)?;
+            let endpoint = config::endpoint(&s.conn, &lookup_name, &mut s.mcp)?;
             if let (Some(allowed), Some(tool)) = (&endpoint.allowed_tools, tool_name)
                 && !allowed.contains(&tool)
             {
                 return Err(Error::bad("MCP tool is not allowed for this service"));
+            }
+            Ok(endpoint)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    require_endpoint(app, &endpoint)
+        .await
+        .map_err(|e| e.to_string())?;
+    let checked = endpoint.clone();
+    let slot = app
+        .db
+        .call(move |s| {
+            let endpoint = config::endpoint(&s.conn, &name, &mut s.mcp)?;
+            if (endpoint.id, endpoint.revision) != (checked.id, checked.revision) {
+                return Err(Error::conflict(
+                    "MCP configuration changed during admission",
+                ));
             }
             let already_connected = s
                 .mcp
@@ -628,11 +646,8 @@ pub async fn execute(
             if !already_connected {
                 s.mcp.check_failure(endpoint.id, endpoint.revision, &name)?;
             }
-            Ok((s.mcp.acquire(bid, endpoint.id)?, endpoint))
+            s.mcp.acquire(bid, endpoint.id)
         })
-        .await
-        .map_err(|e| e.to_string())?;
-    require_endpoint(app, &endpoint)
         .await
         .map_err(|e| e.to_string())?;
     let server_id = endpoint.id;

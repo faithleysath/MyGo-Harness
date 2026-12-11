@@ -11,6 +11,17 @@ pub struct ReleaseSettings {
 }
 
 impl ReleaseSettings {
+    pub fn write(&self, tx: &mut crate::store::DbTx<'_>) -> rusqlite::Result<()> {
+        let changed = tx.execute(
+            "UPDATE local_node SET release_channel=?, release_source=? WHERE id=1",
+            (&self.release_channel, &self.release_source),
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
     pub fn read(conn: &Connection) -> rusqlite::Result<Self> {
         conn.query_row(
             "SELECT release_channel, release_source FROM local_node WHERE id=1",

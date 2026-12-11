@@ -38,6 +38,11 @@ impl BranchRecord {
         {
             return Err(Error::bad("invalid branch operation"));
         }
+        if !serde_json::from_str::<Vec<Value>>(&self.attached_extensions_json)
+            .is_ok_and(|entries| entries.iter().all(|ext| ext.get("config").is_none()))
+        {
+            return Err(Error::bad("branch config outside secrets scope"));
+        }
         if !self.directory_id.is_empty()
             && !tx
                 .prepare_cached("SELECT 1 FROM entries WHERE id=? AND kind='dir'")?

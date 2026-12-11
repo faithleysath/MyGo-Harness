@@ -62,10 +62,6 @@ pub fn routes(app: App) -> Router {
     let system = crate::system::routes(app.clone());
     let workspace = Router::new()
         .route("/events", get(events::subscribe_global))
-        .route(
-            "/settings/release",
-            get(get_release_settings).put(put_release_settings),
-        )
         .route("/branches", get(list_branches).post(create_branch))
         .route(
             "/branches/{bid}",
@@ -88,6 +84,10 @@ pub fn routes(app: App) -> Router {
         .merge(crate::calls::routes());
     Domain::Workspace
         .protect(workspace)
+        .route(
+            "/settings/release",
+            get(get_release_settings).put(put_release_settings),
+        )
         .route("/nodes/{target}/fs/raw", get(read_node_fs_raw))
         .merge(Domain::Catalog.protect(crate::extensions::routes()))
         .merge(crate::cluster::api::routes())
@@ -124,12 +124,16 @@ pub fn bind_routes(app: &mut App) -> (Router, Arc<Router>) {
     (public, internal)
 }
 
-async fn get_release_settings(State(app): State<App>) -> Result<Json<ReleaseSettings>> {
+async fn get_release_settings(
+    _: crate::delegation::DirectAdmin,
+    State(app): State<App>,
+) -> Result<Json<ReleaseSettings>> {
     let settings = app.db.call(|s| Ok(ReleaseSettings::read(&s.conn)?)).await?;
     Ok(Json(settings))
 }
 
 async fn put_release_settings(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(settings): Json<ReleaseSettings>,
 ) -> Result<Json<ReleaseSettings>> {
@@ -140,16 +144,13 @@ async fn put_release_settings(
         .map_err(|_| Error::bad("invalid release source"))?;
     let settings = app
         .db
-        .call(move |s| {
-            let changed = s.conn.execute(
-                "UPDATE local_node SET release_channel=?1, release_source=?2 WHERE id=1",
-                params![settings.release_channel, settings.release_source],
-            )?;
-            if changed == 0 {
-                return Err(rusqlite::Error::QueryReturnedNoRows.into());
-            }
-            Ok(settings)
-        })
+        .write(
+            move |tx| {
+                settings.write(tx)?;
+                Ok(settings)
+            },
+            |_, settings| Ok(settings),
+        )
         .await?;
     Ok(Json(settings))
 }
@@ -231,32 +232,98 @@ fn extract_title(fields: &mut Map<String, Value>) -> Result<Option<String>> {
     Ok(Some(title.to_owned()))
 }
 
-fn extract_extensions(fields: &mut Map<String, Value>) -> Result<Option<Vec<Value>>> {
+#[derive(Default)]
+struct BranchExtensions {
+    entries: Vec<Value>,
+    configs: Map<String, Value>,
+}
+
+fn extract_extensions(fields: &mut Map<String, Value>) -> Result<Option<BranchExtensions>> {
     let Some(value) = fields
         .remove("attached_extensions")
         .or_else(|| fields.remove("extensions"))
     else {
         return Ok(None);
     };
-    let arr = value
-        .as_array()
-        .ok_or_else(|| Error::bad("extensions must be a JSON array"))?;
-    if arr.len() > 64 {
+    let Value::Array(mut entries) = value else {
+        return Err(Error::bad("extensions must be a JSON array"));
+    };
+    if entries.len() > 64 {
         return Err(Error::bad("at most 64 extensions per branch"));
     }
-    for ext in arr {
-        let valid = ext.as_str().is_some_and(|s| !s.trim().is_empty())
-            || ext
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-        if !valid {
-            return Err(Error::bad(
-                "each extension entry must be a nonempty string id or object with string id",
-            ));
+    let mut configs = Map::new();
+    let mut ids = std::collections::HashSet::new();
+    for ext in &mut entries {
+        let id = ext
+            .as_str()
+            .or_else(|| ext.get("id").and_then(Value::as_str))
+            .ok_or_else(|| Error::bad("expected extension id"))?
+            .to_owned();
+        crate::extensions::registry::validate_ext_id(&id)?;
+        if !ids.insert(id.clone()) {
+            return Err(Error::bad("duplicate branch extension id"));
+        }
+        if let Some(config) = ext.as_object_mut().and_then(|obj| obj.remove("config")) {
+            let obj = config
+                .as_object()
+                .ok_or_else(|| Error::bad("extension config must be an object"))?;
+            if !obj.is_empty() {
+                configs.insert(id, config);
+            }
         }
     }
-    Ok(Some(arr.clone()))
+    Ok(Some(BranchExtensions { entries, configs }))
+}
+
+fn write_branch_configs(
+    tx: &mut store::DbTx<'_>,
+    bid: BranchId,
+    configs: Map<String, Value>,
+    ts: &str,
+) -> Result<()> {
+    let mut ctx = (*crate::delegation::current()?).clone();
+    ctx.refresh(tx, tx.ceiling)?;
+    if !ctx.data_scopes.secrets_write {
+        return Err(Error::forbidden(
+            "branch extension config requires secrets_write",
+        ));
+    }
+    let raw = Value::Object(configs).to_string();
+    if raw.len() > 65536 {
+        return Err(Error::bad("branch extension configs exceed 64 KiB"));
+    }
+    tx.execute(
+        "UPDATE branches SET extension_configs_json=?, extension_configs_ts=? WHERE id=?",
+        (raw, ts, bid),
+    )?;
+    tx.stage_catalog();
+    Ok(())
+}
+
+fn readable_configs(conn: &Connection, branch: &Branch) -> Result<Map<String, Value>> {
+    if branch.extensions.iter().any(Value::is_object)
+        && crate::delegation::current()?.data_scopes.secrets_read
+    {
+        crate::extensions::registry::branch_configs(conn, branch.id)
+    } else {
+        Ok(Map::new())
+    }
+}
+
+fn attach_configs(branch: &mut Branch, mut configs: Map<String, Value>) {
+    if configs.is_empty() {
+        return;
+    }
+    for ext in &mut branch.extensions {
+        if let Some(obj) = ext.as_object_mut()
+            && let Some(config) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| configs.remove(id))
+        {
+            obj.insert("config".into(), config);
+        }
+    }
 }
 
 fn take_directory(fields: &mut Map<String, Value>) -> Result<Option<String>> {
@@ -322,7 +389,17 @@ async fn create_branch(
                     (None, Some(bid)) => crate::graph::single_head(tx, bid)?,
                     (None, None) => None,
                 };
-                let extensions = extensions.or_else(|| source.map(|b| b.extensions)).unwrap_or_default();
+                let extensions = match (extensions, source) {
+                    (Some(explicit), _) => explicit,
+                    (None, Some(parent)) => {
+                        let configs = crate::extensions::registry::branch_configs(tx, parent.id)?;
+                        if !configs.is_empty() && !crate::delegation::current()?.data_scopes.secrets_read {
+                            return Err(Error::forbidden("inheriting extension configs requires secrets_read"));
+                        }
+                        BranchExtensions { entries: parent.extensions, configs }
+                    }
+                    _ => BranchExtensions::default(),
+                };
                 let id = BranchId::new()?;
                 let now = crate::utc::now_ms();
                 let ts = tx.tick_hlc()?;
@@ -330,18 +407,24 @@ async fn create_branch(
                     "INSERT INTO branches(id,directory_id,directory_ts,title,title_ts,created_at,updated_at,
                          status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,attached_extensions_json,attached_extensions_ts)
                      VALUES(?1,?2,?3,?4,?3,?5,?5,?3,?6,?7,?8,?3,?9,?3)",
-                )?.execute(params![id, directory, ts, title, now, model, next.reasoning_effort, next.cache_ttl, json!(extensions)])?;
+                )?.execute(params![id, directory, ts, title, now, model, next.reasoning_effort, next.cache_ttl, json!(extensions.entries)])?;
+                if !extensions.configs.is_empty() {
+                    write_branch_configs(tx, id, extensions.configs, &ts)?;
+                }
                 if head.is_some() {
                     crate::graph::set_head(tx, id, head)?;
                     let end = store::max_context_position(tx, id)?;
                     crate::media::check_call_input(tx, id, model, protocol, &modalities, end, head)?;
                 }
                 tx.stage_graph();
-                branch(tx, id)
+                let created = branch(tx, id)?;
+                let configs = readable_configs(tx, &created)?;
+                Ok((created, configs))
             },
-            |s, created| {
-                let view = s.branch_view(created);
+            |s, (created, configs)| {
+                let mut view = s.branch_view(created);
                 s.streams.publish_global_serializable("branch.created", &view);
+                attach_configs(&mut view, configs);
                 Ok(view)
             },
         )
@@ -351,7 +434,12 @@ async fn create_branch(
 
 async fn get_branch(State(app): State<App>, Path(bid): Path<BranchId>) -> Result<Json<Branch>> {
     app.db
-        .call(move |s| Ok(Json(s.branch_view(branch(&s.conn, bid)?))))
+        .call(move |s| {
+            let mut view = s.branch_view(branch(&s.conn, bid)?);
+            let configs = readable_configs(&s.conn, &view)?;
+            attach_configs(&mut view, configs);
+            Ok(Json(view))
+        })
         .await
 }
 
@@ -424,7 +512,12 @@ pub(crate) async fn patch_branch_local(
                 }
                 let now = crate::utc::now_ms();
                 let ts = tx.tick_hlc()?;
-                let extensions = extensions_req.map(|v| json!(v));
+                let extensions = if let Some(next) = extensions_req {
+                    if next.configs != crate::extensions::registry::branch_configs(tx, bid)? {
+                        write_branch_configs(tx, bid, next.configs, &ts)?;
+                    }
+                    Some(json!(next.entries))
+                } else { None };
                 tx.prepare_cached(
                     "UPDATE branches SET model_id=?2, reasoning_effort=?3, cache_ttl=?4,
                          selection_ts=CASE WHEN ?5 THEN ?6 ELSE selection_ts END,
@@ -435,16 +528,20 @@ pub(crate) async fn patch_branch_local(
                          updated_at=max(updated_at,?10) WHERE id=?1 AND deleted=0",
                 )?.execute(params![bid, model, next.reasoning_effort, next.cache_ttl, has_selection, ts, title, extensions, directory, now])?;
                 tx.stage_graph();
-                Ok((branch(tx, bid)?, switched))
+                let updated = branch(tx, bid)?;
+                let configs = readable_configs(tx, &updated)?;
+                Ok((updated, switched, configs))
             },
-            move |s, (updated, switched)| {
+            move |s, (updated, switched, configs)| {
                 if switched {
                     crate::codemode::stop_branch(s, bid);
                     let view = s.bump_view_rev(bid);
                     s.bump_reset_gen(bid);
                     s.streams.publish_branch(bid, "branch.reset", json!({"view": view}));
                 }
-                Ok(s.publish_branch_updated(bid, updated))
+                let mut view = s.publish_branch_updated(bid, updated);
+                attach_configs(&mut view, configs);
+                Ok(view)
             },
         )
         .await
@@ -518,7 +615,11 @@ async fn list_branches(
     app.db
         .call(move |s| {
             let after = page.after.as_ref().map_or("", BranchId::as_str);
-            let rows = s.branch_page(after, page.limit)?;
+            let mut rows = s.branch_page(after, page.limit)?;
+            for row in &mut rows {
+                let configs = readable_configs(&s.conn, row)?;
+                attach_configs(row, configs);
+            }
             Ok(Json(rows))
         })
         .await

@@ -78,6 +78,24 @@ pub async fn execute(
     if !args.is_object() {
         return Err(format!("{op} expects an options object").into());
     }
+    if host.trigger {
+        let allowed = match op {
+            "http.request" | "mygo.request" => matches!(
+                parse_method(&HttpCtx::new(op, None), &args)?,
+                Method::GET | Method::HEAD
+            ),
+            "vfs.read" | "vfs.stat" | "vfs.list" | "vfs.glob" | "vfs.render" | "vfs.snapshots"
+            | "fs.read" | "fs.stat" | "fs.realpath" | "fs.readDir" | "task.list"
+            | "task.status" | "mcp.servers" | "cluster.nodes" | "stream.next" | "sleep" => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(HostError::coded(
+                "EACCES",
+                format!("{op} is unavailable in read-only trigger_code"),
+            ));
+        }
+    }
     match op {
         "cluster.nodes" => {
             if host.cancel.is_cancelled() {
@@ -1249,6 +1267,7 @@ pub(crate) async fn prepare_vfs_mount(
 
 pub(crate) async fn finalize_vfs_mount(
     app: &crate::App,
+    author: String,
     mount_ctx: Option<VfsMountGuard>,
     out: &mut Value,
     cancel: &CancellationToken,
@@ -1287,7 +1306,7 @@ pub(crate) async fn finalize_vfs_mount(
         let report = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("vfsMount sync-back cancelled".into()),
-            report = crate::vfs::sync_back_mount(app, &vfs_path, dir, baseline) => report.map_err(|e| e.to_string())?,
+            report = crate::vfs::sync_back_mount(app, &vfs_path, dir, baseline, author) => report.map_err(|e| e.to_string())?,
         };
         if report.written > 0 || report.deleted > 0 || report.conflicts > 0 {
             app.db
@@ -1336,7 +1355,14 @@ async fn command_local(
     )
     .await?;
 
-    finalize_vfs_mount(&host.app, mount_ctx, &mut out, &host.cancel).await?;
+    finalize_vfs_mount(
+        &host.app,
+        super::media_principal(host.origin),
+        mount_ctx,
+        &mut out,
+        &host.cancel,
+    )
+    .await?;
     Ok(out)
 }
 

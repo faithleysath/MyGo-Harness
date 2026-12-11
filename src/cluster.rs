@@ -38,8 +38,7 @@ use crate::{
         crypto::{
             MlDsaKeyPair, RootKeyPair, derive_admin_key_id, entropy_to_mnemonic,
             generate_random_32, generate_ticket_id, is_valid_admin_key_id, is_valid_cluster_id,
-            is_valid_node_id, open_admin_seed_async, seal_admin_seed_async,
-            validate_admin_passphrase,
+            is_valid_node_id, open_admin_seed_async, validate_admin_passphrase,
         },
         gov::{
             AclPreset, AdminRequestExport, EnrollmentAuthBody, GovAction, LocalAdminVaultRecord,
@@ -1078,6 +1077,7 @@ impl Cluster {
         passphrase: Zeroizing<String>,
         target_cluster_id: Option<String>,
         label: Option<String>,
+        force: bool,
     ) -> Result<PreparedAdminOutcome> {
         validate_admin_passphrase(&passphrase)?;
         let local = self.db.call(|s| identity::load_local_node(&s.conn)).await?;
@@ -1103,24 +1103,27 @@ impl Cluster {
         };
         let admin_label = validate_admin_label(label, &local.name)?;
 
-        let admin_seed = generate_random_32()?;
-        let admin_kp = MlDsaKeyPair::from_seed(&admin_seed)?;
-        let admin_pk = admin_kp.public_key();
-        let admin_key_id = derive_admin_key_id(&admin_pk)?;
-        let envelope = seal_admin_seed_async(
-            cluster_id.clone(),
-            admin_key_id.clone(),
-            passphrase,
-            admin_seed,
-        )
-        .await?;
+        let cid = cluster_id.clone();
+        let (admin_key_id, admin_pk, envelope) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let seed = generate_random_32()?;
+                let pk = MlDsaKeyPair::from_seed(&seed)?.public_key();
+                let id = derive_admin_key_id(&pk)?;
+                let envelope = crypto::seal_admin_seed(&cid, &id, &passphrase, &seed)?;
+                Ok((id, pk, envelope))
+            })
+            .await
+            .map_err(|e| Error::internal(e.to_string()))??;
         let now = crate::utc::now_ms();
         let (aid_db, cid_db, pk_db) = (admin_key_id.clone(), cluster_id.clone(), admin_pk.clone());
         self.db
             .write(
                 move |tx| {
-                    tx.conn
-                        .execute("DELETE FROM local_admin_vault WHERE cluster_id=?1", [&cid_db])?;
+                    if force {
+                        tx.execute("DELETE FROM local_admin_vault WHERE cluster_id=?1", [&cid_db])?;
+                    } else if tx.prepare_cached("SELECT 1 FROM local_admin_vault WHERE cluster_id=?")?.exists([&cid_db])? {
+                        return Err(Error::conflict("admin vault already exists for this cluster"));
+                    }
                     tx.conn.execute(
                         "INSERT INTO local_admin_vault(
                             admin_key_id, cluster_id, alg, public_key, vault_envelope, next_admin_seq, created_at

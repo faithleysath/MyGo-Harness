@@ -1,4 +1,6 @@
 use super::{Binding, Error, Result, validate_endpoint};
+pub(super) use crate::outbound::is_loopback_host;
+use crate::outbound::{AddressClass, is_disallowed_hostname, literal_ip, normalize_host};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use form_urlencoded::{Serializer, byte_serialize};
 use reqwest::{
@@ -10,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -18,11 +20,6 @@ use std::{
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
-const CLOUD_METADATA_HOSTS: &[&str] = &[
-    "metadata",
-    "metadata.google.internal",
-    "metadata.azure.internal",
-];
 const PROXY_ENV_VARS: &[&str] = &[
     "HTTP_PROXY",
     "http_proxy",
@@ -91,97 +88,6 @@ pub(in crate::mcp) struct PendingState {
 pub(super) enum RefreshError {
     Rejected,
     Transient,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AddressClass {
-    Public,
-    Loopback,
-    Private,
-    Blocked,
-}
-
-impl AddressClass {
-    fn embedded_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
-        let [a, b, c, d, e, f, g, h] = addr.segments();
-        let low = Ipv4Addr::from((u32::from(g) << 16) | u32::from(h));
-        match [a, b, c, d, e, f] {
-            [0, 0, 0, 0, 0, 0xffff] | [0x64, 0xff9b, 0, 0, 0, 0] => Some(low),
-            [0, 0, 0, 0, 0, 0] if !addr.is_loopback() && !addr.is_unspecified() => Some(low),
-            [0x2002, ..] => Some(Ipv4Addr::from((u32::from(b) << 16) | u32::from(c))),
-            _ => None,
-        }
-    }
-
-    fn of(addr: IpAddr) -> Self {
-        let addr = match addr {
-            IpAddr::V6(v6) => Self::embedded_ipv4(v6).map_or(IpAddr::V6(v6), IpAddr::V4),
-            v4 => v4,
-        };
-        match addr {
-            IpAddr::V4(v4) => {
-                let o = v4.octets();
-                if v4.is_loopback() {
-                    Self::Loopback
-                } else if v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1])) {
-                    Self::Private
-                } else if v4.is_link_local()
-                    || v4.is_broadcast()
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-                    || o[0] == 0
-                    || (o[0] == 198 && matches!(o[1], 18 | 19))
-                {
-                    Self::Blocked
-                } else {
-                    Self::Public
-                }
-            }
-            IpAddr::V6(v6) => {
-                let s = v6.segments();
-                if v6.is_loopback() {
-                    Self::Loopback
-                } else if (s[0] & 0xfe00) == 0xfc00 {
-                    Self::Private
-                } else if v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (s[0] & 0xffc0) == 0xfe80
-                    || s[..2] == [0x2001, 0]
-                    || s[..3] == [0x64, 0xff9b, 1]
-                {
-                    Self::Blocked
-                } else {
-                    Self::Public
-                }
-            }
-        }
-    }
-}
-
-fn normalize_host(host: &str) -> String {
-    host.trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn literal_ip(url: &Url) -> Option<IpAddr> {
-    url.host_str()?
-        .trim_matches(['[', ']'])
-        .parse::<IpAddr>()
-        .ok()
-}
-
-pub(super) fn is_loopback_host(url: &Url) -> bool {
-    match literal_ip(url) {
-        Some(ip) => ip.is_loopback(),
-        None => url.host_str().is_some_and(|h| {
-            let h = normalize_host(h);
-            h == "localhost" || h.ends_with(".localhost")
-        }),
-    }
-}
-
-fn is_disallowed_hostname(host: &str) -> bool {
-    let h = normalize_host(host);
-    h == "localhost" || h.ends_with(".localhost") || CLOUD_METADATA_HOSTS.contains(&h.as_str())
 }
 
 fn is_same_origin(a: &Url, b: &Url) -> bool {

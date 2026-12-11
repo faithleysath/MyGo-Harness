@@ -405,7 +405,10 @@ fn map_input_io_err(e: std::io::Error) -> Error {
     }
 }
 
-async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<UpdateJobStatus>)> {
+async fn start_update(
+    _: crate::delegation::DirectAdmin,
+    State(app): State<App>,
+) -> Result<(StatusCode, Json<UpdateJobStatus>)> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = app;
@@ -590,7 +593,10 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
     }
 }
 
-async fn trigger_restart(State(app): State<App>) -> Result<(StatusCode, Json<UpdateJobStatus>)> {
+async fn trigger_restart(
+    _: crate::delegation::DirectAdmin,
+    State(app): State<App>,
+) -> Result<(StatusCode, Json<UpdateJobStatus>)> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = app;
@@ -657,6 +663,7 @@ async fn get_permissions(State(app): State<App>) -> Result<Json<serde_json::Valu
 }
 
 async fn request_permissions(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     body: Option<Json<serde_json::Value>>,
 ) -> Result<Json<serde_json::Value>> {
@@ -689,6 +696,7 @@ async fn request_permissions(
 }
 
 async fn open_permission_settings(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<StatusCode> {
@@ -714,7 +722,10 @@ async fn open_permission_settings(
     }
 }
 
-async fn setup_permission_signing(State(app): State<App>) -> Result<Json<serde_json::Value>> {
+async fn setup_permission_signing(
+    _: crate::delegation::DirectAdmin,
+    State(app): State<App>,
+) -> Result<Json<serde_json::Value>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;

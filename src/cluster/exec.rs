@@ -80,6 +80,7 @@ enum ExecReq {
         inbox_id: InboxId,
     },
     PatchBranch {
+        delegation: Box<crate::delegation::DelegationContext>,
         branch_id: BranchId,
         fields: Map<String, Value>,
     },

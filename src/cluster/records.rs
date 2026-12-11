@@ -28,7 +28,7 @@ macro_rules! project {
         }
     };
 }
-static PROJECTIONS: [Projection; 24] = [
+static PROJECTIONS: [Projection; 25] = [
     project!(
         "workspace",
         "entries",
@@ -196,6 +196,14 @@ static PROJECTIONS: [Projection; 24] = [
         "id,base_url,api_key,endpoint_ts",
         "id",
         "key_known=1"
+    ),
+    project!(
+        "secrets",
+        "branches",
+        "branch.config",
+        "id,extension_configs_json,extension_configs_ts",
+        "id",
+        "extension_configs_ts<>''"
     ),
     project!(
         "secrets",
@@ -408,6 +416,9 @@ fn install_owner_guard(conn: &Connection, id: usize, p: &Projection) -> Result<(
     let owners = match p.table {
         "entries" => "json_array('entries',NEW.parent_id)",
         "entry_revisions" | "comments" => "json_array('entries',NEW.entry_id)",
+        "branches" if p.scope == "secrets" => {
+            "json_array('branches',NEW.id),json_array('entries',NEW.directory_id)"
+        }
         "branches" | "placements" | "canvas_links" => "json_array('entries',NEW.directory_id)",
         "snapshots" => {
             "json_array('entries',NEW.root_entry_id),json_array('branches',NEW.branch_id)"
@@ -429,7 +440,7 @@ fn install_owner_guard(conn: &Connection, id: usize, p: &Projection) -> Result<(
         "llm_models" => "json_array('llm_providers',NEW.provider_id)",
         _ => return Ok(()),
     };
-    let scope = if p.scope == "calls" {
+    let scope = if p.scope == "calls" || (p.scope == "secrets" && p.table == "branches") {
         "workspace"
     } else {
         p.scope

@@ -205,7 +205,7 @@
             "$ref": "#/components/responses/Error403"
           }
         },
-        "description": "Forks share an immutable prefix. The source directory, extensions and model selection are inherited unless supplied. An explicit head selects a complete message prefix.",
+        "description": "Forks share an immutable prefix. The source directory, extensions and model selection are inherited unless supplied. An explicit head selects a complete message prefix. Creating or inheriting nonempty extension config requires secrets_write. Inheritance also requires secrets_read.",
         "requestBody": {
           "required": true,
           "content": {
@@ -468,7 +468,7 @@
             }
           }
         },
-        "description": "A head change requires a complete tool interaction and an idle or paused branch. A running remote owner receives settings updates.",
+        "description": "A head change requires a complete tool interaction and an idle or paused branch. A running remote owner receives settings updates. Changing or clearing any extension config requires secrets_write.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2357,7 +2357,7 @@
           "集群"
         ],
         "summary": "在本机准备新的 Admin 副章请求",
-        "description": "在目标机器本地生成一对独立的 ML-DSA-65 Admin 副章并以口令加密保存至 local_admin_vault，返回公开的 mygo-admin-req-v1:... 申请串供 Root 助记词审批。响应附带 Cache-Control: no-store。",
+        "description": "仅限直接连接本机的管理员。在目标机器本地生成一对独立的 ML-DSA-65 Admin 副章并以口令加密保存至 local_admin_vault，返回公开的 mygo-admin-req-v1:... 申请串供 Root 助记词审批。响应附带 Cache-Control: no-store。",
         "operationId": "prepare_cluster_admin",
         "requestBody": {
           "required": true,
@@ -2421,7 +2421,7 @@
           "集群"
         ],
         "summary": "签发离线入群工牌",
-        "description": "凭目标节点导出的 mygo-identity-v1:... 公开身份串，经本机 Admin 口令直接签发 AdmitNode 事件并导出 mygo-grant-v1:... 离线工牌。响应附带 Cache-Control: no-store。",
+        "description": "仅限直接连接本机的管理员。凭目标节点导出的 mygo-identity-v1:... 公开身份串，经本机 Admin 口令直接签发 AdmitNode 事件并导出 mygo-grant-v1:... 离线工牌。响应附带 Cache-Control: no-store。",
         "operationId": "create_cluster_grant",
         "requestBody": {
           "required": true,
@@ -2711,7 +2711,7 @@
           "集群"
         ],
         "summary": "硬吊销普通节点",
-        "description": "由本机有效 Admin 签名写入 RevokeNode 治理事件、立刻断开连接并广播全网驱逐该节点；吊销 Admin 节点必须通过 Root 助记词接口完成。",
+        "description": "仅限直接连接本机的管理员。由本机有效 Admin 签名写入 RevokeNode 治理事件、立刻断开连接并广播全网驱逐该节点；吊销 Admin 节点必须通过 Root 助记词接口完成。",
         "operationId": "revoke_cluster_node",
         "parameters": [
           {
@@ -2779,7 +2779,7 @@
           "集群"
         ],
         "summary": "动态更新节点角色与 ACL",
-        "description": "由本机有效 Admin 签名写入 UpdateNodeAcl 治理事件并全网扩散，节点无需重连即可热生效；Admin 无权修改其他有效 Admin 节点。",
+        "description": "仅限直接连接本机的管理员。由本机有效 Admin 签名写入 UpdateNodeAcl 治理事件并全网扩散，节点无需重连即可热生效；Admin 无权修改其他有效 Admin 节点。",
         "operationId": "update_cluster_node_acl",
         "parameters": [
           {
@@ -3224,7 +3224,7 @@
           "集群"
         ],
         "summary": "签发一次性入群券（在线登记）",
-        "description": "输入本机 Admin 口令临时解锁副章，签发一张绑定精确角色/ACL、单次使用且短时有效的 mygo-ticket-v1:... 入群券（缺省为最小权限 worker）。响应附带 Cache-Control: no-store。",
+        "description": "仅限直接连接本机的管理员。输入本机 Admin 口令临时解锁副章，签发一张绑定精确角色/ACL、单次使用且短时有效的 mygo-ticket-v1:... 入群券（缺省为最小权限 worker）。响应附带 Cache-Control: no-store。",
         "operationId": "create_cluster_ticket",
         "requestBody": {
           "required": true,
@@ -3409,7 +3409,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported."
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy."
       },
       "post": {
         "tags": [
@@ -3453,7 +3453,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "requestBody": {
           "required": false,
           "content": {
@@ -3506,7 +3506,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "requestBody": {
           "required": false,
           "content": {
@@ -3559,7 +3559,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "requestBody": {
           "required": false,
           "content": {
@@ -3612,7 +3612,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "requestBody": {
           "required": false,
           "content": {
@@ -3665,7 +3665,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported."
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy."
       },
       "options": {
         "tags": [
@@ -3709,7 +3709,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported."
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy."
       },
       "trace": {
         "tags": [
@@ -3753,7 +3753,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported."
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy."
       },
       "parameters": [
         {
@@ -3770,7 +3770,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（GET）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "operationId": "ext_api_get",
         "parameters": [
           {
@@ -3824,7 +3824,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（POST）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "operationId": "ext_api_post",
         "parameters": [
           {
@@ -3887,7 +3887,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（PUT）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "operationId": "ext_api_put",
         "parameters": [
           {
@@ -3950,7 +3950,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（PATCH）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "operationId": "ext_api_patch",
         "parameters": [
           {
@@ -4013,7 +4013,7 @@
           "扩展"
         ],
         "summary": "调用全栈扩展自定义接口（DELETE）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "operationId": "ext_api_delete",
         "parameters": [
           {
@@ -4076,7 +4076,7 @@
           "扩展"
         ],
         "summary": "HEAD through the extension route",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "operationId": "ext_api_head",
         "parameters": [
           {
@@ -4130,7 +4130,7 @@
           "扩展"
         ],
         "summary": "OPTIONS through the extension route",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "operationId": "ext_api_options",
         "parameters": [
           {
@@ -4184,7 +4184,7 @@
           "扩展"
         ],
         "summary": "TRACE through the extension route",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the response status, headers and body. Text, JSON, binary and SSE responses are supported.",
+        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "operationId": "ext_api_trace",
         "parameters": [
           {
@@ -4319,7 +4319,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map."
+        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map. Direct navigation is sandboxed by the response Content-Security-Policy."
       },
       "parameters": [
         {
@@ -4407,7 +4407,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map."
+        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map. Direct navigation is sandboxed by the response Content-Security-Policy."
       },
       "parameters": [
         {
@@ -4424,7 +4424,7 @@
           "扩展"
         ],
         "summary": "获取全栈扩展静态前端资源",
-        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map.",
+        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map. Direct navigation is sandboxed by the response Content-Security-Policy.",
         "operationId": "ext_ui_asset",
         "parameters": [
           {
@@ -5729,7 +5729,7 @@
           "扩展"
         ],
         "summary": "启动扩展受管外部子进程",
-        "description": "受 pin_node 约束：若扩展已锚定到其他节点则跳过启动并返回 skipped_reason=pinned_to_other_node。",
+        "description": "受 pin_node 约束：若扩展已锚定到其他节点则跳过启动并返回 skipped_reason=pinned_to_other_node。 服务名必须在扩展清单的 services 中声明。",
         "operationId": "start_extension_service",
         "parameters": [
           {
@@ -8063,7 +8063,7 @@
           "设置"
         ],
         "summary": "读取本机更新设置",
-        "description": "仅返回本节点数据库中的设置；命令行参数和环境变量可覆盖这些设置。",
+        "description": "仅限直接连接本机的管理员。仅返回本节点数据库中的设置；命令行参数和环境变量可覆盖这些设置。",
         "operationId": "get_release_settings",
         "responses": {
           "200": {
@@ -8095,7 +8095,7 @@
           "设置"
         ],
         "summary": "修改本机更新设置",
-        "description": "同时替换更新通道和更新源；这些设置不参与集群同步。",
+        "description": "仅限直接连接本机的管理员。同时替换更新通道和更新源；这些设置不参与集群同步。",
         "operationId": "put_release_settings",
         "requestBody": {
           "required": true,
@@ -8292,7 +8292,7 @@
           "系统"
         ],
         "summary": "打开指定 macOS 隐私设置页或在 Finder 定位 MyGo Harness.app",
-        "description": "跳转到系统设置对应隐私子页，传入 id=reveal_app 时仅在 Finder 中高亮定位 MyGo Harness.app；非 macOS 平台返回 501。",
+        "description": "仅限直接连接本机的管理员。跳转到系统设置对应隐私子页，传入 id=reveal_app 时仅在 Finder 中高亮定位 MyGo Harness.app；非 macOS 平台返回 501。",
         "operationId": "open_system_permission_settings",
         "requestBody": {
           "required": true,
@@ -8347,7 +8347,7 @@
           "系统"
         ],
         "summary": "申请 macOS 权限并引导打开系统设置",
-        "description": "在用户级 macOS 守护进程内触发指定项（省略 ids 时默认全部 7 项核心权限）的系统授权弹窗，并可按需打开首个待手拨的系统设置子页与 Finder 定位；非 macOS 平台返回 501。",
+        "description": "仅限直接连接本机的管理员。在用户级 macOS 守护进程内触发指定项（省略 ids 时默认全部 7 项核心权限）的系统授权弹窗，并可按需打开首个待手拨的系统设置子页与 Finder 定位；非 macOS 平台返回 501。",
         "operationId": "request_system_permissions",
         "requestBody": {
           "required": false,
@@ -8409,7 +8409,7 @@
           "系统"
         ],
         "summary": "一键初始化本机自签证书并重签 MyGo Harness.app",
-        "description": "在当前 macOS 用户登录钥匙串创建/复用 MyGo Local Signing 代码签名证书、引导信任、重签 ~/Applications/MyGo Harness.app 并在托管服务模式下自动重启生效，使已授权限跨升级持久化；非 macOS 平台返回 501。",
+        "description": "仅限直接连接本机的管理员。在当前 macOS 用户登录钥匙串创建/复用 MyGo Local Signing 代码签名证书、引导信任、重签 ~/Applications/MyGo Harness.app 并在托管服务模式下自动重启生效，使已授权限跨升级持久化；非 macOS 平台返回 501。",
         "operationId": "setup_system_permission_signing",
         "responses": {
           "200": {
@@ -8464,7 +8464,7 @@
           "系统"
         ],
         "summary": "重启托管后台服务",
-        "description": "仅在以原生后台服务（launchd / systemd / Windows 用户服务）运行时可用；返回 202 后异步触发服务重启。",
+        "description": "仅限直接连接本机的管理员。仅在以原生后台服务（launchd / systemd / Windows 用户服务）运行时可用；返回 202 后异步触发服务重启。",
         "operationId": "restart_system_service",
         "responses": {
           "202": {
@@ -8519,7 +8519,7 @@
           "系统"
         ],
         "summary": "触发在线自更新",
-        "description": "异步下载最新版本、校验 BLAKE3SUMS 并原子替换可执行文件；托管服务模式下自动重启服务，进度通过全局 SSE 的 system.update 事件推送。",
+        "description": "仅限直接连接本机的管理员。异步下载最新版本、校验 BLAKE3SUMS 并原子替换可执行文件；托管服务模式下自动重启服务，进度通过全局 SSE 的 system.update 事件推送。",
         "operationId": "start_system_update",
         "responses": {
           "202": {
@@ -17612,6 +17612,11 @@
               "string",
               "null"
             ]
+          },
+          "force": {
+            "type": "boolean",
+            "default": false,
+            "description": "显式替换该集群在本机的已有锁盒。省略或为 false 时，已有锁盒返回 409。"
           }
         }
       },
@@ -26357,14 +26362,20 @@
         "oneOf": [
           {
             "type": "string",
-            "pattern": "\\S"
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+            "maxLength": 64
           },
           {
             "type": "object",
             "properties": {
               "id": {
                 "type": "string",
-                "pattern": "\\S"
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                "maxLength": 64
+              },
+              "config": {
+                "type": "object",
+                "description": "Changes require secrets_write. Returned to secrets_read callers in branch management responses. Omitted from workspace events."
               }
             },
             "required": [

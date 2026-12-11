@@ -355,22 +355,31 @@ function BranchExtensionsPopover({
     [eligible, currentEntries]
   );
 
-  const toggleExt = (ext: ExtensionSummary) => {
-    const base = localEntries ?? branch.extensions ?? [];
-    const cur = resolveBranchExtState(ext, base);
-    const nextMounted = !cur.mounted;
-    const filtered = base.filter((item) =>
-      typeof item === "string" ? item !== ext.id : item.id !== ext.id
-    );
-    if (nextMounted !== Boolean(ext.auto_attach) || (cur.config && Object.keys(cur.config).length > 0)) {
-      filtered.push({
-        id: ext.id,
-        enabled: nextMounted,
-        ...(cur.config ? { config: cur.config } : {}),
-      });
+  const [savingExtension, setSavingExtension] = useState(false);
+  const toggleExt = async (ext: ExtensionSummary) => {
+    setSavingExtension(true);
+    try {
+      const latest = await apiFetch<BranchInfo>(`/branches/${branch.id}`);
+      const base = latest.extensions ?? [];
+      const cur = resolveBranchExtState(ext, base);
+      const nextMounted = !cur.mounted;
+      const filtered = base.filter((item) =>
+        typeof item === "string" ? item !== ext.id : item.id !== ext.id
+      );
+      if (nextMounted !== Boolean(ext.auto_attach) || (cur.config && Object.keys(cur.config).length > 0)) {
+        filtered.push({
+          id: ext.id,
+          enabled: nextMounted,
+          ...(cur.config ? { config: cur.config } : {}),
+        });
+      }
+      setLocalEntries(filtered);
+      await onPatchBranch(branch.id, { extensions: filtered });
+    } catch (err) {
+      setBannerErr(errorMessage(err));
+    } finally {
+      setSavingExtension(false);
     }
-    setLocalEntries(filtered);
-    onPatchBranch(branch.id, { extensions: filtered });
   };
 
   return (
@@ -419,6 +428,7 @@ function BranchExtensionsPopover({
                     <input
                       type="checkbox"
                       checked={st.mounted}
+                      disabled={savingExtension}
                       onChange={() => toggleExt(ext)}
                     />
                     <div class="branch-ext-meta">

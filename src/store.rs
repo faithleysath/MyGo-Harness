@@ -204,7 +204,7 @@ impl Write {
 }
 
 enum Command {
-    Call(Box<dyn FnOnce(&mut Store) -> bool + Send>),
+    Call(Box<dyn FnOnce(&mut Store) + Send>),
     Write(Write),
 }
 
@@ -291,7 +291,6 @@ pub struct Store {
     pub(crate) graph_sync_pulls: WeakMap<u8, ()>,
     pub(crate) pending_stream_sync: HashSet<BranchId>,
     pub hlc: HlcClock,
-    pub staged: StagedSignals,
     pub validation_cache: ValidationCache,
     pub presence: Arc<PresenceState>,
     pub pending_wakes: HashMap<BranchId, PendingWake>,
@@ -446,7 +445,6 @@ impl Db {
                     graph_sync_pulls: WeakMap::default(),
                     pending_stream_sync: HashSet::new(),
                     hlc,
-                    staged: StagedSignals::default(),
                     validation_cache,
                     presence,
                     pending_wakes: HashMap::new(),
@@ -475,15 +473,7 @@ impl Db {
                         tracing::warn!(%err, "failed to release workspace query watch");
                     }
                     match command {
-                        Command::Call(call) => {
-                            store.staged.clear();
-                            if call(&mut store) {
-                                let staged = store.staged.take();
-                                store.notify_staged(staged);
-                            } else {
-                                store.staged.clear();
-                            }
-                        }
+                        Command::Call(call) => call(&mut store),
                         Command::Write(first) => {
                             batch.push(first);
                             // Drain only compatible writes already waiting at the head of the queue.
@@ -606,7 +596,7 @@ impl Db {
                                 .map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
                             Err(error) => Err(error.clone()),
                         };
-                        let _ = send_erased_reply(send, result);
+                        send_erased_reply(send, result);
                     }),
                 )
             }),
@@ -634,10 +624,8 @@ impl Db {
 fn send_erased_reply(
     reply: oneshot::Sender<Result<Box<dyn std::any::Any + Send>>>,
     res: Result<Box<dyn std::any::Any + Send>>,
-) -> bool {
-    let ok = res.is_ok();
+) {
     let _ = reply.send(res);
-    ok
 }
 
 impl Store {
@@ -656,20 +644,22 @@ impl Store {
         Ok(())
     }
 
-    // Run an explicit SQLite transaction on the Store thread, merging staged sync signals only
+    // Run an explicit SQLite transaction on the Store thread, publishing staged sync signals only
     // after COMMIT and clearing validation cache on rollback.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut DbTx<'_>) -> Result<T>) -> Result<T> {
         let (value, staged) = self.run_transaction(f)?;
-        self.staged.merge(staged);
+        self.notify_staged(staged);
         Ok(value)
     }
 
-    // Inbound peer sync handles its own notifications after the merge commits.
+    // Inbound sync owns peer fanout. Local presence still follows every committed merge.
     pub fn transaction_silent<T>(
         &mut self,
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.run_transaction(f).map(|(value, _)| value)
+        let (value, staged) = self.run_transaction(f)?;
+        self.update_presence(&staged);
+        Ok(value)
     }
 
     fn run_transaction<T>(
@@ -720,7 +710,7 @@ impl Store {
             || crate::codemode::has_branch_tasks(self, bid)
     }
 
-    pub fn notify_staged(&self, staged: StagedSignals) {
+    fn update_presence(&self, staged: &StagedSignals) {
         if staged.attachment_presence_changed {
             self.presence.set_has_null_attachments(
                 crate::blobs::has_missing_blobs(&self.conn).unwrap_or(true),
@@ -731,6 +721,10 @@ impl Store {
         {
             self.presence.set_known_peer_count(count);
         }
+    }
+
+    fn notify_staged(&self, staged: StagedSignals) {
+        self.update_presence(&staged);
         if staged.gov {
             self.sync_tx.notify_gov();
         }
@@ -1289,7 +1283,7 @@ pub fn mark_settled(tx: &mut DbTx<'_>, bid: BranchId, head: MessageId) -> Result
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

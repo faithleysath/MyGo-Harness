@@ -5,7 +5,6 @@ import {
   apiFetch,
   apiFetchWithHeaders,
   connectSse,
-  discardHashToken,
   errorMessage,
   getToken,
   makeIdempotencyKey,
@@ -1229,7 +1228,7 @@ export function initAuth(): void {
     })
     .catch((e) => {
       if (e instanceof ApiError && e.status === 401) {
-        if (!discardHashToken()) setToken("");
+        setToken("");
         setAuthed(false);
       } else {
         setBannerErr(errorMessage(e));

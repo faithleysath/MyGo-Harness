@@ -1,6 +1,6 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "../api.ts";
+import { PROXIED_NODE_ID, apiFetch, errorMessage } from "../api.ts";
 import { notifyServiceRestarting, triggerSystemRestart } from "../appStore.ts";
 import { useI18n } from "../i18n.ts";
 import type { Msg } from "../i18n.ts";
@@ -237,6 +237,7 @@ export function PermissionsTab({
   const corePerms = snap?.permissions.filter((p) => p.group === "core") || [];
   const optPerms = snap?.permissions.filter((p) => p.group === "optional") || [];
 
+  const canManagePermissions = !PROXIED_NODE_ID && snap?.can_prompt_gui;
   const renderPermissionRow = (p: MacPermissionEntry) => {
     const copy = PERM_COPY[p.id];
     const pill = permStatusPill(p.status, t);
@@ -263,7 +264,7 @@ export function PermissionsTab({
               <button
                 type="button"
                 class="btn-ghost btn-xs"
-                disabled={isBusy || signingBusy || !snap?.can_prompt_gui}
+                disabled={isBusy || signingBusy || !canManagePermissions}
                 onClick={() => void handleRequest([p.id], [], p.id)}
               >
                 <Icon n="bolt" s={12} />
@@ -273,7 +274,7 @@ export function PermissionsTab({
             <button
               type="button"
               class="btn-ghost btn-xs"
-              disabled={busyId === `open:${p.id}` || !snap?.can_prompt_gui}
+              disabled={busyId === `open:${p.id}` || !canManagePermissions}
               onClick={() => void handleOpenSettings(p.id, p.trigger_mode === "settings_only")}
             >
               <Icon n="external" s={12} />
@@ -293,7 +294,7 @@ export function PermissionsTab({
                     type="button"
                     class="btn-ghost btn-xs row gap-1"
                     title={`${target.bundle_id} — ${tp.label}`}
-                    disabled={busyId === `target:${target.bundle_id}` || !snap?.can_prompt_gui}
+                    disabled={busyId === `target:${target.bundle_id}` || !canManagePermissions}
                     onClick={() =>
                       void handleRequest(["automation"], [target.bundle_id], `target:${target.bundle_id}`)
                     }
@@ -315,7 +316,7 @@ export function PermissionsTab({
               <button
                 type="submit"
                 class="btn-ghost btn-xs"
-                disabled={!customBundleId.trim() || !snap?.can_prompt_gui || busyId !== ""}
+                disabled={!customBundleId.trim() || !canManagePermissions || busyId !== ""}
               >
                 <Icon n="plus" s={12} />
                 <span>{t("Request")}</span>
@@ -336,7 +337,7 @@ export function PermissionsTab({
             <button
               type="button"
               class="btn-ghost btn-xs"
-              disabled={busyId === "open:reveal_app" || !snap?.can_prompt_gui}
+              disabled={busyId === "open:reveal_app" || !canManagePermissions}
               onClick={() => void handleOpenSettings("reveal_app", false)}
             >
               <Icon n="external" s={12} />
@@ -354,7 +355,7 @@ export function PermissionsTab({
             <button
               type="button"
               class="btn-primary btn-xs"
-              disabled={loading || signingBusy || busyId !== "" || !snap?.can_prompt_gui}
+              disabled={loading || signingBusy || busyId !== "" || !canManagePermissions}
               onClick={() => void handleOneClickAll()}
             >
               <Icon n="bolt" s={12} />
@@ -400,7 +401,7 @@ export function PermissionsTab({
               </span>
             </div>
             <div class="row gap-1" style="flex-wrap:wrap">
-              {needsSigning && snap.can_prompt_gui && (
+              {needsSigning && canManagePermissions && (
                 <button
                   type="button"
                   class="btn-ghost btn-xs"
@@ -411,7 +412,7 @@ export function PermissionsTab({
                   <span>{signingBusy ? t("Setting up signing…") : t("Enable local signing")}</span>
                 </button>
               )}
-              {anyNeedsRestart && systemInfo?.can_restart && (
+              {!PROXIED_NODE_ID && anyNeedsRestart && systemInfo?.can_restart && (
                 <button
                   type="button"
                   class="btn-ghost btn-xs"

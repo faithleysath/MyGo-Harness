@@ -489,7 +489,7 @@ export function ClusterTab({
                 <button type="button" class="btn-ghost btn-xs" disabled={busyKey !== null} onClick={() => void load()}>
                   <Icon n="refresh" s={12} />{t("Refresh")}
                 </button>
-                {status.self.is_active_admin && (
+                {!PROXIED_NODE_ID && status.self.is_active_admin && (
                   <button
                     type="button"
                     class={showAddDevice ? "btn-ghost btn-xs" : "btn-primary btn-xs"}
@@ -532,7 +532,7 @@ export function ClusterTab({
               </div>
             </div>
 
-            {status.self.is_active_admin && showAddDevice && (
+            {!PROXIED_NODE_ID && status.self.is_active_admin && showAddDevice && (
               <AddDeviceDrawer busyKey={busyKey} runBusy={runBusy} onIssued={setIssued} />
             )}
 
@@ -558,7 +558,7 @@ export function ClusterTab({
                 <ClusterPeerRow
                   key={p.node_id}
                   peer={p}
-                  isSelfAdmin={status.self.is_active_admin}
+                  isSelfAdmin={!PROXIED_NODE_ID && status.self.is_active_admin}
                   hostClusterStatus={hostClusterStatus}
                   activeMode={peerAction?.nodeId === p.node_id ? peerAction.mode : null}
                   busyKey={busyKey}
