@@ -132,7 +132,7 @@ pub fn enqueue_input_as(
             .as_str()
             .ok_or_else(|| Error::bad("missing task ID"))?;
         let call = MessageId::from_task_id(task).map_err(Error::bad)?;
-        if principal != crate::codemode::media_principal(call)
+        if principal != crate::principal::task_media(call)
             || key != Some(format!("cm:{task}:completed").as_str())
             || payload["origin_node_id"].as_str() != Some(tx.node_id)
         {
@@ -518,7 +518,7 @@ pub fn stage_tool_result(
         obj.remove("notify");
     }
     let key = format!("tool:{call_message_id}");
-    let principal = crate::codemode::media_principal(call_message_id);
+    let principal = crate::principal::task_media(call_message_id);
     let saved = insert_input(
         tx,
         Input {

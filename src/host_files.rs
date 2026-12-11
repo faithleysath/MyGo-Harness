@@ -44,7 +44,7 @@ pub async fn read_host_node_file(app: &App, target: &str, path: &str) -> Result<
     if target.is_empty() || path.is_empty() || path.contains('\0') {
         return Err(Error::bad("target and path are required"));
     }
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let ceiling = app.cluster.local.ceiling.clone();
     let target_owned = target.to_owned();
     let resolved_peer = app
         .db
@@ -108,7 +108,7 @@ pub async fn read_host_node_file(app: &App, target: &str, path: &str) -> Result<
     let capacity;
     let bytes = match resolved_peer {
         None => {
-            let mut file = crate::codemode::files::open_stream_read(app, path, &app.stopping)
+            let mut file = crate::native_ops::files::open_stream_read(app, path, &app.stopping)
                 .await
                 .map_err(|e| match e.code() {
                     Some("ENOENT") => Error::not_found(e.message().to_owned()),

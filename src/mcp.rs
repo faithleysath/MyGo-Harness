@@ -11,8 +11,8 @@ pub use config::routes;
 
 use crate::{
     App, Error, Result,
-    codemode::Reply,
     id::{BranchId, McpServerId, MessageId},
+    native_ops::Reply,
     store::Db,
 };
 use capabilities::AttemptError;
@@ -410,7 +410,7 @@ async fn connect(app: &App, endpoint: config::Endpoint) -> std::result::Result<C
             Client::connect_http(http, url, headers).await
         }
         config::Transport::Stdio(config) => {
-            let default_cwd = app.codemode.home_dir().map(std::path::Path::to_path_buf);
+            let default_cwd = app.native.home_dir().map(std::path::Path::to_path_buf);
             // PATH and cwd can be on a slow filesystem. Starting the child must not stall the
             // daemon's single I/O thread. Its RAII guard also owns cleanup if this wait is cancelled.
             let spawned = tokio::task::spawn_blocking(move || stdio::spawn(config, default_cwd))

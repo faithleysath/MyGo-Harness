@@ -167,8 +167,8 @@ impl ServiceManager {
         if active.is_empty() {
             return;
         }
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
-        let node = app.cluster.net.local_node_id().to_owned();
+        let ceiling = app.cluster.local.ceiling.clone();
+        let node = app.cluster.local.node_id.clone();
         let _=app.db.call(move|store|{
             for (entry,id,ctx) in active {
                 let mut ctx=(*ctx).clone();
@@ -266,7 +266,7 @@ impl ServiceManager {
         if spec.program.is_empty() || spec.program.contains('\0') {
             return Err(Error::bad("invalid service program"));
         }
-        let local_node_id = app.cluster.net.local_node_id();
+        let local_node_id = app.cluster.local.node_id.as_str();
         if !pin_node_id.is_empty() && pin_node_id != local_node_id {
             return Ok(json!({
                 "started": false,

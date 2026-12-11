@@ -18,7 +18,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    io::drain,
+    command::drain,
     live::{CommandPreview, Stream},
 };
 
@@ -35,7 +35,7 @@ pub(super) async fn execute(
     cancel: CancellationToken,
     command_preview: &CommandPreview<'_>,
 ) -> Result<Value, String> {
-    let deadline = super::io::timeout(opts)?.map(|d| Instant::now() + d);
+    let deadline = super::timeout(opts)?.map(|d| Instant::now() + d);
     let mut command = Command::new(program);
     command
         .args(argv)
@@ -91,7 +91,7 @@ pub(super) async fn execute(
     .await
     .map_err(|e| e.to_string())??
     else {
-        return Ok(super::io::command_output(
+        return Ok(super::command_output(
             None,
             None,
             true,
@@ -150,7 +150,7 @@ pub(super) async fn execute(
     input.map_err(pipe_error)?;
     let (stdout, out_truncated) = stdout.map_err(pipe_error)?;
     let (stderr, err_truncated) = stderr.map_err(pipe_error)?;
-    Ok(super::io::command_output(
+    Ok(super::command_output(
         status.code().map(i64::from),
         status.signal(),
         timed_out,

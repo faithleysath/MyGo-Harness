@@ -276,7 +276,7 @@ impl SyncEngine {
                 continue;
             }
             let mut page = std::mem::take(&mut scan);
-            let ceiling = self.net.local_cap_ceiling().clone();
+            let ceiling = self.local.ceiling.clone();
             let result = self
                 .db
                 .call(move |s| {
@@ -322,7 +322,7 @@ impl SyncEngine {
         range: Option<(u64, u32)>,
     ) -> Result<(RpcResp, Option<Vec<u8>>)> {
         let peer = peer_id.to_owned();
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         self.db
             .call(move |s| {
                 assert_membership_gen(&s.conn, mgen)?;
@@ -537,7 +537,7 @@ impl SyncEngine {
         let (peer, bytes) = self
             .fetch_from_holder(&proof, mgen, writer.as_deref())
             .await?;
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         self.db.write(move |tx| {
             assert_membership_gen(tx, mgen)?;
             if eager && !seed_enabled(tx)? { return Ok(()); }

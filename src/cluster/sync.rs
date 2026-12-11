@@ -1,3 +1,4 @@
+use crate::cluster::gov::active_peer;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -27,8 +28,6 @@ use crate::{
             ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
             RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
         },
-        punch::{PunchAnswer, PunchOffer},
-        stun::{WitnessEchoReq, WitnessEchoResp, WitnessOpenReq, WitnessOpenResp},
     },
     events::Hub,
     id::{BranchId, McpServerId},
@@ -107,12 +106,6 @@ enum RpcReq {
         rejected_token_hash: Option<[u8; 32]>,
         hops_left: u8,
     },
-    PunchOffer(PunchOffer),
-    WitnessOpen(WitnessOpenReq),
-    WitnessEcho(WitnessEchoReq),
-    JoinProxy {
-        joiner_iroh_id: String,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,9 +146,6 @@ enum RpcResp {
         server: Option<Box<McpServerWire>>,
         error: Option<String>,
     },
-    PunchAnswer(PunchAnswer),
-    WitnessOpen(WitnessOpenResp),
-    WitnessEcho(WitnessEchoResp),
     Error {
         message: String,
     },
@@ -237,6 +227,7 @@ pub struct PeerSyncStats {
 }
 
 pub struct SyncEngine {
+    pub(crate) local: Arc<crate::cluster::LocalNodePolicy>,
     db: Db,
     streams: Hub,
     net: Arc<ClusterNet>,
@@ -268,10 +259,12 @@ impl SyncEngine {
         streams: Hub,
         net: Arc<ClusterNet>,
         signal: Arc<ClusterSignal>,
+        local: Arc<crate::cluster::LocalNodePolicy>,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
             streams,
+            local,
             net,
             signal,
             gov_locks: WeakMap::default(),
@@ -684,7 +677,7 @@ impl SyncEngine {
                 .open_bi()
                 .await
                 .map_err(|e| Error::internal(format!("open RPC stream failed: {e}")))?;
-            write_frame_timed(&mut send, req_bytes, None, RPC_WRITE_DEADLINE).await?;
+            crate::cluster::net::write_sync_request(&mut send, req_bytes).await?;
             let frame =
                 read_frame_bounded(&mut recv, header_limit, body_limit, &byte_budget, timeout)
                     .await?;
@@ -717,34 +710,15 @@ impl SyncEngine {
         }
     }
 
-    pub async fn handle_rpc(
-        self: Arc<Self>,
-        from_peer: String,
-        mut send: iroh::endpoint::SendStream,
-        mut recv: iroh::endpoint::RecvStream,
-        conn_gen: i64,
-        gen_cancel: CancellationToken,
-        net: Arc<ClusterNet>,
-    ) {
-        let Some(_global_permit) = tokio::time::timeout(
-            Duration::from_secs(2),
-            net.global_rpc_sem().clone().acquire_owned(),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok()) else {
-            return;
-        };
-        let peer_sem = net.peer_rpc_sem(&from_peer);
-        let Some(_peer_permit) =
-            tokio::time::timeout(Duration::from_secs(2), peer_sem.acquire_owned())
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-        else {
-            return;
-        };
-
+    async fn handle_rpc(self: Arc<Self>, stream: crate::cluster::net::PeerStream) {
+        let crate::cluster::net::PeerStream {
+            from_peer,
+            mut send,
+            mut recv,
+            conn_gen,
+            gen_cancel,
+        } = stream;
+        let net = &self.net;
         let res = tokio::select! {
             _ = gen_cancel.cancelled() => return,
             r = async {
@@ -761,12 +735,6 @@ impl SyncEngine {
                 .await?;
                 let req: RpcReq = self.decode_rpc(hdr).await?;
                 drop(permits);
-                if let RpcReq::JoinProxy { joiner_iroh_id } = req {
-                    self.net
-                        .admit_proxied_join(&mut send, &mut recv, joiner_iroh_id)
-                        .await;
-                    return Ok(None);
-                }
                 // Slow readers retain their page slot until the frame is sent. Pulling from
                 // another node uses a different pool so bidirectional sync can always serve.
                 let page_slot = if matches!(&req, RpcReq::ReadRecords { .. }) {
@@ -828,7 +796,7 @@ impl SyncEngine {
         peer_id: &str,
         expected_mgen: i64,
     ) -> Result<(gov::DataScopes, gov::DataScopes)> {
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         let pid = peer_id.to_owned();
         self.db
             .call(move |s| {
@@ -861,7 +829,7 @@ impl SyncEngine {
         if self.net.membership_gen() != conn_gen {
             return Err(Error::conflict("membership generation changed"));
         }
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         let from_id = from_peer.to_owned();
         let (peer_gov, self_acl) = self
             .db
@@ -1069,19 +1037,6 @@ impl SyncEngine {
                     Err(err) => Ok((RpcResp::Error { message: err.1 }, None)),
                 }
             }
-            RpcReq::PunchOffer(offer) => {
-                let ans = self.net.handle_punch_offer(from_peer, offer).await;
-                Ok((RpcResp::PunchAnswer(ans), None))
-            }
-            RpcReq::WitnessOpen(req) => {
-                let resp = self.net.handle_witness_open(from_peer, req).await;
-                Ok((RpcResp::WitnessOpen(resp), None))
-            }
-            RpcReq::WitnessEcho(req) => {
-                let resp = self.net.handle_witness_echo(from_peer, req).await;
-                Ok((RpcResp::WitnessEcho(resp), None))
-            }
-            RpcReq::JoinProxy { .. } => Err(Error::bad("unexpected JoinProxy dispatch")),
         }
     }
 
@@ -1105,7 +1060,7 @@ impl SyncEngine {
     async fn exchange_peers_with(&self, peer_id: &str) -> Result<()> {
         let mgen = self.net.membership_gen();
         let addr = self.net.endpoint_addr();
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         let peer_id_owned = peer_id.to_owned();
         let observed_remote = self
             .net
@@ -1518,7 +1473,7 @@ impl SyncEngine {
         id: McpServerId,
     ) -> Result<()> {
         let peer = peer.to_owned();
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         self.db
             .call(move |s| authorize_oauth_peer(&s.conn, &peer, mgen, id, &ceiling))
             .await
@@ -1566,70 +1521,6 @@ impl SyncEngine {
         }
     }
 
-    pub(crate) async fn send_punch_offer_rpc(
-        &self,
-        peer_id: &str,
-        offer: PunchOffer,
-    ) -> Result<PunchAnswer> {
-        match self
-            .rpc(
-                peer_id,
-                self.net.membership_gen(),
-                &RpcReq::PunchOffer(offer),
-                RPC_TIMEOUT_SHORT,
-            )
-            .await?
-        {
-            (RpcResp::PunchAnswer(ans), _) => Ok(ans),
-            (RpcResp::Error { message }, _) => Err(Error::bad(message)),
-            _ => Err(Error::internal("unexpected PunchOffer RPC response")),
-        }
-    }
-
-    pub(crate) async fn send_witness_open_rpc(
-        &self,
-        peer_id: &str,
-        req: WitnessOpenReq,
-    ) -> Result<WitnessOpenResp> {
-        match self
-            .rpc(
-                peer_id,
-                self.net.membership_gen(),
-                &RpcReq::WitnessOpen(req),
-                Duration::from_secs(3),
-            )
-            .await?
-        {
-            (RpcResp::WitnessOpen(resp), _) => Ok(resp),
-            (RpcResp::Error { message }, _) => Err(Error::bad(message)),
-            _ => Err(Error::internal("unexpected WitnessOpen RPC response")),
-        }
-    }
-
-    pub(crate) async fn send_witness_echo_rpc(
-        &self,
-        peer_id: &str,
-        req: WitnessEchoReq,
-    ) -> Result<WitnessEchoResp> {
-        match self
-            .rpc(
-                peer_id,
-                self.net.membership_gen(),
-                &RpcReq::WitnessEcho(req),
-                Duration::from_secs(3),
-            )
-            .await?
-        {
-            (RpcResp::WitnessEcho(resp), _) => Ok(resp),
-            (RpcResp::Error { message }, _) => Err(Error::bad(message)),
-            _ => Err(Error::internal("unexpected WitnessEcho RPC response")),
-        }
-    }
-
-    pub(crate) fn encode_join_proxy_header(joiner_iroh_id: String) -> Result<Vec<u8>> {
-        encode_rpc(&RpcReq::JoinProxy { joiner_iroh_id })
-    }
-
     pub(crate) async fn merge_mcp_wire(
         &self,
         peer: &str,
@@ -1642,7 +1533,7 @@ impl SyncEngine {
             return Err(Error::bad("OAuth server identity mismatch"));
         }
         let peer = peer.to_owned();
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         let changed = self
             .db
             .call(move |s| {
@@ -1705,12 +1596,6 @@ fn catalog_scopes(
     Ok((local, remote))
 }
 
-fn active_peer(conn: &rusqlite::Connection, peer: &str) -> Result<gov::GovNodeRecord> {
-    gov::load_gov_node(conn, peer)?
-        .filter(gov::GovNodeRecord::is_active)
-        .ok_or_else(|| Error::forbidden("peer is not active in governance"))
-}
-
 fn apply_pex_peers(
     tx: &mut crate::store::DbTx<'_>,
     local_node_id: &str,
@@ -1726,4 +1611,13 @@ fn apply_pex_peers(
         changed |= upsert_peer_if_gen(tx, local_node_id, p, now, false, mgen)?;
     }
     Ok(changed)
+}
+
+impl crate::cluster::net::SyncHandler for SyncEngine {
+    fn handle(
+        self: Arc<Self>,
+        stream: crate::cluster::net::PeerStream,
+    ) -> futures_util::future::BoxFuture<'static, ()> {
+        Box::pin(self.handle_rpc(stream))
+    }
 }

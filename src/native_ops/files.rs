@@ -9,7 +9,7 @@ use std::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{HostError, Reply, io::BODY_LIMIT, streams::CHUNK};
+use super::{BODY_LIMIT, HostError, Reply, streams::CHUNK};
 
 pub(crate) async fn execute_local(
     app: &crate::App,
@@ -19,7 +19,7 @@ pub(crate) async fn execute_local(
     data: Option<Vec<u8>>,
 ) -> Result<Reply, HostError> {
     check_cancel(cancel)?;
-    let home = app.codemode.home_dir();
+    let home = app.native.home_dir();
     if op == "fs.rename" {
         let from = path_arg(args, "from")?;
         let to = path_arg(args, "to")?;
@@ -176,7 +176,7 @@ pub(crate) async fn open_stream_read(
 ) -> Result<tokio::fs::File, HostError> {
     check_cancel(cancel)?;
     let path = validate_path_str("fs.read", path_str)?;
-    let owned = resolve_path(app.codemode.home_dir(), path)?.into_owned();
+    let owned = resolve_path(app.native.home_dir(), path)?.into_owned();
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
         let file = open_regular(&owned, Access::Read, &cancel)?;
@@ -195,7 +195,7 @@ pub(crate) async fn open_stream_write(
 ) -> Result<tokio::fs::File, HostError> {
     check_cancel(cancel)?;
     let path = validate_path_str("fs.write", path_str)?;
-    let owned = resolve_path(app.codemode.home_dir(), path)?.into_owned();
+    let owned = resolve_path(app.native.home_dir(), path)?.into_owned();
     let access = if append {
         Access::Append
     } else {
@@ -218,7 +218,7 @@ pub(crate) async fn open_read_dir(
 ) -> Result<tokio::fs::ReadDir, HostError> {
     check_cancel(cancel)?;
     let path = validate_path_str("fs.readDir", path_str)?;
-    let resolved = resolve_path(app.codemode.home_dir(), path)?;
+    let resolved = resolve_path(app.native.home_dir(), path)?;
     let dir = tokio::fs::read_dir(resolved)
         .await
         .map_err(|e| HostError::from(e).context(format!("fs.readDir {path_str}")))?;
@@ -488,4 +488,31 @@ fn is_device_path(path: &Path) -> bool {
         },
         _ => false,
     }
+}
+
+pub(crate) async fn reader(
+    app: &crate::App,
+    path: &str,
+    cancel: &CancellationToken,
+) -> Result<Box<dyn super::streams::ByteReader>, HostError> {
+    Ok(super::streams::async_reader(
+        open_stream_read(app, path, cancel).await?,
+    ))
+}
+pub(crate) async fn writer(
+    app: &crate::App,
+    path: &str,
+    append: bool,
+    cancel: &CancellationToken,
+) -> Result<Box<dyn super::streams::ByteWriter>, HostError> {
+    Ok(Box::new(
+        open_stream_write(app, path, append, cancel).await?,
+    ))
+}
+pub(crate) async fn directory(
+    app: &crate::App,
+    path: &str,
+    cancel: &CancellationToken,
+) -> Result<Box<dyn super::streams::DirReader>, HostError> {
+    Ok(Box::new(open_read_dir(app, path, cancel).await?))
 }

@@ -267,7 +267,7 @@ impl SyncEngine {
         if len == 0 || len as usize > RPC_BODY_MAX || end > 8 * 1024 * 1024 {
             return Err(Error::bad("invalid message range"));
         }
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         self.db
             .call(move |s| {
                 assert_membership_gen(&s.conn, mgen)?;
@@ -517,7 +517,7 @@ impl InboxRecord {
             } else {
                 None
             };
-            if metadata["principal"] != crate::codemode::media_principal(call)
+            if metadata["principal"] != crate::principal::task_media(call)
                 || key.as_deref() != reserved
             {
                 return Err(Error::forbidden("invalid signed tool receipt"));

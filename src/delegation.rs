@@ -81,13 +81,13 @@ impl DelegationContext {
     pub fn direct(app: &App) -> Self {
         let acl = app
             .cluster
-            .net
-            .local_cap_ceiling()
+            .local
+            .ceiling
             .apply_to_self_acl(&gov::NodeAcl::full_member());
         Self {
             origin: OriginPrincipal::LocalAdmin,
             actor: ActorKind::Direct,
-            target_node_id: app.cluster.net.local_node_id().to_owned(),
+            target_node_id: app.cluster.local.node_id.clone(),
             effective_caps: acl.cap.provide_primitives,
             data_scopes: acl.data,
             can_exec_control: acl.exec.control,
@@ -284,8 +284,8 @@ impl DelegationContext {
         }
         Ok(())
     }
-    pub async fn checked(&self, app: &App) -> Result<Self> {
-        if self.target_node_id != app.cluster.net.local_node_id()
+    pub(crate) fn require_target(&self, node_id: &str) -> Result<()> {
+        if self.target_node_id != node_id
             || self
                 .allowed_targets
                 .as_ref()
@@ -293,8 +293,12 @@ impl DelegationContext {
         {
             return Err(Error::forbidden("delegation target mismatch"));
         }
+        Ok(())
+    }
+    pub async fn checked(&self, app: &App) -> Result<Self> {
+        self.require_target(&app.cluster.local.node_id)?;
         let mut ctx = self.clone();
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
+        let ceiling = app.cluster.local.ceiling.clone();
         if !ctx.is_remote()
             && ctx.allowed_targets.is_none()
             && ctx.additional_origins.is_empty()

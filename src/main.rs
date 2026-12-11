@@ -17,6 +17,8 @@ mod extensions;
 mod graph;
 mod heap;
 mod id;
+mod js_runtime;
+mod native_ops;
 
 #[cfg(target_os = "macos")]
 #[global_allocator]

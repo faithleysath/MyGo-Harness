@@ -1,5 +1,5 @@
 use super::{
-    io::drain,
+    command::drain,
     live::{CommandPreview, Stream},
 };
 use crate::proc_cage::windows::{LaunchOutcome, input_pipe, launch, output_pipe};
@@ -39,7 +39,7 @@ pub async fn execute(
     cancel: CancellationToken,
     command_preview: &CommandPreview<'_>,
 ) -> Result<Value, String> {
-    let deadline = super::io::timeout(opts)?.map(|d| Instant::now() + d);
+    let deadline = super::timeout(opts)?.map(|d| Instant::now() + d);
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
@@ -73,7 +73,7 @@ pub async fn execute(
     .await
     .map_err(|e| format!("spawn_failed: {e}"))??
     else {
-        return Ok(super::io::command_output(
+        return Ok(super::command_output(
             None,
             None,
             true,
@@ -120,7 +120,7 @@ pub async fn execute(
     written.map_err(pipe_error)?;
     let (out, out_truncated) = out.map_err(pipe_error)?;
     let (err, err_truncated) = err.map_err(pipe_error)?;
-    Ok(super::io::command_output(
+    Ok(super::command_output(
         exit_code.map(i64::from),
         None,
         timed_out,

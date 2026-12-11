@@ -8,6 +8,7 @@ pub mod gov;
 pub mod identity;
 pub mod ledger;
 pub mod net;
+mod net_addr;
 pub mod portmap;
 pub(crate) mod proofs;
 pub mod punch;
@@ -216,10 +217,10 @@ pub struct ClusterConfig {
     pub local_only: bool,
     pub bind_addr: Option<SocketAddr>,
     pub public_addrs: Vec<SocketAddr>,
-    pub cap_ceiling: LocalCapCeiling,
 }
 
 pub struct ClusterStart {
+    pub cap_ceiling: LocalCapCeiling,
     pub db: Db,
     pub streams: Hub,
     pub signal: Arc<ClusterSignal>,
@@ -268,7 +269,13 @@ pub struct RootGrantAdminOutcome {
     pub node_admitted: bool,
 }
 
+pub struct LocalNodePolicy {
+    pub node_id: String,
+    pub ceiling: LocalCapCeiling,
+}
+
 pub struct Cluster {
+    pub local: Arc<LocalNodePolicy>,
     db: Db,
     workers: TaskTracker,
     join_gate: Arc<AsyncMutex<()>>,
@@ -305,9 +312,13 @@ impl Cluster {
         let bind_on_start = local.is_clustered()
             || start.presence.known_peer_count() > 0
             || start.config.bind_addr.is_some();
+        let policy = Arc::new(LocalNodePolicy {
+            node_id: local.node_id.clone(),
+            ceiling: start.cap_ceiling,
+        });
         let net = net::ClusterNet::new(
             start.db.clone(),
-            local,
+            (local, policy.clone()),
             start.config,
             start.signal.clone(),
             start.presence.clone(),
@@ -318,13 +329,16 @@ impl Cluster {
             start.streams,
             net.clone(),
             start.signal.clone(),
+            policy.clone(),
         );
-        net.attach_handler(Arc::downgrade(&sync));
+        let handler: Arc<dyn net::SyncHandler> = sync.clone();
+        net.attach_handler(Arc::downgrade(&handler));
         if bind_on_start {
             net.ensure_endpoint().await?;
         }
         sync.spawn_loops(start.stopping.clone(), workers);
         Ok(Arc::new(Self {
+            local: policy,
             db: start.db,
             workers: workers.clone(),
             join_gate: Arc::new(AsyncMutex::new(())),
@@ -529,7 +543,7 @@ impl Cluster {
             self.net.disconnect_peer(rev);
         }
         if let Some(peer) = extra_peer
-            && peer != self.net.local_node_id()
+            && peer != self.local.node_id.as_str()
         {
             self.net.disconnect_peer(peer);
         }
@@ -797,7 +811,7 @@ impl Cluster {
         let expires_at = positive_expires_at(node_expires_in_secs, "node_expires_in_secs")?;
         let endpoint_addr = self.net.ensure_endpoint().await?.addr();
         let target_node_id = target.node_id.clone();
-        if target_node_id == self.net.local_node_id() {
+        if target_node_id == self.local.node_id.as_str() {
             return Err(Error::bad("cannot create offline grant for self"));
         }
         let proof_target = target_node_id.clone();
@@ -855,6 +869,7 @@ impl Cluster {
         import_existing: bool,
     ) -> Result<identity::JoinOutcome> {
         let trimmed = token.trim().to_owned();
+        let local_policy = self.local.clone();
         let (db, net, sync, join_gate, presence) = (
             self.db.clone(),
             self.net.clone(),
@@ -879,7 +894,7 @@ impl Cluster {
                                 "local-only cluster ticket must include at least one direct IP or domain",
                             ));
                         }
-                        if ticket.issuer_node_id == net.local_node_id() {
+                        if ticket.issuer_node_id == local_policy.node_id {
                             return Err(Error::bad("cannot join own node ticket"));
                         }
                         let cid_pre = ticket.cluster_id()?;
@@ -924,7 +939,7 @@ impl Cluster {
 
                 let gov_events = gov::verify_events(&db, &cid, &rpk, gov_events).await?;
                 let (cid_sw, rpk_sw) = (cid.clone(), rpk.clone());
-                let ceiling = net.local_cap_ceiling().clone();
+                let ceiling = local_policy.ceiling.clone();
                 let (changed, next_gen, outcome) = db
                     .write(
                         move |tx| {
@@ -1051,7 +1066,7 @@ impl Cluster {
         if !is_valid_node_id(&target_node_id) {
             return Err(Error::bad("invalid target node_id"));
         }
-        if target_node_id == self.net.local_node_id() {
+        if target_node_id == self.local.node_id.as_str() {
             return Err(Error::bad("cannot revoke the local node with Admin key"));
         }
         let target_check = target_node_id.clone();

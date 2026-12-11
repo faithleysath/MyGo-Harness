@@ -1,3 +1,5 @@
+mod signals;
+use signals::CommitSignals;
 mod counts;
 mod history;
 mod inbox;
@@ -36,7 +38,7 @@ use crate::{
         ClusterSignal,
         crypto::MlDsaKeyPair,
         exec::{BranchOccupancy, PresenceState},
-        ledger::{HlcClock, StagedSignals},
+        ledger::HlcClock,
     },
     events::Hub,
     id::{BranchId, HistoryId, MessageId, ModelId},
@@ -50,7 +52,7 @@ pub struct DbTx<'a> {
     pub node_id: &'a str,
     pub(crate) ceiling: &'a crate::cluster::gov::LocalCapCeiling,
     pub hlc: &'a mut HlcClock,
-    pub staged: &'a mut StagedSignals,
+    pub staged: &'a mut CommitSignals,
     pub(crate) skill_cache: &'a crate::vfs::SkillCache,
 }
 
@@ -111,7 +113,7 @@ impl DbTx<'_> {
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
     ) -> Result<T> {
         self.conn.execute_batch(&format!("SAVEPOINT {name}"))?;
-        let mut child_staged = StagedSignals::default();
+        let mut child_staged = CommitSignals::default();
         let res = {
             let mut child = DbTx {
                 conn: self.conn,
@@ -382,7 +384,7 @@ impl Db {
         let peer_count = crate::cluster::identity::count_peers(&tx)?;
         presence.set_known_peer_count(peer_count);
         presence.set_has_null_attachments(crate::blobs::has_missing_blobs(&tx)?);
-        let mut startup_staged = StagedSignals::default();
+        let mut startup_staged = CommitSignals::default();
         let skill_cache = crate::vfs::SkillCache::install(&tx)?;
         {
             let mut db_tx = DbTx {
@@ -670,9 +672,9 @@ impl Store {
     fn run_transaction<T>(
         &mut self,
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
-    ) -> Result<(T, StagedSignals)> {
+    ) -> Result<(T, CommitSignals)> {
         let tx = self.conn.transaction()?;
-        let mut staged = StagedSignals::default();
+        let mut staged = CommitSignals::default();
         let before = tx.total_changes();
         let result = f(&mut DbTx {
             conn: &tx,
@@ -732,7 +734,7 @@ impl Store {
         }
     }
 
-    fn update_presence(&self, staged: &StagedSignals) {
+    fn update_presence(&self, staged: &CommitSignals) {
         if staged.attachment_presence_changed
             || staged.catalog
             || self.presence.has_null_attachments()
@@ -748,7 +750,7 @@ impl Store {
         }
     }
 
-    fn notify_staged(&self, staged: StagedSignals) {
+    fn notify_staged(&self, staged: CommitSignals) {
         self.update_presence(&staged);
         if staged.gov {
             self.sync_tx.notify_gov();
@@ -797,7 +799,7 @@ impl Store {
         let starting = batch[0].start_branch.is_some();
         let mut replies = Vec::with_capacity(batch.len());
         let mut pending = batch.drain(..);
-        let mut batch_staged = StagedSignals::default();
+        let mut batch_staged = CommitSignals::default();
         let committed = (|| -> Result<()> {
             if starting && self.runtime.closing {
                 return Err(Error::new(
@@ -856,7 +858,7 @@ impl Store {
                     break;
                 }
                 // A failed multi-statement operation must not leave part of its reply in the DB.
-                let mut write_staged = StagedSignals::default();
+                let mut write_staged = CommitSignals::default();
                 let savepoint = tx.savepoint();
                 let (ok, reply) = match &savepoint {
                     Ok(sp) => {

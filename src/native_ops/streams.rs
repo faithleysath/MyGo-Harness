@@ -21,7 +21,7 @@ use tokio_util::{
 };
 
 pub(crate) const CHUNK: usize = 64 * 1024;
-const PER_TASK: usize = 16;
+pub(crate) const PER_TASK: usize = 16;
 static HANDLES: Semaphore = Semaphore::const_new(128);
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -71,7 +71,7 @@ pub(crate) fn async_reader(reader: impl AsyncRead + Send + 'static) -> Box<dyn B
 }
 
 pub(super) struct HttpReader {
-    pub stream: super::io::BoxBodyStream,
+    pub stream: super::BoxBodyStream,
     pub pending: Bytes,
 }
 

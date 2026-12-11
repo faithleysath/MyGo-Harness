@@ -97,11 +97,6 @@ pub struct ExecPlane {
     self_weak: OnceLock<Weak<ExecPlane>>,
 }
 
-pub(crate) fn is_membership_changed_err(err: &Error) -> bool {
-    err.0 == axum::http::StatusCode::CONFLICT
-        && err.1 == "cluster membership changed while starting branch"
-}
-
 impl ExecPlane {
     pub fn new(
         db: Db,
@@ -174,7 +169,7 @@ impl ExecPlane {
         if online.is_empty() {
             return online;
         }
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.sync.local.ceiling.clone();
         self.db
             .call(move |s| {
                 let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
@@ -647,7 +642,7 @@ impl ExecPlane {
             }
         }
         if !deleted_peers.is_empty() {
-            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            return Err(Error::not_found("branch deleted on a peer"));
         }
         if let Some(owner) = best {
             return Ok(Some(owner));
@@ -719,7 +714,7 @@ impl ExecPlane {
     pub async fn start_run_local(&self, app: &App, bid: BranchId) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
             match app.start_local_checked(bid, true).await {
-                Err(err) if is_membership_changed_err(&err) => {}
+                Err(err) if err.is_membership_changed() => {}
                 other => return other,
             }
         }
@@ -729,7 +724,7 @@ impl ExecPlane {
 
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
             match app.start_local_checked(bid, true).await {
-                Err(err) if is_membership_changed_err(&err) => {}
+                Err(err) if err.is_membership_changed() => {}
                 other => return other,
             }
         }
@@ -795,7 +790,7 @@ impl ExecPlane {
     ) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
             match app.start_wake_checked(bid, ticket, true).await {
-                Err(err) if is_membership_changed_err(&err) => {}
+                Err(err) if err.is_membership_changed() => {}
                 other => return other,
             }
         }
@@ -805,7 +800,7 @@ impl ExecPlane {
 
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
             match app.start_wake_checked(bid, ticket, true).await {
-                Err(err) if is_membership_changed_err(&err) => {}
+                Err(err) if err.is_membership_changed() => {}
                 other => return other,
             }
         }
@@ -1092,7 +1087,7 @@ impl ExecPlane {
 
             if !deleted_peers.is_empty() {
                 claim_guard.release_now().await;
-                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                return Err(Error::not_found("branch deleted on a peer"));
             }
             if let Some(holder) = hard_occupied {
                 claim_guard.release_now().await;

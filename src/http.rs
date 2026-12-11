@@ -12,10 +12,26 @@ pub(crate) struct Error(
     pub(crate) StatusCode,
     pub(crate) String,
     pub(crate) Option<Box<serde_json::Map<String, serde_json::Value>>>,
+    Option<ErrorKind>,
 );
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorKind {
+    MembershipChanged,
+}
 impl Error {
+    pub(crate) fn membership_changed() -> Self {
+        Self(
+            StatusCode::CONFLICT,
+            "cluster membership changed while starting branch".into(),
+            None,
+            Some(ErrorKind::MembershipChanged),
+        )
+    }
+    pub(crate) fn is_membership_changed(&self) -> bool {
+        self.3 == Some(ErrorKind::MembershipChanged)
+    }
     pub(crate) fn new(status: StatusCode, message: String) -> Self {
-        Self(status, message, None)
+        Self(status, message, None, None)
     }
     pub(crate) fn conflict_details(
         message: &str,
@@ -25,6 +41,7 @@ impl Error {
             StatusCode::CONFLICT,
             message.to_owned(),
             Some(Box::new(details)),
+            None,
         )
     }
     pub(crate) fn bad(message: impl Into<String>) -> Self {

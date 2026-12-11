@@ -17,7 +17,6 @@ mod plane;
 mod presence;
 mod server;
 
-pub(crate) use plane::is_membership_changed_err;
 pub use plane::{DeleteGateGuard, ExecPlane, WriterTarget};
 pub use presence::{
     BranchOccupancy, NodePresence, PeerNetSummary, PeerWorkload, PresenceState, RunClaim,

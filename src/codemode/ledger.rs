@@ -99,16 +99,16 @@ pub(super) fn save_tool(
         if !background {
             invalidate(tx, call.bid, call.id)?;
             if let Some(notice) =
-                crate::agent::loop_guard::loop_reminder_for_pending(tx, call.bid, call.id, output)?
+                crate::graph::loop_guard::loop_reminder_for_pending(tx, call.bid, call.id, output)?
             {
                 // A maximal media result already occupies all protocol slots.
                 // Its first text part is the standard result summary.
                 if output.as_array().is_some_and(|parts| parts.len() >= 1024) {
                     payload["output"][0]["text"] =
-                        crate::agent::loop_guard::attach_harness_notice(&output[0]["text"], notice);
+                        crate::graph::loop_guard::attach_harness_notice(&output[0]["text"], notice);
                 } else {
                     payload["output"] =
-                        crate::agent::loop_guard::attach_harness_notice(output, notice);
+                        crate::graph::loop_guard::attach_harness_notice(output, notice);
                 }
             }
         }

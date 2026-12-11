@@ -140,7 +140,7 @@ pub(super) fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> usize {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct ProgressFingerprint {
+pub(crate) struct ProgressFingerprint {
     stopping: bool,
     background: bool,
     deadline: Instant,
@@ -215,7 +215,7 @@ impl LiveState {
         })
     }
 
-    pub(super) fn fingerprint(
+    pub(crate) fn fingerprint(
         &self,
         stopping: bool,
         background: bool,
@@ -242,7 +242,7 @@ impl LiveState {
         }
     }
 
-    pub(super) fn snapshot(&self) -> LiveSnapshot {
+    pub(crate) fn snapshot(&self) -> LiveSnapshot {
         LiveSnapshot {
             console: self.console.clone(),
             commands: self
@@ -278,7 +278,7 @@ impl LiveState {
     }
 }
 
-pub(super) struct LiveSnapshot {
+pub(crate) struct LiveSnapshot {
     console: Arc<ByteRing<{ 256 * 1024 }>>,
     commands: Vec<(u64, Arc<Command>)>,
     mcp_calls: Vec<(u64, Arc<McpCall>)>,
@@ -289,7 +289,7 @@ pub(super) struct LiveSnapshot {
 }
 
 impl LiveSnapshot {
-    pub(super) fn write(&self, info: &mut Value, include_output: bool) {
+    pub(crate) fn write(&self, info: &mut Value, include_output: bool) {
         info["console"] = json!({
             "total_bytes": self.console.total(),
             "truncated": self.console.truncated(),

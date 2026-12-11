@@ -254,7 +254,7 @@ pub(crate) async fn retry(
     generation: u64,
 ) -> Result<model::Input> {
     let frozen = load(app, pid).await?;
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let ceiling = app.cluster.local.ceiling.clone();
     app.db
         .write_for_run(
             bid,

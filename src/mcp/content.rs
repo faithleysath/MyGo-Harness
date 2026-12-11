@@ -1,6 +1,7 @@
 use crate::{
-    codemode::{Reply, TASK_BYTES},
+    codemode::TASK_BYTES,
     media::{MAX_ATTACHMENT_BYTES, attachment_mime},
+    native_ops::Reply,
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::{Value, json};

@@ -103,7 +103,7 @@ fn build_self_node_status(
         "has_admin_vault": gov_summary.has_admin_vault,
         "local_admin_key_id": gov_summary.local_admin_key_id,
         "is_active_admin": gov_summary.is_active_admin,
-        "cap_ceiling": app.cluster.net.local_cap_ceiling(),
+        "cap_ceiling": app.cluster.local.ceiling,
         "net": app.cluster.net.self_net_report(),
         "iroh_metrics": app.cluster.net.iroh_metrics(),
     })
@@ -170,7 +170,7 @@ fn load_self_gov_summary(
 
 async fn load_cluster_status(app: &App) -> Result<Value> {
     let online_set: HashSet<String> = app.cluster.net.online_peer_ids().into_iter().collect();
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let ceiling = app.cluster.local.ceiling.clone();
     let (local, gov_rev, peers, gov_nodes, admins, self_gov_summary, hlc_drift_ms) = app
         .db
         .call(move |s| {
@@ -391,7 +391,7 @@ async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Resu
     if eager_seed.is_some() {
         crate::delegation::current()?.require_local_admin()?;
     }
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let ceiling = app.cluster.local.ceiling.clone();
     let (local, hlc_drift_ms, gov_summary) = app
         .db
         .write(
@@ -844,7 +844,7 @@ async fn proxy_node_api(
         _ => format!("/{clean_rest}"),
     };
 
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let ceiling = app.cluster.local.ceiling.clone();
     let target_id = node_id.clone();
     let peer = app
         .db

@@ -1,9 +1,10 @@
+use crate::native_ops::BODY_LIMIT;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Host, HostError, Reply, io::BODY_LIMIT};
+use super::{Host, HostError, Reply};
 use crate::{
     graph::Observation,
     id::{EntryId, RevisionId, SnapshotId},
@@ -194,7 +195,7 @@ pub async fn execute(
 ) -> Result<Reply, HostError> {
     tokio::select! {
         biased;
-        _ = host.cancel.cancelled() => Err(HostError::coded("ECANCELED", "task cancelled")),
+        _ = host.cap.cancel.cancelled() => Err(HostError::coded("ECANCELED", "task cancelled")),
         result = dispatch(host, op, args, data) => result,
     }
 }
@@ -205,7 +206,7 @@ async fn dispatch(
     args: Value,
     data: Option<Vec<u8>>,
 ) -> Result<Reply, HostError> {
-    let app = &host.app;
+    let app = &host.cap.app;
     let ctx = crate::delegation::current().map_err(api_error)?;
     let read = matches!(
         op,
@@ -264,9 +265,9 @@ async fn dispatch(
                 return Err(HostError::coded("EFBIG", "VFS write exceeds 8 MiB"));
             }
             let blob = vfs::prepare_file(bytes).await.map_err(api_error)?;
-            let cancel = host.cancel.clone();
+            let cancel = host.cap.cancel.clone();
             let observations = host.observations.clone();
-            let principal = super::media_principal(host.origin);
+            let principal = super::media_principal(host.cap.origin);
             let info = app
                 .db
                 .write(
@@ -423,7 +424,7 @@ async fn dispatch(
             let path = req_str(&args, "path")?;
             let label = optional_str(&args, "label")?.unwrap_or("Snapshot");
             json_reply(
-                vfs::create_snapshot(app, path, Some(host.bid), label)
+                vfs::create_snapshot(app, path, Some(host.cap.bid), label)
                     .await
                     .map_err(api_error)?,
             )

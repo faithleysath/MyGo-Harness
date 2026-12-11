@@ -309,7 +309,7 @@ impl SyncEngine {
         query: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let peer = peer.to_owned();
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         self.db
             .call(move |s| {
                 scope.authorize(&s.conn, &peer, mgen, &ceiling, access)?;
@@ -895,7 +895,7 @@ impl SyncEngine {
             return Ok(None);
         };
         let peer = peer.to_owned();
-        let ceiling = self.net.local_cap_ceiling().clone();
+        let ceiling = self.local.ceiling.clone();
         self.db
             .call(move |s| {
                 let mcp = match &change {

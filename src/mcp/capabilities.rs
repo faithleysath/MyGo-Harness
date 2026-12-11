@@ -1,5 +1,5 @@
 use super::{Client, client::McpError, content};
-use crate::codemode::Reply;
+use crate::native_ops::Reply;
 use serde_json::{Map, Value, json};
 
 #[derive(Debug)]

@@ -220,6 +220,7 @@ pub(crate) struct App {
     pub(crate) cluster: Arc<cluster::Cluster>,
     pub(crate) exec: Arc<cluster::exec::ExecPlane>,
     pub(crate) codemode: Arc<codemode::Engine>,
+    pub(crate) native: Arc<crate::native_ops::Environment>,
     pub(crate) extensions: Arc<extensions::ExtensionManager>,
     pub(crate) client: reqwest::Client,
     pub(crate) mcp_probes: Arc<tokio::sync::Semaphore>,
@@ -430,8 +431,8 @@ async fn start_daemon_components(
                     local_only: options.cluster_local,
                     bind_addr: options.cluster_bind,
                     public_addrs: options.cluster_public_addrs,
-                    cap_ceiling: options.cap_ceiling,
                 },
+                cap_ceiling: options.cap_ceiling,
                 stopping: stopping.clone(),
             },
             &workers,
@@ -451,7 +452,8 @@ async fn start_daemon_components(
         extensions.init(&db).await?;
         let mut app = App {
             internal_router: std::sync::Weak::new(),
-            codemode: Arc::new(codemode::Engine::new(threads, make_client()?)?),
+            codemode: Arc::new(codemode::Engine::new(threads)?),
+            native: Arc::new(crate::native_ops::Environment::new(make_client()?)),
             extensions,
             mcp_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             discovery: Arc::default(),

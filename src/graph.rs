@@ -1,6 +1,7 @@
 //! Immutable dialogue messages and the indexed active prefix of each branch.
 
 mod history;
+pub(crate) mod loop_guard;
 mod validation;
 
 use rusqlite::{Connection, OptionalExtension, params};

@@ -120,7 +120,7 @@ pub(crate) async fn handle_refresh_rpc(
         let remote_holders = sync.query_mcp_participants(server_id).await;
         let next_coord = remote_holders
             .into_iter()
-            .filter(|p| p.as_str() < sync.net().local_node_id())
+            .filter(|p| p.as_str() < sync.local.node_id.as_str())
             .min();
         if let Some(next_coord) = next_coord {
             let local_wire = sync
@@ -278,11 +278,11 @@ pub(crate) async fn coordinate_refresh(
         pr
     } else {
         let mut participants = sync.query_mcp_participants(server_id).await;
-        participants.push(sync.net().local_node_id().to_owned());
+        participants.push(sync.local.node_id.clone());
         participants.sort();
         participants.dedup();
         let chosen = participants.first().cloned().unwrap_or_default();
-        if chosen == sync.net().local_node_id() || chosen.is_empty() {
+        if chosen == sync.local.node_id.as_str() || chosen.is_empty() {
             return Ok(RefreshCoordination::Local);
         }
         let pending = PendingRefreshState {

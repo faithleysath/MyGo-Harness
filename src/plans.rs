@@ -266,7 +266,7 @@ async fn capture_row_media(
 }
 
 async fn capture(app: &App, bid: BranchId) -> Result<Captured> {
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let ceiling = app.cluster.local.ceiling.clone();
     let (baseline, materials, pending) = app
         .db
         .call(move |s| {
@@ -339,7 +339,7 @@ async fn compile(
     }
     let authority = if !preview && (base.hooks || !materials.formatters.is_empty()) {
         let frozen_base = base.base.clone();
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
+        let ceiling = app.cluster.local.ceiling.clone();
         Arc::new(
             app.db
                 .call(move |s| {
@@ -528,7 +528,7 @@ async fn preview(
             x => x?,
         };
         let doc = frozen.doc.clone();
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
+        let ceiling = app.cluster.local.ceiling.clone();
         match app
             .db
             .call(move |s| doc.verify(&s.conn, &s.skill_cache, bid, &ceiling).map(drop))
@@ -572,7 +572,7 @@ async fn stage(
         };
         let id = frozen.id;
         let doc = frozen.doc.clone();
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
+        let ceiling = app.cluster.local.ceiling.clone();
         let result = app
             .db
             .write(

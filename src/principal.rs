@@ -100,3 +100,7 @@ blob_identifier! { BlobScope {
     Catalog => "catalog",
     Local => "local",
 } }
+
+pub(crate) fn task_media(call: crate::id::MessageId) -> String {
+    format!("codemode:{call}")
+}

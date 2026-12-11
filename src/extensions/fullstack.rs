@@ -104,7 +104,7 @@ async fn dispatch_ext_api(
         "raw_query": query_str,
         "headers": Value::Object(hdrs_map),
         "body": body_val,
-        "node_id": app.cluster.net.local_node_id(),
+        "node_id": app.cluster.local.node_id.as_str(),
     });
 
     let res = app

@@ -347,9 +347,8 @@ impl Decoder {
                         }
                         let d = choice.delta;
                         chat.fragments(
-                            d.reasoning_content
-                                .filter(|s| !s.is_empty())
-                                .or(d.reasoning),
+                            d.reasoning_content,
+                            d.reasoning,
                             d.content,
                             d.refusal,
                             &mut self.drafts,
@@ -375,18 +374,7 @@ impl Decoder {
                     && chunk.error.is_none()
                     && messages.active == Some(chunk.index)
                 {
-                    messages.delta(
-                        chunk.index,
-                        Some(chunk.delta.kind),
-                        |field| match field {
-                            "text" => chunk.delta.text,
-                            "thinking" => chunk.delta.thinking,
-                            "signature" => chunk.delta.signature,
-                            _ => chunk.delta.partial_json,
-                        },
-                        &mut self.drafts,
-                        sink,
-                    )?;
+                    messages.delta(chunk.index, chunk.delta, &mut self.drafts, sink)?;
                     return Ok(false);
                 }
             }
@@ -471,7 +459,8 @@ impl Chat {
 
     fn fragments(
         &mut self,
-        thinking: Option<&str>,
+        reasoning_content: Option<&str>,
+        reasoning: Option<&str>,
         text: Option<&str>,
         refusal: Option<&str>,
         drafts: &mut Drafts,
@@ -480,7 +469,7 @@ impl Chat {
         for (slot, fragment, kind) in [
             (
                 &mut self.thinking,
-                thinking,
+                reasoning_content.filter(|s| !s.is_empty()).or(reasoning),
                 Kind::Thinking {
                     signature: String::new(),
                 },
@@ -538,10 +527,8 @@ impl Chat {
             return Ok(());
         }
         self.fragments(
-            delta["reasoning_content"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| delta["reasoning"].as_str()),
+            delta["reasoning_content"].as_str(),
+            delta["reasoning"].as_str(),
             delta["content"].as_str(),
             delta["refusal"].as_str(),
             drafts,
@@ -623,21 +610,21 @@ impl Messages {
         Ok(())
     }
 
-    fn delta<'a>(
+    fn delta(
         &self,
         slot: usize,
-        kind: Option<&str>,
-        value: impl Fn(&str) -> Option<&'a str>,
+        delta: MessageDelta<'_>,
         drafts: &mut Drafts,
         sink: &mut DeltaBatcher<'_>,
     ) -> Result<()> {
-        let field = match (&drafts.blocks[slot].kind, kind) {
-            (Kind::Text, Some("text_delta")) => "text",
-            (Kind::Thinking { .. }, Some("thinking_delta")) => "thinking",
-            (Kind::Tool { .. }, Some("input_json_delta")) => "partial_json",
-            (Kind::Thinking { .. }, Some("signature_delta")) => {
-                let sig =
-                    value("signature").ok_or_else(|| fatal("missing thinking signature delta"))?;
+        let text = match (&drafts.blocks[slot].kind, delta.kind) {
+            (Kind::Text, "text_delta") => delta.text,
+            (Kind::Thinking { .. }, "thinking_delta") => delta.thinking,
+            (Kind::Tool { .. }, "input_json_delta") => delta.partial_json,
+            (Kind::Thinking { .. }, "signature_delta") => {
+                let sig = delta
+                    .signature
+                    .ok_or_else(|| fatal("missing thinking signature delta"))?;
                 drafts.charge(sig.len())?;
                 if let Kind::Thinking { signature } = &mut drafts.blocks[slot].kind {
                     signature.push_str(sig);
@@ -646,7 +633,7 @@ impl Messages {
             }
             _ => return Err(fatal("unexpected Anthropic content delta")),
         };
-        let text = value(field).ok_or_else(|| fatal("missing Anthropic delta value"))?;
+        let text = text.ok_or_else(|| fatal("missing Anthropic delta value"))?;
         drafts.append(slot, text, sink)
     }
 
@@ -681,8 +668,13 @@ impl Messages {
                 let d = &event["delta"];
                 self.delta(
                     self.active.unwrap(),
-                    d["type"].as_str(),
-                    |key| d[key].as_str(),
+                    MessageDelta {
+                        kind: d["type"].as_str().unwrap_or_default(),
+                        text: d["text"].as_str(),
+                        thinking: d["thinking"].as_str(),
+                        signature: d["signature"].as_str(),
+                        partial_json: d["partial_json"].as_str(),
+                    },
                     drafts,
                     sink,
                 )?;

@@ -138,7 +138,7 @@ impl ExecServer {
         };
 
         let caller_id = from_peer.clone();
-        let ceiling = self.app.cluster.net.local_cap_ceiling().clone();
+        let ceiling = self.app.cluster.local.ceiling.clone();
         let auth_info = self
             .app
             .db
@@ -240,7 +240,7 @@ impl ExecServer {
                             || !peer_acl.data.sessions_write
                             || !self_acl.data.sessions_read
                             || !self_acl.data.sessions_write
-                            || target != self.app.cluster.net.local_node_id()
+                            || target != self.app.cluster.local.node_id.as_str()
                             || delegation.is_remote()
                             || delegation.target_node_id != from_peer
                         {
@@ -341,7 +341,7 @@ impl ExecServer {
                         return;
                     }
                     let res = async {
-                        delegation.target_node_id = self.app.cluster.net.local_node_id().to_owned();
+                        delegation.target_node_id = self.app.cluster.local.node_id.clone();
                         delegation.intersect(crate::delegation::current()?.as_ref())?;
                         let ctx = delegation.checked(&self.app).await?;
                         if !ctx.data_scopes.sessions_write {

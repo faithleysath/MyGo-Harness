@@ -122,11 +122,7 @@ struct RouterEndpoint {
     path: String,
 }
 
-/// RFC 6598 Shared Address Space (`100.64.0.0/10`), commonly used on carrier CGNAT WAN links.
-pub fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 100 && (o[1] & 0xC0) == 64
-}
+use super::net_addr::is_cgnat_v4;
 
 /// Only allow RFC 1918 private, RFC 6598 CGNAT, or link-local IPv4 router addresses.
 pub(crate) fn is_lan_gateway_v4(ip: Ipv4Addr) -> bool {
