@@ -151,6 +151,7 @@ impl ExtensionManager {
             return;
         };
         let now = Instant::now();
+        let mut active = std::collections::HashSet::new();
         for ext in exts {
             if !ext.enabled || !ext.has_perm("cron.schedule") || ext.manifest.crons.is_empty() {
                 continue;
@@ -164,6 +165,7 @@ impl ExtensionManager {
             for cron in &ext.manifest.crons {
                 let interval = Duration::from_secs(cron.interval_secs.max(10));
                 let key = (ext.id.clone(), cron.name.clone());
+                active.insert(key.clone());
                 let due = {
                     let mut map = self.cron_last_run.lock().unwrap();
                     match map.get(&key) {
@@ -194,6 +196,17 @@ impl ExtensionManager {
                 }));
             }
         }
+        self.cron_last_run
+            .lock()
+            .unwrap()
+            .retain(|key, _| active.contains(key));
+    }
+
+    fn clear_crons(&self, id: &str) {
+        self.cron_last_run
+            .lock()
+            .unwrap()
+            .retain(|(ext, _), _| ext != id);
     }
 
     // ─── L1: codemode node.ext bridge ──────────────────────────────────────────
@@ -1087,6 +1100,7 @@ async fn http_patch(
 
     app.extensions.runner.reset_ext(&id);
     if stop_if_disabled || stop_if_repinned {
+        app.extensions.clear_crons(&id);
         app.extensions.services.stop_ext(&id);
     }
     Ok(Json(summary))
@@ -1285,6 +1299,7 @@ async fn reload_and_publish_state(
     stop_services: bool,
 ) -> Result<Json<ExtensionSummary>> {
     if stop_services {
+        app.extensions.clear_crons(id);
         app.extensions.services.stop_ext(id);
     }
     app.extensions.runner.reset_ext(id);
@@ -1343,6 +1358,7 @@ async fn http_delete(
         .await?;
 
     app.extensions.services.stop_ext(&id);
+    app.extensions.clear_crons(&id);
     app.extensions.scratch.clear_ext(&id);
     app.extensions.runner.reset_ext(&id);
     if q.purge_db {

@@ -453,20 +453,15 @@ pub(super) fn materialize(
                 && let Some(rev) = file_reads.remove(&id)
                 && obs.seen_revision_id != rev.as_str()
             {
-                *obs = raw_observation(id, rev)?;
+                *obs = resources::file_read_observation(id, rev, &[rev], false);
             }
         }
         for (id, rev) in file_reads {
-            observations.push(raw_observation(id, rev)?);
+            observations.push(resources::file_read_observation(id, rev, &[rev], false));
         }
         graph::encode_observations(&observations)?;
         Ok((content, observations))
     })
-}
-
-fn raw_observation(id: EntryId, rev: RevisionId) -> Result<Observation> {
-    serde_json::from_value(resources::file_read_observation(id, rev, &[rev], false))
-        .map_err(|e| Error::internal(e.to_string()))
 }
 
 pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {

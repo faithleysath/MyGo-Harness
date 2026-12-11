@@ -430,40 +430,21 @@ pub(crate) fn append_output(
     if kind != "assistant_message" && kind != "assistant" {
         return store::add_context_item_at(tx, bid, kind, item, run, Some(head));
     }
-    let mut observed = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut note = |text: &str| -> Result<()> {
-        if !text.contains("entry://") && !text.contains("vfs://") {
-            return Ok(());
-        }
-        for id in crate::resources::extract_references(tx, text)? {
-            if seen.insert(id) {
-                if seen.len() > 64 {
-                    return Err(Error::bad(
-                        "too many workspace references in assistant output",
-                    ));
-                }
-                let resource = match crate::resources::render_resource(tx, id, None) {
-                    Ok(r) => r,
-                    Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => continue,
-                    Err(e) => return Err(e),
-                };
-                observed.push(
-                    serde_json::from_value(resource.observation())
-                        .map_err(|e| Error::internal(e.to_string()))?,
-                );
-            }
-        }
-        Ok(())
-    };
+    let mut batch = crate::resources::ReferenceBatch::new(64, 8 * 1024 * 1024);
     if let Some(text) = item["content"].as_str() {
-        note(text)?;
+        batch.scan(tx, text)?;
     }
     if let Some(parts) = item["content"].as_array() {
-        for part in parts {
-            if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
-                note(text)?;
-            }
+        for text in parts.iter().filter_map(|part| part["text"].as_str()) {
+            batch.scan(tx, text)?;
+        }
+    }
+    let mut observed = Vec::new();
+    for id in batch.take_ids() {
+        match batch.render(tx, id) {
+            Ok((_, observation)) => observed.push(observation),
+            Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => (),
+            Err(e) => return Err(e),
         }
     }
     let id = crate::graph::append_message(tx, bid, head, "assistant", item, &observed, Some(run))?;

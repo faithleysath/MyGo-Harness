@@ -22,6 +22,7 @@ pub(crate) use windows::{JobProcess, spawn_stdio_in_job};
 /// Internal daemon/service markers that must not leak into user commands spawned via `proc.exec`.
 pub(crate) const STRIPPED_ENV: &[&str] = &[
     "MYGO_DAEMON_CHILD",
+    crate::daemon::LOG_ENV,
     "MYGO_SERVICE_CHILD",
     "MYGO_LAUNCHER_RESTART",
 ];
@@ -491,22 +492,8 @@ fn notice(s: &mut Store, bid: BranchId, id: HistoryId) {
 }
 fn event_saved(s: &mut Store, app: &App, bid: BranchId, id: HistoryId, notify: bool) {
     notice(s, bid, id);
-    if notify
-        && !s.closing
-        && !s.active.contains_key(&bid)
-        && s.presence.remote_owner(bid).is_none()
-    {
-        match s.pending_wakes.entry(bid) {
-            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().again = true,
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(crate::store::PendingWake {
-                    ticket: id,
-                    again: false,
-                });
-                s.refresh_local_presence(bid);
-                app.wake(bid, id);
-            }
-        }
+    if notify {
+        s.register_wake(app, bid, id, crate::store::WakeSource::Task);
     }
 }
 

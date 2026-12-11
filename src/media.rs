@@ -471,7 +471,8 @@ pub async fn reap_orphan_blobs(db: Db, stopping: tokio_util::sync::CancellationT
                         let expired_plans =
                             crate::plans::expire_staged(tx, crate::utc::now_ms(), 8)?;
                         let (removed, next) = blobs::gc_batch(tx, cutoff, cursor, 64)?;
-                        Ok((expired_plans == 8 || removed >= 64, next))
+                        let receipts = crate::vfs::reap_receipts(tx, crate::utc::now_ms())?;
+                        Ok((expired_plans == 8 || removed >= 64 || receipts == 64, next))
                     },
                     |_, result| Ok(result),
                 )

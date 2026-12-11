@@ -86,7 +86,7 @@ export interface VfsEntryInfo {
   heads: string[];
   heads_truncated: boolean;
   place_ts: string;
-  meta_json: Record<string, unknown>;
+  meta_json: Record<string, unknown> | null;
   path: string;
   parent_dir: string;
   name: string;

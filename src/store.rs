@@ -49,6 +49,7 @@ pub struct DbTx<'a> {
     pub(crate) ceiling: &'a crate::cluster::gov::LocalCapCeiling,
     pub hlc: &'a mut HlcClock,
     pub staged: &'a mut StagedSignals,
+    pub(crate) skill_cache: &'a crate::vfs::SkillCache,
     pub validation_cache: &'a mut ValidationCache,
 }
 
@@ -115,6 +116,7 @@ impl DbTx<'_> {
                 ceiling: self.ceiling,
                 hlc: self.hlc,
                 staged: &mut child_staged,
+                skill_cache: self.skill_cache,
                 validation_cache: self.validation_cache,
             };
             f(&mut child)
@@ -277,6 +279,11 @@ impl Db {
     }
 }
 
+pub(crate) enum WakeSource {
+    Inbox,
+    Task,
+}
+
 pub struct PendingWake {
     pub ticket: HistoryId,
     pub again: bool,
@@ -291,6 +298,7 @@ pub struct Store {
     pub(crate) graph_sync_pulls: WeakMap<u8, ()>,
     pub(crate) pending_stream_sync: HashSet<BranchId>,
     pub hlc: HlcClock,
+    pub(crate) skill_cache: crate::vfs::SkillCache,
     pub validation_cache: ValidationCache,
     pub presence: Arc<PresenceState>,
     pub pending_wakes: HashMap<BranchId, PendingWake>,
@@ -360,7 +368,6 @@ impl Db {
             crate::id::seed_from_db(&tx)?;
         }
         crate::cluster::records::install(&tx)?;
-        tx.execute_batch(crate::vfs::FILE_COMMAND_RECEIPTS)?;
         crate::cluster::identity::ensure_local_node(&tx)?;
         let mut hlc = HlcClock::default();
         hlc.seed_from_db(&tx)?;
@@ -371,6 +378,7 @@ impl Db {
         presence.set_known_peer_count(peer_count);
         presence.set_has_null_attachments(crate::blobs::has_missing_blobs(&tx)?);
         let mut startup_staged = StagedSignals::default();
+        let skill_cache = crate::vfs::SkillCache::install(&tx)?;
         let mut validation_cache = ValidationCache::default();
         {
             let mut db_tx = DbTx {
@@ -379,6 +387,7 @@ impl Db {
                 ceiling: &ceiling,
                 hlc: &mut hlc,
                 staged: &mut startup_staged,
+                skill_cache: &skill_cache,
                 validation_cache: &mut validation_cache,
             };
             let now = crate::utc::now_ms();
@@ -446,6 +455,7 @@ impl Db {
                     pending_stream_sync: HashSet::new(),
                     hlc,
                     validation_cache,
+                    skill_cache,
                     presence,
                     pending_wakes: HashMap::new(),
                     active: HashMap::new(),
@@ -675,6 +685,7 @@ impl Store {
             ceiling: &self.ceiling,
             hlc: &mut self.hlc,
             staged: &mut staged,
+            skill_cache: &self.skill_cache,
             validation_cache: &mut self.validation_cache,
         });
         result
@@ -710,8 +721,41 @@ impl Store {
             || crate::codemode::has_branch_tasks(self, bid)
     }
 
+    pub(crate) fn register_wake(
+        &mut self,
+        app: &crate::App,
+        bid: BranchId,
+        ticket: HistoryId,
+        source: WakeSource,
+    ) {
+        if self.closing
+            || self.active.contains_key(&bid)
+            || self.presence.remote_owner(bid).is_some()
+            || matches!(source, WakeSource::Inbox)
+                && !branch(&self.conn, bid).is_ok_and(|b| b.status == BranchStatus::Idle)
+        {
+            return;
+        }
+        match self.pending_wakes.entry(bid) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().again = true,
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(PendingWake {
+                    ticket,
+                    again: false,
+                });
+                if matches!(source, WakeSource::Task) {
+                    self.refresh_local_presence(bid);
+                }
+                app.wake(bid, ticket);
+            }
+        }
+    }
+
     fn update_presence(&self, staged: &StagedSignals) {
-        if staged.attachment_presence_changed {
+        if staged.attachment_presence_changed
+            || staged.catalog
+            || self.presence.has_null_attachments()
+        {
             self.presence.set_has_null_attachments(
                 crate::blobs::has_missing_blobs(&self.conn).unwrap_or(true),
             );
@@ -806,6 +850,7 @@ impl Store {
                             node_id: local_node_id,
                             ceiling,
                             hlc,
+                            skill_cache: &self.skill_cache,
                             staged: &mut batch_staged,
                             validation_cache,
                         }),
@@ -830,6 +875,7 @@ impl Store {
                             node_id: local_node_id,
                             ceiling,
                             hlc,
+                            skill_cache: &self.skill_cache,
                             staged: &mut write_staged,
                             validation_cache,
                         };
@@ -1283,7 +1329,7 @@ pub fn mark_settled(tx: &mut DbTx<'_>, bid: BranchId, head: MessageId) -> Result
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

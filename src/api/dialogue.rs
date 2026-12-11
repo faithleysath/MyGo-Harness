@@ -131,25 +131,14 @@ fn render_references(
     if !ids.is_empty() {
         authorize()?;
     }
-    let mut references = Vec::new();
-    let mut add = |id| -> Result<()> {
-        if !references.contains(&id) {
-            if references.len() == MAX_REFERENCES {
-                return Err(Error::bad("too many resource references"));
-            }
-            references.push(id);
-        }
-        Ok(())
-    };
+    let mut batch = crate::resources::ReferenceBatch::new(MAX_REFERENCES, MAX_RENDER_BYTES);
     for id in ids {
-        add(id)?;
+        batch.add(id)?;
     }
     let mut scan = |text: &str| -> Result<()> {
         if text.contains("entry://") || text.contains("vfs://") {
             authorize()?;
-            for id in crate::resources::extract_references(conn, text)? {
-                add(id)?;
-            }
+            batch.scan(conn, text)?;
         }
         Ok(())
     };
@@ -169,6 +158,7 @@ fn render_references(
         }
         _ => return Err(Error::bad("expected text or content parts")),
     }
+    let references = batch.take_ids();
     if references.is_empty() {
         return Ok(Vec::new());
     }
@@ -177,20 +167,14 @@ fn render_references(
         text => vec![json!({"type":"text","text":text})],
     };
     let mut observations = Vec::with_capacity(references.len());
-    let mut used = 0usize;
     for id in references {
-        let resource = crate::resources::render_resource(conn, id, None)?;
-        let observation = resource.observation();
+        let (resource, observation) = batch.render(conn, id)?;
         let extra = resource.content_parts();
-        used = used
-            .saturating_add(resource.text.len())
-            .saturating_add(observation.to_string().len());
-        if used > MAX_RENDER_BYTES || parts.len() + extra.len() > 1024 {
+        if parts.len() + extra.len() > 1024 {
             return Err(Error::bad("referenced resources exceed the message budget"));
         }
         parts.extend(extra);
-        observations
-            .push(serde_json::from_value(observation).map_err(|e| Error::internal(e.to_string()))?);
+        observations.push(observation);
     }
     *content = Value::Array(parts);
     Ok(observations)
@@ -587,24 +571,7 @@ async fn external_event(
                 s.item_saved(bid, ticket)?;
                 if wake {
                     s.wake_waiters(bid);
-                    if !s.closing
-                        && !s.active.contains_key(&bid)
-                        && s.presence.remote_owner(bid).is_none()
-                        && branch(&s.conn, bid).is_ok_and(|b| b.status == BranchStatus::Idle)
-                    {
-                        if let Some(pending) = s.pending_wakes.get_mut(&bid) {
-                            pending.again = true;
-                        } else {
-                            s.pending_wakes.insert(
-                                bid,
-                                store::PendingWake {
-                                    ticket,
-                                    again: false,
-                                },
-                            );
-                            worker.wake(bid, ticket);
-                        }
-                    }
+                    s.register_wake(&worker, bid, ticket, store::WakeSource::Inbox);
                 }
                 Ok((true, id))
             },

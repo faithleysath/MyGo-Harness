@@ -8940,7 +8940,7 @@
         ],
         "operationId": "writeVfsFile",
         "summary": "Create a file or commit a revision",
-        "description": "A path creates a file and its missing intermediate directories. An entry_id targets the same live file across moves and renames. The JSON input is limited to 68 MiB and decoded content to 50 MiB. A new command atomically commits the revision and its local receipt. A base_revision must match the sole head. An explicit merge consumes 2 to 64 distinct current parent_ids and preserves every unselected head. If a selected parent has been consumed, the command receives 409 with entry_id, the first 64 current heads and heads_truncated. Retry an uncertain save on the same daemon, under the same principal, with the same command_id, target, parents, MIME selection and bytes. A matching retry returns the original acknowledgment, including after restart, without appending a revision or emitting a second event. Reusing the ID for a different command returns 409. For an intentional edit after a conflict, submit a new ID with the reviewed base or selected merge parents.",
+        "description": "A path creates a file and its missing intermediate directories. An entry_id targets the same live file across moves and renames. The JSON input is limited to 68 MiB and decoded content to 50 MiB. A new command atomically commits the revision and its local receipt. A base_revision must match the sole head. An explicit merge consumes 2 to 64 distinct current parent_ids and preserves every unselected head. If a selected parent has been consumed, the command receives 409 with entry_id, the first 64 current heads and heads_truncated. Retry an uncertain save on the same daemon, under the same principal, with the same command_id, target, parents, MIME selection and bytes. Local receipts are pruned in batches after seven days or beyond the newest 10,000 commands. While retained, a matching retry returns the original acknowledgment, including after restart, without appending a revision or emitting a second event. Reusing the ID for a different command returns 409. For an intentional edit after a conflict, submit a new ID with the reviewed base or selected merge parents.",
         "responses": {
           "200": {
             "description": "Committed file and acknowledgment. new_revision identifies the written revision. revision_id is null while multiple heads remain. command_id is null for a write without a client ID.",
@@ -9656,7 +9656,7 @@
         ],
         "operationId": "listVfsSkills",
         "summary": "List the workspace skill catalog",
-        "description": "Discovers /skills/{name}/SKILL.md. Catalog metadata uses at most 64 KiB of each manifest. The catalog fingerprint covers the skill name, display name, description and SKILL.md digest.",
+        "description": "Discovers /skills/{name}/SKILL.md. Catalog metadata uses at most 64 KiB of each manifest. The catalog fingerprint covers usable manifest summaries and skipped manifests. Conflicts include the manifest path, entry ID and reason.",
         "responses": {
           "200": {
             "description": "Skill summaries and their catalog fingerprint.",
@@ -14288,9 +14288,9 @@
       "post": {
         "operationId": "merge_entry_text",
         "summary": "Merge two text revision heads",
-        "description": "Uses the unique nearest common ancestor. Distinct line edits are saved as a revision with the two selected current heads as parents. Other heads remain available. Each UTF-8 input is limited to 1 MiB and 65535 lines. The returned conflict hunks use zero-based half-open base line intervals and preserve line endings.",
+        "description": "Uses the unique nearest common ancestor. Distinct line edits are saved as a revision with the two selected current heads as parents. Other heads remain available. Each UTF-8 input is limited to 1 MiB and 65535 lines. With allow_conflicts=true, overlapping edits are saved with Git-style conflict markers labeled by revision ID. By default, the returned conflict hunks use zero-based half-open base line intervals and preserve line endings.",
         "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"$ref": "#/components/schemas/EntryId"}}],
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["parent_ids"], "properties": {"parent_ids": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true, "items": {"$ref": "#/components/schemas/RevisionId"}}}}}}},
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["parent_ids"], "properties": {"allow_conflicts": {"type": "boolean", "default": false}, "parent_ids": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true, "items": {"$ref": "#/components/schemas/RevisionId"}}}}}}},
         "responses": {
           "401": {"$ref": "#/components/responses/Error401"},
           "413": {"$ref": "#/components/responses/Error413"},
@@ -16641,7 +16641,7 @@
             "$ref": "#/components/responses/Error403"
           }
         },
-        "description": "Mute or re-enable updates for an existing or previously observed entry, or the /skills catalog. Historical observations stay intact.",
+        "description": "Mute or re-enable updates for an existing or previously observed entry, or the /skills catalog. A branch may have up to 256 subscriptions, including muted targets. Existing targets may be updated at the limit. Historical observations stay intact.",
         "requestBody": {
           "required": true,
           "content": {
@@ -23754,7 +23754,7 @@
             "description": "Placement HLC."
           },
           "meta_json": {
-            "type": "object",
+            "type": ["object", "null"],
             "additionalProperties": true
           },
           "updated_at": {
@@ -25309,7 +25309,7 @@
             "description": "Placement HLC. Virtual directories have an empty timestamp."
           },
           "meta_json": {
-            "type": "object",
+            "type": ["object", "null"],
             "additionalProperties": true
           },
           "updated_at": {
@@ -26172,6 +26172,7 @@
       "VfsSkillList": {
         "type": "object",
         "properties": {
+          "conflicts": {"type":"array","items":{"type":"object","properties":{"path":{"$ref":"#/components/schemas/VfsAbsolutePath"},"entry_id":{"$ref":"#/components/schemas/VfsEntryId"},"reason":{"type":"string"}},"required":["path","entry_id","reason"]}},
           "skills": {
             "type": "array",
             "items": {
@@ -26185,6 +26186,7 @@
         },
         "required": [
           "skills",
+          "conflicts",
           "fingerprint"
         ],
         "additionalProperties": false
@@ -29251,7 +29253,7 @@
             "description": "Placement HLC. Virtual directories have an empty timestamp."
           },
           "meta_json": {
-            "type": "object",
+            "type": ["object", "null"],
             "additionalProperties": true
           },
           "updated_at": {
@@ -29382,7 +29384,7 @@
             "description": "Placement HLC. Virtual directories have an empty timestamp."
           },
           "meta_json": {
-            "type": "object",
+            "type": ["object", "null"],
             "additionalProperties": true
           },
           "updated_at": {

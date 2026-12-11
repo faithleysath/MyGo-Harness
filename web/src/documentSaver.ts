@@ -382,13 +382,13 @@ export class DocumentSaver {
     this.notify();
   }
 
-  async mergeServerHeads(heads: string[]): Promise<void> {
+  async mergeServerHeads(heads: string[], allowConflicts = false): Promise<void> {
     if (this.pending || this.flight || this.merging || heads.length !== 2 || !this.entry || !canWriteHeads(this.entry.heads, heads)) return;
     this.merging = true;
     this.saveError = "";
     this.notify();
     try {
-      await this.request<DocumentEntry>(`${this.entryPath}/merge`, { method: "POST", body: { parent_ids: heads } });
+      await this.request<DocumentEntry>(`${this.entryPath}/merge`, { method: "POST", body: { parent_ids: heads, allow_conflicts: allowConflicts } });
       this.overlap = null;
     } catch (error) {
       this.saveError = errorMessage(error);

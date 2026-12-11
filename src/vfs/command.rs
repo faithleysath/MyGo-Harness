@@ -1,12 +1,17 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
-// This table belongs to this daemon's HTTP clients. It is independent of the replicated schema.
-pub(crate) const FILE_COMMAND_RECEIPTS: &str = "CREATE TABLE IF NOT EXISTS file_command_receipts (
-    principal TEXT NOT NULL, command_id TEXT NOT NULL, request_hash BLOB NOT NULL,
-    entry_id TEXT NOT NULL, parent_id TEXT, path TEXT NOT NULL, revision_id TEXT NOT NULL,
-    place_ts TEXT NOT NULL, updated_at INTEGER NOT NULL, meta_json TEXT, commit_cursor INTEGER NOT NULL, unresolved_json TEXT,
-    PRIMARY KEY(principal,command_id)) WITHOUT ROWID";
+pub(crate) fn reap_receipts(conn: &Connection, now: i64) -> Result<usize> {
+    let cutoff = now - 7 * 24 * 3600 * 1000;
+    let expired = conn.prepare_cached("DELETE FROM file_command_receipts WHERE (principal,command_id) IN
+        (SELECT principal,command_id FROM file_command_receipts WHERE received_at<=? ORDER BY received_at,commit_cursor LIMIT 64)")?.execute([cutoff])?;
+    if expired == 64 {
+        return Ok(expired);
+    }
+    let overflow = conn.prepare_cached("DELETE FROM file_command_receipts WHERE (principal,command_id) IN
+        (SELECT principal,command_id FROM file_command_receipts ORDER BY received_at DESC,commit_cursor DESC LIMIT ? OFFSET 10000)")?.execute([64 - expired as i64])?;
+    Ok(expired + overflow)
+}
 
 pub(super) struct FileCommand {
     pub path: Option<String>,
@@ -116,8 +121,8 @@ impl FileCommand {
         if let (Some(command), Some(digest)) = (&self.command_id, fingerprint) {
             // Single-head receipts reconstruct the file view from the retry. A partial merge
             // also pins the bounded head preview and its MIME at this cursor.
-            tx.prepare_cached("INSERT INTO file_command_receipts(principal,command_id,request_hash,entry_id,parent_id,path,revision_id,place_ts,updated_at,meta_json,commit_cursor,unresolved_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?
-                .execute(params![principal,command,digest,receipt.entry_id,receipt.parent_id,receipt.path,receipt.revision_id,receipt.place_ts,receipt.updated_at,receipt.meta,receipt.cursor,unresolved.as_ref().map(|u| json!(u))])?;
+            tx.prepare_cached("INSERT INTO file_command_receipts(principal,command_id,request_hash,entry_id,parent_id,path,revision_id,place_ts,updated_at,meta_json,commit_cursor,unresolved_json,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?
+                .execute(params![principal,command,digest,receipt.entry_id,receipt.parent_id,receipt.path,receipt.revision_id,receipt.place_ts,receipt.updated_at,receipt.meta.as_ref().map(Value::to_string),receipt.cursor,unresolved.as_ref().map(|u| json!(u)),crate::utc::now_ms()])?;
         }
         Ok(receipt.result(&self, hash, bytes.len(), unresolved, true))
     }

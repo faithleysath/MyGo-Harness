@@ -168,7 +168,7 @@ impl Service {
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string></dict>
+  <key>EnvironmentVariables</key><dict><key>MYGO_DAEMON_LOG</key><string>{log}</string><key>PATH</key><string>{path}</string></dict>
 </dict>
 </plist>
 "#,

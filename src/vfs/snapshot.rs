@@ -67,6 +67,9 @@ pub(super) fn freeze(
                 "move recovered entries to physical directories or select a recovered subtree",
             ));
         }
+        if e.meta_json.is_null() {
+            return Err(Error::bad("cannot snapshot omitted entry metadata"));
+        }
         let mut record = SnapshotEntry {
             path: relative,
             entry_id: e.entry_id,

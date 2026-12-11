@@ -157,7 +157,7 @@ impl ConfigRecord {
                 if !shared_extension(tx, &k.ext_id)? {
                     return Ok(false);
                 }
-                ledger::merge_ext_kv_wire(tx, &k)?;
+                return ledger::merge_ext_kv_wire(tx, &k);
             }
         }
         Ok(true)

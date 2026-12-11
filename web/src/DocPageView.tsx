@@ -92,6 +92,8 @@ function RevisionReview({ doc, zh, heads }: { doc: DocumentSaver; zh: boolean; h
     </div>}
     {overlap && <div class="small" role="status">{zh ? "服务器报告重叠的基版行范围" : "Overlapping base line ranges reported by the server"}{" "}
       <code>[{overlap.left.start}, {overlap.left.end})</code> / <code>[{overlap.right.start}, {overlap.right.end})</code></div>}
+    {overlap && overlap.heads.every(id => heads.includes(id)) && <button type="button" class="doc-bar-btn" disabled={locked}
+      onClick={() => void doc.mergeServerHeads(overlap.heads, true)}>{zh ? "带冲突标记合并" : "Merge with conflict markers"}</button>}
     {(base.error || remote.error) && <div class="err-box" role="alert">{base.error || remote.error}{" "}
       <button type="button" class="doc-bar-btn" onClick={() => { base.retry(); remote.retry(); }}>{zh ? "重试读取" : "Retry read"}</button></div>}
     {(base.text === undefined || remote.text === undefined) && !(base.error || remote.error) && <Spinner />}

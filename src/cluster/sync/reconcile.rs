@@ -1100,7 +1100,9 @@ impl Revision {
             || self.payload_json.len() > 65536
             || self.author_principal.len() > 1024
             || self.mime_type.len() > 255
-            || p.iter().collect::<HashSet<_>>().len() != p.len()
+            || p.windows(2).any(|pair| pair[0] >= pair[1])
+            || serde_json::to_string(&p).map_err(|e| Error::bad(e.to_string()))?
+                != self.parent_ids_json
         {
             return Err(Error::bad("invalid revision"));
         }
@@ -1194,25 +1196,22 @@ impl Change {
                     }
                     return Err(Error::conflict("immutable revision ID is already bound"));
                 }
-                tx.execute("INSERT INTO entry_revisions(id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,payload_json,author_principal,created_at) VALUES(?,?,?,?,?,?,?,?,?)",params![r.id,r.entry_id,r.parent_ids_json,hash,r.byte_len,r.mime_type,r.payload_json,r.author_principal,r.created_at])?;
+                crate::vfs::RevisionRow {
+                    id: r.id,
+                    entry: r.entry_id,
+                    parents: &parents,
+                    hash: hash.as_ref(),
+                    byte_len: r.byte_len,
+                    mime: &r.mime_type,
+                    payload: &r.payload_json,
+                    author: &r.author_principal,
+                    created_at: r.created_at,
+                }
+                .append(tx)?;
                 if let Some(hash) = hash {
                     tx.execute("INSERT INTO pending_revision_bytes(revision_id,source_node_id,blob_hash,byte_len,mime_type,filename) VALUES(?,?,?,?,?,?)",params![r.id,writer,hash,r.byte_len,r.mime_type,name])?;
                     tx.staged.attachment_presence_changed = true;
                 }
-                for parent in parents {
-                    tx.execute(
-                        "DELETE FROM entry_heads WHERE entry_id=? AND revision_id=?",
-                        (r.entry_id, parent),
-                    )?;
-                }
-                tx.execute(
-                    "INSERT INTO entry_heads(entry_id,revision_id) VALUES(?,?)",
-                    (r.entry_id, r.id),
-                )?;
-                tx.execute(
-                    "UPDATE entries SET updated_at=max(updated_at,?) WHERE id=?",
-                    (r.created_at, r.entry_id),
-                )?;
             }
         }
         Ok(true)

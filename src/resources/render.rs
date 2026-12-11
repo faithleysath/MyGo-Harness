@@ -90,10 +90,73 @@ pub struct RenderedResource {
     pub status: &'static str,
 }
 
+pub(crate) struct ReferenceBatch {
+    ids: Vec<EntryId>,
+    limit: usize,
+    remaining_bytes: usize,
+}
+
+impl ReferenceBatch {
+    pub fn new(limit: usize, bytes: usize) -> Self {
+        Self {
+            ids: Vec::new(),
+            limit,
+            remaining_bytes: bytes,
+        }
+    }
+
+    pub fn add(&mut self, id: EntryId) -> Result<()> {
+        if !self.ids.contains(&id) {
+            if self.ids.len() == self.limit {
+                return Err(Error::bad("too many resource references"));
+            }
+            self.ids.push(id);
+        }
+        Ok(())
+    }
+
+    pub fn scan(&mut self, conn: &Connection, text: &str) -> Result<()> {
+        if text.contains("entry://") || text.contains("vfs://") {
+            for id in references::extract_references(conn, text)? {
+                self.add(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn take_ids(&mut self) -> Vec<EntryId> {
+        std::mem::take(&mut self.ids)
+    }
+
+    pub fn render(
+        &mut self,
+        conn: &Connection,
+        id: EntryId,
+    ) -> Result<(RenderedResource, crate::graph::Observation)> {
+        let resource = render_resource(conn, id, None)?;
+        let observation = resource.observation();
+        let size = serde_json::to_vec(&observation)
+            .map_err(|e| Error::internal(e.to_string()))?
+            .len();
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(size + resource.text.len())
+            .ok_or_else(|| Error::bad("referenced resources exceed byte budget"))?;
+        Ok((resource, observation))
+    }
+}
+
 impl RenderedResource {
-    pub fn observation(&self) -> Value {
-        json!({"target_kind":"entry","target_id":self.entry_id,"seen_revision_id":self.revision_id.as_ref().map_or("",RevisionId::as_str),
-               "deps_json":self.dependencies,"comments_hash":self.comments_hash})
+    pub fn observation(&self) -> crate::graph::Observation {
+        crate::graph::Observation {
+            target_kind: "entry".into(),
+            target_id: self.entry_id.to_string(),
+            seen_revision_id: self
+                .revision_id
+                .map_or_else(String::new, |id| id.to_string()),
+            deps_json: json!(self.dependencies),
+            comments_hash: self.comments_hash.clone(),
+        }
     }
 
     pub fn content_parts(&self) -> Vec<Value> {
@@ -119,9 +182,18 @@ pub fn file_read_observation(
     revision_id: RevisionId,
     heads: &[RevisionId],
     heads_truncated: bool,
-) -> Value {
-    json!({"target_kind":"entry","target_id":entry_id,"seen_revision_id":revision_id,
-           "deps_json":[ResourceDependency::Heads{target_id:entry_id,heads:heads.to_vec(),heads_truncated}],"comments_hash":""})
+) -> crate::graph::Observation {
+    crate::graph::Observation {
+        target_kind: "entry".into(),
+        target_id: entry_id.to_string(),
+        seen_revision_id: revision_id.to_string(),
+        deps_json: json!([ResourceDependency::Heads {
+            target_id: entry_id,
+            heads: heads.to_vec(),
+            heads_truncated
+        }]),
+        comments_hash: String::new(),
+    }
 }
 
 fn entry_state(conn: &Connection, id: EntryId) -> Result<Option<EntryState>> {
@@ -163,24 +235,23 @@ fn extension_state(conn: &Connection, id: &str) -> Result<Option<ExtensionState>
         .optional()?)
 }
 
-fn directory_members(conn: &Connection, id: EntryId) -> Result<(Vec<EntryId>, bool, String)> {
-    let mut ids = conn
-        .prepare_cached(
-            "SELECT id FROM entries WHERE parent_id=?1 AND deleted=0 ORDER BY name,place_ts,id LIMIT ?2",
-        )?
-        .query_map(params![id, DIRECTORY_LIMIT as i64 + 1], |r| {
-            r.get::<_, EntryId>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let more = ids.len() > DIRECTORY_LIMIT;
-    ids.truncate(DIRECTORY_LIMIT);
+type DirectoryMember = (EntryId, String, String);
+fn directory_members(
+    conn: &Connection,
+    id: EntryId,
+) -> Result<(Vec<DirectoryMember>, bool, String)> {
+    let mut members = vfs::directory_member_page(conn, Some(id), None, DIRECTORY_LIMIT + 1)?;
+    let more = members.len() > DIRECTORY_LIMIT;
+    members.truncate(DIRECTORY_LIMIT);
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"mygo/directory-members/1");
-    for id in &ids {
+    hasher.update(b"mygo/directory-members/2");
+    for (id, name, _) in &members {
         hasher.update(id.as_str().as_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
     }
     hasher.update(&[u8::from(more)]);
-    Ok((ids, more, hasher.finalize().to_hex().to_string()))
+    Ok((members, more, hasher.finalize().to_hex().to_string()))
 }
 
 // The trusted revision handle is resolved before inspecting local bytes. A missing owner or
@@ -234,7 +305,11 @@ pub fn dependencies_changed(
             ResourceDependency::Directory {
                 target_id,
                 fingerprint,
-            } => directory_members(conn, *target_id)?.2 != *fingerprint,
+            } => match directory_members(conn, *target_id) {
+                Ok((_, _, current)) => current != *fingerprint,
+                Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => true,
+                Err(e) => return Err(e),
+            },
             ResourceDependency::VfsPath {
                 target_id,
                 entry_id,
@@ -434,13 +509,13 @@ fn render_directory(conn: &Connection, out: &mut RenderedResource) -> Result<()>
     if ids.is_empty() {
         out.text.push_str("[Empty directory]\n");
     }
-    for id in ids {
+    for (id, projected_name, _) in ids {
         let state = entry_state(conn, id)?
             .ok_or_else(|| Error::conflict("directory member disappeared"))?;
         let _ = writeln!(
             out.text,
             "- {} [{} {}] {}",
-            state.name,
+            projected_name,
             state.kind,
             id,
             head_summary(&state)
@@ -569,8 +644,8 @@ fn render(
         }
         Some(rev)
     } else {
-        Some(super::single_revision(
-            id,
+        Some(vfs::single_revision(
+            Some(id),
             &state.heads,
             state.heads_truncated,
         )?)

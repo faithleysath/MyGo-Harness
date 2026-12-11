@@ -12,6 +12,8 @@ const MAX_DIFF_CELLS: usize = 4 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct MergeRequest {
     parent_ids: [RevisionId; 2],
+    #[serde(default)]
+    allow_conflicts: bool,
 }
 
 fn common_base(conn: &Connection, entry: EntryId, tips: [RevisionId; 2]) -> Result<RevisionId> {
@@ -116,7 +118,28 @@ fn edits<'a>(base: &[&str], version: &[&'a str]) -> Result<Vec<Edit<'a>>> {
     Ok(out)
 }
 
-fn text_merge(input: [Bytes; 3], base_id: RevisionId, tips: [RevisionId; 2]) -> Result<Vec<u8>> {
+fn side_text(base: &[&str], start: usize, end: usize, edits: &[Edit<'_>]) -> String {
+    let mut text = String::new();
+    let mut pos = start;
+    for edit in edits {
+        text.extend(
+            base[pos..edit.start]
+                .iter()
+                .chain(&edit.replacement)
+                .copied(),
+        );
+        pos = edit.end;
+    }
+    text.extend(base[pos..end].iter().copied());
+    text
+}
+
+fn text_merge(
+    input: [Bytes; 3],
+    base_id: RevisionId,
+    tips: [RevisionId; 2],
+    allow_conflicts: bool,
+) -> Result<Vec<u8>> {
     let base = split_lines(&input[0])?;
     let a = edits(&base, &split_lines(&input[1])?)?;
     let b = edits(&base, &split_lines(&input[2])?)?;
@@ -125,6 +148,50 @@ fn text_merge(input: [Bytes; 3], base_id: RevisionId, tips: [RevisionId; 2]) -> 
     while ai < a.len() || bi < b.len() {
         let hunk = match (a.get(ai), b.get(bi)) {
             (Some(x), Some(y)) if x.start == y.start || (x.start < y.end && y.start < x.end) => {
+                let start = x.start.min(y.start);
+                let mut end = x.end.max(y.end);
+                let (left, right) = (ai, bi);
+                ai += 1;
+                bi += 1;
+                // Include every connected edit, even if one side spans several opposite hunks.
+                loop {
+                    if let Some(h) = a.get(ai).filter(|h| h.start < end) {
+                        end = end.max(h.end);
+                        ai += 1;
+                    } else if let Some(h) = b.get(bi).filter(|h| h.start < end) {
+                        end = end.max(h.end);
+                        bi += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let lhs = side_text(&base, start, end, &a[left..ai]);
+                let rhs = side_text(&base, start, end, &b[right..bi]);
+                for line in &base[pos..start] {
+                    merged.extend_from_slice(line.as_bytes());
+                }
+                pos = end;
+                if lhs == rhs {
+                    merged.extend_from_slice(lhs.as_bytes());
+                    continue;
+                }
+                if allow_conflicts {
+                    if !merged.is_empty() && !merged.ends_with(b"\n") {
+                        merged.push(b'\n');
+                    }
+                    for (marker, body) in [
+                        (format!("<<<<<<< {}\n", tips[0]), lhs),
+                        ("=======\n".into(), rhs),
+                    ] {
+                        merged.extend_from_slice(marker.as_bytes());
+                        merged.extend_from_slice(body.as_bytes());
+                        if !merged.ends_with(b"\n") {
+                            merged.push(b'\n');
+                        }
+                    }
+                    merged.extend_from_slice(format!(">>>>>>> {}\n", tips[1]).as_bytes());
+                    continue;
+                }
                 return Err(Error::conflict_details(
                     "overlapping text edits",
                     [
@@ -251,9 +318,10 @@ pub(super) async fn merge(
             })
             .await?;
     }
-    let bytes = tokio::task::spawn_blocking(move || text_merge(inputs, base, tips))
-        .await
-        .map_err(|e| Error::internal(e.to_string()))??;
+    let bytes =
+        tokio::task::spawn_blocking(move || text_merge(inputs, base, tips, req.allow_conflicts))
+            .await
+            .map_err(|e| Error::internal(e.to_string()))??;
     let blob = prepare_file(bytes).await?;
     let written = app.db.write(
         move |tx| {

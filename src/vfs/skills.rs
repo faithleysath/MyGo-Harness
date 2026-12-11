@@ -6,7 +6,66 @@ use axum::{
     http::StatusCode,
     routing::{get, put},
 };
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+
+#[derive(Serialize)]
+pub(crate) struct SkillIssue {
+    pub path: String,
+    pub entry_id: EntryId,
+    pub reason: &'static str,
+}
+
+pub(crate) struct SkillCatalog {
+    pub skills: Vec<SkillSummary>,
+    pub conflicts: Vec<SkillIssue>,
+    pub fingerprint: String,
+    missing: Vec<(RevisionId, [u8; 32])>,
+}
+
+#[derive(Default)]
+pub(crate) struct SkillCache(RefCell<Option<(i64, Arc<SkillCatalog>)>>);
+
+impl SkillCache {
+    pub fn install(conn: &Connection) -> Result<Self> {
+        conn.execute_batch("CREATE TEMP TABLE skill_epoch(value INTEGER NOT NULL); INSERT INTO skill_epoch VALUES(0)")?;
+        for table in [
+            "entries",
+            "entry_heads",
+            "entry_revisions",
+            "blob_refs",
+            "blobs",
+        ] {
+            for action in ["INSERT", "UPDATE", "DELETE"] {
+                let row = if action == "DELETE" { "OLD" } else { "NEW" };
+                let condition = match table {
+                    "blob_refs" => format!("WHEN {row}.owner_kind='revision'"),
+                    "blobs" => format!(
+                        "WHEN EXISTS(SELECT 1 FROM blob_refs WHERE blob_hash={row}.content_hash AND owner_kind='revision')"
+                    ),
+                    _ => String::new(),
+                };
+                conn.execute_batch(&format!("CREATE TEMP TRIGGER skill_{table}_{action} AFTER {action} ON main.{table} {condition} BEGIN UPDATE skill_epoch SET value=value+1; END"))?;
+            }
+        }
+        Ok(Self::default())
+    }
+
+    pub fn get(&self, conn: &Connection) -> Result<Arc<SkillCatalog>> {
+        blobs::require_workspace_read(conn, crate::media::LOCAL_PRINCIPAL)?;
+        let epoch = conn
+            .prepare_cached("SELECT value FROM temp.skill_epoch")?
+            .query_row([], |r| r.get(0))?;
+        if let Some((_, catalog)) = self.0.borrow().as_ref().filter(|(n, _)| *n == epoch) {
+            return Ok(catalog.clone());
+        }
+        let catalog = Arc::new(list_skills(conn)?);
+        // A rolled-back savepoint can reuse its epoch. Only publish committed reads.
+        if conn.is_autocommit() {
+            self.0.replace(Some((epoch, catalog.clone())));
+        }
+        Ok(catalog)
+    }
+}
 
 const PREFIX: usize = 64 * 1024;
 #[derive(Serialize)]
@@ -135,7 +194,7 @@ fn summarize(
     }))
 }
 
-pub fn list_skills(conn: &Connection) -> Result<Vec<SkillSummary>> {
+fn list_skills(conn: &Connection) -> Result<SkillCatalog> {
     let mut groups: BTreeMap<String, Vec<VfsEntryInfo>> = BTreeMap::new();
     for e in list(conn, "/skills", true)? {
         if e.entry_type != "file" {
@@ -153,17 +212,66 @@ pub fn list_skills(conn: &Connection) -> Result<Vec<SkillSummary>> {
         }
     }
     let mut out = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut missing = Vec::new();
+    let mut fetch_budget = MAX_METADATA;
     let mut remaining = MAX_METADATA;
     for (name, entries) in groups {
-        if let Some(skill) = summarize(conn, &format!("/skills/{name}"), &entries, &mut remaining)?
+        let manifest = format!("/skills/{name}/SKILL.md");
+        let Some(md) = entries.iter().find(|e| e.path == manifest) else {
+            continue;
+        };
+        let reason = if md.heads.len() > 1 {
+            Some("conflicting revisions")
+        } else if md.meta_json.is_null() || md.content_hash.is_none() {
+            Some("invalid manifest metadata")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            conflicts.push(SkillIssue {
+                path: manifest,
+                entry_id: md.entry_id.expect("physical manifest"),
+                reason,
+            });
+            continue;
+        }
+        if !md.local_present
+            && (0..=PREFIX as i64).contains(&md.byte_len)
+            && let (Some(rev), Some(hash)) = (md.revision_id, md.content_hash.as_deref())
+            && let Some(left) = fetch_budget.checked_sub(md.byte_len as usize)
         {
-            out.push(skill);
+            missing.push((rev, blobs::hex_decode_32(hash)?));
+            fetch_budget = left;
+        }
+        match summarize(conn, &format!("/skills/{name}"), &entries, &mut remaining) {
+            Ok(Some(skill)) => out.push(skill),
+            Ok(None) => (),
+            Err(e)
+                if matches!(
+                    e.0,
+                    StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::BAD_REQUEST
+                ) =>
+            {
+                conflicts.push(SkillIssue {
+                    path: manifest,
+                    entry_id: md.entry_id.expect("physical manifest"),
+                    reason: "manifest cannot be read within catalog limits",
+                });
+            }
+            Err(e) => return Err(e),
         }
     }
-    Ok(out)
+    let fingerprint = skills_catalog_fingerprint(&out, &conflicts);
+    Ok(SkillCatalog {
+        skills: out,
+        conflicts,
+        fingerprint,
+        missing,
+    })
 }
 
-pub fn skills_catalog_fingerprint(skills: &[SkillSummary]) -> String {
+fn skills_catalog_fingerprint(skills: &[SkillSummary], conflicts: &[SkillIssue]) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"mygo-skills-v2\0");
     for s in skills {
@@ -173,6 +281,13 @@ pub fn skills_catalog_fingerprint(skills: &[SkillSummary]) -> String {
             &s.description,
             &s.skill_md_hash,
         ] {
+            h.update(field.as_bytes());
+            h.update(b"\0");
+        }
+    }
+    for c in conflicts {
+        h.update(b"conflict\0");
+        for field in [&c.path[..], c.entry_id.as_str(), c.reason] {
             h.update(field.as_bytes());
             h.update(b"\0");
         }
@@ -190,28 +305,17 @@ async fn ensure_for(app: &App, principal: &str) -> Result<()> {
         .db
         .call(move |s| {
             blobs::require_workspace_read(&s.conn, &actor)?;
-            let mut refs = Vec::new();
-            let mut budget = MAX_METADATA;
-            for e in list(&s.conn, "/skills", true)? {
-                if e.entry_type == "file"
-                    && e.name == "SKILL.md"
-                    && e.path.split('/').count() == 4
-                    && !e.local_present
-                    && (0..=PREFIX as i64).contains(&e.byte_len)
-                    && let (Some(rev), Some(hash)) = (e.revision_id, e.content_hash.as_deref())
-                    && let Some(left) = budget.checked_sub(e.byte_len as usize)
-                {
-                    refs.push((rev, blobs::hex_decode_32(hash)?));
-                    budget = left;
-                }
-            }
-            Ok(refs)
+            Ok(s.skill_cache.get(&s.conn)?.missing.clone())
         })
         .await?;
     for (rev, hash) in missing {
-        app.cluster
+        if let Err(err) = app
+            .cluster
             .ensure_blob_ref("revision", rev.as_str(), "", hash)
-            .await?;
+            .await
+        {
+            tracing::debug!(%rev, error=%err, "skill manifest bytes unavailable");
+        }
     }
     Ok(())
 }
@@ -235,11 +339,12 @@ async fn index(State(app): State<App>, actor: crate::media::MediaPrincipal) -> R
         .db
         .call(move |s| {
             blobs::require_workspace_read(&s.conn, &actor.0)?;
-            list_skills(&s.conn)
+            s.skill_cache.get(&s.conn)
         })
         .await?;
-    let fp = skills_catalog_fingerprint(&data);
-    Ok(Json(json!({"skills":data,"fingerprint":fp})))
+    Ok(Json(
+        json!({"skills":data.skills,"conflicts":data.conflicts,"fingerprint":data.fingerprint}),
+    ))
 }
 
 async fn get_skill(

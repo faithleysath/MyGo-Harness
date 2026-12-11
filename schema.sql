@@ -145,8 +145,37 @@ CREATE TABLE pending_revision_bytes (
     mime_type TEXT NOT NULL,
     filename TEXT NOT NULL
 ) WITHOUT ROWID;
-CREATE INDEX blob_refs_by_hash ON blob_refs(blob_hash);
+CREATE INDEX blob_refs_by_hash ON blob_refs(blob_hash,owner_kind);
 CREATE INDEX blob_refs_by_expires ON blob_refs(expires_at) WHERE expires_at IS NOT NULL;
+
+-- Local missing references. Ref ownership is immutable. GC only deletes unreferenced blobs.
+CREATE TABLE missing_blob_refs (
+    owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, slot TEXT NOT NULL,
+    blob_hash BLOB NOT NULL, byte_len INTEGER NOT NULL, expires_at INTEGER,
+    PRIMARY KEY(owner_kind,owner_id,slot)
+) WITHOUT ROWID;
+CREATE INDEX missing_by_hash ON missing_blob_refs(blob_hash,byte_len);
+CREATE INDEX missing_by_expiry ON missing_blob_refs(expires_at);
+CREATE TRIGGER ref_missing AFTER INSERT ON blob_refs
+WHEN NOT EXISTS(SELECT 1 FROM blobs WHERE content_hash=NEW.blob_hash AND byte_len=NEW.byte_len)
+BEGIN
+    INSERT INTO missing_blob_refs VALUES(NEW.owner_kind,NEW.owner_id,NEW.slot,NEW.blob_hash,NEW.byte_len,NEW.expires_at);
+END;
+CREATE TRIGGER ref_removed AFTER DELETE ON blob_refs BEGIN
+    DELETE FROM missing_blob_refs WHERE owner_kind=OLD.owner_kind AND owner_id=OLD.owner_id AND slot=OLD.slot;
+END;
+CREATE TRIGGER blob_arrived AFTER INSERT ON blobs BEGIN
+    DELETE FROM missing_blob_refs WHERE blob_hash=NEW.content_hash AND byte_len=NEW.byte_len;
+END;
+
+CREATE TABLE file_command_receipts (
+    principal TEXT NOT NULL, command_id TEXT NOT NULL, request_hash BLOB NOT NULL,
+    entry_id TEXT NOT NULL, parent_id TEXT, path TEXT NOT NULL, revision_id TEXT NOT NULL,
+    place_ts TEXT NOT NULL, updated_at INTEGER NOT NULL, meta_json TEXT, commit_cursor INTEGER NOT NULL, unresolved_json TEXT,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY(principal,command_id)
+) WITHOUT ROWID;
+CREATE INDEX receipts_by_age ON file_command_receipts(received_at,commit_cursor);
 
 CREATE TABLE entries (
     id TEXT PRIMARY KEY NOT NULL,
@@ -392,6 +421,7 @@ CREATE TABLE runs (
     output_tokens INTEGER CHECK (output_tokens>=0),
     reasoning_tokens INTEGER CHECK (reasoning_tokens>=0),
     pricing_snapshot TEXT CHECK (pricing_snapshot IS NULL OR json_valid(pricing_snapshot)),
+    cache_saved_nano_usd INTEGER NOT NULL DEFAULT 0 CHECK(cache_saved_nano_usd>=0),
     cost_nano_usd INTEGER CHECK (cost_nano_usd>=0),
     request_bytes INTEGER CHECK (request_bytes>=0),
     response_bytes INTEGER CHECK (response_bytes>=0),
@@ -487,6 +517,7 @@ CREATE TABLE ext_kv (
     hlc_ts TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (ext_id, key)
 ) WITHOUT ROWID;
+CREATE INDEX ext_kv_live_sizes ON ext_kv(ext_id,key,length(CAST(value_json AS BLOB))) WHERE deleted=0;
 
 -- =============================================================================
 -- Cluster Identity, Governance, Peers & Sync Cursors
@@ -596,4 +627,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 12;
+PRAGMA user_version = 13;

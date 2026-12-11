@@ -9,13 +9,8 @@ mod render;
 use axum::{Router, extract::DefaultBodyLimit};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{
-    App, Error, Result,
-    id::{EntryId, RevisionId},
-    vfs::entry_heads,
-};
+use crate::{App, Error, Result, id::EntryId, vfs::entry_heads};
 
-pub use references::extract_references;
 pub use render::*;
 
 pub fn routes() -> Router<App> {
@@ -31,30 +26,6 @@ fn entry_kind(conn: &Connection, id: EntryId) -> Result<String> {
         .query_row([id], |r| r.get(0))
         .optional()?
         .ok_or_else(|| Error::not_found(format!("entry not found: {id}")))
-}
-
-fn single_revision(
-    entry: EntryId,
-    heads: &[RevisionId],
-    heads_truncated: bool,
-) -> Result<RevisionId> {
-    match heads {
-        [head] => Ok(*head),
-        _ => Err(Error::conflict_details(
-            "select an explicit revision for this entry",
-            [
-                ("entry_id".into(), serde_json::json!(entry)),
-                ("heads".into(), serde_json::json!(heads)),
-                ("heads_truncated".into(), serde_json::json!(heads_truncated)),
-                (
-                    "merge_hint".into(),
-                    "Select a revision or merge 2 to 64 current heads.".into(),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        )),
-    }
 }
 
 fn ensure_directory(conn: &Connection, id: Option<EntryId>) -> Result<()> {

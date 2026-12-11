@@ -498,7 +498,7 @@ impl IntoResponse for Error {
     }
 }
 
-struct StderrSubscriber(std::sync::atomic::AtomicU64);
+struct StderrSubscriber(std::sync::atomic::AtomicU64, Option<daemon::LogSender>);
 
 struct LineVisitor {
     message: String,
@@ -560,17 +560,21 @@ impl tracing::Subscriber for StderrSubscriber {
         event.record(&mut visitor);
         let ts = utc::format_rfc3339_ms(utc::now_ms());
         let level = event.metadata().level();
-        let mut stderr = io::stderr().lock();
-        if visitor.fields.is_empty() {
-            let _ = writeln!(stderr, "{ts} {level:>5} {}", visitor.message);
-        } else if visitor.message.is_empty() {
-            let _ = writeln!(stderr, "{ts} {level:>5} {}", visitor.fields);
+        let sep = if visitor.message.is_empty() || visitor.fields.is_empty() {
+            ""
         } else {
-            let _ = writeln!(
-                stderr,
-                "{ts} {level:>5} {} {}",
-                visitor.message, visitor.fields
-            );
+            " "
+        };
+        let mut line = format!("{ts} {level:>5} {}{sep}{}", visitor.message, visitor.fields);
+        if let Some(sender) = &self.1 {
+            if line.len() > 16 * 1024 {
+                line.truncate(line.floor_char_boundary(16 * 1024));
+                line.shrink_to_fit();
+            }
+            line.push('\n');
+            let _ = sender.try_send(daemon::LogMessage::Line(line));
+        } else {
+            let _ = writeln!(io::stderr().lock(), "{line}");
         }
     }
 
@@ -1149,16 +1153,29 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let logger = match std::env::var_os(daemon::LOG_ENV)
+        .map(|p| daemon::start_log(Path::new(&p)))
+        .transpose()
+    {
+        Ok(logger) => logger,
+        Err(e) => return cli_error(e),
+    };
     let _ = tracing::subscriber::set_global_default(StderrSubscriber(
         std::sync::atomic::AtomicU64::new(1),
+        logger.as_ref().map(|(sender, _)| sender.clone()),
     ));
-    match daemon::start(options) {
+    let status = match daemon::start(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(%error, "server failed");
             ExitCode::FAILURE
         }
+    };
+    if let Some((sender, worker)) = logger {
+        let _ = sender.send(daemon::LogMessage::Stop);
+        let _ = worker.join();
     }
+    status
 }
 
 fn run(

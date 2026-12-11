@@ -118,6 +118,7 @@ export function LibraryView({
 
   // Skills state
   const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [issues, setIssues] = useState<{entry_id: string; path: string; reason: string}[]>([]);
   const [skillsLoading, setSkillsLoading] = useState(true);
   const [skillQuery, setSkillQuery] = useState("");
   const [selectedSkill, setSelectedSkill] = useState<string | null>(selectedSkillHint);
@@ -144,9 +145,10 @@ export function LibraryView({
     skillsRequest.current = request;
     setSkillsLoading(true);
     try {
-      const { skills: list } = await apiFetch<{ skills: SkillSummary[] }>("/skills", { signal: request.signal });
+      const { skills: list, conflicts } = await apiFetch<{ skills: SkillSummary[]; conflicts: typeof issues }>("/skills", { signal: request.signal });
       if (request.signal.aborted) return;
       setSkills(list);
+      setIssues(conflicts);
       onSkillsCountChange?.(list.length);
     } catch (e) {
       if (!request.signal.aborted) onToast(errorMessage(e), "danger");
@@ -158,8 +160,8 @@ export function LibraryView({
   useEffect(() => {
     if (tab !== "skills") return;
     void loadSkills();
-    const unsubscribe = listenWorkspace((name) => {
-      if (name === "skills.updated" || name === "resync") void loadSkills();
+    const unsubscribe = listenWorkspace((name, data) => {
+      if (name === "skills.updated" || name === "resync" || (name === "workspace.changed" && data.entry_ids?.length)) void loadSkills();
     });
     return () => { unsubscribe(); skillsRequest.current?.abort(); };
   }, [tab, loadSkills]);
@@ -341,11 +343,15 @@ export function LibraryView({
             )}
 
             <div class="sv-list no-scrollbar">
+              {issues.map(issue => <button type="button" class="sv-item" key={issue.entry_id} disabled={!onOpenVfsPath}
+                onClick={() => guardUnsaved(isSkillDirty, () => onOpenVfsPath?.(issue.path))}>
+                {issue.path} · {issue.reason}
+              </button>)}
               {skillsLoading && skills.length === 0 ? (
                 <div style="padding:8px">
                   <SkeletonLines rows={4} compact />
                 </div>
-              ) : skills.length === 0 ? (
+              ) : !skills.length && issues.length ? null : skills.length === 0 ? (
                 <EmptyState
                   compact
                   icon="bookOpen"

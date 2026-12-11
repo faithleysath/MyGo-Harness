@@ -226,13 +226,14 @@ impl Document {
     fn verify(
         &self,
         conn: &Connection,
+        cache: &crate::vfs::SkillCache,
         bid: BranchId,
         ceiling: &LocalCapCeiling,
     ) -> Result<MediaInputs> {
         if self.branch_id != bid {
             return Err(Error::not_found("plan not found for this branch"));
         }
-        let current = source::baseline(conn, bid, ceiling)?;
+        let current = source::baseline(conn, cache, bid, ceiling)?;
         if current.base.head != self.base.head || current.base.end != self.base.end {
             return Err(drift("branch head"));
         }
@@ -281,11 +282,13 @@ impl Frozen {
     }
     pub(crate) fn verify_for_start(
         &self,
-        conn: &Connection,
+        conn: &crate::store::DbTx<'_>,
         bid: BranchId,
         ceiling: &LocalCapCeiling,
     ) -> Result<()> {
-        self.doc.verify(conn, bid, ceiling).map(drop)
+        self.doc
+            .verify(conn, conn.skill_cache, bid, ceiling)
+            .map(drop)
     }
 }
 async fn capture_row_media(
@@ -335,7 +338,7 @@ async fn capture(app: &App, bid: BranchId) -> Result<Captured> {
     let (baseline, materials, pending) = app
         .db
         .call(move |s| {
-            let base = source::baseline(&s.conn, bid, &ceiling)?;
+            let base = source::baseline(&s.conn, &s.skill_cache, bid, &ceiling)?;
             let materials = source::resources(&s.conn, bid, &base)?;
             let pending = source::pending(&s.conn, bid, &base.base.inbox)?;
             Ok((base, materials, pending))
@@ -596,7 +599,7 @@ async fn preview(
         let ceiling = app.cluster.net.local_cap_ceiling().clone();
         match app
             .db
-            .call(move |s| doc.verify(&s.conn, bid, &ceiling).map(drop))
+            .call(move |s| doc.verify(&s.conn, &s.skill_cache, bid, &ceiling).map(drop))
             .await
         {
             Err(e) if is_drift(&e) => continue,
@@ -642,7 +645,7 @@ async fn stage(
             .db
             .write(
                 move |tx| {
-                    let media = frozen.doc.verify(tx, bid, &ceiling)?;
+                    let media = frozen.doc.verify(tx, tx.skill_cache, bid, &ceiling)?;
                     let now = crate::utc::now_ms();
                     storage::insert_plan(tx, bid, &frozen, &media, Some(now + TTL), now)?;
                     Ok(now + TTL)

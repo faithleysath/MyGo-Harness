@@ -41,9 +41,12 @@ struct ReservedRead {
 }
 
 impl Observations {
-    fn reserve(&self, value: Value) -> Result<ReservedRead, HostError> {
+    fn reserve(&self, fact: Observation) -> Result<ReservedRead, HostError> {
         // A minimum charge bounds the number of small observations as well.
-        let bytes = value.to_string().len().max(1024);
+        let bytes = serde_json::to_vec(&fact)
+            .map_err(|e| HostError::coded("EIO", e.to_string()))?
+            .len()
+            .max(1024);
         let budget = u32::try_from(bytes)
             .ok()
             .and_then(|n| self.budget.clone().try_acquire_many_owned(n).ok())
@@ -53,8 +56,6 @@ impl Observations {
                     "resource observations exceed the task delivery budget",
                 )
             })?;
-        let fact = serde_json::from_value(value)
-            .map_err(|e| HostError::coded("EIO", format!("invalid resource observation: {e}")))?;
         Ok(ReservedRead {
             fact,
             _budget: budget,

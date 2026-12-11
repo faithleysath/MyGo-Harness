@@ -118,7 +118,7 @@ async fn get_node(
                 Some(rev) => rev,
                 None => {
                     let (heads, truncated) = entry_heads(&s.conn, id)?;
-                    super::single_revision(id, &heads, truncated)?
+                    vfs::single_revision(Some(id), &heads, truncated)?
                 }
             };
             node_at(&s.conn, id, revision)
@@ -155,17 +155,18 @@ fn append_revision(
     principal: &str,
 ) -> Result<ExtNode> {
     let rev = RevisionId::new()?;
-    let now = now_ms();
-    tx.prepare_cached("INSERT INTO entry_revisions(id,entry_id,parent_ids_json,mime_type,payload_json,author_principal,created_at) VALUES(?1,?2,?3,'application/json',?4,?5,?6)")?
-        .execute(params![rev,id,json!(parents),raw,principal,now])?;
-    for parent in parents {
-        tx.prepare_cached("DELETE FROM entry_heads WHERE entry_id=?1 AND revision_id=?2")?
-            .execute(params![id, parent])?;
+    vfs::RevisionRow {
+        id: rev,
+        entry: id,
+        parents,
+        hash: None,
+        byte_len: 0,
+        mime: "application/json",
+        payload: raw,
+        author: principal,
+        created_at: now_ms(),
     }
-    tx.prepare_cached("INSERT INTO entry_heads(entry_id,revision_id) VALUES(?1,?2)")?
-        .execute(params![id, rev])?;
-    tx.prepare_cached("UPDATE entries SET updated_at=max(updated_at,?2) WHERE id=?1")?
-        .execute(params![id, now])?;
+    .append(tx)?;
     tx.stage_graph();
     node_at(tx.conn, id, rev)
 }

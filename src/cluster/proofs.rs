@@ -13,7 +13,7 @@ pub(crate) enum Proof {
     Run,
 }
 
-pub(crate) const RUN_FIELDS: &str = "id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics";
+pub(crate) const RUN_FIELDS: &str = "id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics";
 const DOMAIN: &[u8] = b"mygo/canonical-origin/v1";
 
 impl Proof {
@@ -482,6 +482,7 @@ fn verify_run_wire(conn: &Connection, row: &Value, ceiling: &gov::LocalCapCeilin
         Some("running" | "ok" | "error" | "cancelled" | "unknown")
     ) || (row["outcome"] == "running") != row["finished_at"].is_null()
         || row["attempt_no"].as_i64().is_none_or(|n| n < 1)
+        || row["cache_saved_nano_usd"].as_i64().is_none_or(|n| n < 0)
         || !row["branch_id"]
             .as_str()
             .is_some_and(|s| s.parse::<crate::id::BranchId>().is_ok())

@@ -21,12 +21,12 @@ mod routes;
 mod skills;
 mod snapshot;
 
-pub(crate) use command::FILE_COMMAND_RECEIPTS;
+pub(crate) use command::reap_receipts;
 pub use mount::{MountBaseline, export_mount, sync_back_mount};
 pub(crate) use projection::directory_member_page;
 pub use projection::{check_destination, resolve_entry_id};
 pub use routes::routes;
-pub use skills::{ensure_skills_md_blobs, list_skills, skills_catalog_fingerprint};
+pub(crate) use skills::{SkillCache, SkillCatalog, ensure_skills_md_blobs};
 pub use snapshot::{
     create_snapshot, fork_snapshot, get_snapshot, list_snapshots, restore_snapshot,
 };
@@ -201,11 +201,10 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
     out.place_ts = r.get(2)?;
     out.updated_at = r.get(3)?;
     out.mime_type = r.get(4)?;
-    let meta = r
+    out.meta_json = r
         .get::<_, Option<String>>(5)?
-        .ok_or_else(|| Error::bad("entry metadata exceeds 64 KiB"))?;
-    out.meta_json =
-        serde_json::from_str(&meta).map_err(|_| Error::conflict("invalid entry metadata"))?;
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
     if let Some(rev) = r.get::<_, Option<RevisionId>>(6)? {
         out.revision_id = Some(rev);
         out.heads.push(rev);
@@ -325,9 +324,19 @@ pub(crate) fn check_parents(
     Ok(())
 }
 
+pub(crate) fn single_revision(
+    entry: Option<EntryId>,
+    heads: &[RevisionId],
+    truncated: bool,
+) -> Result<RevisionId> {
+    match heads {
+        [head] if !truncated => Ok(*head),
+        _ => Err(conflict(entry, heads, truncated)),
+    }
+}
+
 fn current_revision(e: &VfsEntryInfo) -> Result<RevisionId> {
-    e.revision_id
-        .ok_or_else(|| conflict(e.entry_id, &e.heads, e.heads_truncated))
+    single_revision(e.entry_id, &e.heads, e.heads_truncated)
 }
 
 fn insert_entry(
@@ -396,6 +405,35 @@ fn read_revision(
     Ok((reference, payload))
 }
 
+pub(crate) struct RevisionRow<'a> {
+    pub id: RevisionId,
+    pub entry: EntryId,
+    pub parents: &'a [RevisionId],
+    pub hash: Option<&'a [u8; 32]>,
+    pub byte_len: i64,
+    pub mime: &'a str,
+    pub payload: &'a str,
+    pub author: &'a str,
+    pub created_at: i64,
+}
+
+impl RevisionRow<'_> {
+    pub fn append(self, tx: &DbTx<'_>) -> Result<()> {
+        let mut parents = self.parents.to_vec();
+        parents.sort_unstable();
+        tx.prepare_cached("INSERT INTO entry_revisions(id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,payload_json,author_principal,created_at) VALUES(?,?,?,?,?,?,?,?,?)")?.execute(params![self.id,self.entry,json!(parents),self.hash,self.byte_len,self.mime,self.payload,self.author,self.created_at])?;
+        for parent in parents {
+            tx.prepare_cached("DELETE FROM entry_heads WHERE entry_id=? AND revision_id=?")?
+                .execute((self.entry, parent))?;
+        }
+        tx.prepare_cached("INSERT INTO entry_heads(entry_id,revision_id) VALUES(?,?)")?
+            .execute((self.entry, self.id))?;
+        tx.prepare_cached("UPDATE entries SET updated_at=max(updated_at,?) WHERE id=?")?
+            .execute((self.created_at, self.entry))?;
+        Ok(())
+    }
+}
+
 fn append_revision(
     tx: &mut DbTx<'_>,
     id: EntryId,
@@ -406,21 +444,21 @@ fn append_revision(
     principal: &str,
 ) -> Result<RevisionId> {
     let rev = RevisionId::new()?;
-    let now = crate::utc::now_ms();
-    let mut parents = parents.to_vec();
-    parents.sort_unstable();
-    tx.prepare_cached("INSERT INTO entry_revisions(id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,payload_json,author_principal,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?.execute(params![rev,id,json!(parents),blob.map(|b|b.hash),blob.map_or(0,|b|b.byte_len),mime,payload,principal,now])?;
+    RevisionRow {
+        id: rev,
+        entry: id,
+        parents,
+        hash: blob.map(|b| &b.hash),
+        byte_len: blob.map_or(0, |b| b.byte_len),
+        mime,
+        payload: &payload.to_string(),
+        author: principal,
+        created_at: crate::utc::now_ms(),
+    }
+    .append(tx)?;
     if let Some(blob) = blob {
         blobs::put_ref(tx, "revision", rev.as_str(), "", blob, "workspace")?;
     }
-    for p in parents {
-        tx.prepare_cached("DELETE FROM entry_heads WHERE entry_id=? AND revision_id=?")?
-            .execute(params![id, p])?;
-    }
-    tx.prepare_cached("INSERT INTO entry_heads(entry_id,revision_id) VALUES(?,?)")?
-        .execute(params![id, rev])?;
-    tx.prepare_cached("UPDATE entries SET updated_at=max(updated_at,?2) WHERE id=?1")?
-        .execute(params![id, now])?;
     tx.stage_graph();
     Ok(rev)
 }

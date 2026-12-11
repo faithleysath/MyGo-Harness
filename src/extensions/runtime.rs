@@ -1189,26 +1189,12 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
                                 s.item_saved(bid, ticket)?;
                                 if wake {
                                     s.wake_waiters(bid);
-                                    if !s.closing
-                                        && !s.active.contains_key(&bid)
-                                        && s.presence.remote_owner(bid).is_none()
-                                        && branch(&s.conn, bid).is_ok_and(|cur| {
-                                            cur.status == crate::store::BranchStatus::Idle
-                                        })
-                                    {
-                                        if let Some(pending) = s.pending_wakes.get_mut(&bid) {
-                                            pending.again = true;
-                                        } else {
-                                            s.pending_wakes.insert(
-                                                bid,
-                                                crate::store::PendingWake {
-                                                    ticket,
-                                                    again: false,
-                                                },
-                                            );
-                                            app_for_wake.wake(bid, ticket);
-                                        }
-                                    }
+                                    s.register_wake(
+                                        &app_for_wake,
+                                        bid,
+                                        ticket,
+                                        crate::store::WakeSource::Inbox,
+                                    );
                                 }
                                 id
                             }

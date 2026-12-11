@@ -688,6 +688,7 @@ fn start(scope: Scope) -> io::Result<()> {
         Command::new(binary)
             .args(["daemon", "--foreground", "--listen", "127.0.0.1:0"])
             .env(SERVICE_ENV, std::process::id().to_string())
+            .env(crate::daemon::LOG_ENV, LOG)
             .current_dir(&dir)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())

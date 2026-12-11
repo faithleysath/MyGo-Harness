@@ -23,7 +23,7 @@ pub(super) struct Baseline {
     pub base: Base,
     pub settings: Settings,
     pub hooks: bool,
-    skills: Vec<(String, String, String)>,
+    skills: Arc<crate::vfs::SkillCatalog>,
 }
 
 pub(super) fn transport_fingerprints(conn: &Connection, id: ModelId) -> Result<(String, String)> {
@@ -35,6 +35,7 @@ pub(super) fn transport_fingerprints(conn: &Connection, id: ModelId) -> Result<(
 
 pub(super) fn baseline(
     conn: &Connection,
+    cache: &crate::vfs::SkillCache,
     bid: BranchId,
     ceiling: &LocalCapCeiling,
 ) -> Result<Baseline> {
@@ -98,26 +99,25 @@ pub(super) fn baseline(
         ext_deps.push((ext.id, ext.actual_hash, digest(&ext.config)?, perms));
     }
     let extensions_stamp = digest(&ext_deps)?;
-    let mut sub=conn.prepare_cached("SELECT target_kind,target_id,muted FROM branch_subscriptions WHERE branch_id=? ORDER BY target_kind,target_id LIMIT 257")?;
+    let mut sub=conn.prepare_cached("SELECT target_kind,target_id,muted FROM branch_subscriptions WHERE branch_id=? ORDER BY target_kind,target_id LIMIT ?")?;
     let subs = sub
-        .query_map([bid], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, bool>(2)?,
-            ))
-        })?
+        .query_map(
+            params![bid, crate::graph::MAX_BRANCH_SUBSCRIPTIONS as i64 + 1],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if subs.len() > MAX_OBS {
+    if subs.len() > crate::graph::MAX_BRANCH_SUBSCRIPTIONS {
         return Err(Error::bad("too many subscriptions for one input plan"));
     }
     let subscriptions_stamp = digest(&subs)?;
-    let list = crate::vfs::list_skills(conn)?;
-    let skills_stamp = crate::vfs::skills_catalog_fingerprint(&list);
-    let skills = list
-        .into_iter()
-        .map(|s| (s.name, s.path, s.description))
-        .collect();
+    let skills = cache.get(conn)?;
+    let skills_stamp = skills.fingerprint.clone();
     let settings = Settings {
         model_id,
         provider_id,
@@ -276,8 +276,7 @@ impl Materials {
                     }
                 })?;
             evaluated.resource(&resource)?;
-            let obs: Observation =
-                serde_json::from_value(resource.observation()).map_err(invalid_json)?;
+            let obs = resource.observation();
             self.witnesses[f.witness] = obs.clone();
             delta.observations[f.observation] = obs;
         }
@@ -312,8 +311,11 @@ pub(super) fn resources(
             known.insert(obs.target_id.clone(), Some(obs));
         }
     }
-    let mut sub=conn.prepare_cached("SELECT target_id FROM branch_subscriptions WHERE branch_id=? AND target_kind='entry' AND muted=0 LIMIT 257")?;
-    for id in sub.query_map([bid], |r| r.get::<_, String>(0))? {
+    let mut sub=conn.prepare_cached("SELECT target_id FROM branch_subscriptions WHERE branch_id=? AND target_kind='entry' AND muted=0 LIMIT ?")?;
+    for id in sub.query_map(
+        params![bid, crate::graph::MAX_BRANCH_SUBSCRIPTIONS as i64 + 1],
+        |r| r.get::<_, String>(0),
+    )? {
         known.entry(id?).or_insert(None);
     }
     // The inbox is folded into the preview in delivery order. This prevents a pending tool
@@ -344,6 +346,7 @@ pub(super) fn resources(
     let mut observations = Vec::new();
     let mut witnesses = Vec::new();
     let mut content = DeltaContent::new();
+    let mut batch = crate::resources::ReferenceBatch::new(MAX_OBS, MAX_PENDING_MATERIAL);
     for (target, old) in known {
         if let Some(previous) = old
             && !changed(conn, &previous)?
@@ -360,10 +363,8 @@ pub(super) fn resources(
             }
         }
         let id = target.parse().map_err(Error::bad)?;
-        let obs = match crate::resources::render_resource(conn, id, None) {
-            Ok(rendered) => {
-                let observation: Observation =
-                    serde_json::from_value(rendered.observation()).map_err(invalid_json)?;
+        let obs = match batch.render(conn, id) {
+            Ok((rendered, observation)) => {
                 let span = content.resource(&rendered)?;
                 if rendered.status == "estimated" {
                     formatters.push(Formatter {
@@ -392,12 +393,27 @@ pub(super) fn resources(
         observations.push(obs);
     }
     if skills_seen.as_deref() != Some(&baseline.base.skills_stamp)
-        && (skills_seen.is_some() || !baseline.skills.is_empty())
+        && (skills_seen.is_some()
+            || !baseline.skills.skills.is_empty()
+            || !baseline.skills.conflicts.is_empty())
     {
         let mut text = String::from("<skills_catalog>\n");
-        for (name, path, description) in &baseline.skills {
-            use std::fmt::Write;
-            writeln!(&mut text, "- {name} ({path}): {description}").unwrap();
+        use std::fmt::Write;
+        for issue in &baseline.skills.conflicts {
+            writeln!(
+                &mut text,
+                "- Unavailable: {} ({}): {}",
+                issue.path, issue.entry_id, issue.reason
+            )
+            .unwrap();
+        }
+        for skill in &baseline.skills.skills {
+            writeln!(
+                &mut text,
+                "- {} ({}): {}",
+                skill.name, skill.path, skill.description
+            )
+            .unwrap();
             if content.bytes + text.len() > MAX_PENDING_MATERIAL {
                 return Err(Error::bad("skill catalog exceeds plan byte budget"));
             }

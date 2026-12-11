@@ -90,6 +90,12 @@ pub async fn kv_get(db: &Db, ext_id: String, key: String) -> Result<Option<Value
     .await
 }
 
+pub(crate) fn kv_fits(conn: &Connection, ext: &str, key: &str, bytes: usize) -> Result<bool> {
+    let (keys, used): (i64, i64) = conn.prepare_cached("SELECT count(*),coalesce(sum(length(CAST(value_json AS BLOB))),0) FROM ext_kv INDEXED BY ext_kv_live_sizes WHERE ext_id=? AND deleted=0 AND key<>?")?
+        .query_row((ext,key), |r| Ok((r.get(0)?,r.get(1)?)))?;
+    Ok(keys < 1024 && used.saturating_add(bytes as i64) <= 8 * 1024 * 1024)
+}
+
 pub async fn kv_set(db: &Db, ext_id: String, key: String, value: Value) -> Result<()> {
     if key.is_empty() || key.len() > 256 {
         return Err(Error::bad("ext.kv key must be 1..=256 bytes"));
@@ -108,6 +114,11 @@ pub async fn kv_set(db: &Db, ext_id: String, key: String, value: Value) -> Resul
             let is_cluster = scope.as_deref() == Some("cluster");
             let ts = tx.tick_hlc()?;
 
+            if !kv_fits(tx, &ext_id, &key, encoded.len())? {
+                return Err(Error::bad(
+                    "ext.kv exceeds 1024 live keys or 8 MiB per extension",
+                ));
+            }
             tx.prepare_cached(
                 "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts)
                  VALUES(?1, ?2, ?3, 0, ?4)

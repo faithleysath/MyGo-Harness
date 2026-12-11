@@ -644,34 +644,6 @@ pub fn merge_extension_wire(tx: &mut DbTx<'_>, w: &ExtensionWire) -> Result<bool
     Ok(true)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal HLC merge helper parameterized over child table SQL and columns"
-)]
-fn merge_hlc_ext_child<V: rusqlite::ToSql>(
-    tx: &mut DbTx<'_>,
-    select_sql: &str,
-    upsert_sql: &str,
-    ext_id: &str,
-    key: &str,
-    val: V,
-    deleted: bool,
-    hlc_ts: &str,
-) -> Result<bool> {
-    tx.observe_hlc(hlc_ts)?;
-    let cur_ts: Option<String> = tx
-        .prepare_cached(select_sql)?
-        .query_row(params![ext_id, key], |r| r.get(0))
-        .optional()?;
-    if cur_ts.as_deref().is_some_and(|t| hlc_ts <= t) {
-        return Ok(false);
-    }
-
-    tx.prepare_cached(upsert_sql)?
-        .execute(params![ext_id, key, val, deleted, hlc_ts])?;
-    Ok(true)
-}
-
 pub(crate) fn merge_extension_file_wire(
     tx: &mut DbTx<'_>,
     w: &ExtensionFileWire,
@@ -713,19 +685,21 @@ pub(crate) fn merge_extension_file_wire(
 }
 
 pub fn merge_ext_kv_wire(tx: &mut DbTx<'_>, w: &ExtKvWire) -> Result<bool> {
-    merge_hlc_ext_child(
-        tx,
-        "SELECT hlc_ts FROM ext_kv WHERE ext_id=?1 AND key=?2",
-        "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts)
-         VALUES(?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(ext_id, key) DO UPDATE SET
-            value_json=excluded.value_json, deleted=excluded.deleted, hlc_ts=excluded.hlc_ts",
-        &w.ext_id,
-        &w.key,
-        &w.value_json,
-        w.deleted,
-        &w.hlc_ts,
-    )
+    tx.observe_hlc(&w.hlc_ts)?;
+    if tx
+        .prepare_cached("SELECT 1 FROM ext_kv WHERE ext_id=? AND key=? AND hlc_ts>=?")?
+        .exists((&w.ext_id, &w.key, &w.hlc_ts))?
+    {
+        return Ok(true);
+    }
+    // Defer this key independently until a deletion or smaller value frees capacity.
+    if !w.deleted
+        && !crate::extensions::storage::kv_fits(tx, &w.ext_id, &w.key, w.value_json.len())?
+    {
+        return Ok(false);
+    }
+    tx.prepare_cached("INSERT INTO ext_kv(ext_id,key,value_json,deleted,hlc_ts) VALUES(?,?,?,?,?) ON CONFLICT(ext_id,key) DO UPDATE SET value_json=excluded.value_json,deleted=excluded.deleted,hlc_ts=excluded.hlc_ts")?.execute(params![w.ext_id,w.key,w.value_json,w.deleted,w.hlc_ts])?;
+    Ok(true)
 }
 
 fn model_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ModelWire> {

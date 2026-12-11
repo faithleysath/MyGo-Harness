@@ -201,7 +201,7 @@ pub(crate) fn begin_attempt(
                 .map(|input| (input, Vec::new()));
         }
     }
-    let media = doc.verify(tx, bid, ceiling)?;
+    let media = doc.verify(tx, tx.skill_cache, bid, ceiling)?;
     if existing.is_some() {
         let changed=tx.prepare_cached("UPDATE input_plans SET state='committed',expires_at=NULL WHERE id=? AND state='staged' AND expires_at>?")?.execute((id,now))?;
         if changed != 1 {

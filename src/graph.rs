@@ -18,6 +18,7 @@ pub use history::{checkpoint, routes};
 pub(crate) use validation::validate_prepared_message;
 pub use validation::{replay_message, validate_message};
 
+pub(crate) const MAX_BRANCH_SUBSCRIPTIONS: usize = 256;
 const MAX_PREFIX: usize = 32_768;
 const MAX_OBSERVATIONS: usize = 1024;
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;

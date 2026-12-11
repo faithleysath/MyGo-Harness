@@ -133,7 +133,7 @@ impl Report {
             tx.prepare_cached(
                 "UPDATE runs SET finished_at=?, outcome=?, error_summary=?, upstream_response_id=?,
                  http_status=?, raw_usage=?, input_uncached_tokens=?, cache_read_tokens=?, cache_write_tokens=?,
-                 cache_write_1h_tokens=?, output_tokens=?, cost_nano_usd=?, pricing_snapshot=?,
+                 cache_write_1h_tokens=?, output_tokens=?, cost_nano_usd=?, pricing_snapshot=?, cache_saved_nano_usd=?,
                  request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, retry_count=?, metrics=? WHERE id=? AND outcome='running'",
             )?
             .execute(params![
@@ -150,6 +150,7 @@ impl Report {
                 bill.output_tokens,
                 bill.cost_nano_usd,
                 bill.snapshot,
+                pricing::cache_saved_nano_usd(bill.snapshot.as_ref(), bill.cache_read_tokens).unwrap_or(0),
                 self.request_bytes.filter(|v| *v >= 0),
                 self.response_bytes.filter(|v| *v >= 0),
                 self.ttfb_ms.filter(|v| *v >= 0),
@@ -519,8 +520,8 @@ async fn summary(State(app): State<App>, Query(q): Query<SummaryFilter>) -> Resu
                    avg(CASE WHEN outcome='ok' AND ttft_ms IS NOT NULL THEN CAST(ttft_ms AS REAL) END),
                    avg(CASE WHEN outcome='ok' AND output_tokens > 0 AND finished_at IS NOT NULL AND ttft_ms IS NOT NULL
                                  AND (finished_at - started_at - ttft_ms) > 0
-                            THEN (CAST(output_tokens AS REAL) * 1000.0) / CAST(finished_at - started_at - ttft_ms AS REAL) END)", " FROM (SELECT ",
-                  "outcome,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,cost_nano_usd,",
+                            THEN (CAST(output_tokens AS REAL) * 1000.0) / CAST(finished_at - started_at - ttft_ms AS REAL) END), coalesce(sum(cache_saved_nano_usd),0)", " FROM (SELECT ",
+                  "outcome,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,cost_nano_usd,cache_saved_nano_usd,",
                   "retry_count,request_bytes,response_bytes,ttfb_ms,ttft_ms,finished_at,started_at"),
                 " ORDER BY rowid)");
             let mut stmt = s.conn.prepare_cached(aggregate_sql)?;
@@ -537,7 +538,7 @@ async fn summary(State(app): State<App>, Query(q): Query<SummaryFilter>) -> Resu
                     "output_tokens": r.get::<_, i64>(7)?,
                     "reasoning_tokens": r.get::<_, i64>(8)?,
                     "cost_nano_usd": r.get::<_, i64>(9)?,
-                    "cache_saved_nano_usd": 0i64,
+                    "cache_saved_nano_usd": r.get::<_, i64>(17)?,
                     "unpriced_succeeded_count": r.get::<_, i64>(10)?,
                     "last_input_tokens": Value::Null,
                     "retry_count": r.get::<_, i64>(11)?,
@@ -553,19 +554,6 @@ async fn summary(State(app): State<App>, Query(q): Query<SummaryFilter>) -> Resu
                 " AND outcome='ok' AND (input_uncached_tokens IS NOT NULL OR cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL) ORDER BY id DESC LIMIT 1"))?;
             bind_filters(&mut last, &q)?;
             summary["last_input_tokens"] = json!(last.raw_query().next()?.map(|r| r.get::<_, i64>(0)).transpose()?);
-            let mut saved_stmt = s.conn.prepare_cached(call_query!(q, small, "SELECT pricing_snapshot,cache_read_tokens",
-                " AND cache_read_tokens>0 AND pricing_snapshot IS NOT NULL"))?;
-            bind_filters(&mut saved_stmt, &q)?;
-            let mut rows = saved_stmt.raw_query();
-            let mut saved_total = 0i64;
-            while let Some(r) = rows.next()? {
-                let snap: Option<Value> = r.get(0)?;
-                let cached: Option<i64> = r.get(1)?;
-                if let Some(saved) = pricing::cache_saved_nano_usd(snap.as_ref(), cached) {
-                    saved_total = saved_total.saturating_add(saved);
-                }
-            }
-            summary["cache_saved_nano_usd"] = json!(saved_total);
             Ok(Json(summary))
         })
         .await

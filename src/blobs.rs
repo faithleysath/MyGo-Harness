@@ -611,8 +611,7 @@ pub(crate) fn insert_ref(
 }
 
 pub fn has_missing_blobs(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_revision_bytes LIMIT 1) OR EXISTS(SELECT 1 FROM blob_refs r WHERE (r.expires_at IS NULL OR r.expires_at>?1)
-        AND NOT EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len))")?
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_revision_bytes) OR EXISTS(SELECT 1 FROM missing_blob_refs WHERE expires_at IS NULL) OR EXISTS(SELECT 1 FROM missing_blob_refs WHERE expires_at>?1)")?
         .query_row([crate::utc::now_ms()], |row| row.get(0))
 }
 

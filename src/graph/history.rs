@@ -533,6 +533,10 @@ async fn subscription_route(
             _=>return Err(Error::bad("invalid subscription target")),
         }
         let ts=tx.tick_hlc()?;
+        if !tx.prepare_cached("SELECT 1 FROM branch_subscriptions WHERE branch_id=? AND target_kind=? AND target_id=?")?.exists((bid,&req.target_kind,&req.target_id))?
+            && tx.prepare_cached("SELECT 1 FROM branch_subscriptions WHERE branch_id=? LIMIT 1 OFFSET ?")?.exists((bid,super::MAX_BRANCH_SUBSCRIPTIONS as i64-1))? {
+            return Err(Error::bad("branch subscription limit reached"));
+        }
         let params = params![bid,req.target_kind,req.target_id,req.muted,ts];
         tx.prepare_cached("INSERT INTO branch_subscriptions(branch_id,target_kind,target_id,muted,hlc_ts) VALUES(?1,?2,?3,?4,?5)
             ON CONFLICT(branch_id,target_kind,target_id) DO UPDATE SET muted=excluded.muted,hlc_ts=excluded.hlc_ts")?.execute(params)?;
