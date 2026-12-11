@@ -61,16 +61,6 @@ pub(super) fn external_event_label(payload: &Value) -> Result<String> {
     }
 }
 
-pub(super) fn checkpoint_text(payload: &Value) -> Result<String> {
-    let summary = payload
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::bad("missing summary in checkpoint node"))?;
-    Ok(format!("[Compaction Checkpoint]\n{summary}"))
-}
-
 pub(super) fn wire_call_id<'a>(protocol: Protocol, raw: &'a str) -> Cow<'a, str> {
     let valid = match protocol {
         Protocol::AnthropicMessages => {
@@ -281,26 +271,9 @@ impl Messages {
         Ok(())
     }
 
-    pub(super) fn append_ephemeral_text(&mut self, page: &mut Page, text: &str) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        if matches!(self.protocol, Protocol::OpenaiChat) {
-            self.close(page);
-            page.json
-                .extend_from_slice(br#",{"role":"user","content":"#);
-            page.value(text)?;
-            page.json.push(b'}');
-        } else {
-            self.block(page, Open::UserBlocks);
-            page.text_block(text)?;
-        }
-        Ok(())
-    }
-
     #[allow(
         clippy::too_many_arguments,
-        reason = "message materializer takes page, captured media inputs, modalities, item metadata, and cache controls explicitly"
+        reason = "encodes a typed message with its frozen model and media context"
     )]
     pub(super) fn item(
         &mut self,
@@ -338,15 +311,6 @@ impl Messages {
             "context_delta" => {
                 let before = page.json.len();
                 self.user(page, inputs, modalities, parts(&payload["content"])?, None)?;
-                if mark_cache && !chat {
-                    mark_ephemeral_cache(page, before, cache_ttl);
-                }
-            }
-            "checkpoint" => {
-                let text = checkpoint_text(payload)?;
-                let content = [serde_json::json!({ "type": "text", "text": text })];
-                let before = page.json.len();
-                self.user(page, inputs, modalities, &content, None)?;
                 if mark_cache && !chat {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }

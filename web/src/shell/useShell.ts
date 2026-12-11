@@ -4,14 +4,11 @@ import { errorMessage, scopedStorageKey } from "../api.ts";
 import { createBranch as storeCreateBranch, createCanvas as storeCreateCanvas, deleteBranch, deleteCanvas as
   storeDeleteCanvas, loadCatalog, onAttachNodeRef, patchBranch, selectBranch, selectCanvas as storeSelectCanvas, showToast, signOut, syncGlobal, useAppSelector } from "../appStore.ts";
 import type { CreateBranchOpts } from "../appStore.ts";
-import { SAFE_MODE } from "../ExtHost.tsx";
 import { RIGHT_DRAWER_DEFAULT_WIDTH, clampRightDrawerWidth } from "../RightDrawer.tsx";
 import type { SettingsTabId } from "../Settings.tsx";
 import { SIDEBAR_DEFAULT_WIDTH, clampSidebarWidth } from "../Sidebar.tsx";
-import type { SidebarExtMount } from "../Sidebar.tsx";
 import type { VfsEntryInfo, BranchInfo, CanvasTreeItem, ComposerNodeRef, WorkspaceRoute } from "../types.ts";
 import { parseErrorSummary } from "../ui.tsx";
-import * as branchesApi from "../api/branches.ts";
 import * as vfsApi from "../api/vfs.ts";
 
 function readSidebarWidth(): number {
@@ -63,7 +60,6 @@ interface PendingConfirm {
 }
 
 export function useShell() {
-  const extensions = useAppSelector(s => s.extensions);
   const activeId = useAppSelector(s => s.activeId);
   const canvases = useAppSelector(s => s.canvases);
   const activeCanvasId = useAppSelector(s => s.activeCanvasId);
@@ -92,14 +88,6 @@ export function useShell() {
   const [libraryDirty, setLibraryDirty] = useState(false);
   const [usageBranchFilter, setUsageBranchFilter] = useState("");
 
-  const [selectedExtMount, setActiveExtMount] = useState<SidebarExtMount | null>(null);
-  const [selectedAction, setActionModalMount] = useState<SidebarExtMount | null>(null);
-  const currentMount = (mount: SidebarExtMount | null) => mount && extensions.some((ext) =>
-    ext.id === mount.extId && ext.enabled && ext.content_hash === mount.contentHash &&
-    ext.effective_permissions.includes("ui.panel") && ext.ui_mounts.some((item) => item.path === mount.path)
-  ) ? mount : null;
-  const activeExtMount = currentMount(selectedExtMount);
-  const actionModalMount = currentMount(selectedAction);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -166,17 +154,16 @@ export function useShell() {
 
   const navigateRoute = useCallback(
     (next: WorkspaceRoute, onDone?: () => void) => {
-      if (next === route && !activeExtMount) {
+      if (next === route) {
         onDone?.();
         return;
       }
       guardNavigation(() => {
-        setActiveExtMount(null);
         setRouteDirect(next);
         onDone?.();
       });
     },
-    [route, activeExtMount, guardNavigation, setRouteDirect]
+    [route, guardNavigation, setRouteDirect]
   );
 
   const toggleSidebarCollapse = useCallback(() => {
@@ -248,7 +235,7 @@ export function useShell() {
 
   const openLibrary = useCallback(
     (tab: "skills" | "vfs" = "skills", skillName: string | null = null) => {
-      if (route === "library" && !activeExtMount) {
+      if (route === "library") {
         if (tab !== libraryTab && libraryDirty) {
           guardNavigation(() => {
             setLibraryTab(tab);
@@ -265,7 +252,7 @@ export function useShell() {
         if (skillName) setLibrarySkillHint(skillName);
       });
     },
-    [route, activeExtMount, libraryTab, libraryDirty, guardNavigation, navigateRoute]
+    [route, libraryTab, libraryDirty, guardNavigation, navigateRoute]
   );
 
   const handleOpenBranch = useCallback(
@@ -286,7 +273,6 @@ export function useShell() {
       }
       if (res.status === "ok") {
         if (opts?.select !== false) {
-          setActiveExtMount(null);
           setRouteDirect("branch");
         }
         return res.branch;
@@ -502,19 +488,6 @@ export function useShell() {
     [t]
   );
 
-  const handleCompactBranch = useCallback(
-    (bid: string) => {
-      const summary = window.prompt(locale === "zh" ? "检查点摘要" : "Checkpoint summary")?.trim();
-      if (!summary) return;
-      void branchesApi.checkpointBranch(bid, { summary, keep_recent_turns: 1 })
-        .then(() => {
-          showToast(locale === "zh" ? "已创建压缩检查点" : "Compaction checkpoint created", "ok");
-        })
-        .catch((e) => showToast(errorMessage(e), "danger"));
-    },
-    [locale]
-  );
-
   const handleClusterChanged = useCallback(() => {
     void loadCatalog().catch(() => {});
     syncGlobal();
@@ -524,50 +497,6 @@ export function useShell() {
     setSettingsState({ open: false, tab: "models" });
     signOut();
   }, []);
-
-  const trustedExtensions = useMemo(
-    () =>
-      SAFE_MODE
-        ? []
-        : extensions.filter(
-            (e) => e.enabled && e.effective_permissions.includes("ui.panel")
-          ),
-    [extensions]
-  );
-
-  const sidebarExtMounts = useMemo<SidebarExtMount[]>(() => {
-    const out: SidebarExtMount[] = [];
-    for (const ext of trustedExtensions) {
-      for (const m of ext.ui_mounts || []) {
-        if (m.slot === "sidebar") {
-          out.push({
-            key: `${ext.id}:${ext.content_hash}:${m.path}`, contentHash: ext.content_hash,
-            extId: ext.id,
-            label: m.label || ext.name,
-            path: m.path,
-          });
-        }
-      }
-    }
-    return out;
-  }, [trustedExtensions]);
-
-  const branchActionMounts = useMemo<SidebarExtMount[]>(() => {
-    const out: SidebarExtMount[] = [];
-    for (const ext of trustedExtensions) {
-      for (const m of ext.ui_mounts || []) {
-        if (m.slot === "branch_action") {
-          out.push({
-            key: `${ext.id}:${ext.content_hash}:${m.path}`, contentHash: ext.content_hash,
-            extId: ext.id,
-            label: m.label || ext.name,
-            path: m.path,
-          });
-        }
-      }
-    }
-    return out;
-  }, [trustedExtensions]);
 
   const activeBranch = useMemo(
     () => branches.find((b) => b.id === activeId) || null,
@@ -601,8 +530,8 @@ export function useShell() {
     ...appearance,
     route, libraryTab,
     setLibraryTab, librarySkillHint, libraryVfsJumpPath, setLibraryVfsJumpPath, skillsCount, setSkillsCount,
-    setLibraryDirty, usageBranchFilter, setUsageBranchFilter, setActiveExtMount, setActionModalMount,
-    activeExtMount, actionModalMount, sidebarOpen, setSidebarOpen, searchOpen, setSearchOpen, paletteOpen,
+    setLibraryDirty, usageBranchFilter, setUsageBranchFilter,
+    sidebarOpen, setSidebarOpen, searchOpen, setSearchOpen, paletteOpen,
     setPaletteOpen, sidebarWidth, rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId,
     docReturnRoute, xray, setXRay, openLiveXRay, highlightItem, setHighlightItem, embedLightbox,
     setEmbedLightbox, canvasFocusTarget, sidebarCollapsed, settingsState, setSettingsState, changelogOpen,
@@ -614,8 +543,8 @@ export function useShell() {
     handleCreateCanvas, handleRequestDeleteCanvas, handleCreateBranchInCanvas, handleOpenEntry, openDoc,
     openVfsPath, markdownActions, canvasChain, handleReferenceNode, handleRenameBranch,
     handleRequestDeleteBranch, handleLocateBranchOnCanvas, handleLocateNodeOnCanvas,
-    handleRequestDeleteNodeFromDrawer, handleCompactBranch, handleClusterChanged, handleSignOut,
-    sidebarExtMounts, branchActionMounts, activeBranch, runningBranchCount,
+    handleRequestDeleteNodeFromDrawer, handleClusterChanged, handleSignOut,
+    activeBranch, runningBranchCount,
     branchErrKey, branchErrVisible, effectiveBannerErr, parsedErr
   };
 }

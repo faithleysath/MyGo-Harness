@@ -156,11 +156,7 @@ async fn execute_remote_simple_call(
         method: op.to_owned(),
         args,
         has_data: data.is_some(),
-        bid: if op.starts_with("ext.") {
-            Some(host.bid.to_string())
-        } else {
-            None
-        },
+        bid: None,
         origin: None,
     };
     let (_conn, peer_cancel, send, recv) = open_and_send_cap(

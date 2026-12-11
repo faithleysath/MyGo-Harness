@@ -47,7 +47,6 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
   const { locale, t } = useI18n();
   const info = classifyVfsEntry(entry);
   const [textPreview, setTextPreview] = useState<VfsReadResp | null>(null);
-  const [extension, setExtension] = useState<{ title: string; props: unknown } | null>(null);
   const [error, setError] = useState("");
   const directory = entry.entry_type === "dir";
   const listing = useDirectoryEntries(directory ? entry.path : null);
@@ -56,10 +55,7 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
     const ctrl = new AbortController();
     setError("");
     const read = async () => {
-      if (entry.entry_type === "ext" && entry.entry_id && entry.revision_id) {
-        const node = await vfsApi.getResourceExtNode(entry.entry_id, entry.revision_id, { signal: ctrl.signal });
-        if (!ctrl.signal.aborted) setExtension(node);
-      } else if (entry.entry_type === "file" && info.isTextPreferred && !multiHead) {
+      if (entry.entry_type === "file" && info.isTextPreferred && !multiHead) {
         const result = await vfsApi.previewVfsFile(entry.path, 65536, { signal: ctrl.signal });
         if (ctrl.signal.aborted) return;
         if (result.entry.entry_id !== entry.entry_id || result.entry.revision_id !== entry.revision_id) {
@@ -98,9 +94,6 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
         {children.length > 50 && <button type="button" class="btn-ghost btn-xs" onClick={() => onOpenVfsPath(entry.path)}>{t("Open in Files")} ({children.length})</button>}
       </div>
     </>;
-  }
-  if (entry.entry_type === "ext") {
-    return extension ? <div class="drawer-note-body"><strong>{extension.title}</strong><pre class="code-box">{JSON.stringify(extension.props, null, 2)}</pre></div> : <SkeletonLines rows={3} compact />;
   }
   const download = entry.entry_id && entry.revision_id ? entryRawPath(entry.entry_id, entry.revision_id) : null;
   if (info.isTextPreferred && !textPreview) return <SkeletonLines rows={3} compact />;

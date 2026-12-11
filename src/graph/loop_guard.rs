@@ -137,10 +137,8 @@ fn recent_tool_steps(
         .filter_map(|r| r.run)
         .collect();
     if let Some(end) = rows.iter().position(|r| {
-        matches!(
-            r.kind.as_str(),
-            "user" | "external_event" | "merge_import" | "checkpoint"
-        ) || r.kind == "assistant" && r.run.is_none_or(|id| !runs.contains(&id))
+        matches!(r.kind.as_str(), "user" | "external_event" | "merge_import")
+            || r.kind == "assistant" && r.run.is_none_or(|id| !runs.contains(&id))
     }) {
         rows.truncate(end);
     }

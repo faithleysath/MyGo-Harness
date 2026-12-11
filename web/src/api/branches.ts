@@ -2,7 +2,6 @@ import type { HeadChange } from "../types.ts";
 import type {
   ComposerInputPart,
   ActiveTask,
-  BranchExtensionEntry,
   BranchInfo,
   CallsSummary,
   ContextPreviewResp,
@@ -70,8 +69,6 @@ type CreateBranchInput = {
   reasoning_effort?: string | null;
   cache_ttl?: string | null;
   directory_id?: string | null;
-  extensions?: Array<BranchExtensionEntry>;
-  attached_extensions?: Array<BranchExtensionEntry>;
   from_branch_id?: string | null;
   head_message_id?: string | null;
 };
@@ -90,8 +87,6 @@ export type PatchBranchInput = {
   reasoning_effort?: string | null;
   cache_ttl?: string | null;
   directory_id?: string | null;
-  extensions?: Array<BranchExtensionEntry>;
-  attached_extensions?: Array<BranchExtensionEntry>;
   head_message_id?: string;
 };
 
@@ -137,10 +132,6 @@ export function enqueueBranchInput(bid: string, body: InboxInput, options: Reque
     method: "POST",
     body,
   });
-}
-
-export function checkpointBranch(bid: string, body: { summary: string; keep_recent_turns?: number | null }) {
-  return apiFetch<HeadChange>(`/branches/${encodeURIComponent(bid)}/checkpoint`, { method: "POST", body });
 }
 
 export function getPlan(id: string, options: RequestOptions = {}) {

@@ -426,7 +426,7 @@ export function LibraryView({
                   >
                     <div class="sv-item-top">
                       <span class="sv-item-name truncate">/{sk.name}</span>
-                      {selectedSkill === sk.name && isSkillDirty && <span class="ext-dirty-dot" />}
+                      {selectedSkill === sk.name && isSkillDirty && <span class="editor-dirty-dot" />}
                     </div>
                     <div class="xs muted truncate">{sk.description || t("No description")}</div>
                   </button>

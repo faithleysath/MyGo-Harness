@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use axum::{
     Router,
@@ -215,18 +215,12 @@ fn append_copy(
         record.id
     };
     let (kind, body) = replay_message(&record.kind, &record.payload)?;
-    let (kind, mut body) = if kind == "checkpoint" {
-        (
-            "context_delta",
-            json!({"content":[{"type":"text","text":format!("[Checkpoint from {original}] {}",body["summary"].as_str().unwrap_or_default())}]}),
-        )
-    } else if kind == "reasoning"
+    let (kind, mut body) = if kind == "reasoning"
         && target_model.is_some_and(|(protocol, provider, model)| {
             body["protocol"].as_str() != Some(protocol)
                 || body["provider_id"].as_str() != Some(provider)
                 || body["model_key"].as_str() != Some(model)
-        })
-    {
+        }) {
         let text = body["summary"]
             .as_array()
             .into_iter()
@@ -352,106 +346,11 @@ pub fn merge(
     })
 }
 
-pub fn checkpoint(
-    tx: &mut DbTx<'_>,
-    bid: BranchId,
-    summary: &str,
-    keep_recent_turns: usize,
-) -> Result<Change> {
-    if summary.trim().is_empty() || summary.len() > 256 * 1024 {
-        return Err(Error::bad(
-            "checkpoint requires a summary of at most 256 KiB",
-        ));
-    }
-    let head = single_head(tx, bid)?.ok_or_else(|| Error::bad("empty branch"))?;
-    let ids = prefix(tx, head)?;
-    let mut turns = Vec::new();
-    let mut last = None;
-    let mut stmt = tx.prepare_cached("SELECT coalesce(turn_id,id) FROM messages WHERE id=?")?;
-    for (position, id) in ids.iter().enumerate() {
-        let turn = stmt.query_row([id], |r| r.get::<_, MessageId>(0))?;
-        if last != Some(turn) {
-            turns.push(position);
-            last = Some(turn);
-        }
-    }
-    drop(stmt);
-    if keep_recent_turns >= turns.len() {
-        return Err(Error::bad("no complete turns to compact"));
-    }
-    let cut = if keep_recent_turns == 0 {
-        ids.len()
-    } else {
-        turns[turns.len() - keep_recent_turns]
-    };
-    let (folded, kept) = ids.split_at(cut);
-    check_tool_pairs(tx, folded)?;
-    check_tool_pairs(tx, kept)?;
-    let covered_head = folded[folded.len() - 1];
-    let mut origins: Vec<_> = origins_of(tx, folded)?.into_iter().collect();
-    origins.sort_unstable();
-    let mut anchors = BTreeMap::new();
-    let mut remaining = MAX_IMPORT_BYTES;
-    let mut stmt = tx.prepare_cached("SELECT observations_json FROM messages WHERE id=?")?;
-    for id in folded {
-        let raw: String = stmt.query_row([id], |r| r.get(0))?;
-        remaining = remaining
-            .checked_sub(raw.len())
-            .ok_or_else(|| Error::conflict("checkpoint observations exceed budget"))?;
-        if raw != "[]" {
-            let observations: Vec<Observation> =
-                serde_json::from_str(&raw).map_err(|e| Error::internal(e.to_string()))?;
-            for obs in observations {
-                anchors.insert((obs.target_kind.clone(), obs.target_id.clone()), obs);
-            }
-        }
-    }
-    drop(stmt);
-    let observations: Vec<_> = anchors.into_values().collect();
-    let id = MessageId::new()?;
-    let payload =
-        json!({"summary":summary,"covered_head":covered_head,"covered_count":folded.len()});
-    let mut next = append_prepared(
-        tx,
-        bid,
-        Some(head),
-        NewMessage {
-            id,
-            inbox_id: None,
-            kind: "checkpoint",
-            payload: &payload,
-            observations: &observations,
-            origins: &origins,
-            run_id: None,
-            turn_id: Some(id),
-            send_to_llm: true,
-        },
-    )?;
-    for &id in kept {
-        let record = read_record(tx, id, &mut remaining)?;
-        next = append_copy(tx, bid, Some(next), head, record, None)?;
-    }
-    if kept.is_empty() {
-        tx.prepare_cached("INSERT INTO turn_settled(message_id) SELECT ? FROM turn_settled WHERE message_id=? ON CONFLICT(message_id) DO NOTHING")?.execute((next,head))?;
-        tx.stage_graph();
-    }
-    Ok(Change {
-        head_message_id: next,
-        appended: 1 + kept.len(),
-    })
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MergeRequest {
     source_head: MessageId,
     target_head: Option<MessageId>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CheckpointRequest {
-    summary: String,
-    keep_recent_turns: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -464,7 +363,6 @@ struct Subscription {
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/branches/{bid}/merge", post(merge_route))
-        .route("/branches/{bid}/checkpoint", post(checkpoint_route))
         .route("/branches/{bid}/subscriptions", put(subscription_route))
 }
 
@@ -495,22 +393,6 @@ async fn merge_route(
 ) -> Result<Json<Change>> {
     change(app, bid, move |tx| {
         merge(tx, bid, req.target_head, req.source_head)
-    })
-    .await
-}
-async fn checkpoint_route(
-    State(app): State<App>,
-    Path(bid): Path<BranchId>,
-    Json(req): Json<CheckpointRequest>,
-) -> Result<Json<Change>> {
-    change(app, bid, move |tx| {
-        if matches!(
-            branch(tx, bid)?.status,
-            BranchStatus::Running | BranchStatus::Pausing
-        ) {
-            return Err(Error::conflict("pause the branch before checkpointing"));
-        }
-        checkpoint(tx, bid, &req.summary, req.keep_recent_turns.unwrap_or(1))
     })
     .await
 }

@@ -19,8 +19,6 @@ export const SSE = {
   branchCreated: "branch.created",
   branchDeleted: "branch.deleted",
   skillsUpdated: "skills.updated",
-  extensionUpdated: "extension.updated",
-  extensionDeleted: "extension.deleted",
   catalogUpdated: "catalog.updated",
   clusterUpdated: "cluster.updated",
   mcpUpdated: "mcp.updated",
@@ -49,8 +47,6 @@ type WorkspacePayloads = {
   ready: { commit_cursor?: number };
   resync: { commit_cursor?: number };
   "skills.updated": unknown;
-  "extension.updated": unknown;
-  "extension.deleted": unknown;
   "catalog.updated": unknown;
   "cluster.updated": unknown;
 };

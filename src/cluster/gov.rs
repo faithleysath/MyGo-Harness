@@ -130,16 +130,6 @@ pub enum GovAction {
         node_id: String,
         reason: String,
     },
-    ExtApprove {
-        ext_id: String,
-        content_hash: String,
-        permissions: Vec<String>,
-    },
-    ExtRevoke {
-        ext_id: String,
-        content_hash: Option<String>,
-        reason: String,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

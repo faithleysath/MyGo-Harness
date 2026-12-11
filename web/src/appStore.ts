@@ -15,7 +15,6 @@ import type {
   ComposerNodeRef,
   DraftDeltaEvent,
   DraftStartedEvent,
-  ExtensionSummary,
   HistoryItem,
   LlmCallInfo,
   MediaKind,
@@ -42,7 +41,6 @@ import {
   setToken,
   setUnauthorizedHandler,
 } from "./api.ts";
-import { invalidateExtensionFrames } from "./extensionSecurity.ts";
 import { tr } from "./i18n.ts";
 import type { Locale, Msg } from "./i18n.ts";
 import {
@@ -62,7 +60,6 @@ import type { BranchSync, GlobalBranchSync } from "./state.ts";
 import type { ToastItem } from "./ui.tsx";
 import * as branchesApi from "./api/branches.ts";
 import * as clusterApi from "./api/cluster.ts";
-import * as extensionsApi from "./api/extensions.ts";
 import * as modelsApi from "./api/models.ts";
 import * as systemApi from "./api/system.ts";
 import * as vfsApi from "./api/vfs.ts";
@@ -76,7 +73,6 @@ export interface AppState {
   authed: boolean | null;
   providers: ProviderInfo[];
   models: ModelInfo[];
-  extensions: ExtensionSummary[];
   canvases: CanvasTreeItem[];
   activeCanvasId: string | null;
   branches: BranchInfo[];
@@ -117,7 +113,6 @@ function initialState(): AppState {
     authed: null,
     providers: [],
     models: [],
-    extensions: [],
     canvases: [],
     activeCanvasId: null,
     branches: [],
@@ -498,12 +493,11 @@ export function notifyServiceRestarting(): void {
 }
 
 export async function loadCatalog(): Promise<void> {
-  const [providers, models, extensions] = await Promise.all([
+  const [providers, models] = await Promise.all([
     modelsApi.listProviders(true),
     modelsApi.listModels(true),
-    extensionsApi.listExtensions().catch(() => [] as ExtensionSummary[]),
   ]);
-  patchState({ providers, models, extensions });
+  patchState({ providers, models });
 }
 
 let directoryRequest = 0;
@@ -1095,7 +1089,6 @@ function startGlobal(): void {
     onEvent: (name, data) => {
       if (!alive) return;
       if (name === SSE.ready || name === SSE.resync) {
-        invalidateExtensionFrames();
         publishWorkspace(SSE.resync, data as { commit_cursor?: number });
         void sync.sync();
         void refreshCanvases();
@@ -1125,15 +1118,10 @@ function startGlobal(): void {
         sync.onEvent(name, data as BranchDeletedEvent);
       } else if (name === SSE.skillsUpdated) {
         publishWorkspace(name, data);
-      } else if (name === SSE.extensionUpdated || name === SSE.extensionDeleted) {
-        invalidateExtensionFrames((data as { id?: string }).id);
-        publishWorkspace(name, data);
-        void loadCatalog().catch(() => {});
       } else if (name === SSE.catalogUpdated) {
         publishWorkspace(name, data);
         void loadCatalog().catch(() => {});
       } else if (name === SSE.clusterUpdated) {
-        invalidateExtensionFrames();
         publishWorkspace(name, data);
         void refreshClusterBadge();
       } else if (name === SSE.mcpUpdated) {
@@ -1170,7 +1158,6 @@ export function setAuthed(authed: boolean): void {
   if (authed) {
     startGlobal();
   } else {
-    invalidateExtensionFrames();
     stopGlobal();
     clusterEpoch++;
     clusterRead = null;

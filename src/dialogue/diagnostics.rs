@@ -52,7 +52,6 @@ fn preview_item(kind: &str, payload: &Value) -> String {
             payload["event_type"].as_str().unwrap_or(""),
             join_text_parts(&payload["content"], false),
         ),
-        "checkpoint" => payload["summary"].as_str().unwrap_or("").to_owned(),
         "merge_import" => format!(
             "Imported {} from {}",
             payload["kind"].as_str().unwrap_or("message"),

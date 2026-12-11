@@ -43,7 +43,6 @@ fn parse_primitives_list(raw: &str, flag: &str) -> Result<CapPrimitives, String>
             "proc" | "exec" | "shell" => out.proc = true,
             "mcp" => out.mcp = true,
             "mygo_api" | "mygo" | "api" => out.mygo_api = true,
-            "ext" | "extensions" => out.ext = true,
             other => {
                 return Err(format!(
                     "unknown tool {other:?} in {flag} (expected fs,proc,http,mcp,mygo_api,ext, all, or none)"

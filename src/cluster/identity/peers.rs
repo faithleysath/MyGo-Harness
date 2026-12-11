@@ -341,7 +341,6 @@ pub fn list_cluster_nodes(
                 "proc": ceiling.allowed_provide.proc,
                 "mcp": ceiling.allowed_provide.mcp,
                 "mygo_api": ceiling.allowed_provide.mygo_api,
-                "ext": ceiling.allowed_provide.ext,
             },
         }),
     ));

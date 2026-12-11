@@ -27,20 +27,6 @@ impl<S: Sync> FromRequestParts<S> for MediaPrincipal {
         Ok(Self(actor.to_owned()))
     }
 }
-pub fn validate_ext_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        || !id.as_bytes()[0].is_ascii_alphanumeric()
-    {
-        return Err(Error::bad(
-            "ext_id must be 1..=64 chars of lowercase [a-z0-9-_] starting with alphanumeric",
-        ));
-    }
-    Ok(())
-}
 
 // Blob handles use the same string identifiers in JSON, binary cluster frames and SQLite.
 macro_rules! blob_identifier {
@@ -92,12 +78,10 @@ blob_identifier! { BlobOwnerKind {
     InFlight => "in_flight",
     Plan => "plan",
     Snapshot => "snapshot",
-    ExtFile => "ext_file",
 } }
 
 blob_identifier! { BlobScope {
     Workspace => "workspace",
-    Catalog => "catalog",
     Local => "local",
 } }
 

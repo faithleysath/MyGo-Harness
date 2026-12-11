@@ -89,34 +89,6 @@ static APP_CSS_GZ: Asset = Asset::new(
     true,
     include_bytes!("webui/app.css.gz"),
 );
-static EXT_SDK_PREACT_GZ: Asset = Asset::new(
-    "application/javascript; charset=utf-8",
-    true,
-    include_bytes!("webui/ext-sdk-preact.mjs.gz"),
-);
-static EXT_SDK_HOST_GZ: Asset = Asset::new(
-    "application/javascript; charset=utf-8",
-    true,
-    include_bytes!("webui/ext-sdk-sdk.mjs.gz"),
-);
-
-fn serve_cors_asset(asset: &'static Asset, headers: &HeaderMap) -> Response {
-    let mut resp = asset.serve(headers);
-    resp.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    resp
-}
-
-pub fn serve_ext_sdk_preact(headers: &HeaderMap) -> Response {
-    serve_cors_asset(&EXT_SDK_PREACT_GZ, headers)
-}
-
-pub fn serve_ext_sdk_host(headers: &HeaderMap) -> Response {
-    serve_cors_asset(&EXT_SDK_HOST_GZ, headers)
-}
-
 async fn node_index(uri: axum::http::Uri, headers: HeaderMap) -> Response {
     let node = uri
         .path()
@@ -139,14 +111,6 @@ pub fn asset_routes() -> Router {
         .route(
             "/ui/app.css",
             get(|headers: HeaderMap| async move { APP_CSS_GZ.serve(&headers) }),
-        )
-        .route(
-            "/ui/ext-sdk/preact.mjs",
-            get(|headers: HeaderMap| async move { serve_ext_sdk_preact(&headers) }),
-        )
-        .route(
-            "/ui/ext-sdk/sdk.mjs",
-            get(|headers: HeaderMap| async move { serve_ext_sdk_host(&headers) }),
         )
 }
 

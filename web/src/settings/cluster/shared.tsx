@@ -117,7 +117,6 @@ export const allPrims = (v: boolean): CapPrimitives => ({
   proc: v,
   mcp: v,
   mygo_api: v,
-  ext: v,
 });
 
 export function defaultAclForPreset(preset: AclPreset): NodeAcl {
@@ -185,7 +184,6 @@ const PRIM_META: Array<{ key: keyof CapPrimitives; label: Msg }> = [
   { key: "proc", label: "Shell / Exec" },
   { key: "http", label: "HTTP" },
   { key: "mcp", label: "MCP" },
-  { key: "ext", label: "Extensions" },
   { key: "mygo_api", label: "API" },
 ];
 

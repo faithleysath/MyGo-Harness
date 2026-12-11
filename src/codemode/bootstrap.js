@@ -317,23 +317,6 @@
                     return sendRequest('mygo.request', { node, path, method, headers: reqHeaders, timeoutMs, stream }, reqBody, stream);
                 },
             }),
-            ext: new Proxy(Object.freeze({
-                async list() { return call('ext.list', { node }); },
-                async describe(id) { return call('ext.describe', { node, id: String(id) }); },
-            }), {
-                get(target, prop, receiver) {
-                    if (typeof prop !== 'string' || prop in target || prop === 'then') {
-                        return Reflect.get(target, prop, receiver);
-                    }
-                    const extId = prop;
-                    return new Proxy(Object.freeze({}), {
-                        get(_, method) {
-                            if (typeof method !== 'string' || method === 'then') return undefined;
-                            return (...args) => call('ext.call', { node, id: extId, method, args });
-                        },
-                    });
-                },
-            }),
         });
     }
 

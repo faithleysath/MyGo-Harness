@@ -380,7 +380,7 @@ impl Db {
             Arc::new(MlDsaKeyPair::from_seed(&seed)?)
         };
         let local_node_id = local.node_id.clone();
-        presence.set_local_node_identity(local_node_id.clone(), local.name.clone());
+        presence.set_local_node_id(local_node_id.clone());
         let peer_count = crate::cluster::identity::count_peers(&tx)?;
         presence.set_known_peer_count(peer_count);
         presence.set_has_null_attachments(crate::blobs::has_missing_blobs(&tx)?);
@@ -1180,7 +1180,7 @@ macro_rules! branch_sql {
     ($($suffix:literal),+) => { concat!("SELECT id,directory_id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
                 CASE WHEN local_status IS NOT NULL THEN local_error ELSE last_error END,
                 model_id,(SELECT json_group_array(message_id) FROM (SELECT message_id FROM branch_heads h WHERE h.branch_id=b.id ORDER BY message_id LIMIT 257)),
-                cache_ttl,attached_extensions_json FROM branches b ", $($suffix),+) };
+                cache_ttl FROM branches b ", $($suffix),+) };
 }
 
 pub fn branch(conn: &Connection, bid: BranchId) -> Result<Branch> {
@@ -1220,8 +1220,6 @@ pub struct Branch {
     pub last_error: String,
     pub model_id: ModelId,
     #[serde(default)]
-    pub extensions: Vec<Value>,
-    #[serde(default)]
     pub head_message_id: Option<MessageId>,
     #[serde(default)]
     pub heads: Vec<MessageId>,
@@ -1260,10 +1258,6 @@ impl rusqlite::types::FromSql for BranchStatus {
 }
 
 pub fn branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Branch> {
-    let ext_raw: String = row.get(11)?;
-    let extensions: Vec<Value> = serde_json::from_str(&ext_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
-    })?;
     let heads: Vec<MessageId> = serde_json::from_str(row.get_ref(9)?.as_str()?).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
     })?;
@@ -1285,7 +1279,6 @@ pub fn branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Branch> {
         cache_ttl: row.get(10)?,
         last_error: row.get(7)?,
         model_id: row.get(8)?,
-        extensions,
         head_message_id: if let [head] = heads.as_slice() {
             Some(*head)
         } else {
@@ -1323,7 +1316,7 @@ pub fn mark_settled(tx: &mut DbTx<'_>, bid: BranchId, head: MessageId) -> Result
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

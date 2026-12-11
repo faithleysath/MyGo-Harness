@@ -244,7 +244,7 @@ fn print_acl_options(s: &Style) {
     );
     s.row(
         "--tools <LIST>",
-        "Tools others can call on target: fs,proc,http,mcp,mygo_api,ext | all | none",
+        "Tools others can call on target: fs,proc,http,mcp,mygo_api | all | none",
     );
     s.row(
         "--data <LIST>",
@@ -256,7 +256,7 @@ fn print_acl_options(s: &Style) {
     );
     s.row(
         "--invoke <LIST>",
-        "Tools target may call on other devices: fs,proc,http,mcp,mygo_api,ext | all | none",
+        "Tools target may call on other devices: fs,proc,http,mcp,mygo_api | all | none",
     );
     s.row(
         "--relay / --no-relay",

@@ -12,7 +12,7 @@ pub fn replay_message<'a>(kind: &'a str, payload: &'a Value) -> Result<(&'a str,
     }
     let kind = payload["kind"]
         .as_str()
-        .filter(|s| !matches!(*s, "merge_import" | "checkpoint"))
+        .filter(|s| !matches!(*s, "merge_import"))
         .ok_or_else(|| Error::bad("invalid imported message kind"))?;
     let body = payload
         .get("payload")
@@ -230,11 +230,6 @@ fn validate(kind: &str, p: &Value, receipt: bool) -> Result<()> {
             }
             let (inner, body) = replay_message(kind, p)?;
             return validate(inner, body, receipt);
-        }
-        "checkpoint" => {
-            p["summary"].as_str().is_some_and(|s| !s.trim().is_empty())
-                && message_id(p, "covered_head")
-                && p["covered_count"].as_u64().is_some()
         }
         _ => return Err(Error::bad("unsupported message kind")),
     };

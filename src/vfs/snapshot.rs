@@ -162,9 +162,6 @@ pub(super) async fn create_as(
             freeze(&s.conn, &read_path, true)
         })
         .await?;
-    if entries[0].kind == "ext" {
-        return Err(Error::bad("snapshot root must be a file or directory"));
-    }
     let (entries, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
         let bytes = serde_json::to_vec(&entries).map_err(|e| Error::internal(e.to_string()))?;
         let files_bytes = entries.iter().map(|e| e.byte_len as usize).sum::<usize>();
@@ -281,7 +278,6 @@ fn validate_manifest(
             "file" if e.revision_id.is_some() && e.content_hash.is_some() => {
                 files += 1;
             }
-            "ext" if e.revision_id.is_some() => (),
             _ => return Err(Error::conflict("invalid snapshot entry kind or revision")),
         }
         if !(0..=MAX_VFS_FILE_BYTES as i64).contains(&e.byte_len)

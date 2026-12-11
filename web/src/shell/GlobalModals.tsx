@@ -12,28 +12,23 @@ import { ChangelogModal } from "../ChangelogModal.tsx";
 import { CommandPalette } from "../CommandPalette.tsx";
 import type { CommandPaletteAction } from "../CommandPalette.tsx";
 import { ContextXRayModal } from "../ContextXRay.tsx";
-import { ExtFrame, SAFE_MODE } from "../ExtHost.tsx";
-import { Icon } from "../Icons.tsx";
 import { Settings } from "../Settings.tsx";
 import { ConfirmDialog, Lightbox, ModalDialog } from "../ui.tsx";
-import { mountLabel } from "./mountLabel.ts";
 import { useShellControls } from "./context.ts";
 
 export function GlobalModals() {
   const {
-    themePref, setThemePrefState, localePref, setLocalePrefState, locale, t, setActionModalMount,
-    actionModalMount, paletteOpen, setPaletteOpen, xray, setXRay, setHighlightItem, embedLightbox,
+    themePref, setThemePrefState, localePref, setLocalePrefState, t,
+    paletteOpen, setPaletteOpen, xray, setXRay, setHighlightItem, embedLightbox,
     setEmbedLightbox, settingsState, changelogOpen, setChangelogOpen, confirmState, setConfirmState,
     guardNavigation, navigateRoute, cycleTheme, toggleRightDrawer, openSettings, closeSettings, openLibrary,
     handleOpenBranch, handleCreateBranch, handleOpenEntry, openDoc, openVfsPath, handleClusterChanged,
-    handleSignOut, resolvedTheme
+    handleSignOut
   } = useShellControls();
   const branches = useAppSelector(s => s.branches);
   const activeId = useAppSelector(s => s.activeId);
   const providers = useAppSelector(s => s.providers);
   const models = useAppSelector(s => s.models);
-  const extensions = useAppSelector(s => s.extensions);
-  const clusterStatus = useAppSelector(s => s.clusterStatus);
   const hostClusterStatus = useAppSelector(selectHostCluster);
   const mcpRefreshNonce = useAppSelector(s => s.mcpRefreshNonce);
   const systemInfo = useAppSelector(s => s.systemInfo);
@@ -129,8 +124,6 @@ export function GlobalModals() {
       open={settingsState.open}
       providers={providers}
       models={models}
-      extensions={extensions}
-      clusterStatus={clusterStatus}
       hostClusterStatus={hostClusterStatus}
       mcpRefreshNonce={mcpRefreshNonce}
       themePref={themePref}
@@ -154,48 +147,6 @@ export function GlobalModals() {
       updateCheck={updateCheck}
       onClose={() => setChangelogOpen(false)}
     />
-    <ModalDialog
-      open={Boolean(actionModalMount) && !SAFE_MODE}
-      onClose={() => setActionModalMount(null)}
-      ariaLabel={
-        mountLabel(actionModalMount, t)
-      }
-      className="modal modal-compact ext-action-modal"
-    >
-      <div class="modal-head">
-        <div class="row gap-1">
-          <Icon n="bolt" s={14} />
-          <span class="modal-title">
-            {mountLabel(actionModalMount, t)}
-          </span>
-        </div>
-        <button
-          type="button"
-          class="btn-icon btn-xs"
-          aria-label={t("Close")}
-          onClick={() => setActionModalMount(null)}
-        >
-          <Icon n="x" s={14} />
-        </button>
-      </div>
-      <div class="modal-body ext-action-modal-body">
-        {actionModalMount && (
-          <ExtFrame
-            key={`${actionModalMount.key}:${activeId || ""}`}
-            extId={actionModalMount.extId}
-            contentHash={actionModalMount.contentHash}
-            path={actionModalMount.path}
-            branchId={activeId}
-            theme={resolvedTheme}
-            locale={locale}
-            autoHeight
-            title={actionModalMount.label}
-            onClose={() => setActionModalMount(null)}
-            onToast={showToast}
-          />
-        )}
-      </div>
-    </ModalDialog>
     <ModalDialog
       open={restartState !== "idle"}
       onClose={() => {

@@ -1,216 +1,22 @@
 import { useNodeNames } from "./useNodeNames.ts";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { errorMessage } from "../api.ts";
-import { patchBranch, setBannerErr, useAppSelector } from "../appStore.ts";
+import { patchBranch, useAppSelector } from "../appStore.ts";
 import { statusText, useI18n } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
-import type { SidebarExtMount } from "../Sidebar.tsx";
-import type { BranchExtensionEntry, BranchInfo, ExtensionSummary } from "../types.ts";
 import { ActionMenu, useImeGuard } from "../ui.tsx";
 import type { ActionMenuItem } from "../ui.tsx";
-import { mountLabel } from "./mountLabel.ts";
 import { useShellControls } from "./context.ts";
-import * as branchesApi from "../api/branches.ts";
-
-function resolveBranchExtState(
-  ext: ExtensionSummary,
-  branchEntries: BranchExtensionEntry[] | undefined
-): { mounted: boolean; mode: "default" | "pinned_on" | "pinned_off"; config?: Record<string, unknown> } {
-  for (const item of branchEntries || []) {
-    if (typeof item === "string") {
-      if (item === ext.id) return { mounted: true, mode: "pinned_on" };
-    } else if (item && typeof item === "object" && item.id === ext.id) {
-      const en = item.enabled !== false;
-      return { mounted: en, mode: en ? "pinned_on" : "pinned_off", config: item.config };
-    }
-  }
-  return { mounted: Boolean(ext.auto_attach), mode: "default" };
-}
-
-function BranchExtensionsPopover({
-  branch,
-  extensions,
-  onPatchBranch,
-  onOpenSettings,
-}: {
-  branch: BranchInfo;
-  extensions: ExtensionSummary[];
-  onPatchBranch: (
-    bid: string,
-    patch: Partial<Pick<BranchInfo, "extensions">>
-  ) => void;
-  onOpenSettings: () => void;
-}) {
-  const { locale } = useI18n();
-  const zh = locale === "zh";
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  const eligible = useMemo(
-    () =>
-      extensions.filter(
-        (e) =>
-          e.enabled &&
-          (e.trust_status === "builtin" ||
-            e.trust_status === "trusted_gov" ||
-            e.trust_status === "trusted_local")
-      ),
-    [extensions]
-  );
-
-  const [localEntries, setLocalEntries] = useState<BranchExtensionEntry[] | null>(null);
-  const branchExtSig = JSON.stringify(branch.extensions || []);
-
-  useEffect(() => {
-    setLocalEntries(null);
-  }, [branch.id, branchExtSig]);
-
-  const currentEntries = localEntries ?? branch.extensions ?? [];
-  const mountedCount = useMemo(
-    () => eligible.filter((e) => resolveBranchExtState(e, currentEntries).mounted).length,
-    [eligible, currentEntries]
-  );
-
-  const [savingExtension, setSavingExtension] = useState(false);
-  const toggleExt = async (ext: ExtensionSummary) => {
-    setSavingExtension(true);
-    try {
-      const latest = await branchesApi.getBranch(branch.id);
-      const base = latest.extensions ?? [];
-      const cur = resolveBranchExtState(ext, base);
-      const nextMounted = !cur.mounted;
-      const filtered = base.filter((item) =>
-        typeof item === "string" ? item !== ext.id : item.id !== ext.id
-      );
-      if (nextMounted !== Boolean(ext.auto_attach) || (cur.config && Object.keys(cur.config).length > 0)) {
-        filtered.push({
-          id: ext.id,
-          enabled: nextMounted,
-          ...(cur.config ? { config: cur.config } : {}),
-        });
-      }
-      setLocalEntries(filtered);
-      await onPatchBranch(branch.id, { extensions: filtered });
-    } catch (err) {
-      setBannerErr(errorMessage(err));
-    } finally {
-      setSavingExtension(false);
-    }
-  };
-
-  return (
-    <div class="branch-ext-pop-wrap" ref={wrapRef}>
-      <button
-        type="button"
-        class={`btn-icon branch-ext-trigger ${open ? "is-active-toggle" : ""}`}
-        title={zh ? "当前分支挂载的扩展" : "Extensions mounted on this branch"}
-        aria-label={zh ? "分支扩展挂载" : "Branch Extensions"}
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <Icon n="plug" s={15} />
-        {mountedCount > 0 && <span class="branch-ext-count mono">{mountedCount}</span>}
-      </button>
-      {open && (
-        <div class="branch-ext-popover" role="dialog" aria-label={zh ? "分支扩展挂载" : "Branch Extensions"}>
-          <div class="branch-ext-pop-head">
-            <strong>{zh ? "分支扩展挂载" : "Branch Extensions"}</strong>
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              onClick={() => {
-                setOpen(false);
-                onOpenSettings();
-              }}
-            >
-              {zh ? "全局管理" : "Manage"}
-            </button>
-          </div>
-          <div class="muted xs" style="margin-bottom:8px">
-            {zh
-              ? "按分支独立控制启用中的扩展（默认继承全局自动挂载配置）。"
-              : "Toggle enabled extensions for this branch independently of global auto-attach."}
-          </div>
-          {eligible.length === 0 ? (
-            <div class="muted small" style="padding:10px 0;text-align:center">
-              {zh ? "暂无已启用且受信任的扩展。" : "No enabled trusted extensions yet."}
-            </div>
-          ) : (
-            <div class="branch-ext-list">
-              {eligible.map((ext) => {
-                const st = resolveBranchExtState(ext, currentEntries);
-                return (
-                  <label key={ext.id} class={`branch-ext-row ${st.mounted ? "is-on" : ""}`}>
-                    <input
-                      type="checkbox"
-                      checked={st.mounted}
-                      disabled={savingExtension}
-                      onChange={() => toggleExt(ext)}
-                    />
-                    <div class="branch-ext-meta">
-                      <div class="row gap-1">
-                        <strong class="truncate">{ext.name || ext.id}</strong>
-                        <span class="pill xs mono">{ext.scope}</span>
-                        {st.mode === "default" ? (
-                          <span class="muted xs">
-                            {ext.auto_attach
-                              ? zh ? "默认自动" : "auto"
-                              : zh ? "默认未挂" : "opt-in"}
-                          </span>
-                        ) : (
-                          <span class="pill xs">
-                            {st.mode === "pinned_on"
-                              ? zh ? "已挂载" : "mounted"
-                              : zh ? "已关闭" : "muted"}
-                          </span>
-                        )}
-                      </div>
-                      {ext.description && (
-                        <div class="muted xs truncate">{ext.description}</div>
-                      )}
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-
 export function TopBar() {
   const {
-    route, libraryTab, setLibraryTab, skillsCount, setActionModalMount, setPaletteOpen, rightDrawerOpen,
+    route, libraryTab, setLibraryTab, skillsCount, setPaletteOpen, rightDrawerOpen,
     openLiveXRay: onOpenContextXRay, sidebarCollapsed, setDismissedErrKey, guardNavigation, navigateRoute, toggleRightDrawer: onToggleRightDrawer,
-    openSidebar: onOpenSidebar, openSettings, openUsageForBranch: onOpenBranchUsage, handleOpenBranch, handleCreateBranch, handleForkBranch: onForkBranch,
+    openSidebar: onOpenSidebar, openUsageForBranch: onOpenBranchUsage, handleOpenBranch, handleCreateBranch, handleForkBranch: onForkBranch,
     handleSelectCanvas, canvasChain, handleRequestDeleteBranch: onRequestDeleteBranch, handleLocateBranchOnCanvas: onLocateBranch,
-    handleCompactBranch: onCompactBranch, branchActionMounts: branchActions, activeBranch, runningBranchCount, branchErrKey,
+    activeBranch, runningBranchCount, branchErrKey,
     branchErrVisible
   } = useShellControls();
   const nodeNameById = useNodeNames();
   const sseStatus = useAppSelector(s => s.sseStatus);
-  const extensions = useAppSelector(s => s.extensions);
   const bannerErr = useAppSelector(s => s.bannerErr);
   const branches = useAppSelector(s => s.branches);
   const activeCanvasId = useAppSelector(s => s.activeCanvasId);
@@ -239,8 +45,6 @@ export function TopBar() {
                         else void handleCreateBranch({ directory_id: activeCanvasId });
                       }
                     };
-  const onOpenExtensionsSettings = () => openSettings("extensions");
-  const onOpenBranchAction = (m: SidebarExtMount) => setActionModalMount(m);
   const onOpenCommandPalette = () => setPaletteOpen(true);
   const onPatchBranch = patchBranch;
   const { locale, t } = useI18n();
@@ -299,29 +103,11 @@ export function TopBar() {
         onClick: () => onForkBranch(branch.id),
       },
     ];
-    if (branch.head_message_id) {
-      items.push({
-        label: t("Compact"),
-        icon: "layers",
-        onClick: () => onCompactBranch(branch.id),
-      });
-    }
     items.push({
       label: t("Usage & Cost"),
       icon: "chart",
       onClick: () => onOpenBranchUsage(branch.id),
     });
-    if (branchActions && branchActions.length > 0) {
-      items.push({ type: "separator" });
-      for (const act of branchActions) {
-        const label = mountLabel(act, t);
-        items.push({
-          label,
-          icon: "bolt",
-          onClick: () => onOpenBranchAction?.(act),
-        });
-      }
-    }
     items.push({ type: "separator" });
     items.push({
       label: t("Delete branch"),
@@ -333,14 +119,11 @@ export function TopBar() {
     return items;
   }, [
     branch,
-    branchActions,
     occupied,
     t,
     onLocateBranch,
     onForkBranch,
-    onCompactBranch,
     onOpenBranchUsage,
-    onOpenBranchAction,
     onRequestDeleteBranch,
   ]);
 
@@ -516,12 +299,6 @@ export function TopBar() {
 
           {route === "branch" && branch && (
             <>
-              <BranchExtensionsPopover
-                branch={branch}
-                extensions={extensions}
-                onPatchBranch={onPatchBranch}
-                onOpenSettings={onOpenExtensionsSettings}
-              />
               <button
                 type="button"
                 class="btn-icon"

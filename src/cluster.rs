@@ -960,9 +960,6 @@ impl Cluster {
                             if changed {
                                 presence.clear_all_remote();
                             }
-                            if let Some(rn) = &outcome.renamed.node {
-                                presence.set_local_node_name(rn.to.clone());
-                            }
                             if !outcome.renamed.providers.is_empty() {
                                 s.publish_global("catalog.updated", serde_json::json!({}));
                             }
@@ -1037,24 +1034,6 @@ impl Cluster {
             .await?;
         self.apply_replay_disconnects(&outcome, None);
         Ok(())
-    }
-
-    /// Signs and commits an arbitrary Admin-authorized governance action (such as `ExtApprove` /
-    /// `ExtRevoke`), materializing it immediately and staging governance gossip to cluster peers.
-    pub async fn sign_admin_gov_action(
-        &self,
-        passphrase: Zeroizing<String>,
-        action: GovAction,
-    ) -> Result<String> {
-        let event_id = self
-            .sign_and_commit_admin_event(
-                passphrase,
-                |_, _| Ok(()),
-                action,
-                |_, _, id, _| Ok(id.to_owned()),
-            )
-            .await?;
-        Ok(event_id)
     }
 
     pub async fn revoke_node(

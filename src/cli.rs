@@ -102,7 +102,7 @@ fn daemon_help() {
     );
     s.row(
         "--cap-deny <LIST>",
-        "Deny remote capability primitives locally (comma-separated: fs,http,proc,mcp,mygo_api,ext)",
+        "Deny remote capability primitives locally (comma-separated: fs,http,proc,mcp,mygo_api)",
     );
     s.row(
         "--worker-mode",

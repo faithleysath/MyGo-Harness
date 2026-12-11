@@ -3,7 +3,6 @@ import { useI18n } from "./i18n.ts";
 import type { LocalePref, Msg } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
 import { ClusterTab } from "./settings/ClusterTab.tsx";
-import { ExtensionsTab } from "./settings/ExtensionsTab.tsx";
 import { GeneralTab } from "./settings/GeneralTab.tsx";
 import { McpTab } from "./settings/McpTab.tsx";
 import { ModelsTab } from "./settings/ModelsTab.tsx";
@@ -11,7 +10,6 @@ import { PermissionsTab } from "./settings/PermissionsTab.tsx";
 import { SystemTab } from "./settings/SystemTab.tsx";
 import type {
   ClusterStatus,
-  ExtensionSummary,
   ModelInfo,
   ProviderInfo,
   SystemInfo,
@@ -23,14 +21,12 @@ import type { ToastItem } from "./ui.tsx";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
-export type SettingsTabId = "models" | "mcp" | "extensions" | "cluster" | "general" | "permissions" | "system";
+export type SettingsTabId = "models" | "mcp" | "cluster" | "general" | "permissions" | "system";
 
 export interface SettingsProps {
   open: boolean;
   providers: ProviderInfo[];
   models: ModelInfo[];
-  extensions: ExtensionSummary[];
-  clusterStatus?: ClusterStatus | null;
   hostClusterStatus?: ClusterStatus | null;
   mcpRefreshNonce: number;
   themePref: ThemePref;
@@ -59,8 +55,6 @@ export function Settings({
   open,
   providers,
   models,
-  extensions,
-  clusterStatus,
   hostClusterStatus,
   mcpRefreshNonce,
   themePref,
@@ -109,7 +103,6 @@ export function Settings({
       items: [
         { id: "models", labelKey: "Models & Providers", icon: "sliders" },
         { id: "mcp", labelKey: "MCP Servers", icon: "plug" },
-        { id: "extensions", labelKey: "Extensions", icon: "bolt" },
       ],
     },
     {
@@ -193,14 +186,6 @@ export function Settings({
               refreshNonce={mcpRefreshNonce}
               onToast={onToast}
               onEditingChange={handleEditingChange}
-            />
-          )}
-          {tab === "extensions" && (
-            <ExtensionsTab
-              extensions={extensions}
-              clusterStatus={clusterStatus}
-              onRefresh={onRefreshCatalog}
-              onToast={onToast}
             />
           )}
           {tab === "cluster" && (

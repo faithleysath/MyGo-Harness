@@ -21,23 +21,14 @@ export function clampSidebarWidth(w: number): number {
 
 const rootDirectory: CanvasTreeItem = { id: "", parent_id: null, path: "/", title: "/", updated_at: 0 };
 
-export interface SidebarExtMount {
-  key: string;
-  contentHash: string;
-  extId: string;
-  label: string;
-  path: string;
-}
-
-
 export function Sidebar() {
   const {
-    themePref, route, setActiveExtMount, activeExtMount, sidebarOpen: open, setSidebarOpen, searchOpen,
+    themePref, route, sidebarOpen: open, setSidebarOpen, searchOpen,
     setSearchOpen: onSetSearchOpen, setPaletteOpen, sidebarWidth: width, sidebarCollapsed: collapsed, searchInputRef, guardNavigation,
     navigateRoute: onNavigateRoute, cycleTheme: onCycleTheme, toggleSidebarCollapse: onToggleCollapse, handleChangeSidebarWidth: onChangeWidth, openSettings,
     handleOpenBranch: onSelectBranch, handleCreateBranch, handleForkBranch: onForkBranch, handleSelectCanvas: onSelectCanvas, handleCreateCanvas: onCreateCanvas,
     handleRequestDeleteCanvas: onRequestDeleteCanvas, handleCreateBranchInCanvas: onCreateBranchInCanvas, handleRenameBranch: onRenameBranch, handleRequestDeleteBranch: onRequestDeleteBranch,
-    handleLocateBranchOnCanvas: onLocateBranch, handleCompactBranch: onCompactBranch, sidebarExtMounts: extMounts
+    handleLocateBranchOnCanvas: onLocateBranch
   } = useShellControls();
   const nodeNameById = useNodeNames();
   const canvases = useAppSelector(s => s.canvases);
@@ -48,9 +39,7 @@ export function Sidebar() {
   const hostClusterStatus = useAppSelector(selectHostCluster);
   const globalSseStatus = useAppSelector(s => s.globalSseStatus);
   const updateCheck = useAppSelector(s => s.updateCheck);
-  const activeExtKey = activeExtMount?.key ?? null;
   const onRenameCanvas = (cid: string, nextTitle: string) => void storeRenameCanvas(cid, nextTitle);
-  const onSelectExt = (m: SidebarExtMount) => guardNavigation(() => setActiveExtMount(m));
   const onCreate = () => guardNavigation(() => void handleCreateBranch());
   const onOpenCommandPalette = () => setPaletteOpen(true);
   const onOpenSettingsTab = (tab: SettingsTabId) => openSettings(tab);
@@ -313,9 +302,6 @@ export function Sidebar() {
         onClose();
       },
     });
-    if (b.head_message_id) {
-      items.push({ key: "compact", label: t("Compact"), icon: "layers", onSelect: () => onCompactBranch(b.id) });
-    }
     items.push({ type: "separator", key: "sep-del" });
     items.push({
       key: "delete",
@@ -516,8 +502,8 @@ export function Sidebar() {
           <nav class="sidebar-nav" aria-label={t("Workspace")}>
             <button
               type="button"
-              class={`sidebar-nav-btn ${route === "canvas" && !activeExtKey ? "active" : ""}`}
-              aria-current={route === "canvas" && !activeExtKey ? "page" : undefined}
+              class={`sidebar-nav-btn ${route === "canvas" ? "active" : ""}`}
+              aria-current={route === "canvas" ? "page" : undefined}
               onClick={() => {
                 onNavigateRoute("canvas");
                 onClose();
@@ -531,8 +517,8 @@ export function Sidebar() {
             </button>
             <button
               type="button"
-              class={`sidebar-nav-btn ${route === "library" && !activeExtKey ? "active" : ""}`}
-              aria-current={route === "library" && !activeExtKey ? "page" : undefined}
+              class={`sidebar-nav-btn ${route === "library" ? "active" : ""}`}
+              aria-current={route === "library" ? "page" : undefined}
               onClick={() => {
                 onNavigateRoute("library");
                 onClose();
@@ -546,8 +532,8 @@ export function Sidebar() {
             </button>
             <button
               type="button"
-              class={`sidebar-nav-btn ${route === "usage" && !activeExtKey ? "active" : ""}`}
-              aria-current={route === "usage" && !activeExtKey ? "page" : undefined}
+              class={`sidebar-nav-btn ${route === "usage" ? "active" : ""}`}
+              aria-current={route === "usage" ? "page" : undefined}
               onClick={() => {
                 onNavigateRoute("usage");
                 onClose();
@@ -635,7 +621,7 @@ export function Sidebar() {
           <div class="session-list no-scrollbar">
             {(() => {
               const renderBranchRow = (b: BranchInfo, depth: number): VNode => {
-                const active = route === "branch" && !activeExtKey && b.id === activeId;
+                const active = route === "branch" && b.id === activeId;
                 const busy = b.status === "running" || b.status === "pausing";
                 const occupied = busy || Boolean(b.runner_node_id);
                 const runnerName = b.runner_node_id
@@ -781,7 +767,7 @@ export function Sidebar() {
                 const cBranches = groupedBranches.get(c.id) || [];
                 const isExpanded = expandedDirectories.has(c.id);
                 const current = (activeCanvasId || "") === c.id;
-                const isActiveCanvas = !activeExtKey && current && route === "canvas";
+                const isActiveCanvas = current && route === "canvas";
                 const isRenaming = Boolean(c.id) && renamingCanvasId === c.id;
                 const displayTitle = c.parent_id || c.path === `/${c.title}` ? c.title : c.path;
                 const hasChildren = subCanvases.length > 0 || cBranches.length > 0;
@@ -904,28 +890,6 @@ export function Sidebar() {
             })()}
           </div>
 
-          {extMounts && extMounts.length > 0 && (
-            <div class="sidebar-ext-list">
-              <div class="sidebar-section-head">
-                <span class="sidebar-section-label">{t("Extensions")}</span>
-              </div>
-              {extMounts.map((m) => (
-                <button
-                  key={m.key}
-                  type="button"
-                  class={`sidebar-ext-btn ${activeExtKey === m.key ? "active" : ""}`}
-                  aria-current={activeExtKey === m.key ? "page" : undefined}
-                  onClick={() => {
-                    onSelectExt?.(m);
-                    onClose();
-                  }}
-                >
-                  <Icon n="bolt" s={13} />
-                  <span class="truncate">{m.label}</span>
-                </button>
-              ))}
-            </div>
-          )}
 
           {hasUpdate && updateCheck?.latest && (
             <button

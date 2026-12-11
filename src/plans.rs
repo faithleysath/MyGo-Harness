@@ -101,11 +101,10 @@ mod shared_wire {
     }
 }
 
-const COMPONENTS: [&str; 8] = [
+const COMPONENTS: [&str; 7] = [
     "branch head",
     "inbox",
     "model configuration",
-    "extensions",
     "subscriptions",
     "resources and skills",
     "media",
@@ -120,7 +119,6 @@ fn fingerprint(
         digest(&(VERSION, base.head, base.end))?,
         digest(&base.inbox)?,
         base.model_stamp.clone(),
-        base.extensions_stamp.clone(),
         base.subscriptions_stamp.clone(),
         digest(&(&base.skills_stamp, witness))?,
         media.fingerprint(),
@@ -235,9 +233,7 @@ async fn capture_row_media(
         for row in &rows {
             input_bytes = input_bytes.saturating_add(row.byte_len.max(128));
             if input_bytes > MAX_INPUT_BYTES {
-                return Err(Error::bad(
-                    "model input exceeds plan byte budget; checkpoint this branch",
-                ));
+                return Err(Error::bad("model input exceeds plan byte budget"));
             }
             for part in row.media_parts() {
                 let key = part.to_string();
@@ -324,54 +320,17 @@ async fn compile(
     bid: BranchId,
     preview: bool,
     expected: Option<&str>,
-    before_step: bool,
 ) -> Result<Frozen> {
     let Captured {
         baseline: base,
-        mut materials,
-        mut rows,
-        mut parts,
-        mut media,
+        materials,
+        rows,
+        parts,
+        media,
         fingerprint: preview_fp,
     } = capture(app, bid).await?;
     if let Some(expected) = expected {
         check(expected, &preview_fp)?;
-    }
-    let authority = if !preview && (base.hooks || !materials.formatters.is_empty()) {
-        let frozen_base = base.base.clone();
-        let ceiling = app.cluster.local.ceiling.clone();
-        Arc::new(
-            app.db
-                .call(move |s| {
-                    Ok(storage::input_authority(&s.conn, bid, &frozen_base, &ceiling)?.0)
-                })
-                .await?,
-        )
-    } else {
-        crate::delegation::current()?
-    };
-    if before_step && !preview && base.hooks {
-        crate::delegation::scope(authority.clone(), app.extensions.run_before_step(app, bid))
-            .await?;
-    }
-    let estimated_resource = preview && !materials.formatters.is_empty();
-    if !preview && !materials.formatters.is_empty() {
-        crate::delegation::scope(authority.clone(), materials.evaluate(app)).await?;
-        let delta = materials
-            .delta
-            .as_ref()
-            .ok_or_else(|| Error::internal("missing evaluated formatter delta"))?
-            .payload
-            .clone();
-        (rows, parts, media) = capture_row_media(app, move || {
-            let row = rows
-                .last_mut()
-                .filter(|r| r.kind == "context_delta" && r.id == "observed_resources")
-                .ok_or_else(|| Error::internal("missing formatted resource row"))?;
-            *row = SourceRow::resource_delta(delta)?;
-            Ok(rows)
-        })
-        .await?;
     }
     let source::Materials {
         witnesses: witness,
@@ -379,16 +338,6 @@ async fn compile(
         ..
     } = materials;
     let fp = fingerprint(&base.base, &witness, &media)?;
-    let tail = if !preview && base.hooks {
-        crate::delegation::scope(
-            authority,
-            app.extensions
-                .run_transform_context(app, bid, &base.settings.model),
-        )
-        .await?
-    } else {
-        None
-    };
     let prev = if let Some(pid) = base.base.previous {
         Some(storage::load(app, pid).await?.doc)
     } else {
@@ -396,25 +345,14 @@ async fn compile(
     };
     let id = PlanId::new()?;
     let doc = blocking(move || {
-        let mut wire = wire::compile(
+        let wire = wire::compile(
             &base.settings,
             bid,
             &rows,
             &media,
-            tail.as_deref(),
-            preview && base.hooks,
             base.base.head,
             base.base.end as usize,
         )?;
-        if estimated_resource
-            && let Some(s) = wire
-                .segments
-                .iter_mut()
-                .find(|s| s.source == "observed_resources")
-        {
-            s.status = "estimated".into();
-            s.reason = Some("workspace extension formatter evaluated when freezing".into());
-        }
         wire.validate()?;
         let prefix = match prev {
             Some(old) => wire.common_prefix(&old.wire)?,
@@ -455,17 +393,7 @@ async fn compile(
     })
 }
 
-// Hooks that can enqueue new input run once per logical step. A retry only opens another
-// receipt against the original program. A preview never enters either hook path.
 pub(crate) async fn prepare(app: &App, bid: BranchId, selection: &Selection) -> Result<Frozen> {
-    prepare_step(app, bid, selection, true).await
-}
-pub(crate) async fn prepare_step(
-    app: &App,
-    bid: BranchId,
-    selection: &Selection,
-    before_step: bool,
-) -> Result<Frozen> {
     if let Some(pid) = selection.plan_id {
         let frozen = storage::load(app, pid).await?;
         if frozen.state.as_deref() == Some("expired") {
@@ -477,14 +405,7 @@ pub(crate) async fn prepare_step(
         .acquire()
         .await
         .map_err(|_| Error::internal("plan compiler stopped"))?;
-    compile(
-        app,
-        bid,
-        false,
-        selection.preview_fingerprint.as_deref(),
-        before_step,
-    )
-    .await
+    compile(app, bid, false, selection.preview_fingerprint.as_deref()).await
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -523,7 +444,7 @@ async fn preview(
         .await
         .map_err(|_| Error::internal("plan compiler stopped"))?;
     for _ in 0..3 {
-        let frozen = match compile(&app, bid, true, None, false).await {
+        let frozen = match compile(&app, bid, true, None).await {
             Err(e) if is_drift(&e) => continue,
             x => x?,
         };
@@ -565,8 +486,8 @@ async fn stage(
         plan_id: None,
         preview_fingerprint: req.preview_fingerprint,
     };
-    for round in 0..3 {
-        let frozen = match prepare_step(&app, bid, &selection, round == 0).await {
+    for _ in 0..3 {
+        let frozen = match prepare(&app, bid, &selection).await {
             Err(e) if is_drift(&e) && !selection.reviewed() => continue,
             x => x?,
         };

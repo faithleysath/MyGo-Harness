@@ -166,7 +166,7 @@ pub(crate) const INSTRUCTIONS: &str = concat!(
     "Use vfs for workspace files. Markdown documents are .md files. An entry_id identifies the file across moves and renames. A revision_id identifies an immutable version. Pass the revision you edited as baseRevision to vfs.write. If concurrent heads exist, inspect both before submitting an explicit resolution. vfs.snapshot(path, label) freezes a file or directory. Skills live in /skills/<name>/SKILL.md.\n",
     "Reference entries as entry://ent_… or files as vfs:///path. vfs.render(entryId, revisionId) returns rendered content and the dependencies it observed. Changes to observed material can arrive in a context_delta. Model media uses a source handle from an upload, message part or revision.\n",
     "Each directory has a canvas. Use the workspace HTTP API for placements, links and revision-anchored comments. Inspect /openapi.json through the node's mygo.request for the available operations.\n",
-    "Host fs, proc, http, mcp, mygo and ext belong to a node handle from cluster.node(target). For a process that needs workspace files, pass vfsMount to proc.exec and inspect its sync-back report.\n\n",
+    "Host fs, proc, http, mcp and mygo belong to a node handle from cluster.node(target). For a process that needs workspace files, pass vfsMount to proc.exec and inspect its sync-back report.\n\n",
     "Compose related steps into a single `codemode` script and return only the distilled result.\n",
     "An interrupted, timed-out, or disconnected remote call may already have taken effect on the target node; verify state on that node before repeating side-effecting actions."
 );

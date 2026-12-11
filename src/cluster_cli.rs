@@ -27,7 +27,7 @@ struct AclOverrides {
 }
 
 fn selector_for_primitives(p: &CapPrimitives) -> NodeSelector {
-    if p.fs || p.http || p.proc || p.mcp || p.mygo_api || p.ext {
+    if p.fs || p.http || p.proc || p.mcp || p.mygo_api {
         NodeSelector::any()
     } else {
         NodeSelector::none()

@@ -4,7 +4,6 @@ import { copyText } from "../api.ts";
 import { resumeBranch, setBannerErr, showToast, useAppSelector } from "../appStore.ts";
 import { CanvasView } from "../Canvas.tsx";
 import { DocPageView } from "../DocPageView.tsx";
-import { ExtFrame, SAFE_MODE } from "../ExtHost.tsx";
 import { BrandMark, Icon } from "../Icons.tsx";
 import { LibraryView } from "../LibraryView.tsx";
 import { RightDrawer } from "../RightDrawer.tsx";
@@ -15,9 +14,9 @@ import { TopBar } from "./TopBar.tsx";
 
 export function WorkspaceStage() {
   const {
-    locale, t, route, libraryTab, setLibraryTab, librarySkillHint, libraryVfsJumpPath,
+    t, route, libraryTab, setLibraryTab, librarySkillHint, libraryVfsJumpPath,
     setLibraryVfsJumpPath, setSkillsCount, setLibraryDirty, usageBranchFilter, setUsageBranchFilter,
-    setActiveExtMount, activeExtMount, rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId,
+    rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId,
     docReturnRoute, setXRay, canvasFocusTarget, sidebarCollapsed, setDismissedErrKey, errExpanded,
     setErrExpanded, guardNavigation, navigateRoute, handleChangeRightDrawerWidth, openSidebar,
     openModelsSettings, handleOpenBranch, handleCreateBranch, handleSelectCanvas, openDoc, openVfsPath,
@@ -26,11 +25,9 @@ export function WorkspaceStage() {
   } = useShellControls();
   const nodeNameById = useNodeNames();
   const models = useAppSelector(s => s.models);
-  const activeId = useAppSelector(s => s.activeId);
   const bannerErr = useAppSelector(s => s.bannerErr);
   const activeCanvasId = useAppSelector(s => s.activeCanvasId);
   const branches = useAppSelector(s => s.branches);
-  const extensions = useAppSelector(s => s.extensions);
   const canvases = useAppSelector(s => s.canvases);
   const availableModelsCount = useMemo(
     () => models.filter((m) => !m.archived_at && !m.provider_archived_at).length,
@@ -43,43 +40,7 @@ export function WorkspaceStage() {
 
   return (
     <main class="main">
-      {activeExtMount && !SAFE_MODE ? (
-        <div class="ext-panel-shell">
-          <header class="ext-panel-head">
-            <div class="row gap-2 truncate">
-              <button
-                type="button"
-                class={`btn-icon ${sidebarCollapsed ? "" : "mobile-only"}`}
-                aria-label={t("Show branches")}
-                onClick={openSidebar}
-              >
-                <Icon n="sidebar" s={16} />
-              </button>
-              <Icon n="bolt" s={14} />
-              <strong>{activeExtMount.label}</strong>
-              <span class="mono xs muted">{activeExtMount.extId}</span>
-            </div>
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              onClick={() => setActiveExtMount(null)}
-            >
-              {t("Back to workspace")}
-            </button>
-          </header>
-          <ExtFrame
-            key={activeExtMount.key}
-            extId={activeExtMount.extId}
-            contentHash={activeExtMount.contentHash}
-            path={activeExtMount.path}
-            branchId={activeId}
-            theme={resolvedTheme}
-            locale={locale}
-            title={activeExtMount.label}
-            onToast={showToast}
-          />
-        </div>
-      ) : showWorkspace ? (
+      {showWorkspace ? (
         <>
           <TopBar />
 
@@ -152,13 +113,10 @@ export function WorkspaceStage() {
                 <CanvasView
                   canvasId={activeCanvasId}
                   branches={branches}
-                  extensions={extensions}
-                  activeBranch={activeBranch}
                   onCreateBranch={handleCreateBranch}
                   onReferenceEntry={activeBranch ? entry => {
                     if (entry.entry_id) handleReferenceNode({ id: entry.entry_id, title: entry.name, kind: entry.entry_type });
                   } : undefined}
-                  theme={resolvedTheme}
                   focusTarget={canvasFocusTarget}
                   onEnterCanvas={handleSelectCanvas}
                   onOpenBranchChat={handleOpenBranch}

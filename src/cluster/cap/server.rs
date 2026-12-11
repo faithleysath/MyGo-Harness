@@ -365,17 +365,6 @@ impl CapServer {
                     ops::collect_http_body(&method, prep).await
                 } => res,
             }
-        } else if matches!(method.as_str(), "ext.list" | "ext.describe" | "ext.call") {
-            let parsed_bid = if caller_sessions_r {
-                bid.as_deref().and_then(|s| s.parse::<BranchId>().ok())
-            } else {
-                None
-            };
-            tokio::select! {
-                biased;
-                _ = call_cancel.cancelled() => Err("cancelled".into()),
-                res = crate::extensions::execute_ext_op(&self.app, parsed_bid, &method, &args) => res,
-            }
         } else {
             Err(format!("unsupported remote capability operation {method}").into())
         };

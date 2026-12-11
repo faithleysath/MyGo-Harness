@@ -248,7 +248,6 @@ fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
         "gov_admins",
         "gov_nodes",
         "gov_consumed_tickets",
-        "gov_ext_approvals",
         "cluster_peers",
         "peer_gov_cursors",
     ] {

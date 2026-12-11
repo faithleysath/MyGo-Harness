@@ -407,7 +407,6 @@ async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Resu
             },
             move |s, updated| {
                 if public_meta {
-                    s.presence.set_local_node_name(updated.name.clone());
                     s.sync_tx.notify_self_meta();
                 }
                 let admins = gov::list_gov_admins(&s.conn)?;

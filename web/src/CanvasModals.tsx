@@ -1,4 +1,4 @@
-import type { EntryComment, ExtensionSummary, VfsEntryInfo } from "./types.ts";
+import type { EntryComment, VfsEntryInfo } from "./types.ts";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { entryRawPath, downloadAuthPath, errorMessage, makeIdempotencyKey } from "./api.ts";
 import type { CanvasCard, CanvasData, CanvasLink, Placement } from "./canvasData.ts";
@@ -61,8 +61,8 @@ function EntryComments({ card }: { card: CanvasCard }) {
   </>;
 }
 
-export function CanvasActionDialog({ dialog, cards, data, extensions, persist, onClose, onChanged, onOpenDoc }: {
-  dialog: CanvasDialog; cards: CanvasCard[]; data: CanvasData; extensions: ExtensionSummary[];
+export function CanvasActionDialog({ dialog, cards, data, persist, onClose, onChanged, onOpenDoc }: {
+  dialog: CanvasDialog; cards: CanvasCard[]; data: CanvasData;
   persist: (card: CanvasCard, patch?: Layout) => Promise<Placement>;
   onClose: () => void; onChanged: () => void; onOpenDoc: (id: string) => void;
 }) {
@@ -73,7 +73,6 @@ export function CanvasActionDialog({ dialog, cards, data, extensions, persist, o
   const type = dialog.type;
   const [name, setName] = useState(dialog.type === "link" ? dialog.link.label : type === "rename" ? card?.title || "" : "");
   const [createKind, setCreateKind] = useState("doc");
-  const [propsText, setPropsText] = useState("{}");
   const [target, setTarget] = useState(("to" in dialog && dialog.to) || cards.find(other => other.key !== card?.key && (other.kind !== "entry" || !!other.entry?.entry_id || !!other.placement))?.key || "");
   const [sourceHead, setSourceHead] = useState(card?.heads[1] || "");
   const [targetHead, setTargetHead] = useState(card?.heads[0] || "");
@@ -106,8 +105,6 @@ export function CanvasActionDialog({ dialog, cards, data, extensions, persist, o
         } else if (createKind === "dir") {
           if (data.entries.some(e => e.name === file)) throw new Error(t("An item with this name already exists"));
           await vfsApi.makeVfsDirectory({ path });
-        } else if (createKind.startsWith("ext:")) {
-          await vfsApi.createResourceExtNode({ parent_id: dir, name: file, ext_kind: createKind, props: JSON.parse(propsText) });
         } else {
           const content = createKind === "csv" ? "Name,Value\n" : createKind === "tsv" ? "Name\tValue\n" : createKind === "html" ? "<!doctype html>\n<html><head><meta charset=\"utf-8\"></head><body></body></html>\n" : "";
           const entry = await vfsApi.writeVfsFile({ command_id: makeIdempotencyKey(), path, content });
@@ -149,8 +146,7 @@ export function CanvasActionDialog({ dialog, cards, data, extensions, persist, o
     <div class="vfs-dialog-body">
       {type === "create" && <><label class="vfs-field"><span>{t("Kind")}</span><select value={createKind} onChange={e => setCreateKind(e.currentTarget.value)}>
         <option value="doc">Markdown</option><option value="dir">{zh ? "文件夹" : "Folder"}</option><option value="file">{zh ? "文件" : "File"}</option><option value="csv">CSV</option><option value="tsv">TSV</option><option value="html">HTML</option>
-        {extensions.filter(e => e.enabled).flatMap(e => (e.node_kinds || []).map(k => <option key={`${e.id}:${k.kind}`} value={`ext:${e.id}:${k.kind}`}>{k.label}</option>))}
-      </select></label>{nameInput(t("Name"))}{createKind.startsWith("ext:") && <label class="vfs-field"><span>{zh ? "属性 (JSON)" : "Properties (JSON)"}</span><textarea value={propsText} onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onInput={e => setPropsText(e.currentTarget.value)}/></label>}</>}
+      </select></label>{nameInput(t("Name"))}</>}
       {type === "rename" && nameInput(t("Name"))}
       {type === "layout" && <>{(["x", "y", "w", "h"] as const).map(key => <label key={key} class="vfs-field"><span>{{ x: "X", y: "Y", w: zh ? "宽" : "Width", h: zh ? "高" : "Height" }[key]}</span><input type="number" value={layout[key]} onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onInput={e => setLayout({ ...layout, [key]: e.currentTarget.value })}/></label>)}
         <label class="vfs-field"><span>{zh ? "边框颜色" : "Border color"}</span><input value={color} placeholder="#6b7280" onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onInput={e => setColor(e.currentTarget.value)}/></label>

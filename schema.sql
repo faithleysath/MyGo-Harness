@@ -101,14 +101,14 @@ CREATE TABLE blobs (
 CREATE INDEX blobs_by_created_at ON blobs(created_at);
 
 CREATE TABLE blob_refs (
-    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('revision','message_part','inbox_part','plan','snapshot','ext_file','temp_upload','in_flight')),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('revision','message_part','inbox_part','plan','snapshot','temp_upload','in_flight')),
     owner_id TEXT NOT NULL,
     slot TEXT NOT NULL,
     blob_hash BLOB NOT NULL CHECK (typeof(blob_hash)='blob' AND length(blob_hash)=32),
     byte_len INTEGER NOT NULL CHECK (byte_len >= 0),
     mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
     filename TEXT NOT NULL DEFAULT '',
-    scope TEXT NOT NULL CHECK (scope IN ('workspace','catalog','local')),
+    scope TEXT NOT NULL CHECK (scope IN ('workspace','local')),
     expires_at INTEGER,
     created_by TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
@@ -179,7 +179,7 @@ CREATE INDEX receipts_by_age ON file_command_receipts(received_at,commit_cursor)
 
 CREATE TABLE entries (
     id TEXT PRIMARY KEY NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('dir','file','ext')),
+    kind TEXT NOT NULL CHECK (kind IN ('dir','file')),
     parent_id TEXT,
     name TEXT NOT NULL CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 255 AND name NOT IN ('.','..') AND instr(name,'/')=0 AND instr(name,char(92))=0 AND instr(name,char(0))=0),
     place_ts TEXT NOT NULL,
@@ -276,10 +276,6 @@ CREATE TABLE branches (
     reasoning_effort TEXT,
     cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
     selection_ts TEXT NOT NULL DEFAULT '',
-    attached_extensions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(attached_extensions_json)='array'),
-    attached_extensions_ts TEXT NOT NULL DEFAULT '',
-    extension_configs_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(extension_configs_json)='object'),
-    extension_configs_ts TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle','paused')),
     last_error TEXT NOT NULL DEFAULT '',
     status_ts TEXT NOT NULL DEFAULT '',
@@ -323,7 +319,7 @@ CREATE TABLE messages (
     inbox_id TEXT,
     origin_node_id TEXT NOT NULL,
     origin_sig TEXT NOT NULL DEFAULT '',
-    kind TEXT NOT NULL CHECK (kind IN ('user','assistant','reasoning','tool_call','tool_result','external_event','context_delta','merge_import','checkpoint')),
+    kind TEXT NOT NULL CHECK (kind IN ('user','assistant','reasoning','tool_call','tool_result','external_event','context_delta','merge_import')),
     turn_id TEXT,
     run_id TEXT,
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
@@ -461,65 +457,6 @@ CREATE TABLE branch_subscriptions (
 ) WITHOUT ROWID;
 
 -- =============================================================================
--- L4: Zero-Trust QuickJS Extension Registry (bytes stored in unified `blobs`)
--- System-level `enabled` (routes/UI/block kinds/crons/services) decoupled from branch `auto_attach`
--- =============================================================================
-CREATE TABLE extensions (
-    id TEXT PRIMARY KEY,
-    scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local','cluster')),
-    content_hash TEXT NOT NULL,
-    manifest_json TEXT NOT NULL CHECK (json_type(manifest_json) = 'object'),
-    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
-    auto_attach INTEGER NOT NULL DEFAULT 0 CHECK (auto_attach IN (0, 1)),
-    pin_node_id TEXT NOT NULL DEFAULT '',
-    config_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(config_json) = 'object'),
-    config_ts TEXT NOT NULL DEFAULT '',
-    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
-    hlc_ts TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE extension_files (
-    ext_id TEXT NOT NULL,
-    path TEXT NOT NULL,
-    content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
-    byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len >= 0),
-    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
-    hlc_ts TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (ext_id, path)
-) WITHOUT ROWID;
-CREATE INDEX extension_files_live ON extension_files(ext_id,path) WHERE deleted=0;
-
--- Local-only per-node extension trust approvals (never synced across cluster)
-CREATE TABLE local_ext_trust (
-    ext_id TEXT PRIMARY KEY,
-    content_hash TEXT NOT NULL,
-    approved_perms_json TEXT NOT NULL CHECK (json_type(approved_perms_json) = 'array'),
-    approved_at INTEGER NOT NULL DEFAULT 0,
-    approved_by TEXT NOT NULL DEFAULT 'local_user'
-);
-
--- Cluster-wide Admin-signed extension approvals materialized from gov_events
-CREATE TABLE gov_ext_approvals (
-    ext_id TEXT PRIMARY KEY,
-    content_hash TEXT NOT NULL,
-    permissions_json TEXT NOT NULL CHECK (json_type(permissions_json) = 'array'),
-    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
-    last_hlc_ts TEXT NOT NULL DEFAULT '',
-    last_event_id TEXT NOT NULL DEFAULT ''
-);
-
--- Cluster-synced LWW CRDT KV store for extensions (isolated from host schema)
-CREATE TABLE ext_kv (
-    ext_id TEXT NOT NULL,
-    key TEXT NOT NULL,
-    value_json TEXT NOT NULL CHECK (json_valid(value_json)),
-    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
-    hlc_ts TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (ext_id, key)
-) WITHOUT ROWID;
-CREATE INDEX ext_kv_live_sizes ON ext_kv(ext_id,key,length(CAST(value_json AS BLOB))) WHERE deleted=0;
-
--- =============================================================================
 -- Cluster Identity, Governance, Peers & Sync Cursors
 -- =============================================================================
 CREATE TABLE local_node (
@@ -633,4 +570,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 14;
+PRAGMA user_version = 15;

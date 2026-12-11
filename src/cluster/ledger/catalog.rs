@@ -1,13 +1,11 @@
 use super::{
-    ExtKvWire, ExtensionFileWire, ExtensionWire, McpChange, McpOAuthGrantWire, McpServerWire,
-    ModelWire, ProviderWire, lww_take, lww_take_pair,
+    McpChange, McpOAuthGrantWire, McpServerWire, ModelWire, ProviderWire, lww_take, lww_take_pair,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
-    Error, Result, blobs,
-    extensions::registry,
+    Result,
     id::{self, McpServerId, ModelId, ProviderId},
     store::DbTx,
 };
@@ -604,102 +602,6 @@ pub fn merge_mcp_server_wire(
         let change = (cancel_login || evict_pool).then_some(McpChange { id: w.id, cancel_login, evict_pool });
         Ok((true, change))
     })
-}
-
-pub fn merge_extension_wire(tx: &mut DbTx<'_>, w: &ExtensionWire) -> Result<bool> {
-    tx.observe_hlc(&w.hlc_ts)?;
-    let conn = tx.conn;
-    let existing: Option<(String, String)> = conn
-        .prepare_cached("SELECT scope, hlc_ts FROM extensions WHERE id=?1")?
-        .query_row([&w.id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    if existing.is_some_and(|(scope, cur_ts)| scope != "cluster" || w.hlc_ts <= cur_ts) {
-        return Ok(false);
-    }
-
-    conn.prepare_cached(
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts)
-         VALUES(?1, 'cluster', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(id) DO UPDATE SET
-            content_hash=excluded.content_hash, manifest_json=excluded.manifest_json,
-            enabled=excluded.enabled, auto_attach=excluded.auto_attach,
-            pin_node_id=excluded.pin_node_id,
-            config_json=CASE WHEN content_hash=excluded.content_hash THEN config_json ELSE '{}' END,
-            config_ts=CASE WHEN content_hash=excluded.content_hash THEN config_ts ELSE '' END,
-            deleted=excluded.deleted, hlc_ts=excluded.hlc_ts",
-    )?
-    .execute(params![
-        w.id,
-        w.content_hash,
-        w.manifest_json,
-        i64::from(w.enabled),
-        i64::from(w.auto_attach),
-        w.pin_node_id,
-        w.config_json,
-        i64::from(w.deleted),
-        w.hlc_ts,
-
-    ])?;
-    registry::sync_file_refs(conn, &w.id, None)?;
-    Ok(true)
-}
-
-pub(crate) fn merge_extension_file_wire(
-    tx: &mut DbTx<'_>,
-    w: &ExtensionFileWire,
-    verified: Option<&blobs::PreparedBlob>,
-) -> Result<bool> {
-    registry::validate_file_path(&w.path)?;
-    tx.observe_hlc(&w.hlc_ts)?;
-    let cur_ts: Option<String> = tx
-        .prepare_cached("SELECT hlc_ts FROM extension_files WHERE ext_id=?1 AND path=?2")?
-        .query_row(params![&w.ext_id, &w.path], |r| r.get(0))
-        .optional()?;
-    if cur_ts.as_deref().is_some_and(|t| w.hlc_ts.as_str() <= t) {
-        return Ok(false);
-    }
-    if !w.deleted {
-        // A remote writer must supply bytes; a claimed hash cannot turn private local data into a catalog file.
-        let content = verified
-            .filter(|b| b.hash() == &w.content_hash && b.len() as i64 == w.byte_len)
-            .ok_or_else(|| Error::bad("extension file lacks verified content"))?;
-        blobs::store_prepared(tx.conn, content)?;
-    }
-
-    tx.prepare_cached(
-        "INSERT INTO extension_files(ext_id,path,content_hash,byte_len,deleted,hlc_ts)
-         VALUES(?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(ext_id,path) DO UPDATE SET content_hash=excluded.content_hash,
-            byte_len=excluded.byte_len,deleted=excluded.deleted,hlc_ts=excluded.hlc_ts",
-    )?
-    .execute(params![
-        &w.ext_id,
-        &w.path,
-        w.content_hash,
-        w.byte_len,
-        w.deleted,
-        &w.hlc_ts
-    ])?;
-    registry::sync_file_refs(tx.conn, &w.ext_id, Some(&w.path))?;
-    Ok(true)
-}
-
-pub fn merge_ext_kv_wire(tx: &mut DbTx<'_>, w: &ExtKvWire) -> Result<bool> {
-    tx.observe_hlc(&w.hlc_ts)?;
-    if tx
-        .prepare_cached("SELECT 1 FROM ext_kv WHERE ext_id=? AND key=? AND hlc_ts>=?")?
-        .exists((&w.ext_id, &w.key, &w.hlc_ts))?
-    {
-        return Ok(true);
-    }
-    // Defer this key independently until a deletion or smaller value frees capacity.
-    if !w.deleted
-        && !crate::extensions::storage::kv_fits(tx, &w.ext_id, &w.key, w.value_json.len())?
-    {
-        return Ok(false);
-    }
-    tx.prepare_cached("INSERT INTO ext_kv(ext_id,key,value_json,deleted,hlc_ts) VALUES(?,?,?,?,?) ON CONFLICT(ext_id,key) DO UPDATE SET value_json=excluded.value_json,deleted=excluded.deleted,hlc_ts=excluded.hlc_ts")?.execute(params![w.ext_id,w.key,w.value_json,w.deleted,w.hlc_ts])?;
-    Ok(true)
 }
 
 fn model_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ModelWire> {

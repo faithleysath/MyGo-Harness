@@ -122,8 +122,6 @@ fn ensure_webui() {
         Path::new("src/webui/index.html"),
         Path::new("src/webui/app.js.gz"),
         Path::new("src/webui/app.css.gz"),
-        Path::new("src/webui/ext-sdk-preact.mjs.gz"),
-        Path::new("src/webui/ext-sdk-sdk.mjs.gz"),
     ];
     let all_present = outputs.iter().all(|p| p.is_file());
     if env::var("MYGO_WEBUI_PREBUILT").as_deref() == Ok("1") {
@@ -472,47 +470,6 @@ fn embed_static_text() {
     let bip39 =
         std::fs::read("src/cluster/bip39_english.txt").expect("read src/cluster/bip39_english.txt");
     write_lz4(&out_dir.join("bip39_english.txt.lz4"), &bip39);
-
-    // Pack all built-in extension files into a single compressed blob for cross-file compression.
-    const BUILTINS: &[(&str, &[&str])] = &[
-        ("compaction", &["lib.js", "tools.js", "hooks.js"]),
-        ("node-awareness", &["hooks.js"]),
-        (
-            "graceful-migration",
-            &["tools.js", "hooks.js", "routes.js", "ui/index.html"],
-        ),
-        ("creator-mode", &["tools.js"]),
-        ("github-nodes", &["nodes.js", "tools.js", "ui/card.html"]),
-    ];
-    let mut pack = Vec::new();
-    let mut code = String::from("pub const BUILTIN_EXTENSIONS: &[BuiltinExtension] = &[\n");
-    for &(id, files) in BUILTINS {
-        let mpath = format!("extensions/{id}/manifest.json");
-        println!("cargo::rerun-if-changed={mpath}");
-        let mbytes = std::fs::read(&mpath).unwrap_or_else(|e| panic!("read {mpath}: {e}"));
-        let mstart = pack.len();
-        pack.extend_from_slice(&mbytes);
-        let mend = pack.len();
-        code.push_str(&format!(
-            "    BuiltinExtension {{ id: {id:?}, manifest_range: ({mstart}, {mend}), files: &[\n"
-        ));
-        for &fpath in files {
-            let full = format!("extensions/{id}/{fpath}");
-            println!("cargo::rerun-if-changed={full}");
-            let fbytes = std::fs::read(&full).unwrap_or_else(|e| panic!("read {full}: {e}"));
-            let fstart = pack.len();
-            pack.extend_from_slice(&fbytes);
-            let fend = pack.len();
-            code.push_str(&format!(
-                "        BuiltinExtFile {{ path: {fpath:?}, range: ({fstart}, {fend}) }},\n"
-            ));
-        }
-        code.push_str("    ] },\n");
-    }
-    code.push_str("];\n");
-    write_lz4(&out_dir.join("builtin_extensions.lz4"), &pack);
-    std::fs::write(out_dir.join("builtin_extensions.rs"), code)
-        .expect("write builtin_extensions.rs");
 }
 
 fn main() {

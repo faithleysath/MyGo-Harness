@@ -92,7 +92,7 @@ export interface VfsEntryInfo {
   path: string;
   parent_dir: string;
   name: string;
-  entry_type: "file" | "dir" | "ext";
+  entry_type: "file" | "dir";
   mime_type: string;
   byte_len: number;
   content_hash: string | null;
@@ -188,69 +188,6 @@ export interface ContextPreviewResp {
   } | null;
 }
 
-export interface ExtensionUiMount {
-  slot: "sidebar" | "branch_action" | "item_card" | string;
-  label: string;
-  path: string;
-  icon: string | null;
-}
-
-export interface ExtensionSummary {
-  id: string;
-  version: string;
-  name: string;
-  description: string;
-  scope: "local" | "cluster" | string;
-  content_hash: string;
-  enabled: boolean;
-  auto_attach: boolean;
-  pin_node_id: string;
-  config: unknown;
-  is_builtin: boolean;
-  has_builtin: boolean;
-  trust_status: "builtin" | "trusted_gov" | "trusted_local" | "pending_approval" | "hash_mismatch" | "revoked" | string;
-  requested_permissions: string[];
-  effective_permissions: string[];
-  entry: {
-    tools: string | null;
-    hooks: string | null;
-    routes: string | null;
-    ui: string | null;
-    nodes: string | null;
-  };
-  node_kinds: Array<{
-    kind: string;
-    label: string;
-    icon: string | null;
-    color: string | null;
-    card_ui: string | null;
-    default_w: number | null;
-    default_h: number | null;
-    schema: unknown;
-  }>;
-  services: Array<{ name: string; description: string; default_pin_node: string | null }>;
-  crons: Array<{ name: string; interval_secs: number }>;
-  ui_mounts: ExtensionUiMount[];
-  files: string[];
-}
-
-export interface ExtensionFilesResp {
-  auto_attach: boolean;
-  ext_id: string;
-  scope: string;
-  content_hash: string;
-  enabled: boolean;
-  is_builtin: boolean;
-  has_builtin: boolean;
-  manifest: Record<string, unknown>;
-  manifest_json: string;
-  files: Record<string, string | { base64: string }>;
-}
-
-export type BranchExtensionEntry =
-  | string
-  | { id: string; enabled?: boolean; config?: Record<string, unknown> };
-
 export interface BranchInfo {
   id: string;
   directory_id: string;
@@ -262,7 +199,6 @@ export interface BranchInfo {
   cache_ttl: string | null;
   last_error: string;
   model_id: string;
-  extensions: BranchExtensionEntry[];
   heads: string[];
   head_message_id: string | null;
   runner_node_id: string | null;
@@ -409,7 +345,6 @@ export interface CapPrimitives {
   proc: boolean;
   mcp: boolean;
   mygo_api: boolean;
-  ext: boolean;
 }
 
 export type NodeSelector =
@@ -1286,7 +1221,6 @@ export interface ClusterJoinResult {
   };
 }
 
-export type ExtNode = { id: string; parent_id: string | null; name: string; revision_id: string; kind: string; title: string; props: Record<string, unknown> };
 
 export interface Placement {
   id: string;

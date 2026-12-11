@@ -2,7 +2,6 @@
 
 pub(crate) mod canvas;
 mod comments;
-mod ext;
 mod references;
 mod render;
 
@@ -17,7 +16,6 @@ pub fn routes() -> Router<App> {
     Router::new()
         .merge(canvas::routes())
         .merge(comments::routes())
-        .merge(ext::routes())
         .layer(DefaultBodyLimit::max(96 * 1024))
 }
 

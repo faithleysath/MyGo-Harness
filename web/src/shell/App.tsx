@@ -2,9 +2,8 @@ import { ShellContext } from "./context.ts";
 import { useEffect, useMemo } from "preact/hooks";
 import { PROXIED_NODE_ID, nodeWebuiUrl } from "../api.ts";
 import { setAuthed, useAppSelector } from "../appStore.ts";
-import { SAFE_MODE, safeModeUrl } from "../ExtHost.tsx";
 import { I18nContext } from "../i18n.ts";
-import { BrandMark, Icon } from "../Icons.tsx";
+import { BrandMark } from "../Icons.tsx";
 import { MarkdownActionsContext } from "../markdown.tsx";
 import { Sidebar } from "../Sidebar.tsx";
 import { Spinner } from "../ui.tsx";
@@ -20,7 +19,7 @@ export function App() {
   useBootstrap();
   const shell = useShell();
   const {
-    themePref, localePref, locale, t, cycleTheme, cycleLocale, openSettings, markdownActions
+    themePref, localePref, locale, t, cycleTheme, cycleLocale, markdownActions
   } = shell;
   const hostClusterStatus = useAppSelector(s => PROXIED_NODE_ID ? s.hostClusterStatus : null);
   const clusterStatus = useAppSelector(s => PROXIED_NODE_ID ? s.clusterStatus : null);
@@ -76,28 +75,6 @@ export function App() {
         />
       ) : (
         <div class="app-frame">
-          {SAFE_MODE && (
-            <div class="safe-mode-bar" role="status">
-              <div class="row gap-1 truncate">
-                <Icon n="shield" s={14} />
-                <span class="truncate">
-                  {t("Safe mode active — extension UI panels are disabled.")}
-                </span>
-              </div>
-              <div class="row gap-1">
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  onClick={() => openSettings("extensions")}
-                >
-                  {t("Manage extensions")}
-                </button>
-                <a class="btn-ghost btn-xs" href={safeModeUrl(false)}>
-                  {t("Exit safe mode")}
-                </a>
-              </div>
-            </div>
-          )}
           {PROXIED_NODE_ID && (
             <div
               class={`remote-view-bar${remoteViewIssue ? " is-warn" : ""}`}

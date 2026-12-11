@@ -28,7 +28,7 @@ macro_rules! project {
         }
     };
 }
-static PROJECTIONS: [Projection; 25] = [
+static PROJECTIONS: [Projection; 20] = [
     project!(
         "workspace",
         "entries",
@@ -81,7 +81,7 @@ static PROJECTIONS: [Projection; 25] = [
         "workspace",
         "branches",
         "branch.upsert",
-        "id,directory_id,directory_ts,title,title_ts,model_id,reasoning_effort,cache_ttl,selection_ts,attached_extensions_json,attached_extensions_ts,status,last_error,status_ts,created_at,updated_at,deleted,deleted_ts",
+        "id,directory_id,directory_ts,title,title_ts,model_id,reasoning_effort,cache_ttl,selection_ts,status,last_error,status_ts,created_at,updated_at,deleted,deleted_ts",
         "id",
         "1"
     ),
@@ -166,52 +166,12 @@ static PROJECTIONS: [Projection; 25] = [
         "1"
     ),
     project!(
-        "catalog",
-        "extensions",
-        "ext.upsert",
-        "id,content_hash,manifest_json,enabled,auto_attach,pin_node_id,deleted,hlc_ts",
-        "id",
-        "scope='cluster'"
-    ),
-    project!(
-        "catalog",
-        "extension_files",
-        "ext.file",
-        "ext_id,path,content_hash,byte_len,deleted,hlc_ts",
-        "ext_id,path",
-        "EXISTS(SELECT 1 FROM extensions e WHERE e.id=ext_id AND e.scope='cluster')"
-    ),
-    project!(
-        "catalog",
-        "ext_kv",
-        "ext.kv",
-        "ext_id,key,value_json,deleted,hlc_ts",
-        "ext_id,key",
-        "EXISTS(SELECT 1 FROM extensions e WHERE e.id=ext_id AND e.scope='cluster')"
-    ),
-    project!(
         "secrets",
         "llm_providers",
         "provider.upsert",
         "id,base_url,api_key,endpoint_ts",
         "id",
         "key_known=1"
-    ),
-    project!(
-        "secrets",
-        "branches",
-        "branch.config",
-        "id,extension_configs_json,extension_configs_ts",
-        "id",
-        "extension_configs_ts<>''"
-    ),
-    project!(
-        "secrets",
-        "extensions",
-        "ext.upsert",
-        "id,content_hash,config_json,config_ts",
-        "id",
-        "scope='cluster' AND config_ts<>''"
     ),
     project!(
         "secrets",
@@ -400,7 +360,6 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
         match p.table {
             "mcp_servers" => columns.push_str(",shared"),
             "llm_providers" if p.scope == "secrets" => columns.push_str(",key_known"),
-            "extensions" => columns.push_str(",scope"),
             "blob_refs" => columns.push_str(",scope,expires_at"),
             _ => (),
         }
@@ -426,18 +385,6 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
                 "server_id,generation,auth_config_ts,auth_fingerprint,binding,credentials,rejected",
             )?;
         }
-        if matches!(p.table, "ext_kv" | "extension_files") {
-            let table = p.table;
-            let keys = p.keys;
-            for (event, side) in [
-                ("INSERT", "NEW"),
-                ("UPDATE OF scope", "NEW"),
-                ("DELETE", "OLD"),
-            ] {
-                conn.execute_batch(&format!("CREATE TEMP TRIGGER sync_ext_{id}_{side}_{} AFTER {event} ON main.extensions BEGIN
-                    INSERT INTO sync_dirty SELECT {id},json_array({keys}) FROM {table} WHERE ext_id={side}.id ON CONFLICT DO NOTHING; END", event.as_bytes()[0]))?;
-            }
-        }
     }
     Ok(())
 }
@@ -448,9 +395,6 @@ fn install_owner_guard(conn: &Connection, id: usize, p: &Projection) -> Result<(
     let owners = match p.table {
         "entries" => "json_array('entries',NEW.parent_id)",
         "entry_revisions" | "comments" => "json_array('entries',NEW.entry_id)",
-        "branches" if p.scope == "secrets" => {
-            "json_array('branches',NEW.id),json_array('entries',NEW.directory_id)"
-        }
         "branches" | "placements" | "canvas_links" => "json_array('entries',NEW.directory_id)",
         "snapshots" => {
             "json_array('entries',NEW.root_entry_id),json_array('branches',NEW.branch_id)"
@@ -468,7 +412,6 @@ fn install_owner_guard(conn: &Connection, id: usize, p: &Projection) -> Result<(
         "blob_refs" => {
             "json_array(CASE NEW.owner_kind WHEN 'plan' THEN 'input_plans' WHEN 'message_part' THEN 'messages' WHEN 'inbox_part' THEN 'inbox' WHEN 'snapshot' THEN 'snapshots' END,NEW.owner_id)"
         }
-        "extension_files" | "ext_kv" => "json_array('extensions',NEW.ext_id)",
         "llm_models" => "json_array('llm_providers',NEW.provider_id)",
         _ => return Ok(()),
     };

@@ -111,7 +111,7 @@ struct Candidate {
 impl Candidate {
     fn priority(&self) -> (u8, i64, Fingerprint) {
         let rank = match self.kind.as_str() {
-            "entry.upsert" | "provider.upsert" | "ext.upsert" => 0,
+            "entry.upsert" | "provider.upsert" => 0,
             "model.upsert" | "branch.upsert" => 1,
             "inbox.upsert" => 2,
             "entry.revision" | "message.append" => 3,
@@ -884,8 +884,6 @@ impl SyncEngine {
             return Ok(Some(false));
         }
         let event = match kind {
-            "ext.upsert" => Some(("extension.updated", value["id"].clone())),
-            "ext.file" | "ext.kv" => Some(("extension.updated", value["ext_id"].clone())),
             "provider.upsert" | "model.upsert" | "mcp.upsert" => {
                 Some(("catalog.updated", value["id"].clone()))
             }
@@ -961,10 +959,7 @@ impl SyncEngine {
     ) -> Result<Option<Change>> {
         let change = match (scope, kind) {
             (Scope::Catalog | Scope::Secrets, _) => {
-                let Some(config) =
-                    config_records::ConfigRecord::decode(self, peer, mgen, scope, kind, value)
-                        .await?
-                else {
+                let Some(config) = config_records::ConfigRecord::decode(scope, kind, value)? else {
                     return Ok(None);
                 };
                 Change::Config(Box::new(config))
@@ -1022,7 +1017,7 @@ impl SyncEngine {
 fn charge_content(budget: &mut Budget, kind: &str, value: &Value) {
     let field = match kind {
         "message.append" => "payload_bytes",
-        "blob.ref" | "ext.file" => "byte_len",
+        "blob.ref" => "byte_len",
         _ => return,
     };
     let bytes = value[field]
@@ -1141,7 +1136,7 @@ impl Change {
             }
             Self::Entry(e) => {
                 crate::vfs::validate_name(&e.name)?;
-                if !matches!(e.kind.as_str(), "dir" | "file" | "ext")
+                if !matches!(e.kind.as_str(), "dir" | "file")
                     || e.meta_json.len() > 65536
                     || e.mime_type.len() > 255
                     || !matches!(e.deleted, 0 | 1)

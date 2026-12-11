@@ -173,20 +173,8 @@ pub fn admission_proof(
         )?
     };
     ids.insert(latest_id);
-    // The epoch witness itself can introduce a node or an extension approval. Carry its
-    // current state too, so an unrelated old admission or approval cannot revive on bootstrap.
-    match latest.action {
-        GovAction::AdmitNode { node_id, .. } => {
-            subjects.insert(node_id);
-        }
-        GovAction::ExtApprove { ext_id, .. } | GovAction::ExtRevoke { ext_id, .. } => {
-            ids.extend(
-                conn.prepare_cached("SELECT last_event_id FROM gov_ext_approvals WHERE ext_id=?")?
-                    .query_row([ext_id], |r| r.get::<_, String>(0))
-                    .optional()?,
-            );
-        }
-        _ => {}
+    if let GovAction::AdmitNode { node_id, .. } = latest.action {
+        subjects.insert(node_id);
     }
     let mut node = conn.prepare_cached("SELECT admit_event_id,acl_event_id,transport_event_id,last_event_id,root_admit_event_id,root_epoch,revoked,expires_at FROM gov_nodes WHERE node_id=?")?;
     for id in subjects {

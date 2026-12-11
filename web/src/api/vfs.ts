@@ -1,5 +1,4 @@
 import type {
-  ExtNode,
   EntryQuery,
   FileWriteReceipt,
   MergeResult,
@@ -82,16 +81,6 @@ export function makeVfsDirectory(body: { path: string }) {
   return apiFetch<VfsEntryInfo>("/vfs/mkdir", { method: "POST", body });
 }
 
-export function createResourceExtNode(body: {
-  parent_id?: string | null;
-  name: string;
-  ext_kind: string;
-  title?: string | null;
-  props: Record<string, unknown>;
-}) {
-  return apiFetch<ExtNode>("/entries/ext", { method: "POST", body });
-}
-
 type WriteVfsFileInput = {
   path?: string | null;
   content?: string | null;
@@ -125,13 +114,6 @@ export function getVfsEntry(id: string, options: RequestOptions = {}) {
   return apiFetch<EntryQuery>(`/entries/${encodeURIComponent(id)}`, options);
 }
 
-export function getResourceExtNode(id: string, revision: string, options: RequestOptions = {}) {
-  return apiFetch<ExtNode>(
-    `/entries/${encodeURIComponent(id)}/ext?rev=${encodeURIComponent(revision)}`,
-    options,
-  );
-}
-
 export function listVfsSnapshots(entryId: string, options: RequestOptions = {}) {
   return apiFetch<{ snapshots: VfsSnapshotView[]; commit_cursor: number }>(
     `/snapshots?entry_id=${encodeURIComponent(entryId)}`,
@@ -151,11 +133,4 @@ export function directoryIndex(after: string | null) {
   const query = new URLSearchParams({ directory_index: "true" });
   if (after) query.set("after", after);
   return apiFetch<VfsListing & { next: string | null }>(`/vfs?${query}`);
-}
-
-export function refreshExtNode(id: string, baseRevision: string) {
-  return apiFetch(`/entries/${encodeURIComponent(id)}/actions/refresh`, {
-    method: "POST",
-    body: { base_revision: baseRevision },
-  });
 }

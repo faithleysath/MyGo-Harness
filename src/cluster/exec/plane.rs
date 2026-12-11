@@ -1315,27 +1315,6 @@ impl ExecPlane {
         bid: BranchId,
         fields: Map<String, Value>,
     ) -> Result<Branch> {
-        // Config values cross the connection before the remote writer can inspect the patch.
-        if ["attached_extensions", "extensions"].iter().any(|key| {
-            fields
-                .get(*key)
-                .and_then(Value::as_array)
-                .is_some_and(|entries| entries.iter().any(|entry| entry.get("config").is_some()))
-        }) {
-            let peer = peer_id.to_owned();
-            self.db
-                .call(move |s| {
-                    if !crate::cluster::gov::load_gov_node(&s.conn, &peer)?
-                        .is_some_and(|node| node.is_active() && node.acl.data.secrets_read)
-                    {
-                        return Err(Error::forbidden(
-                            "remote writer requires secrets_read to receive extension configs",
-                        ));
-                    }
-                    Ok(())
-                })
-                .await?;
-        }
         let resp = self
             .exec_rpc(
                 peer_id,

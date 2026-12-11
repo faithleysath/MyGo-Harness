@@ -7,7 +7,7 @@ use crate::{
     App, Error, Result, calls,
     id::{BranchId, MessageId},
     model::{self, Failure},
-    store::{self, branch},
+    store,
 };
 use serde_json::json;
 use std::{
@@ -16,38 +16,6 @@ use std::{
 };
 
 impl App {
-    fn spawn_handoff(&self, bid: BranchId, target_node: String) {
-        let app = self.clone();
-        self.workers.spawn(crate::delegation::inherit(async move {
-            // Let the settling run frame drop its RunClaim and let PresenceSync propagate
-            // before asking the remote peer to acquire occupancy for this branch.
-            let backoffs = [120u64, 250, 450, 800, 1200];
-            for (idx, delay_ms) in backoffs.into_iter().enumerate() {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                match app.exec.start_run(&app, bid, Some(target_node.clone())).await {
-                    Ok(_) => return,
-                    Err(e)
-                        if e.0 == axum::http::StatusCode::CONFLICT
-                            && idx + 1 < backoffs.len() =>
-                    {
-                        tracing::debug!(
-                            %bid,
-                            target = %target_node,
-                            attempt = idx + 1,
-                            error = %e,
-                            "graceful migration handoff waiting for occupancy release"
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!(%bid, target = %target_node, error = %e, "graceful migration remote handoff failed");
-                        return;
-                    }
-                }
-            }
-        }));
-    }
-
     pub(super) async fn run(
         self,
         bid: BranchId,
@@ -160,7 +128,7 @@ impl App {
             let direct = crate::plans::Selection::default();
             let mut round = 0;
             loop {
-                let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=crate::plans::prepare_step(self,bid,&direct,round==0)=>res};
+                let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=crate::plans::prepare(self,bid,&direct)=>res};
                 let ceiling = self.cluster.local.ceiling.clone();
                 let who = principal.to_owned();
                 let soft = control.soft.clone();
@@ -356,8 +324,7 @@ impl App {
         let tools = output.tools;
         let final_output_index = output.final_output_index;
         let soft = control.soft.clone();
-        let will_settle = !tools && !soft.is_cancelled();
-        let (stopped, committed_state) = match self
+        let stopped = match self
                 .db
                 .write_for_run(
                     bid,
@@ -367,7 +334,7 @@ impl App {
                         let mut saved=Vec::new();
                         if tools {
                             let current=crate::graph::single_head(conn,bid)?;
-                            if current!=step_head && let Some(head)=current && conn.prepare_cached("SELECT 1 FROM messages WHERE id=? AND (kind='checkpoint' OR send_to_llm=0)")?.exists([head])?{step_head=current;}
+                            if current!=step_head && let Some(head)=current && conn.prepare_cached("SELECT 1 FROM messages WHERE id=? AND send_to_llm=0")?.exists([head])?{step_head=current;}
                             let (results, next_head) = store::publish_tools(
                                 conn,
                                 bid,
@@ -395,12 +362,6 @@ impl App {
                             saved.push(id);
                         }
                         let has_pending = store::has_pending(conn, bid, conn.ceiling)?;
-                        if will_settle && !has_pending {
-                            // Hold status as running while `before_settle` hooks execute outside DB lock.
-                            let now = crate::utc::now_ms();
-                            conn.set_branch_local_status(bid, "running", "")?;
-                            return Ok((saved, "settling", now));
-                        }
                         let loop_guard_reason = if tools && !soft.is_cancelled() {
                             let streak = loop_guard::recent_tool_streak(conn, bid)?;
                             let count = streak.repeat.max(streak.error);
@@ -446,13 +407,13 @@ impl App {
                     },
                     move |s, (saved, state, now)| {
                         publish_saved(s,bid,saved);
-                        let stopped = !matches!(state, "running" | "settling");
+                        let stopped = state != "running";
                         if stopped {
                             finalize_run_state(s, bid, run_gen, state, now)?;
                         } else {
                             s.publish_global("graph.changed", json!({"branch_id": bid}));
                         }
-                        Ok((stopped, state))
+                        Ok(stopped)
                     },
                 )
                 .await
@@ -468,103 +429,13 @@ impl App {
         }
         self.streams.clear_call(bid, call_id, true);
 
-        self.after_step(bid, control, call_id, stopped, committed_state)
-            .await
+        Ok(stopped)
     }
-    async fn after_step(
-        &self,
-        bid: BranchId,
-        control: &Control,
-        call_id: crate::id::RunId,
-        stopped: bool,
-        committed_state: &str,
-    ) -> Result<bool> {
-        let run_gen = control.run_gen;
-        if committed_state == "settling" {
-            let settle_out = self
-                .extensions
-                .run_before_settle(self, bid)
-                .await
-                .unwrap_or_default();
-            let handoff_target = settle_out.handoff_node.clone();
-            let continue_req = settle_out.continue_run;
-            let soft_fin = control.soft.clone();
-            let (fin_stopped, fin_state) = self
-                .db
-                .write_for_run(
-                    bid,
-                    run_gen,
-                    move |conn| {
-                        ensure_not_deleted(conn, bid)?;
-                        let cur_br = branch(conn, bid)?;
-                        let state = if soft_fin.is_cancelled() {
-                            "paused"
-                        } else if handoff_target.is_some() {
-                            "idle"
-                        } else if continue_req || store::has_pending(conn, bid, conn.ceiling)? {
-                            "running"
-                        } else {
-                            "idle"
-                        };
-                        if state != "running"
-                            && let Some(h) = cur_br.head_message_id
-                        {
-                            store::mark_settled(conn, bid, h)?;
-                        }
-                        let now = persist_step_state(conn, bid, state, "")?;
-                        Ok((state, now))
-                    },
-                    move |s, (state, now)| {
-                        if state != "running" {
-                            finalize_run_state(s, bid, run_gen, state, now)?;
-                        }
-                        Ok((state != "running", state))
-                    },
-                )
-                .await?;
-            if fin_stopped {
-                self.extensions.spawn_after_turn(
-                    self.clone(),
-                    bid,
-                    json!({
-                        "call_id": call_id,
-                        "status": fin_state,
-                        "handoff_node": settle_out.handoff_node,
-                    }),
-                );
-                if let Some(target_node) = settle_out.handoff_node {
-                    self.spawn_handoff(bid, target_node);
-                }
-                return Ok(true);
-            }
-        } else if stopped {
-            self.extensions.spawn_after_turn(
-                self.clone(),
-                bid,
-                json!({ "call_id": call_id, "status": committed_state }),
-            );
-            return Ok(true);
-        }
-        Ok(false)
-    }
-}
-
-fn is_context_overflow_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("context_length_exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("prompt is too long")
-        || lower.contains("input is too long")
-        || lower.contains("too many tokens")
-        || lower.contains("exceeds the maximum number of tokens")
-        || lower.contains("context window")
-        || lower.contains("context_length")
 }
 
 #[derive(Default)]
 struct RetryState {
     retries: u32,
-    overflow_retries: u32,
     history: Vec<calls::RetryRecord>,
     plan: Option<crate::id::PlanId>,
 }
@@ -635,24 +506,6 @@ impl RetryState {
             }
             Err(Failure::Cancelled) => return Err(Error::conflict("paused")),
             Err(Failure::Fatal(err)) => {
-                if self.overflow_retries < 2 && is_context_overflow_error(&err.1) {
-                    match app
-                        .extensions
-                        .run_on_context_overflow(app, bid, &err.1)
-                        .await
-                    {
-                        Ok(true) => {
-                            self.overflow_retries += 1;
-                            self.plan = None;
-                            tracing::info!(%bid, overflow_retries=self.overflow_retries, "extension handled context overflow; retrying step");
-                            return Ok(None);
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(%bid, error = %e, "on_context_overflow hook failed");
-                        }
-                    }
-                }
                 return Err(err);
             }
             Ok(()) => (),

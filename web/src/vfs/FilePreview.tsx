@@ -150,7 +150,7 @@ export function FilePreview({ props, inspector }: { props: VfsPreviewPaneProps; 
           <span class="vfs-insp-title mono truncate" title={meta.name}>
             {meta.name}
           </span>
-          {isDirty && <span class="ext-dirty-dot" title={t("Unsaved")} />}
+          {isDirty && <span class="editor-dirty-dot" title={t("Unsaved")} />}
         </div>
 
         <div class="row gap-1" style="flex-shrink:0">

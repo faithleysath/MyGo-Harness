@@ -182,11 +182,11 @@ export function SkillEditor({ name, catalogHash, onDirtyChange, onOpenVfsPath, o
     {!base && loading && <SkeletonLines rows={3} compact />}
     {base && <>
       <div class="wb-code-bar">
-        <div class="ext-file-tabs no-scrollbar">
-          {fileNames.map((key) => <button type="button" key={key} class={`ext-file-tab mono ${active === key ? "active" : ""}`} onClick={() => setActive(key)}>
-            {key}{draft.has(key) && <span class="ext-dirty-dot" />}
+        <div class="editor-file-tabs no-scrollbar">
+          {fileNames.map((key) => <button type="button" key={key} class={`editor-file-tab mono ${active === key ? "active" : ""}`} onClick={() => setActive(key)}>
+            {key}{draft.has(key) && <span class="editor-dirty-dot" />}
           </button>)}
-          {adding ? <div class="ext-new-file-inline">
+          {adding ? <div class="editor-new-file-inline">
             <input class="mono xs" autoFocus placeholder="helper.py" aria-label={t("Add companion script or template")} value={newName}
               onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd}
               onInput={(e) => setNewName(e.currentTarget.value)} onKeyDown={(e) => {

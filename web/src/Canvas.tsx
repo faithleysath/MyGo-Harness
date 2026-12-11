@@ -9,7 +9,7 @@ import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { LiveNodeCard } from "./LiveNodeCard.tsx";
 import type { CardAction } from "./LiveNodeCard.tsx";
-import type { BranchInfo, ExtensionSummary, Theme, VfsEntryInfo } from "./types.ts";
+import type { BranchInfo, VfsEntryInfo } from "./types.ts";
 import { EmptyState, ModalDialog, Spinner } from "./ui.tsx";
 import { classifyVfsEntry } from "./vfsUtils.ts";
 import { listenWorkspace } from "./eventsBus.ts";
@@ -19,9 +19,6 @@ import * as branchesApi from "./api/branches.ts";
 export interface CanvasViewProps {
   canvasId: string | null;
   branches: BranchInfo[];
-  theme: Theme;
-  extensions: ExtensionSummary[];
-  activeBranch?: BranchInfo | null;
   focusTarget?: { id: string; nonce: number } | null;
   onEnterCanvas: (directoryId: string | null) => void;
   onOpenBranchChat: (branchId: string) => void;
@@ -49,7 +46,7 @@ export function CanvasView(props: CanvasViewProps) {
   return <DirectoryCanvas key={props.canvasId || "/"} {...props} />;
 }
 
-function DirectoryCanvas({ canvasId, branches, theme, extensions, activeBranch, focusTarget, onEnterCanvas, onOpenBranchChat, onOpenDoc, onReferenceEntry, onCreateBranch, onToast }: CanvasViewProps) {
+function DirectoryCanvas({ canvasId, branches, focusTarget, onEnterCanvas, onOpenBranchChat, onOpenDoc, onReferenceEntry, onCreateBranch, onToast }: CanvasViewProps) {
   const { t, locale } = useI18n();
   const zh = locale === "zh";
   const [view, setView] = useState<"board" | "list">("board");
@@ -282,11 +279,11 @@ function DirectoryCanvas({ canvasId, branches, theme, extensions, activeBranch, 
           {wire && <path class="canvas-edge canvas-edge-preview" d={`M${wire.from.x + wire.from.w / 2},${wire.from.y + wire.from.h} L${wire.x},${wire.y}`}/>}
         </svg>
         {visible.map(card => <LiveNodeCard key={card.key} card={card} selected={selected === card.key} dragging={preview?.key === card.key}
-          compact={camera.scale < .32} extensions={extensions} branchId={activeBranch?.id || null} theme={theme} canReference={!!onReferenceEntry}
-          onSelect={() => setSelected(card.key)} onGesture={(event, mode) => start(event, mode, card)} onAction={act} onToast={onToast} />)}
+          compact={camera.scale < .32} canReference={!!onReferenceEntry}
+          onSelect={() => setSelected(card.key)} onGesture={(event, mode) => start(event, mode, card)} onAction={act} />)}
       </div>
     </div>
-    {dialog && data && <CanvasActionDialog dialog={dialog} cards={cards} data={data} extensions={extensions} persist={persist} onOpenDoc={onOpenDoc} onChanged={reload} onClose={() => setDialog(null)} />}
+    {dialog && data && <CanvasActionDialog dialog={dialog} cards={cards} data={data} persist={persist} onOpenDoc={onOpenDoc} onChanged={reload} onClose={() => setDialog(null)} />}
     {runPlan && <ModalDialog open ariaLabel={zh ? "执行计划" : "Run plan"} onClose={() => setRunPlan(null)} className="modal"><div class="modal-body"><pre>{JSON.stringify(runPlan, null, 2)}</pre><button class="btn-ghost btn-sm" onClick={() => setRunPlan(null)}>{t("Close")}</button></div></ModalDialog>}
   </div>;
 }

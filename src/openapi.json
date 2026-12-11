@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "MyGo Harness API",
-    "description": "TCP 请求使用 Bearer token。业务操作沿调用链校验数据域和能力，超出委托权限时返回 403。宿主代理 iframe 请求时配对发送 X-MyGo-Extension-Id 与 X-MyGo-Extension-Hash。服务端检查已启用的精确版本、ui.panel 和 mygo.api 权限。" ,
+    "description": "TCP 请求使用 Bearer token。业务操作沿调用链校验数据域和能力，超出委托权限时返回 403。",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -117,42 +117,6 @@
             "description": "WebUI styles",
             "content": {
               "text/css": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/ui/ext-sdk/preact.mjs": {
-      "get": {
-        "summary": "Extension Preact module",
-        "security": [],
-        "responses": {
-          "200": {
-            "description": "Extension Preact module",
-            "content": {
-              "application/javascript": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/ui/ext-sdk/sdk.mjs": {
-      "get": {
-        "summary": "Extension SDK module",
-        "security": [],
-        "responses": {
-          "200": {
-            "description": "Extension SDK module",
-            "content": {
-              "application/javascript": {
                 "schema": {
                   "type": "string"
                 }
@@ -399,7 +363,7 @@
             "$ref": "#/components/responses/Error403"
           }
         },
-        "description": "Forks share an immutable prefix. The source directory, extensions and model selection are inherited unless supplied. An explicit head selects a complete message prefix. Creating or inheriting nonempty extension config requires secrets_write. Inheritance also requires secrets_read.",
+        "description": "Forks share an immutable prefix. The source directory and model selection are inherited unless supplied. An explicit head selects a complete message prefix.",
         "requestBody": {
           "required": true,
           "content": {
@@ -410,15 +374,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/branches/{bid}": {
       "parameters": [
@@ -430,12 +386,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -662,7 +612,7 @@
             }
           }
         },
-        "description": "A head change requires a complete tool interaction and an idle or paused branch. A running remote owner receives settings updates. Changing or clearing any extension config requires secrets_write.",
+        "description": "A head change requires a complete tool interaction and an idle or paused branch. A running remote owner receives settings updates.",
         "requestBody": {
           "required": true,
           "content": {
@@ -800,12 +750,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -968,12 +912,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -1062,12 +1000,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -1324,12 +1256,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -1532,12 +1458,6 @@
             "type": "string",
             "pattern": "^brn_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
           }
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "post": {
@@ -1717,12 +1637,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -1881,12 +1795,6 @@
             "$ref": "#/components/schemas/CodemodeTaskId"
           },
           "description": "Codemode task identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -2142,12 +2050,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "post": {
@@ -2394,15 +2296,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster": {
       "get": {
@@ -2436,15 +2330,7 @@
           }
         },
         "description": "返回当前节点处于 standalone 单机态还是 cluster 集群态、本机后量子身份与有效 ACL、已知对等节点（含在线状态、权限档位与吊销标记）及全部 Admin 副章列表。 握手会拒绝线版本不同的节点。每个对端的 sync 返回最近一次记录对账的时间、耗时和错误。本机状态包含自动预取设置、可见域中待下载的对象数和字节数。"
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/admin/prepare": {
       "post": {
@@ -2500,15 +2386,7 @@
             "$ref": "#/components/responses/Error409"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/grants": {
       "post": {
@@ -2561,15 +2439,7 @@
             "$ref": "#/components/responses/Error500"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/identity": {
       "get": {
@@ -2603,15 +2473,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/init": {
       "post": {
@@ -2667,15 +2529,7 @@
             "$ref": "#/components/responses/Error409"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/join": {
       "post": {
@@ -2748,15 +2602,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/leave": {
       "post": {
@@ -2790,15 +2636,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/nodes/{node_id}": {
       "delete": {
@@ -2858,15 +2696,7 @@
             "$ref": "#/components/responses/Error404"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/nodes/{node_id}/acl": {
       "patch": {
@@ -2936,15 +2766,7 @@
             "$ref": "#/components/responses/Error409"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/root/grant-admin": {
       "post": {
@@ -2997,15 +2819,7 @@
             "$ref": "#/components/responses/Error500"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/root/override-node": {
       "post": {
@@ -3061,15 +2875,7 @@
             "$ref": "#/components/responses/Error404"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/root/revoke-admin": {
       "post": {
@@ -3125,15 +2931,7 @@
             "$ref": "#/components/responses/Error404"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/self": {
       "patch": {
@@ -3185,15 +2983,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/sync": {
       "post": {
@@ -3303,15 +3093,7 @@
           }
         },
         "description": "与在线对端同步治理记录，并按键对账授权域内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/cluster/tickets": {
       "post": {
@@ -3367,15 +3149,7 @@
             "$ref": "#/components/responses/Error409"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/events": {
       "get": {
@@ -3451,2791 +3225,7 @@
           }
         },
         "description": "Listen once per workspace. ready includes the subscribed local cursor. Fetch the active queries on ready or resync. workspace.changed contains only the affected resource and collection keys. Direct directory membership and affected entry heads invalidate the listing and canvas, with both parents on moves. Layout-only edits invalidate the canvas. Comments and snapshots identify their owning entry, and snapshots also identify the original path. Local writes, background tools and inbound replicated writes use the same committed keys. A slow consumer or an oversized batch receives resync. A command.committed frame acknowledges one successful client command. Either that frame or its HTTP response can arrive first. Match on command_id and entry_id and ignore older commit_cursor values. Cursors are node-local. This stream offers current-query resynchronization on reconnect."
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/ext/{ext_id}/api": {
-      "get": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展根接口（GET）",
-        "operationId": "ext_api_root_get",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy."
-      },
-      "post": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展根接口（POST）",
-        "operationId": "ext_api_root_post",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {}
-            },
-            "*/*": {}
-          }
-        }
-      },
-      "put": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展根接口（PUT）",
-        "operationId": "ext_api_root_put",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {}
-            },
-            "*/*": {}
-          }
-        }
-      },
-      "patch": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展根接口（PATCH）",
-        "operationId": "ext_api_root_patch",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {}
-            },
-            "*/*": {}
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展根接口（DELETE）",
-        "operationId": "ext_api_root_delete",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {}
-            },
-            "*/*": {}
-          }
-        }
-      },
-      "head": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "HEAD through the extension route",
-        "operationId": "ext_api_root_head",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Response headers with an empty response body."
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy."
-      },
-      "options": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "OPTIONS through the extension route",
-        "operationId": "ext_api_root_options",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy."
-      },
-      "trace": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "TRACE through the extension route",
-        "operationId": "ext_api_root_trace",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy."
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/ext/{ext_id}/api/{rest}": {
-      "get": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展自定义接口（GET）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "operationId": "ext_api_get",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "rest",
-            "in": "path",
-            "description": "扩展内部路由路径",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展自定义接口（POST）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "operationId": "ext_api_post",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "rest",
-            "in": "path",
-            "description": "扩展内部路由路径",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {}
-            },
-            "*/*": {}
-          }
-        }
-      },
-      "put": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展自定义接口（PUT）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "operationId": "ext_api_put",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "rest",
-            "in": "path",
-            "description": "扩展内部路由路径",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {}
-            },
-            "*/*": {}
-          }
-        }
-      },
-      "patch": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展自定义接口（PATCH）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "operationId": "ext_api_patch",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "rest",
-            "in": "path",
-            "description": "扩展内部路由路径",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {}
-            },
-            "*/*": {}
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "调用全栈扩展自定义接口（DELETE）",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "operationId": "ext_api_delete",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "rest",
-            "in": "path",
-            "description": "扩展内部路由路径",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {}
-            },
-            "*/*": {}
-          }
-        }
-      },
-      "head": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "HEAD through the extension route",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "operationId": "ext_api_head",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "rest",
-            "in": "path",
-            "description": "扩展内部路由路径",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Response headers with an empty response body."
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "options": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "OPTIONS through the extension route",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "operationId": "ext_api_options",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "rest",
-            "in": "path",
-            "description": "扩展内部路由路径",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "trace": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "TRACE through the extension route",
-        "description": "Run the trusted http.routes handler for the supplied method, path, query and body (up to 4 MiB). The extension chooses the status and body. Accepted response headers are Content-Type, Content-Language, ETag, Last-Modified, Retry-After. Text, JSON, binary and SSE responses are supported. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "operationId": "ext_api_trace",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "rest",
-            "in": "path",
-            "description": "扩展内部路由路径",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "扩展自定义响应"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "default": {
-            "description": "Extension-defined response status, media type, headers and body."
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/ext/{ext_id}/ui": {
-      "get": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "获取全栈扩展静态前端入口页（index.html）",
-        "operationId": "ext_ui_root",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "If-None-Match",
-            "in": "header",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Static UI bytes or an embedded SDK module.",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Cache-Control": {
-                "schema": {
-                  "const": "no-cache"
-                }
-              }
-            },
-            "content": {
-              "*/*": {}
-            }
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "304": {
-            "description": "The supplied ETag matched the current asset.",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Cache-Control": {
-                "schema": {
-                  "const": "no-cache"
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map. Direct navigation is sandboxed by the response Content-Security-Policy."
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/ext/{ext_id}/ui/": {
-      "get": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "获取全栈扩展静态前端入口页（带尾斜杠）",
-        "operationId": "ext_ui_root_slash",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "If-None-Match",
-            "in": "header",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Static UI bytes or an embedded SDK module.",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Cache-Control": {
-                "schema": {
-                  "const": "no-cache"
-                }
-              }
-            },
-            "content": {
-              "*/*": {}
-            }
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "304": {
-            "description": "The supplied ETag matched the current asset.",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Cache-Control": {
-                "schema": {
-                  "const": "no-cache"
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map. Direct navigation is sandboxed by the response Content-Security-Policy."
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/ext/{ext_id}/ui/{path}": {
-      "get": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "获取全栈扩展静态前端资源",
-        "description": "Serve a package UI asset with its derived media type and ETag. A trusted ui.panel grant is required for package files. SDK and Preact modules under __mygo_sdk are built-in assets. HTML receives the package identity and import map. Direct navigation is sandboxed by the response Content-Security-Policy.",
-        "operationId": "ext_ui_asset",
-        "parameters": [
-          {
-            "name": "ext_id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "path",
-            "in": "path",
-            "description": "静态资源路径（如 index.html）",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "If-None-Match",
-            "in": "header",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Static UI bytes or an embedded SDK module.",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Cache-Control": {
-                "schema": {
-                  "const": "no-cache"
-                }
-              }
-            },
-            "content": {
-              "*/*": {}
-            }
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "304": {
-            "description": "The supplied ETag matched the current asset.",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Cache-Control": {
-                "schema": {
-                  "const": "no-cache"
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/extensions": {
-      "get": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "列出全部扩展（含内置与集群同步）",
-        "description": "Visible local, built-in and shared packages with their effective permissions, trust status and UI mount points.",
-        "operationId": "list_extensions",
-        "responses": {
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "200": {
-            "description": "扩展列表",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ExtensionSummary"
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "安装或更新扩展包",
-        "description": "写入扩展 manifest 与文件包并计算规范化 BLAKE3 哈希；新安装扩展默认处于 pending_approval，须经外层人工批准后方可执行。",
-        "operationId": "install_extension",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "manifest": {
-                    "$ref": "#/components/schemas/ExtensionManifest"
-                  },
-                  "files": {
-                    "$ref": "#/components/schemas/ExtensionFileMap"
-                  },
-                  "scope": {
-                    "enum": [
-                      "local",
-                      "cluster"
-                    ]
-                  },
-                  "enabled": {
-                    "anyOf": [
-                      {
-                        "type": "boolean"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "auto_attach": {
-                    "anyOf": [
-                      {
-                        "type": "boolean"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "pin_node_id": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "config": {}
-                },
-                "required": [
-                  "manifest"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "responses": {
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "201": {
-            "description": "已安装",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionSummary"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "清单或文件不合法"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/extensions/publish-from-vfs": {
-      "post": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "从 VFS 目录发布扩展包",
-        "operationId": "publish_extension_from_vfs",
-        "description": "Select a physical workspace directory outside /_recovered by exactly one of entry_id or path. Its root manifest.json supplies the manifest. Other files retain their relative paths and exact bytes. Publishing requires sessions_read and catalog_write. A remote caller may target only cluster scope. Original names must be unambiguous along the source path and within the subtree. The subtree may contain only directories and regular files, each file with one revision head and all bytes present locally. The server freezes and installs the package in one transaction under the standard size limits and trust checks. The installed extension starts disabled.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "scope"
-                ],
-                "properties": {
-                  "entry_id": {
-                    "$ref": "#/components/schemas/VfsEntryId"
-                  },
-                  "path": {
-                    "$ref": "#/components/schemas/VfsInputPath"
-                  },
-                  "scope": {
-                    "type": "string",
-                    "enum": [
-                      "local",
-                      "cluster"
-                    ]
-                  }
-                },
-                "oneOf": [
-                  {
-                    "required": [
-                      "entry_id"
-                    ]
-                  },
-                  {
-                    "required": [
-                      "path"
-                    ]
-                  }
-                ]
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Installed package and effective trust status",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionSummary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ],
-      "get": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "获取扩展详情与源码文件 (extension ID publish-from-vfs)",
-        "operationId": "get_extensionPublishFromVfsId",
-        "parameters": [],
-        "responses": {
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "200": {
-            "description": "扩展详情",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionDetail"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "不存在"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "卸载扩展并停止其受管子进程 (extension ID publish-from-vfs)",
-        "description": "卸载扩展并立刻停止该扩展运行中的所有受管子进程；传入 purge_db=true 时一并清理其本机私有 SQLite 文件。",
-        "operationId": "delete_extensionPublishFromVfsId",
-        "parameters": [
-          {
-            "name": "purge_db",
-            "in": "query",
-            "description": "是否同时删除扩展私有 SQLite 库文件",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "已卸载"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "patch": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "修改扩展配置、默认开关或 pin_node (extension ID publish-from-vfs)",
-        "operationId": "patch_extensionPublishFromVfsId",
-        "parameters": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "enabled": {
-                    "anyOf": [
-                      {
-                        "type": "boolean"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "auto_attach": {
-                    "anyOf": [
-                      {
-                        "type": "boolean"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "pin_node_id": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "config": {
-                    "anyOf": [
-                      {
-                        "type": "object"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  }
-                },
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "responses": {
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "200": {
-            "description": "更新后的扩展摘要",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionSummary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
       }
-    },
-    "/extensions/{id}": {
-      "get": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "获取扩展详情与源码文件",
-        "operationId": "get_extension",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-            }
-          }
-        ],
-        "responses": {
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "200": {
-            "description": "扩展详情",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionDetail"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "不存在"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "patch": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "修改扩展配置、默认开关或 pin_node",
-        "operationId": "patch_extension",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "enabled": {
-                    "anyOf": [
-                      {
-                        "type": "boolean"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "auto_attach": {
-                    "anyOf": [
-                      {
-                        "type": "boolean"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "pin_node_id": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "config": {
-                    "anyOf": [
-                      {
-                        "type": "object"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  }
-                },
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "responses": {
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "200": {
-            "description": "更新后的扩展摘要",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionSummary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "卸载扩展并停止其受管子进程",
-        "description": "卸载扩展并立刻停止该扩展运行中的所有受管子进程；传入 purge_db=true 时一并清理其本机私有 SQLite 文件。",
-        "operationId": "delete_extension",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-            }
-          },
-          {
-            "name": "purge_db",
-            "in": "query",
-            "description": "是否同时删除扩展私有 SQLite 库文件",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "已卸载"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/extensions/{id}/disable": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-          }
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ],
-      "post": {
-        "tags": [
-          "Extensions"
-        ],
-        "summary": "Disable an extension and stop its managed services",
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "revoke_cluster": {
-                    "type": "boolean"
-                  },
-                  "reason": {
-                    "type": "string"
-                  },
-                  "admin_passphrase": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "writeOnly": true
-                  }
-                },
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Disabled extension",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionSummary"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Conflict",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "operationId": "disable_extension"
-      }
-    },
-    "/extensions/{id}/enable": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-          }
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ],
-      "post": {
-        "tags": [
-          "Extensions"
-        ],
-        "summary": "Enable an approved package or approve its reviewed version",
-        "description": "An empty request enables an already trusted package. Approval requires the reviewed content_hash and an explicit subset of manifest permissions. Local approval requires a direct administrator. Cluster approval requires the Admin passphrase. The package scope determines the approval mode.",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "mode": {
-                    "anyOf": [
-                      {
-                        "enum": [
-                          "local",
-                          "cluster"
-                        ]
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "content_hash": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/components/schemas/VfsContentHash"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "permissions": {
-                    "anyOf": [
-                      {
-                        "type": "array",
-                        "items": {
-                          "type": "string"
-                        },
-                        "maxItems": 64
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "admin_passphrase": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "writeOnly": true
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "403": {
-            "description": "Caller lacks approval authority or selected a different package scope.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "200": {
-            "description": "Enabled extension",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionSummary"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Conflict",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "operationId": "enable_extension"
-      }
-    },
-    "/extensions/{id}/events": {
-      "post": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "向扩展分发自定义事件",
-        "operationId": "dispatch_extension_event",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {}
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "事件已处理",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "description": "Deliver the JSON value to the trusted hooks.lifecycle handler on_event and return its JSON result. A valid optional branch_id supplies branch context."
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/extensions/{id}/files": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-          }
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ],
-      "get": {
-        "tags": [
-          "Extensions"
-        ],
-        "summary": "Read extension manifest and all source files stored in SQLite",
-        "responses": {
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "200": {
-            "description": "Extension files",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionFilesResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Conflict",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "operationId": "get_extension_files"
-      },
-      "put": {
-        "tags": [
-          "Extensions"
-        ],
-        "summary": "Save extension manifest and source files into SQLite",
-        "description": "Changing the package digest disables it and invalidates its previous local approval. The response contains the digest to review.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ExtensionFilesPutRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "200": {
-            "description": "Updated extension summary",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionSummary"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Conflict",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "operationId": "put_extension_files"
-      }
-    },
-    "/extensions/{id}/pin": {
-      "post": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "设置扩展受管进程锚定节点（pin_node）",
-        "operationId": "pin_extension",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "pin_node_id": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "pin_node_id"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "已更新锚定节点",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionSummary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/extensions/{id}/reset": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-          }
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ],
-      "post": {
-        "tags": [
-          "Extensions"
-        ],
-        "summary": "Restore a built-in extension to its factory code (disabled by default)",
-        "responses": {
-          "200": {
-            "description": "Reset extension",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExtensionSummary"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Conflict",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "operationId": "reset_extension",
-        "description": "Restore the embedded built-in package, stop its managed services and reset its extension worker."
-      }
-    },
-    "/extensions/{id}/services": {
-      "get": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "查看扩展受管外部子进程状态",
-        "operationId": "list_extension_services",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "服务列表与本机运行态",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ExtensionServiceStatus"
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/extensions/{id}/services/{name}/start": {
-      "post": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "启动扩展受管外部子进程",
-        "description": "受 pin_node 约束：若扩展已锚定到其他节点则跳过启动并返回 skipped_reason=pinned_to_other_node。 服务名必须在扩展清单的 services 中声明。",
-        "operationId": "start_extension_service",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-            }
-          },
-          {
-            "name": "name",
-            "in": "path",
-            "description": "服务名",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "启动结果",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "type": "object",
-                      "properties": {
-                        "started": {
-                          "const": true
-                        },
-                        "ext_id": {
-                          "type": "string",
-                          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-                        },
-                        "name": {
-                          "type": "string"
-                        },
-                        "pid": {
-                          "anyOf": [
-                            {
-                              "type": "integer",
-                              "minimum": 0
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        },
-                        "local_node_id": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "started",
-                        "ext_id",
-                        "name",
-                        "pid",
-                        "local_node_id"
-                      ],
-                      "additionalProperties": false
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "started": {
-                          "const": false
-                        },
-                        "skipped_reason": {
-                          "const": "pinned_to_other_node"
-                        },
-                        "pin_node_id": {
-                          "type": "string"
-                        },
-                        "local_node_id": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "started",
-                        "skipped_reason",
-                        "pin_node_id",
-                        "local_node_id"
-                      ],
-                      "additionalProperties": false
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "program": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "args": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "cwd": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "env": {
-                    "type": "object",
-                    "additionalProperties": {
-                      "type": "string"
-                    }
-                  }
-                },
-                "required": [
-                  "program"
-                ]
-              }
-            }
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/extensions/{id}/services/{name}/stop": {
-      "post": {
-        "tags": [
-          "扩展"
-        ],
-        "summary": "停止扩展受管外部子进程",
-        "operationId": "stop_extension_service",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "扩展 ID",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-            }
-          },
-          {
-            "name": "name",
-            "in": "path",
-            "description": "服务名",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "停止结果",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "stopped": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [
-                    "stopped"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
     },
     "/mcp/servers": {
       "get": {
@@ -6324,15 +3314,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/mcp/servers/{id}": {
       "get": {
@@ -6485,15 +3467,7 @@
           }
         },
         "description": "更新服务。已发出的调用可收尾，后续调用使用新配置。将 shared 从 true 改为 false 时，会分离为新的本地服务 ID 并从集群移除旧共享条目。需要复制的 OAuth 授权正在刷新或等待委派结果时返回 409，可在刷新确认后重试。"
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/mcp/servers/{id}/oauth": {
       "get": {
@@ -6596,15 +3570,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/mcp/servers/{id}/oauth/callback": {
       "post": {
@@ -6695,15 +3661,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/mcp/servers/{id}/oauth/login": {
       "post": {
@@ -6752,15 +3710,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/mcp/servers/{id}/test": {
       "post": {
@@ -6821,15 +3771,7 @@
             "$ref": "#/components/responses/Error500"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/models": {
       "get": {
@@ -6938,15 +3880,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/models/{id}": {
       "get": {
@@ -7103,15 +4037,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/models/{id}/restore": {
       "post": {
@@ -7155,15 +4081,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/nodes/{node_id}/api/{rest}": {
       "get": {
@@ -7842,15 +4760,7 @@
             "$ref": "#/components/responses/Error500"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/providers": {
       "get": {
@@ -7957,15 +4867,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/providers/{id}": {
       "get": {
@@ -8122,15 +5024,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/providers/{id}/remote-models": {
       "get": {
@@ -8198,15 +5092,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/providers/{id}/restore": {
       "post": {
@@ -8250,15 +5136,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/runtime": {
       "get": {
@@ -8312,15 +5190,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/settings/release": {
       "get": {
@@ -8405,15 +5275,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/system/changelog": {
       "get": {
@@ -8447,15 +5309,7 @@
             "$ref": "#/components/responses/Error500"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/system/info": {
       "get": {
@@ -8489,15 +5343,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/system/permissions": {
       "get": {
@@ -8541,15 +5387,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/system/permissions/open-settings": {
       "post": {
@@ -8596,15 +5434,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/system/permissions/request": {
       "post": {
@@ -8658,15 +5488,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/system/permissions/setup-signing": {
       "post": {
@@ -8713,15 +5535,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/system/restart": {
       "post": {
@@ -8768,15 +5582,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/system/update": {
       "post": {
@@ -8823,15 +5629,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/system/updates": {
       "get": {
@@ -8896,15 +5694,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/vfs": {
       "get": {
@@ -9061,15 +5851,7 @@
             "$ref": "#/components/responses/Error404"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/vfs/file": {
       "get": {
@@ -9442,15 +6224,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/vfs/mkdir": {
       "post": {
@@ -9516,7 +6290,7 @@
             }
           },
           "409": {
-            "description": "A file or extension entry occupies a required directory.",
+            "description": "A file occupies a required directory.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9582,15 +6356,7 @@
           },
           "description": "JSON request body."
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/vfs/copy": {
       "post": {
@@ -9743,15 +6509,7 @@
           },
           "description": "JSON request body."
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/vfs/move": {
       "post": {
@@ -9904,15 +6662,7 @@
           },
           "description": "JSON request body."
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/skills": {
       "get": {
@@ -10138,15 +6888,7 @@
           },
           "description": "JSON request body."
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/skills/{name}": {
       "get": {
@@ -10341,15 +7083,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/skills/{name}/files": {
       "put": {
@@ -10512,15 +7246,7 @@
           },
           "description": "JSON request body."
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/canvas/links": {
       "post": {
@@ -10657,15 +7383,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/branches/{bid}/context-preview": {
       "get": {
@@ -10673,7 +7391,7 @@
           "Input plans"
         ],
         "summary": "Preview the next model input",
-        "description": "Read the current draft without consuming inbox messages. Dynamic extension output is marked estimated.",
+        "description": "Read the current draft without consuming inbox messages.",
         "operationId": "preview_branch_context",
         "parameters": [
           {
@@ -10758,15 +7476,7 @@
             "$ref": "#/components/responses/Error503"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/nodes/{target}/fs/raw": {
       "get": {
@@ -10809,15 +7519,7 @@
           }
         },
         "operationId": "read_node_fs_raw"
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/vfs/import-nodefs": {
       "post": {
@@ -10979,15 +7681,7 @@
           },
           "description": "JSON request body."
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/runs": {
       "get": {
@@ -11102,15 +7796,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/runs/summary": {
       "get": {
@@ -11186,15 +7872,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/runs/{id}": {
       "get": {
@@ -11242,15 +7920,7 @@
             "$ref": "#/components/responses/Error403"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/branches/{bid}/plans": {
       "post": {
@@ -11380,15 +8050,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/plans/{pid}": {
       "get": {
@@ -11479,15 +8141,7 @@
             "$ref": "#/components/responses/Error503"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/runs/{rid}/plan": {
       "get": {
@@ -11578,15 +8232,7 @@
             "$ref": "#/components/responses/Error503"
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/uploads": {
       "post": {
@@ -11744,15 +8390,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/uploads/{id}/raw": {
       "get": {
@@ -11902,15 +8540,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/uploads/{id}/save": {
       "post": {
@@ -12069,15 +8699,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/messages/{id}/parts/{idx}/raw": {
       "get": {
@@ -12248,15 +8870,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/messages/{id}/parts/{idx}/save": {
       "post": {
@@ -12426,15 +9040,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/canvas": {
       "get": {
@@ -12602,15 +9208,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/placements": {
       "post": {
@@ -12751,15 +9349,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/placements/{id}": {
       "patch": {
@@ -12991,15 +9581,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/canvas/links/{id}": {
       "patch": {
@@ -13229,15 +9811,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/entries/{id}/comments": {
       "get": {
@@ -13538,15 +10112,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/comments/{id}": {
       "patch": {
@@ -13776,659 +10342,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/entries/ext": {
-      "post": {
-        "tags": [
-          "扩展节点"
-        ],
-        "summary": "创建扩展节点",
-        "operationId": "create_resource_ext_node",
-        "requestBody": {
-          "required": true,
-          "description": "请求正文上限为 96 KiB，也接受 application 下带 +json 后缀的媒体类型。",
-          "x-max-body-bytes": 98304,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ResourceExtNodeCreate"
-              },
-              "example": {
-                "name": "issue-42",
-                "ext_kind": "ext:github-nodes:issue",
-                "title": "Issue 42",
-                "props": {
-                  "number": 42
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "节点及其初始版本。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceExtNode"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "父目录、名称、扩展类型、标题或属性无效，或序列化后的版本超过 32 KiB。 JSON 语法错误或正文为空。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "TCP 监听面缺少有效的 Bearer 凭据。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            },
-            "headers": {
-              "WWW-Authenticate": {
-                "description": "HTTP 认证方案。",
-                "schema": {
-                  "type": "string",
-                  "const": "Bearer"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "目标目录中名称已被使用。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "JSON 请求正文超过 98304 字节。",
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "415": {
-            "description": "请求正文需要 JSON 媒体类型。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "JSON 字段缺失、未知或类型不符合请求结构。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "数据库、服务工作线程或响应编码出错。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/entries/{id}/ext": {
-      "get": {
-        "tags": [
-          "扩展节点"
-        ],
-        "summary": "读取扩展节点版本",
-        "operationId": "get_resource_ext_node",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "description": "资源条目 ID。",
-            "schema": {
-              "$ref": "#/components/schemas/ResourceDirectoryEntryId"
-            }
-          },
-          {
-            "name": "rev",
-            "in": "query",
-            "required": false,
-            "description": "指定该条目的历史版本。省略时读取唯一活动头。",
-            "schema": {
-              "$ref": "#/components/schemas/ResourceRevisionId"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "所选不可变版本的标题和属性，以及条目的当前名称和归属。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceExtNode"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "查询字段无效或条目并非扩展节点。 路径参数解析失败。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "TCP 监听面缺少有效的 Bearer 凭据。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            },
-            "headers": {
-              "WWW-Authenticate": {
-                "description": "HTTP 认证方案。",
-                "schema": {
-                  "type": "string",
-                  "const": "Bearer"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "调用主体没有读取工作区所需的权限。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "条目或属于该条目的版本不存在。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "没有唯一活动头时返回 heads、heads_truncated 和 merge_hint。保存的版本属性无法读取时返回错误消息。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/ResourceError"
-                    },
-                    {
-                      "$ref": "#/components/schemas/ResourceRevisionConflict"
-                    }
-                  ]
-                },
-                "example": {
-                  "error": "select an explicit revision for this entry",
-                  "entry_id": "ent_01jgfjjz00e00r000000000001",
-                  "heads": [
-                    "rev_01jgfjjz00e028000000000004",
-                    "rev_01jgfjjz00e02r000000000005"
-                  ],
-                  "heads_truncated": false,
-                  "merge_hint": "Select a revision or merge 2 to 64 current heads."
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "数据库、服务工作线程或响应编码出错。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "tags": [
-          "扩展节点"
-        ],
-        "summary": "保存或合并扩展节点版本",
-        "operationId": "update_resource_ext_node",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "description": "资源条目 ID。",
-            "schema": {
-              "$ref": "#/components/schemas/ResourceDirectoryEntryId"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "description": "请求正文上限为 96 KiB，也接受 application 下带 +json 后缀的媒体类型。",
-          "x-max-body-bytes": 98304,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ResourceExtNodeUpdate"
-              },
-              "example": {
-                "base_revision": "rev_01jgfjjz00e028000000000004",
-                "parent_ids": [
-                  "rev_01jgfjjz00e028000000000004",
-                  "rev_01jgfjjz00e02r000000000005"
-                ],
-                "props": {
-                  "number": 42
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "新版本的节点。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceExtNode"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "条目类型、标题、属性、父版本列表或版本大小无效。 JSON 语法错误或正文为空。 路径参数解析失败。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "TCP 监听面缺少有效的 Bearer 凭据。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            },
-            "headers": {
-              "WWW-Authenticate": {
-                "description": "HTTP 认证方案。",
-                "schema": {
-                  "type": "string",
-                  "const": "Bearer"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "条目或作为基版的节点版本不存在。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "基版不是唯一活动头、所选父版本已失效，或现有版本不可读。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/ResourceError"
-                    },
-                    {
-                      "$ref": "#/components/schemas/ResourceRevisionConflict"
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "JSON 请求正文超过 98304 字节。",
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "415": {
-            "description": "请求正文需要 JSON 媒体类型。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "JSON 字段缺失、未知或类型不符合请求结构。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "数据库、服务工作线程或响应编码出错。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
-    },
-    "/entries/{id}/actions/{action}": {
-      "post": {
-        "tags": [
-          "扩展节点"
-        ],
-        "summary": "执行扩展节点动作",
-        "operationId": "run_resource_ext_action",
-        "description": "执行前核对基版。处理器返回节点属性或标题补丁时，提交新版本前再次核对基版与扩展包。结果中 node 表示新写入的版本，或未返回补丁时传给处理器的版本。",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "description": "资源条目 ID。",
-            "schema": {
-              "$ref": "#/components/schemas/ResourceDirectoryEntryId"
-            }
-          },
-          {
-            "name": "action",
-            "in": "path",
-            "required": true,
-            "description": "refresh 调用 refresh_node，其他动作名传给 handle_action。",
-            "schema": {
-              "type": "string",
-              "maxLength": 128,
-              "x-max-utf8-bytes": 128,
-              "description": "扩展动作名。最多 128 个 UTF-8 字节。",
-              "minLength": 1,
-              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "description": "请求正文上限为 96 KiB，也接受 application 下带 +json 后缀的媒体类型。",
-          "x-max-body-bytes": 98304,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ResourceExtActionRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "扩展结果、已执行的扩展包摘要及节点。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceExtActionResult"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "动作名、扩展节点种类或补丁无效，或扩展结果超过 64 KiB。 JSON 语法错误或正文为空。 路径参数解析失败。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "TCP 监听面缺少有效的 Bearer 凭据。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            },
-            "headers": {
-              "WWW-Authenticate": {
-                "description": "HTTP 认证方案。",
-                "schema": {
-                  "type": "string",
-                  "const": "Bearer"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "调用主体没有读写工作区或执行启用且获信任的节点扩展所需的权限。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "条目、版本、扩展包或所需的扩展文件不存在。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "基版不匹配，或执行期间节点、扩展包或其文件发生变化。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/ResourceError"
-                    },
-                    {
-                      "$ref": "#/components/schemas/ResourceRevisionConflict"
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "JSON 请求正文超过 98304 字节。",
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "415": {
-            "description": "请求正文需要 JSON 媒体类型。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "JSON 字段缺失、未知或类型不符合请求结构。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "数据库、服务工作线程或响应编码出错。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceError"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/entries/{id}": {
       "get": {
@@ -14539,15 +10453,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/entries/{id}/merge": {
       "post": {
@@ -14570,15 +10476,7 @@
           "409": {"description": "A selected head was consumed, ancestry or bytes are incomplete, or edits overlap. An overlap returns base_revision, heads, left and right alongside error."},
           "429": {"description": "VFS writer capacity exhausted"}
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/entries/{id}/raw": {
       "get": {
@@ -14749,15 +10647,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/snapshots": {
       "get": {
@@ -15005,15 +10895,7 @@
           },
           "description": "JSON request body."
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/snapshots/{id}": {
       "get": {
@@ -15135,15 +11017,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/snapshots/{id}/file": {
       "get": {
@@ -15294,15 +11168,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/snapshots/{id}/restore": {
       "post": {
@@ -15445,15 +11311,7 @@
           },
           "description": "An empty body uses the default destination. A supplied body is parsed as JSON."
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/snapshots/{id}/fork": {
       "post": {
@@ -15616,15 +11474,7 @@
           },
           "description": "JSON request body."
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/messages": {
       "post": {
@@ -15772,7 +11622,7 @@
             }
           }
         },
-        "description": "Checks the specified parent, the selected local prefix and tool interaction order. Resource references require workspace read access. Dedicated operations produce merge imports and checkpoints.",
+        "description": "Checks the specified parent, the selected local prefix and tool interaction order. Resource references require workspace read access. The merge operation produces merge imports.",
         "requestBody": {
           "required": true,
           "content": {
@@ -15783,15 +11633,7 @@
             }
           }
         }
-      },
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ]
+      }
     },
     "/messages/{id}": {
       "parameters": [
@@ -15803,12 +11645,6 @@
             "$ref": "#/components/schemas/MessageId"
           },
           "description": "Immutable message identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -15896,12 +11732,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -16232,12 +12062,6 @@
             "$ref": "#/components/schemas/InboxId"
           },
           "description": "Inbox input identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "get": {
@@ -16440,12 +12264,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "post": {
@@ -16611,187 +12429,6 @@
         }
       }
     },
-    "/branches/{bid}/checkpoint": {
-      "parameters": [
-        {
-          "name": "bid",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/BranchId"
-          },
-          "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
-        }
-      ],
-      "post": {
-        "operationId": "checkpoint_branch",
-        "tags": [
-          "Branches"
-        ],
-        "summary": "Checkpoint a dialogue prefix",
-        "responses": {
-          "200": {
-            "description": "Checkpointed head and number of newly written records.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DialogueHeadChange"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid query, path parameter, JSON syntax, or request semantics.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "A valid TCP bearer token is required.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "headers": {
-              "WWW-Authenticate": {
-                "schema": {
-                  "const": "Bearer"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "The authenticated caller lacks the requested permission.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "The requested resource or cursor is unavailable.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The requested write, cursor, or dependency conflicts with the current state.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "The request or response exceeds its byte limit.",
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "415": {
-            "description": "The request body requires a JSON media type.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "The JSON body has invalid fields or field types.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "The executing node has reached its concurrency limit.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "The operation failed internally.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The executing node or its service is unavailable.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "504": {
-            "description": "The remote execution request timed out.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        },
-        "description": "Replaces the active prefix with a summary and explicitly retained recent turns. At least one complete turn must be covered. A value of zero keeps no recent turns.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DialogueCheckpointRequest"
-              }
-            }
-          }
-        }
-      }
-    },
     "/branches/{bid}/subscriptions": {
       "parameters": [
         {
@@ -16802,12 +12439,6 @@
             "$ref": "#/components/schemas/BranchId"
           },
           "description": "Branch identity."
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionIdHeader"
-        },
-        {
-          "$ref": "#/components/parameters/ExtensionHashHeader"
         }
       ],
       "put": {
@@ -17082,12 +12713,6 @@
           "model_id": {
             "$ref": "#/components/schemas/ModelId"
           },
-          "extensions": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/BranchExtension"
-            }
-          },
           "head_message_id": {
             "anyOf": [
               {
@@ -17127,7 +12752,6 @@
           "cache_ttl",
           "last_error",
           "model_id",
-          "extensions",
           "head_message_id",
           "heads",
           "runner_node_id"
@@ -17180,12 +12804,6 @@
               }
             ]
           },
-          "extensions": {
-            "$ref": "#/components/schemas/BranchExtensions"
-          },
-          "attached_extensions": {
-            "$ref": "#/components/schemas/BranchExtensions"
-          },
           "from_branch_id": {
             "anyOf": [
               {
@@ -17208,12 +12826,6 @@
           }
         },
         "additionalProperties": false,
-        "not": {
-          "required": [
-            "extensions",
-            "attached_extensions"
-          ]
-        },
         "anyOf": [
           {
             "required": [
@@ -17336,23 +12948,11 @@
               }
             ]
           },
-          "extensions": {
-            "$ref": "#/components/schemas/BranchExtensions"
-          },
-          "attached_extensions": {
-            "$ref": "#/components/schemas/BranchExtensions"
-          },
           "head_message_id": {
             "$ref": "#/components/schemas/MessageId"
           }
         },
         "additionalProperties": false,
-        "not": {
-          "required": [
-            "extensions",
-            "attached_extensions"
-          ]
-        },
         "minProperties": 1
       },
       "BranchRunRequest": {
@@ -17763,8 +13363,7 @@
           "http",
           "proc",
           "mcp",
-          "mygo_api",
-          "ext"
+          "mygo_api"
         ],
         "properties": {
           "fs": {
@@ -17783,9 +13382,6 @@
           "mygo_api": {
             "type": "boolean",
             "description": "经已认证的单跳能力连接调用目标节点的内部 HTTP API。目标节点从连接确定媒体主体 peer:<node_id>，校验该主体的来源读取和挂接权限。"
-          },
-          "ext": {
-            "type": "boolean"
           }
         }
       },
@@ -18817,20 +14413,6 @@
               "kind",
               "payload"
             ]
-          },
-          {
-            "properties": {
-              "kind": {
-                "const": "checkpoint"
-              },
-              "payload": {
-                "$ref": "#/components/schemas/DialogueCheckpointPayload"
-              }
-            },
-            "required": [
-              "kind",
-              "payload"
-            ]
           }
         ]
       },
@@ -18927,7 +14509,7 @@
         "properties": {
           "catalog_read": {
             "type": "boolean",
-            "description": "读取集群目录。经集群补取扩展文件时，双方都需要该权限，且文件必须属于活动的集群扩展包并有匹配的 catalog 来源引用。"
+            "description": "读取集群目录。"
           },
           "catalog_write": {
             "type": "boolean"
@@ -18986,76 +14568,6 @@
             "description": "参与分支执行和占用探测。远程开跑核对来源委托、目标节点、待执行输入、模型目的端及已应用水位。已审阅计划指定其他节点时返回 409。"
           }
         }
-      },
-      "ExtensionFilesPutRequest": {
-        "type": "object",
-        "properties": {
-          "manifest": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ExtensionManifest"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "files": {
-            "$ref": "#/components/schemas/ExtensionFileMap"
-          }
-        },
-        "required": [
-          "files"
-        ],
-        "additionalProperties": false
-      },
-      "ExtensionFilesResponse": {
-        "type": "object",
-        "properties": {
-          "ext_id": {
-            "type": "string"
-          },
-          "scope": {
-            "type": "string"
-          },
-          "content_hash": {
-            "type": "string"
-          },
-          "enabled": {
-            "type": "boolean"
-          },
-          "is_builtin": {
-            "type": "boolean"
-          },
-          "has_builtin": {
-            "type": "boolean"
-          },
-          "manifest": {
-            "$ref": "#/components/schemas/ExtensionManifest"
-          },
-          "manifest_json": {
-            "type": "string"
-          },
-          "files": {
-            "$ref": "#/components/schemas/ExtensionFileMap"
-          },
-          "auto_attach": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "ext_id",
-          "scope",
-          "content_hash",
-          "enabled",
-          "is_builtin",
-          "has_builtin",
-          "manifest",
-          "manifest_json",
-          "files",
-          "auto_attach"
-        ],
-        "additionalProperties": false
       },
       "ExternalEventIngestRequest": {
         "type": "object",
@@ -19191,7 +14703,6 @@
               "external_event",
               "context_delta",
               "merge_import",
-              "checkpoint",
               "codemode_event"
             ]
           },
@@ -19349,20 +14860,6 @@
               },
               "payload": {
                 "$ref": "#/components/schemas/DialogueMergeImportPayload"
-              }
-            },
-            "required": [
-              "kind",
-              "payload"
-            ]
-          },
-          {
-            "properties": {
-              "kind": {
-                "const": "checkpoint"
-              },
-              "payload": {
-                "$ref": "#/components/schemas/DialogueCheckpointPayload"
               }
             },
             "required": [
@@ -23404,7 +18901,7 @@
       },
       "PlanFingerprint": {
         "type": "string",
-        "pattern": "^[0-9a-fA-F]{64}(\\.[0-9a-fA-F]{64}){7}$"
+        "pattern": "^[0-9a-fA-F]{64}(\\.[0-9a-fA-F]{64}){6}$"
       },
       "PlanSegment": {
         "type": "object",
@@ -24215,11 +19712,6 @@
           ]
         }
       },
-      "ResourceExtensionKind": {
-        "type": "string",
-        "pattern": "^ext:[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9_-]{1,48}(?![\\s\\S])",
-        "description": "格式为 ext:<扩展 ID>:<节点类型>。"
-      },
       "ResourceError": {
         "type": "object",
         "properties": {
@@ -24229,37 +19721,6 @@
         },
         "required": [
           "error"
-        ],
-        "additionalProperties": false
-      },
-      "ResourceRevisionConflict": {
-        "type": "object",
-        "properties": {
-          "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
-          "error": {
-            "type": "string"
-          },
-          "entry_id": {
-            "$ref": "#/components/schemas/ResourceDirectoryEntryId"
-          },
-          "heads": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ResourceRevisionId"
-            },
-            "maxItems": 64,
-            "uniqueItems": true
-          },
-          "merge_hint": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "error",
-          "entry_id",
-          "heads",
-          "merge_hint",
-          "heads_truncated"
         ],
         "additionalProperties": false
       },
@@ -24706,8 +20167,7 @@
             "type": "string",
             "enum": [
               "dir",
-              "file",
-              "ext"
+              "file"
             ]
           },
           "heads": {
@@ -25206,191 +20666,6 @@
         ],
         "additionalProperties": false
       },
-      "ResourceExtNode": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "$ref": "#/components/schemas/ResourceDirectoryEntryId"
-          },
-          "parent_id": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ResourceDirectoryEntryId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "name": {
-            "$ref": "#/components/schemas/ResourceEntryName"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/ResourceExtensionKind"
-          },
-          "revision_id": {
-            "$ref": "#/components/schemas/ResourceRevisionId"
-          },
-          "title": {
-            "type": "string",
-            "maxLength": 1024,
-            "x-max-utf8-bytes": 1024,
-            "description": "扩展节点的展示标题，与 VFS 名称独立。最多 1024 个 UTF-8 字节。"
-          },
-          "props": {
-            "type": "object",
-            "additionalProperties": true,
-            "description": "此版本的结构化属性。服务端将 title 与 props 序列化为 JSON 后最多允许 32768 个字节。"
-          }
-        },
-        "required": [
-          "id",
-          "parent_id",
-          "name",
-          "kind",
-          "revision_id",
-          "title",
-          "props"
-        ],
-        "additionalProperties": false
-      },
-      "ResourceExtNodeCreate": {
-        "type": "object",
-        "properties": {
-          "parent_id": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ResourceDirectoryEntryId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "父目录 ID，省略或传 null 表示根目录。"
-          },
-          "name": {
-            "$ref": "#/components/schemas/ResourceEntryName"
-          },
-          "ext_kind": {
-            "$ref": "#/components/schemas/ResourceExtensionKind"
-          },
-          "title": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 1024,
-                "x-max-utf8-bytes": 1024,
-                "description": "扩展节点的展示标题，与 VFS 名称独立。最多 1024 个 UTF-8 字节。"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "省略或传 null 时显示条目名。"
-          },
-          "props": {
-            "type": "object",
-            "additionalProperties": true,
-            "description": "此版本的结构化属性。服务端将 title 与 props 序列化为 JSON 后最多允许 32768 个字节。"
-          }
-        },
-        "required": [
-          "name",
-          "ext_kind",
-          "props"
-        ],
-        "additionalProperties": false
-      },
-      "ResourceExtNodeUpdate": {
-        "type": "object",
-        "properties": {
-          "base_revision": {
-            "$ref": "#/components/schemas/ResourceRevisionId"
-          },
-          "parent_ids": {
-            "anyOf": [
-              {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/ResourceRevisionId"
-                },
-                "minItems": 2,
-                "maxItems": 64,
-                "uniqueItems": true
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "省略或传 null 时，base_revision 必须是唯一活动头。显式合并选择 2 至 64 个不同的当前头，须包含 base_revision。未选择的头继续保留。"
-          },
-          "title": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 1024,
-                "x-max-utf8-bytes": 1024,
-                "description": "扩展节点的展示标题，与 VFS 名称独立。最多 1024 个 UTF-8 字节。"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "省略或传 null 时沿用基版的展示标题。"
-          },
-          "props": {
-            "type": "object",
-            "additionalProperties": true,
-            "description": "此版本的结构化属性。服务端将 title 与 props 序列化为 JSON 后最多允许 32768 个字节。"
-          }
-        },
-        "required": [
-          "base_revision",
-          "props"
-        ],
-        "additionalProperties": false
-      },
-      "ResourceExtActionRequest": {
-        "type": "object",
-        "properties": {
-          "base_revision": {
-            "$ref": "#/components/schemas/ResourceRevisionId"
-          },
-          "args": {
-            "description": "交给扩展的任意 JSON 值。",
-            "default": null
-          }
-        },
-        "required": [
-          "base_revision"
-        ],
-        "additionalProperties": false
-      },
-      "ResourceExtActionResult": {
-        "type": "object",
-        "properties": {
-          "node": {
-            "$ref": "#/components/schemas/ResourceExtNode"
-          },
-          "result": {
-            "description": "扩展返回的原始 JSON 值，序列化后最多 65536 字节。",
-            "x-max-serialized-bytes": 65536
-          },
-          "extension_hash": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$",
-            "minLength": 64,
-            "maxLength": 64,
-            "description": "实际执行的扩展包的 BLAKE3 摘要。"
-          }
-        },
-        "required": [
-          "node",
-          "result",
-          "extension_hash"
-        ],
-        "additionalProperties": false
-      },
       "VfsEntryId": {
         "type": "string",
         "minLength": 30,
@@ -25441,8 +20716,7 @@
         "type": "string",
         "enum": [
           "dir",
-          "file",
-          "ext"
+          "file"
         ]
       },
       "HeadsTruncated": {
@@ -26759,42 +22033,6 @@
         ],
         "description": "An empty string selects the workspace root."
       },
-      "BranchExtension": {
-        "oneOf": [
-          {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
-            "maxLength": 64
-          },
-          {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string",
-                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
-                "maxLength": 64
-              },
-              "config": {
-                "type": "object",
-                "description": "Changes require secrets_write. Returned to secrets_read callers in branch management responses. Omitted from workspace events."
-              },
-              "enabled": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "id"
-            ]
-          }
-        ]
-      },
-      "BranchExtensions": {
-        "type": "array",
-        "items": {
-          "$ref": "#/components/schemas/BranchExtension"
-        },
-        "maxItems": 64
-      },
       "BranchId": {
         "type": "string",
         "pattern": "^brn_[0-7][0123456789abcdefghjkmnpqrstvwxyz]{25}$",
@@ -27022,54 +22260,6 @@
           "active_draft_bytes",
           "pending_user_messages",
           "pending_codemode_events"
-        ],
-        "additionalProperties": false
-      },
-      "DialogueCheckpointPayload": {
-        "type": "object",
-        "properties": {
-          "summary": {
-            "type": "string",
-            "pattern": "\\S"
-          },
-          "covered_head": {
-            "$ref": "#/components/schemas/MessageId"
-          },
-          "covered_count": {
-            "type": "integer",
-            "minimum": 0
-          }
-        },
-        "required": [
-          "summary",
-          "covered_head",
-          "covered_count"
-        ]
-      },
-      "DialogueCheckpointRequest": {
-        "type": "object",
-        "properties": {
-          "summary": {
-            "type": "string",
-            "pattern": "\\S",
-            "maxLength": 262144,
-            "x-maxUtf8Bytes": 262144
-          },
-          "keep_recent_turns": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": 1
-          }
-        },
-        "required": [
-          "summary"
         ],
         "additionalProperties": false
       },
@@ -27993,8 +23183,7 @@
           "tool_result",
           "external_event",
           "context_delta",
-          "merge_import",
-          "checkpoint"
+          "merge_import"
         ]
       },
       "DialogueMessageMediaPart": {
@@ -28250,20 +23439,6 @@
               },
               "payload": {
                 "$ref": "#/components/schemas/DialogueMergeImportPayload"
-              }
-            },
-            "required": [
-              "kind",
-              "payload"
-            ]
-          },
-          {
-            "properties": {
-              "kind": {
-                "const": "checkpoint"
-              },
-              "payload": {
-                "$ref": "#/components/schemas/DialogueCheckpointPayload"
               }
             },
             "required": [
@@ -28787,8 +23962,7 @@
                         "type": "string",
                         "enum": [
                           "dir",
-                          "file",
-                          "ext"
+                          "file"
                         ]
                       },
                       "place_ts": {
@@ -28928,50 +24102,6 @@
               "target_id",
               "hash",
               "local_present"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "target_kind": {
-                "const": "extension"
-              },
-              "target_id": {
-                "type": "string"
-              },
-              "state": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "content_hash": {
-                        "type": "string"
-                      },
-                      "enabled": {
-                        "type": "boolean"
-                      },
-                      "hlc_ts": {
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "content_hash",
-                      "enabled",
-                      "hlc_ts"
-                    ],
-                    "additionalProperties": false
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "target_kind",
-              "target_id",
-              "state"
             ],
             "additionalProperties": false
           },
@@ -29853,878 +24983,6 @@
           "commit_cursor"
         ],
         "additionalProperties": false
-      },
-      "ExtensionFileMap": {
-        "type": "object",
-        "maxProperties": 256,
-        "additionalProperties": {
-          "oneOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "object",
-              "properties": {
-                "base64": {
-                  "type": "string",
-                  "contentEncoding": "base64"
-                }
-              },
-              "required": [
-                "base64"
-              ],
-              "additionalProperties": false
-            }
-          ]
-        },
-        "description": "UTF-8 text or base64 bytes keyed by a relative package path. Each file is limited to 2 MiB. The whole package is limited to 8 MiB."
-      },
-      "ExtensionEntryPoints": {
-        "type": "object",
-        "properties": {
-          "tools": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "hooks": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "routes": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "ui": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "nodes": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        }
-      },
-      "ExtensionManifest": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-          },
-          "version": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64
-          },
-          "name": {
-            "type": "string"
-          },
-          "description": {
-            "type": "string"
-          },
-          "enabled": {
-            "type": "boolean"
-          },
-          "auto_attach": {
-            "type": "boolean"
-          },
-          "static_system_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "entry": {
-            "$ref": "#/components/schemas/ExtensionEntryPoints"
-          },
-          "permissions": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 64
-          },
-          "config_schema": {},
-          "services": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "default_pin_node": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "name"
-              ]
-            }
-          },
-          "crons": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "interval_secs": {
-                  "type": "integer",
-                  "minimum": 0
-                }
-              },
-              "required": [
-                "name"
-              ]
-            }
-          },
-          "ui_mounts": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "slot": {
-                  "enum": [
-                    "sidebar",
-                    "branch_action",
-                    "item_card"
-                  ]
-                },
-                "label": {
-                  "type": "string"
-                },
-                "path": {
-                  "type": "string"
-                },
-                "icon": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "slot",
-                "label",
-                "path"
-              ]
-            }
-          },
-          "node_kinds": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9_-]{1,48}$"
-                },
-                "label": {
-                  "type": "string"
-                },
-                "icon": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "color": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "card_ui": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "default_w": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "default_h": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "schema": {}
-              },
-              "required": [
-                "kind",
-                "label"
-              ]
-            }
-          }
-        },
-        "required": [
-          "id"
-        ],
-        "description": "Package manifest. Omitted fields receive the daemon defaults."
-      },
-      "ExtensionSummary": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-          },
-          "version": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64
-          },
-          "name": {
-            "type": "string"
-          },
-          "description": {
-            "type": "string"
-          },
-          "enabled": {
-            "type": "boolean"
-          },
-          "auto_attach": {
-            "type": "boolean"
-          },
-          "entry": {
-            "$ref": "#/components/schemas/ExtensionEntryPoints",
-            "required": [
-              "tools",
-              "hooks",
-              "routes",
-              "ui",
-              "nodes"
-            ]
-          },
-          "services": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "default_pin_node": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "name",
-                "description",
-                "default_pin_node"
-              ]
-            }
-          },
-          "crons": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "interval_secs": {
-                  "type": "integer",
-                  "minimum": 0
-                }
-              },
-              "required": [
-                "name",
-                "interval_secs"
-              ]
-            }
-          },
-          "ui_mounts": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "slot": {
-                  "enum": [
-                    "sidebar",
-                    "branch_action",
-                    "item_card"
-                  ]
-                },
-                "label": {
-                  "type": "string"
-                },
-                "path": {
-                  "type": "string"
-                },
-                "icon": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "slot",
-                "label",
-                "path",
-                "icon"
-              ]
-            }
-          },
-          "node_kinds": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9_-]{1,48}$"
-                },
-                "label": {
-                  "type": "string"
-                },
-                "icon": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "color": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "card_ui": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "default_w": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "default_h": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "schema": {}
-              },
-              "required": [
-                "kind",
-                "label",
-                "icon",
-                "color",
-                "card_ui",
-                "default_w",
-                "default_h",
-                "schema"
-              ]
-            }
-          },
-          "scope": {
-            "enum": [
-              "local",
-              "cluster"
-            ]
-          },
-          "content_hash": {
-            "$ref": "#/components/schemas/VfsContentHash"
-          },
-          "pin_node_id": {
-            "type": "string"
-          },
-          "config": {},
-          "is_builtin": {
-            "type": "boolean"
-          },
-          "has_builtin": {
-            "type": "boolean"
-          },
-          "trust_status": {
-            "enum": [
-              "builtin",
-              "trusted_gov",
-              "trusted_local",
-              "pending_approval",
-              "hash_mismatch",
-              "revoked"
-            ]
-          },
-          "requested_permissions": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 64
-          },
-          "effective_permissions": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 64
-          },
-          "files": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 256
-          }
-        },
-        "required": [
-          "id",
-          "version",
-          "name",
-          "description",
-          "enabled",
-          "auto_attach",
-          "entry",
-          "services",
-          "crons",
-          "ui_mounts",
-          "node_kinds",
-          "scope",
-          "content_hash",
-          "pin_node_id",
-          "config",
-          "is_builtin",
-          "has_builtin",
-          "trust_status",
-          "requested_permissions",
-          "effective_permissions",
-          "files"
-        ],
-        "additionalProperties": false
-      },
-      "ExtensionDetail": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-          },
-          "version": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64
-          },
-          "name": {
-            "type": "string"
-          },
-          "description": {
-            "type": "string"
-          },
-          "enabled": {
-            "type": "boolean"
-          },
-          "auto_attach": {
-            "type": "boolean"
-          },
-          "entry": {
-            "$ref": "#/components/schemas/ExtensionEntryPoints"
-          },
-          "services": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "default_pin_node": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "name"
-              ]
-            }
-          },
-          "crons": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "interval_secs": {
-                  "type": "integer",
-                  "minimum": 0
-                }
-              },
-              "required": [
-                "name"
-              ]
-            }
-          },
-          "ui_mounts": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "slot": {
-                  "enum": [
-                    "sidebar",
-                    "branch_action",
-                    "item_card"
-                  ]
-                },
-                "label": {
-                  "type": "string"
-                },
-                "path": {
-                  "type": "string"
-                },
-                "icon": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "slot",
-                "label",
-                "path"
-              ]
-            }
-          },
-          "node_kinds": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9_-]{1,48}$"
-                },
-                "label": {
-                  "type": "string"
-                },
-                "icon": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "color": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "card_ui": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "default_w": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "default_h": {
-                  "anyOf": [
-                    {
-                      "type": "number"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "schema": {}
-              },
-              "required": [
-                "kind",
-                "label"
-              ]
-            }
-          },
-          "scope": {
-            "enum": [
-              "local",
-              "cluster"
-            ]
-          },
-          "content_hash": {
-            "$ref": "#/components/schemas/VfsContentHash"
-          },
-          "pin_node_id": {
-            "type": "string"
-          },
-          "config": {},
-          "is_builtin": {
-            "type": "boolean"
-          },
-          "has_builtin": {
-            "type": "boolean"
-          },
-          "trust_status": {
-            "enum": [
-              "builtin",
-              "trusted_gov",
-              "trusted_local",
-              "pending_approval",
-              "hash_mismatch",
-              "revoked"
-            ]
-          },
-          "requested_permissions": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 64
-          },
-          "effective_permissions": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 64
-          },
-          "files": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 256
-          },
-          "manifest": {
-            "$ref": "#/components/schemas/ExtensionManifest"
-          },
-          "file_contents": {
-            "$ref": "#/components/schemas/ExtensionFileMap"
-          }
-        },
-        "required": [
-          "id",
-          "version",
-          "name",
-          "description",
-          "enabled",
-          "auto_attach",
-          "entry",
-          "services",
-          "crons",
-          "ui_mounts",
-          "node_kinds",
-          "scope",
-          "content_hash",
-          "pin_node_id",
-          "config",
-          "is_builtin",
-          "has_builtin",
-          "trust_status",
-          "requested_permissions",
-          "effective_permissions",
-          "files",
-          "manifest",
-          "file_contents"
-        ],
-        "additionalProperties": false
-      },
-      "ExtensionServiceStatus": {
-        "type": "object",
-        "properties": {
-          "ext_id": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-          },
-          "name": {
-            "type": "string"
-          },
-          "program": {
-            "type": "string"
-          },
-          "running": {
-            "type": "boolean"
-          },
-          "pid": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "started_at": {
-            "type": "integer"
-          },
-          "events_emitted": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "last_error": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "ext_id",
-          "name",
-          "program",
-          "running",
-          "pid",
-          "started_at",
-          "events_emitted",
-          "last_error"
-        ],
-        "additionalProperties": false
       }
     },
     "securitySchemes": {
@@ -30910,27 +25168,7 @@
         }
       }
     },
-    "parameters": {
-      "ExtensionIdHeader": {
-        "name": "X-MyGo-Extension-Id",
-        "in": "header",
-        "description": "Current package ID for a host-proxied iframe call. Supply both extension headers together.",
-        "required": false,
-        "schema": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-        }
-      },
-      "ExtensionHashHeader": {
-        "name": "X-MyGo-Extension-Hash",
-        "in": "header",
-        "description": "Exact hash of the approved package loaded by the host.",
-        "required": false,
-        "schema": {
-          "$ref": "#/components/schemas/VfsContentHash"
-        }
-      }
-    }
+    "parameters": {}
   },
   "security": [
     {

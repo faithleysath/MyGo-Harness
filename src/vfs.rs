@@ -25,7 +25,7 @@ mod snapshot;
 pub(crate) use command::reap_receipts;
 pub use mount::{MountBaseline, export_mount, sync_back_mount};
 pub(crate) use projection::directory_member_page;
-pub use projection::{check_destination, resolve_entry_id};
+pub use projection::resolve_entry_id;
 pub use routes::routes;
 pub(crate) use skills::{SkillCache, SkillCatalog, ensure_skills_md_blobs};
 pub use snapshot::{

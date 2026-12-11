@@ -154,7 +154,7 @@ export function CommandPalette({
       });
     }
 
-    for (const file of files.filter((file) => file.entry_type !== "ext" && file.path.toLowerCase().includes(q)).slice(0, q ? 16 : 6)) {
+    for (const file of files.filter((file) => file.path.toLowerCase().includes(q)).slice(0, q ? 16 : 6)) {
       const info = classifyVfsEntry(file);
       out.push({
         key: `entry:${file.entry_id || file.path}`,

@@ -72,7 +72,6 @@ pub fn routes(app: App) -> Router {
             "/nodes/{target}/fs/raw",
             get(crate::host_files::read_node_fs_raw),
         )
-        .merge(Domain::Catalog.protect(crate::extensions::routes()))
         .merge(crate::cluster::api::routes())
         .merge(Domain::Catalog.protect(crate::catalog::routes()))
         .merge(Domain::Catalog.protect(crate::mcp::routes()))

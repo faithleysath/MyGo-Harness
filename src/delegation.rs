@@ -21,15 +21,6 @@ pub enum ActorKind {
         branch_id: Option<BranchId>,
         run_id: Option<String>,
     },
-    Extension {
-        ext_id: String,
-        content_hash: String,
-        approved_perms: Vec<String>,
-    },
-    ExtIframe {
-        ext_id: String,
-        content_hash: String,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,10 +32,9 @@ pub struct DelegationContext {
     pub data_scopes: DataScopes,
     pub can_exec_control: bool,
     pub can_exec_run: bool,
-    pub can_approve_local_trust: bool,
+    pub direct_admin: bool,
     pub recursion_depth: u8,
     pub deadline_ms: Option<i64>,
-    ancestors: Vec<ActorKind>,
     #[serde(default)]
     additional_origins: Vec<String>,
     #[serde(default)]
@@ -69,14 +59,6 @@ pub fn restrict_worker(ctx: DelegationContext) -> Result<()> {
         .map_err(|_| Error::forbidden("missing run delegation"))?
 }
 
-pub(crate) trait ExtensionApproval {
-    fn approved_caps(
-        &self,
-        conn: &Connection,
-        ceiling: &LocalCapCeiling,
-        remote: bool,
-    ) -> Result<Option<CapPrimitives>>;
-}
 impl DelegationContext {
     pub fn direct(app: &App) -> Self {
         let acl = app
@@ -92,11 +74,10 @@ impl DelegationContext {
             data_scopes: acl.data,
             can_exec_control: acl.exec.control,
             can_exec_run: acl.exec.run,
-            can_approve_local_trust: true,
+            direct_admin: true,
             allowed_targets: None,
             recursion_depth: 0,
             deadline_ms: None,
-            ancestors: Vec::new(),
             additional_origins: Vec::new(),
         }
     }
@@ -127,11 +108,10 @@ impl DelegationContext {
             data_scopes: caller_acl.data.intersect(&target_acl.data),
             can_exec_control: caller_acl.exec.control,
             can_exec_run: target_acl.exec.run,
-            can_approve_local_trust: false,
+            direct_admin: false,
             allowed_targets: None,
             recursion_depth: 0,
             deadline_ms: None,
-            ancestors: Vec::new(),
             additional_origins: Vec::new(),
         })
     }
@@ -145,10 +125,9 @@ impl DelegationContext {
             return Err(Error::bad("delegation recursion depth limit exceeded"));
         }
         let mut next = self.clone();
-        next.ancestors
-            .push(std::mem::replace(&mut next.actor, actor));
+        next.actor = actor;
         next.effective_caps = self.effective_caps.intersect(caps);
-        next.can_approve_local_trust = false;
+        next.direct_admin = false;
         next.recursion_depth += 1;
         next.deadline_ms = self.deadline_ms.into_iter().chain(deadline_ms).min();
         Ok(next)
@@ -172,22 +151,14 @@ impl DelegationContext {
                 self.additional_origins.push(node.clone());
             }
         }
-        for a in other.ancestors.iter().chain([&other.actor]) {
-            if !matches!(a, ActorKind::Direct | ActorKind::Codemode { .. })
-                && *a != self.actor
-                && !self.ancestors.contains(a)
-            {
-                self.ancestors.push(a.clone());
-            }
-        }
-        if self.ancestors.len() > 32 || self.additional_origins.len() > 32 {
+        if self.additional_origins.len() > 32 {
             return Err(Error::bad("too many delegation contributors"));
         }
         self.effective_caps = self.effective_caps.intersect(&other.effective_caps);
         self.data_scopes = self.data_scopes.intersect(&other.data_scopes);
         self.can_exec_control &= other.can_exec_control;
         self.can_exec_run &= other.can_exec_run;
-        self.can_approve_local_trust &= other.can_approve_local_trust;
+        self.direct_admin &= other.direct_admin;
         self.deadline_ms = self.deadline_ms.into_iter().chain(other.deadline_ms).min();
         self.recursion_depth = self.recursion_depth.max(other.recursion_depth);
         Ok(())
@@ -205,10 +176,7 @@ impl DelegationContext {
             OriginPrincipal::LocalAdmin => None,
             OriginPrincipal::RemoteNode { node_id } => Some(node_id),
         };
-        if self.recursion_depth > 4
-            || self.ancestors.len() > 32
-            || self.additional_origins.len() > 32
-        {
+        if self.recursion_depth > 4 || self.additional_origins.len() > 32 {
             return Err(Error::forbidden("invalid signed delegation chain"));
         }
         for id in origin.into_iter().chain(&self.additional_origins) {
@@ -229,7 +197,7 @@ impl DelegationContext {
         matches!(self.origin, OriginPrincipal::RemoteNode { .. })
     }
     pub fn require_local_admin(&self) -> Result<()> {
-        if self.can_approve_local_trust
+        if self.direct_admin
             && self.origin == OriginPrincipal::LocalAdmin
             && self.actor == ActorKind::Direct
         {
@@ -277,11 +245,6 @@ impl DelegationContext {
         if !self.is_remote() || ceiling.worker_mode {
             self.can_exec_control &= local.exec.control;
         }
-        for actor in self.ancestors.iter().chain([&self.actor]) {
-            if let Some(caps) = actor.approved_caps(conn, ceiling, self.is_remote())? {
-                self.effective_caps = self.effective_caps.intersect(&caps);
-            }
-        }
         Ok(())
     }
     pub(crate) fn require_target(&self, node_id: &str) -> Result<()> {
@@ -303,11 +266,6 @@ impl DelegationContext {
             && ctx.allowed_targets.is_none()
             && ctx.additional_origins.is_empty()
             && ctx.deadline_ms.is_none_or(|d| d > crate::utc::now_ms())
-            && ctx
-                .ancestors
-                .iter()
-                .chain([&ctx.actor])
-                .all(|a| matches!(a, ActorKind::Direct | ActorKind::Codemode { .. }))
             && !ceiling.worker_mode
         {
             ctx.effective_caps = ctx.effective_caps.intersect(&ceiling.allowed_provide);

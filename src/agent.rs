@@ -47,7 +47,7 @@ pub(crate) struct RunAnchor {
 }
 impl RunAnchor {
     pub fn read(conn: &rusqlite::Connection, bid: BranchId) -> Result<Self> {
-        let (selection,destination):(String,String)=conn.query_row("SELECT json_array(b.selection_ts,b.attached_extensions_ts,b.directory_ts,m.id,m.model_key,p.protocol),p.base_url FROM branches b JOIN llm_models m ON m.id=b.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE b.id=? AND b.deleted=0 AND p.archived_at IS NULL AND m.archived_at IS NULL",[bid],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (selection,destination):(String,String)=conn.query_row("SELECT json_array(b.selection_ts,b.directory_ts,m.id,m.model_key,p.protocol),p.base_url FROM branches b JOIN llm_models m ON m.id=b.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE b.id=? AND b.deleted=0 AND p.archived_at IS NULL AND m.archived_at IS NULL",[bid],|r|Ok((r.get(0)?,r.get(1)?)))?;
         Ok(Self {
             head: crate::graph::single_head(conn, bid)?,
             pending: store::pending_ids(conn, bid)?,

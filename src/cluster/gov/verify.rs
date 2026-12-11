@@ -25,18 +25,6 @@ fn valid_reason(reason: &str) -> bool {
     reason.len() <= MAX_REASON_BYTES && !reason.contains('\0')
 }
 
-fn valid_ext_id_str(ext_id: &str) -> bool {
-    !ext_id.is_empty()
-        && ext_id.len() <= 64
-        && ext_id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
-fn valid_hex_64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn validate_action(action: &GovAction) -> Result<()> {
     match action {
         GovAction::ClusterGenesis { root_pubkey, .. } => root_pubkey.validate_root()?,
@@ -128,40 +116,6 @@ fn validate_action(action: &GovAction) -> Result<()> {
             }
             if !valid_reason(reason) {
                 return Err(Error::bad("RevokeNode invalid reason"));
-            }
-        }
-        GovAction::ExtApprove {
-            ext_id,
-            content_hash,
-            permissions,
-        } => {
-            if !valid_ext_id_str(ext_id) {
-                return Err(Error::bad("ExtApprove invalid ext_id"));
-            }
-            if !valid_hex_64(content_hash) {
-                return Err(Error::bad("ExtApprove invalid content_hash"));
-            }
-            if permissions.len() > 64
-                || permissions
-                    .iter()
-                    .any(|p| p.is_empty() || p.len() > 64 || p.contains('\0'))
-            {
-                return Err(Error::bad("ExtApprove invalid permissions"));
-            }
-        }
-        GovAction::ExtRevoke {
-            ext_id,
-            content_hash,
-            reason,
-        } => {
-            if !valid_ext_id_str(ext_id) {
-                return Err(Error::bad("ExtRevoke invalid ext_id"));
-            }
-            if content_hash.as_deref().is_some_and(|h| !valid_hex_64(h)) {
-                return Err(Error::bad("ExtRevoke invalid content_hash"));
-            }
-            if !valid_reason(reason) {
-                return Err(Error::bad("ExtRevoke invalid reason"));
             }
         }
     }

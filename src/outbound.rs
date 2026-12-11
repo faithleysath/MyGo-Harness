@@ -1,12 +1,5 @@
-use crate::{Error, Result};
-use reqwest::{
-    Client, Url,
-    dns::{Addrs, Name, Resolve, Resolving},
-};
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{Arc, OnceLock},
-};
+use reqwest::Url;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const CLOUD_METADATA_HOSTS: &[&str] = &[
     "metadata",
@@ -107,51 +100,4 @@ pub(crate) fn is_loopback_host(url: &Url) -> bool {
 pub(crate) fn is_disallowed_hostname(host: &str) -> bool {
     let h = normalize_host(host);
     h == "localhost" || h.ends_with(".localhost") || CLOUD_METADATA_HOSTS.contains(&h.as_str())
-}
-
-struct PublicResolver;
-impl Resolve for PublicResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        Box::pin(async move {
-            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .filter(|addr| AddressClass::of(addr.ip()) == AddressClass::Public)
-                .collect();
-            if addresses.is_empty() {
-                return Err("no public destination address".into());
-            }
-            Ok(Box::new(addresses.into_iter()) as Addrs)
-        })
-    }
-}
-
-pub(crate) fn public_request(
-    method: reqwest::Method,
-    raw: &str,
-) -> Result<reqwest::RequestBuilder> {
-    let url = Url::parse(raw).map_err(|_| Error::bad("invalid outbound URL"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none_or(is_disallowed_hostname)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || literal_ip(&url).is_some_and(|ip| AddressClass::of(ip) != AddressClass::Public)
-    {
-        return Err(Error::forbidden(
-            "outbound request requires a public HTTP(S) destination",
-        ));
-    }
-    // The connector consumes the filtered addresses directly, with no second DNS lookup.
-    static CLIENT: OnceLock<std::result::Result<Client, reqwest::Error>> = OnceLock::new();
-    let client = CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .no_proxy()
-                .dns_resolver(Arc::new(PublicResolver))
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
-        })
-        .as_ref()
-        .map_err(|e| Error::internal(e.to_string()))?;
-    Ok(client.request(method, url))
 }

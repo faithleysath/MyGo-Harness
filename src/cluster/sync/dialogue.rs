@@ -19,8 +19,6 @@ pub(super) struct BranchRecord {
     reasoning_effort: Option<String>,
     cache_ttl: Option<String>,
     selection_ts: String,
-    attached_extensions_json: String,
-    attached_extensions_ts: String,
     status: String,
     last_error: String,
     status_ts: String,
@@ -33,15 +31,9 @@ impl BranchRecord {
     pub fn apply(self, tx: &mut DbTx<'_>) -> Result<bool> {
         if self.title.len() > 4096
             || self.last_error.len() > 16384
-            || self.attached_extensions_json.len() > 65536
             || !matches!(self.deleted, 0 | 1)
         {
             return Err(Error::bad("invalid branch operation"));
-        }
-        if !serde_json::from_str::<Vec<Value>>(&self.attached_extensions_json)
-            .is_ok_and(|entries| entries.iter().all(|ext| ext.get("config").is_none()))
-        {
-            return Err(Error::bad("branch config outside secrets scope"));
         }
         if !self.directory_id.is_empty()
             && !tx
@@ -55,18 +47,16 @@ impl BranchRecord {
             &self.directory_ts,
             &self.title_ts,
             &self.selection_ts,
-            &self.attached_extensions_ts,
             &self.status_ts,
             &self.deleted_ts,
         ] {
             tx.observe_hlc(ts)?;
         }
-        tx.execute("INSERT INTO branches(id,directory_id,directory_ts,title,title_ts,model_id,reasoning_effort,cache_ttl,selection_ts,attached_extensions_json,attached_extensions_ts,status,last_error,status_ts,created_at,updated_at,deleted,deleted_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+        tx.execute("INSERT INTO branches(id,directory_id,directory_ts,title,title_ts,model_id,reasoning_effort,cache_ttl,selection_ts,status,last_error,status_ts,created_at,updated_at,deleted,deleted_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
         directory_id=CASE WHEN excluded.directory_ts>directory_ts THEN excluded.directory_id ELSE directory_id END,directory_ts=max(directory_ts,excluded.directory_ts),
         title=CASE WHEN excluded.title_ts>title_ts THEN excluded.title ELSE title END,title_ts=max(title_ts,excluded.title_ts),
         model_id=CASE WHEN excluded.selection_ts>selection_ts THEN excluded.model_id ELSE model_id END,reasoning_effort=CASE WHEN excluded.selection_ts>selection_ts THEN excluded.reasoning_effort ELSE reasoning_effort END,cache_ttl=CASE WHEN excluded.selection_ts>selection_ts THEN excluded.cache_ttl ELSE cache_ttl END,selection_ts=max(selection_ts,excluded.selection_ts),
-        attached_extensions_json=CASE WHEN excluded.attached_extensions_ts>attached_extensions_ts THEN excluded.attached_extensions_json ELSE attached_extensions_json END,attached_extensions_ts=max(attached_extensions_ts,excluded.attached_extensions_ts),
-        status=CASE WHEN excluded.status_ts>status_ts THEN excluded.status ELSE status END,last_error=CASE WHEN excluded.status_ts>status_ts THEN excluded.last_error ELSE last_error END,status_ts=max(status_ts,excluded.status_ts),updated_at=max(updated_at,excluded.updated_at),deleted=max(deleted,excluded.deleted),deleted_ts=max(deleted_ts,excluded.deleted_ts)",params![self.id,self.directory_id,self.directory_ts,self.title,self.title_ts,self.model_id,self.reasoning_effort,self.cache_ttl,self.selection_ts,self.attached_extensions_json,self.attached_extensions_ts,self.status,self.last_error,self.status_ts,self.created_at,self.updated_at,self.deleted,self.deleted_ts])?;
+        status=CASE WHEN excluded.status_ts>status_ts THEN excluded.status ELSE status END,last_error=CASE WHEN excluded.status_ts>status_ts THEN excluded.last_error ELSE last_error END,status_ts=max(status_ts,excluded.status_ts),updated_at=max(updated_at,excluded.updated_at),deleted=max(deleted,excluded.deleted),deleted_ts=max(deleted_ts,excluded.deleted_ts)",params![self.id,self.directory_id,self.directory_ts,self.title,self.title_ts,self.model_id,self.reasoning_effort,self.cache_ttl,self.selection_ts,self.status,self.last_error,self.status_ts,self.created_at,self.updated_at,self.deleted,self.deleted_ts])?;
 
         Ok(true)
     }

@@ -125,7 +125,7 @@ use crate::service;
 use crate::socket;
 use crate::{
     DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, DaemonOptions, api, catalog, cluster, codemode, docs,
-    events, extensions, mcp, observability, store, store::Db, system, update, utc, webui,
+    events, mcp, observability, store, store::Db, system, update, utc, webui,
 };
 use std::{fmt, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -221,7 +221,6 @@ pub(crate) struct App {
     pub(crate) exec: Arc<cluster::exec::ExecPlane>,
     pub(crate) codemode: Arc<codemode::Engine>,
     pub(crate) native: Arc<crate::native_ops::Environment>,
-    pub(crate) extensions: Arc<extensions::ExtensionManager>,
     pub(crate) client: reqwest::Client,
     pub(crate) mcp_probes: Arc<tokio::sync::Semaphore>,
     pub(crate) discovery: Arc<catalog::Discovery>,
@@ -245,7 +244,6 @@ impl App {
             })
             .await;
         self.stopping.cancel();
-        self.extensions.shutdown();
         self.workers.close();
         if tokio::time::timeout(Duration::from_secs(5), self.workers.wait())
             .await
@@ -447,14 +445,10 @@ async fn start_daemon_components(
             workers.clone(),
         );
         cluster.net.attach_exec_plane(Arc::downgrade(&exec));
-        let data_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let extensions = Arc::new(extensions::ExtensionManager::new(&data_dir));
-        extensions.init(&db).await?;
         let mut app = App {
             internal_router: std::sync::Weak::new(),
             codemode: Arc::new(codemode::Engine::new(threads)?),
             native: Arc::new(crate::native_ops::Environment::new(make_client()?)),
-            extensions,
             mcp_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             discovery: Arc::default(),
             system: Arc::default(),
@@ -467,7 +461,6 @@ async fn start_daemon_components(
             workers,
         };
         let (routes, internal_router) = api::bind_routes(&mut app);
-        app.extensions.start_cron_loop(app.clone());
         exec.spawn_loops();
         let cap_server = Arc::new(cluster::cap::CapServer::new(app.clone()));
         app.cluster

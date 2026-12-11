@@ -13,7 +13,7 @@ mod delegation;
 mod docs;
 mod events;
 mod exec_cli;
-mod extensions;
+
 mod graph;
 mod heap;
 mod id;

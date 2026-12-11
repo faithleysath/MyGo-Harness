@@ -1,5 +1,5 @@
 use super::{
-    messages::{Messages, checkpoint_text, event_label, external_event_label, wire_call_id},
+    messages::{Messages, event_label, external_event_label, wire_call_id},
     parts::parts,
 };
 use crate::media::at_part;
@@ -155,9 +155,6 @@ impl Page {
         payload: Value,
     ) -> Result<()> {
         let (label, content) = match kind {
-            "checkpoint" => {
-                return self.value(&json!({"role":"user","content":checkpoint_text(&payload)?}));
-            }
             "tool_result" => {
                 let id = payload["call_id"]
                     .as_str()
@@ -223,12 +220,7 @@ impl Page {
     ) -> Result<()> {
         if matches!(
             kind,
-            "user"
-                | "tool_result"
-                | "codemode_event"
-                | "external_event"
-                | "context_delta"
-                | "checkpoint"
+            "user" | "tool_result" | "codemode_event" | "external_event" | "context_delta"
         ) {
             self.json.push(b','); // the Responses prefix already contains the developer message
             return self.responses_message(conn, modalities, kind, payload);
@@ -292,40 +284,6 @@ impl Page {
         self.json.push(b',');
         self.value(&json!({"type":"function_call","call_id":wire_call_id(Protocol::OpenaiResponses,id),"name":payload["name"],"arguments":payload["arguments"]}))
     }
-}
-
-fn extract_ephemeral_text(v: &Value) -> Option<String> {
-    if let Some(s) = v.as_str() {
-        let trimmed = s.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    if let Some(obj) = v.as_object() {
-        if let Some(s) = obj.get("text").and_then(Value::as_str) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-        if let Some(c) = obj.get("content") {
-            if let Some(s) = c.as_str() {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
-            } else if let Some(arr) = c.as_array() {
-                let joined: Vec<&str> = arr
-                    .iter()
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !joined.is_empty() {
-                    return Some(joined.join("\n"));
-                }
-            }
-        }
-    }
-    None
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -523,11 +481,7 @@ impl Wire {
             reason = Some("media represented as text for this protocol or modality");
         }
         let status = if page.json.is_empty() {
-            if row.kind == "dynamic" && reason.is_some() {
-                "estimated"
-            } else {
-                "omitted"
-            }
+            "omitted"
         } else if reason.is_some() {
             "degraded"
         } else {
@@ -610,17 +564,11 @@ fn cache_prefix(key: [u8; 32], wire: &Wire, messages: &Messages) {
     cache.push_back(entry);
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the encoder takes one pinned branch prefix, captured media and evaluated extension tail"
-)]
 pub(crate) fn compile(
     settings: &Settings,
     bid: crate::id::BranchId,
     rows: &[SourceRow],
     media: &MediaInputs,
-    tail: Option<&[Value]>,
-    estimated: bool,
     head: Option<crate::id::MessageId>,
     history_len: usize,
 ) -> Result<Wire> {
@@ -775,37 +723,6 @@ pub(crate) fn compile(
                 "compiled model text exceeds the plan byte budget",
             ));
         }
-    }
-    if estimated {
-        wire.add(
-            &SourceRow::label("dynamic", "transform_context"),
-            media,
-            Page::new(),
-            Some("extension output evaluated when freezing"),
-            false,
-        )?;
-    }
-    for (i, v) in tail.unwrap_or_default().iter().enumerate() {
-        let mut page = Page::new();
-        if let Some(text) = extract_ephemeral_text(v) {
-            if protocol == Protocol::OpenaiResponses {
-                page.json.push(b',');
-                page.value(&json!({"role":"user","content":[{"type":"input_text","text":text}]}))?;
-            } else {
-                messages.append_ephemeral_text(&mut page, &text)?;
-            }
-        }
-        encoded_text += page.json.len();
-        if encoded_text > crate::model::input::MAX_INPUT_BYTES {
-            return Err(Error::bad("extension output exceeds the plan byte budget"));
-        }
-        wire.add(
-            &SourceRow::label("dynamic", &format!("transform_context:{i}")),
-            media,
-            page,
-            None,
-            false,
-        )?;
     }
     let mut page = Page::new();
     messages.close(&mut page);

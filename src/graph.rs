@@ -14,8 +14,8 @@ use crate::{
     store::DbTx,
 };
 
+pub use history::routes;
 pub(crate) use history::validate_transition;
-pub use history::{checkpoint, routes};
 pub(crate) use validation::validate_prepared_message;
 pub use validation::{replay_message, validate_message};
 
@@ -103,10 +103,8 @@ pub fn single_head(conn: &Connection, bid: BranchId) -> Result<Option<MessageId>
     Ok(first)
 }
 
-/// Only visits the specified prefix. A checkpoint carries its own observation and origin anchors.
 pub fn prefix(conn: &Connection, head: MessageId) -> Result<Vec<MessageId>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT parent_id,depth,kind='checkpoint' FROM messages WHERE id=?")?;
+    let mut stmt = conn.prepare_cached("SELECT parent_id,depth FROM messages WHERE id=?")?;
     let mut ids = Vec::new();
     let mut next = Some(head);
     let mut child_depth = None;
@@ -116,8 +114,8 @@ pub fn prefix(conn: &Connection, head: MessageId) -> Result<Vec<MessageId>> {
                 "dialogue prefix exceeds the projection budget",
             ));
         }
-        let (parent, depth, checkpoint): (Option<MessageId>, i64, bool) = stmt
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        let (parent, depth): (Option<MessageId>, i64) = stmt
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
             .ok_or_else(|| Error::conflict("incomplete message prefix"))?;
         if depth < 0
@@ -127,9 +125,6 @@ pub fn prefix(conn: &Connection, head: MessageId) -> Result<Vec<MessageId>> {
             return Err(Error::conflict("inconsistent message depth"));
         }
         ids.push(id);
-        if checkpoint {
-            break;
-        }
         child_depth = Some(depth);
         next = parent;
     }
@@ -227,12 +222,12 @@ fn refresh_head_projection(tx: &mut DbTx<'_>, bid: BranchId) -> Result<()> {
     )?.query_row([bid], |r| r.get::<_, MessageId>(0)).optional()?;
     if let Some(head) = head {
         let latest:Option<MessageId>=tx.prepare_cached("SELECT message_id FROM branch_context WHERE branch_id=? ORDER BY position DESC LIMIT 1")?.query_row([bid],|r|r.get(0)).optional()?;
-        let (parent, kind, obs): (Option<MessageId>, String, String) = tx.query_row(
-            "SELECT parent_id,kind,observations_json FROM messages WHERE id=?",
+        let (parent, obs): (Option<MessageId>, String) = tx.query_row(
+            "SELECT parent_id,observations_json FROM messages WHERE id=?",
             [head],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if latest == parent && kind != "checkpoint" {
+        if latest == parent {
             tx.execute("INSERT INTO branch_context(branch_id,position,message_id) SELECT ?1,coalesce(max(position),0)+1,?2 FROM branch_context WHERE branch_id=?1",(bid,head))?;
             let obs: Vec<Observation> =
                 serde_json::from_str(&obs).map_err(|_| Error::bad("invalid observations"))?;
@@ -351,9 +346,6 @@ pub(crate) fn append_prepared(
     ])?;
     crate::cluster::proofs::Proof::Message.sign(tx, msg.id.as_str())?;
     tx.stage_graph();
-    if msg.kind == "checkpoint" {
-        reset_projection(tx, bid)?;
-    }
     tx.prepare_cached(
         "INSERT INTO branch_context(branch_id,position,message_id)
          SELECT ?1,coalesce(max(position),0)+1,?2 FROM branch_context WHERE branch_id=?1",
@@ -402,8 +394,8 @@ pub fn append_message_as(
     if single_head(tx, bid)? != parent {
         return Err(Error::conflict("branch head changed"));
     }
-    if matches!(kind, "merge_import" | "checkpoint") {
-        return Err(Error::bad("use the merge or checkpoint operation"));
+    if matches!(kind, "merge_import") {
+        return Err(Error::bad("use the merge operation"));
     }
     validate_message(kind, payload)?;
     if run_id.is_none() {
@@ -428,38 +420,6 @@ pub fn append_message_as(
             run_id,
             turn_id: None,
             send_to_llm: true,
-        },
-    )
-}
-
-pub fn append_marker(
-    tx: &mut DbTx<'_>,
-    bid: BranchId,
-    parent: Option<MessageId>,
-    payload: &Value,
-) -> Result<MessageId> {
-    if single_head(tx, bid)? != parent {
-        return Err(Error::conflict("branch head changed"));
-    }
-    if payload["notify"] != false || !payload["content"].as_array().is_some_and(Vec::is_empty) {
-        return Err(Error::bad(
-            "a marker requires empty content and notify=false",
-        ));
-    }
-    append_prepared(
-        tx,
-        bid,
-        parent,
-        NewMessage {
-            id: MessageId::new()?,
-            inbox_id: None,
-            kind: "external_event",
-            payload,
-            observations: &[],
-            origins: &[],
-            run_id: None,
-            turn_id: None,
-            send_to_llm: false,
         },
     )
 }

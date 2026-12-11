@@ -83,38 +83,6 @@ pub struct McpServerWire {
     pub deleted: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExtensionWire {
-    pub id: String,
-    pub content_hash: String,
-    pub manifest_json: String,
-    pub enabled: bool,
-    pub auto_attach: bool,
-    pub pin_node_id: String,
-    pub config_json: String,
-    pub deleted: bool,
-    pub hlc_ts: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExtensionFileWire {
-    pub ext_id: String,
-    pub path: String,
-    pub content_hash: [u8; 32],
-    pub byte_len: i64,
-    pub deleted: bool,
-    pub hlc_ts: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExtKvWire {
-    pub ext_id: String,
-    pub key: String,
-    pub value_json: String,
-    pub deleted: bool,
-    pub hlc_ts: String,
-}
-
 pub(super) fn lww_take<T>(cur_val: &mut T, cur_ts: &mut String, in_val: T, in_ts: &str) -> bool {
     if in_ts > cur_ts.as_str() {
         *cur_val = in_val;

@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    comments, entry_heads, ext,
+    comments, entry_heads,
     references::{self, Reference},
 };
 use crate::{
-    App, Error, Result,
+    Error, Result,
     blobs::{self, BlobSource, ResolvedBlobRef},
     id::{EntryId, RevisionId},
     principal::LOCAL_PRINCIPAL,
@@ -28,13 +28,6 @@ pub struct EntryState {
     heads: Vec<RevisionId>,
     #[serde(default)]
     heads_truncated: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtensionState {
-    content_hash: String,
-    enabled: bool,
-    hlc_ts: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,10 +55,6 @@ pub enum ResourceDependency {
         target_id: RevisionId,
         hash: Option<String>,
         local_present: bool,
-    },
-    Extension {
-        target_id: String,
-        state: Option<ExtensionState>,
     },
     Comments {
         target_id: EntryId,
@@ -220,22 +209,8 @@ fn entry_state(conn: &Connection, id: EntryId) -> Result<Option<EntryState>> {
         .transpose()
 }
 
-fn extension_state(conn: &Connection, id: &str) -> Result<Option<ExtensionState>> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT content_hash,enabled,hlc_ts FROM extensions WHERE id=?1 AND deleted=0",
-        )?
-        .query_row([id], |r| {
-            Ok(ExtensionState {
-                content_hash: r.get(0)?,
-                enabled: r.get(1)?,
-                hlc_ts: r.get(2)?,
-            })
-        })
-        .optional()?)
-}
-
 type DirectoryMember = (EntryId, String, String);
+
 fn directory_members(
     conn: &Connection,
     id: EntryId,
@@ -316,9 +291,6 @@ pub fn dependencies_changed(
             } => vfs::resolve_entry_id(conn, target_id)? != *entry_id,
             ResourceDependency::RevisionBytes { target_id, .. } => {
                 byte_source(conn, *target_id)?.1 != *dependency
-            }
-            ResourceDependency::Extension { target_id, state } => {
-                extension_state(conn, target_id)?.as_ref() != state.as_ref()
             }
             ResourceDependency::Comments {
                 target_id,
@@ -579,54 +551,10 @@ fn render_comments(conn: &Connection, out: &mut RenderedResource) -> Result<()> 
     Ok(())
 }
 
-enum Format<'a> {
-    Preview,
-    Evaluated(&'a str),
-    Unavailable,
-}
-
-fn render_ext(
-    conn: &Connection,
-    out: &mut RenderedResource,
-    revision: RevisionId,
-    format: Format<'_>,
-) -> Result<()> {
-    let node = ext::node_at(conn, out.entry_id, revision)?;
-    let (ext_id, _) = ext::split_kind(&node.kind)?;
-    let package = extension_state(conn, ext_id)?;
-    let enabled = package.as_ref().is_some_and(|s| s.enabled);
-    let _ = writeln!(out.text, "{} ({})", node.title, node.kind);
-    out.record(ResourceDependency::Extension {
-        target_id: ext_id.into(),
-        state: package,
-    });
-    let text = match format {
-        Format::Evaluated(text) => text.to_owned(),
-        Format::Preview | Format::Unavailable => {
-            if enabled && matches!(format, Format::Preview) {
-                out.status = "estimated";
-                out.text.push_str("[Extension formatter pending]\n");
-            } else {
-                out.text.push_str("[Using stored extension properties]\n");
-            }
-            serde_json::to_string(&node.props).map_err(|e| Error::internal(e.to_string()))?
-        }
-    };
-    let body = clip(&text, TEXT_PREFIX);
-    out.text.push_str(body);
-    if body.len() < text.len() {
-        out.text
-            .push_str("\n[Extension text truncated at 48 KiB]\n");
-    }
-    let (refs, more) = references::scan(body);
-    render_links(conn, out, refs, more)
-}
-
-fn render(
+pub fn render_resource(
     conn: &Connection,
     id: EntryId,
     revision: Option<RevisionId>,
-    format: Format<'_>,
 ) -> Result<RenderedResource> {
     let state =
         entry_state(conn, id)?.ok_or_else(|| Error::not_found(format!("entry not found: {id}")))?;
@@ -661,7 +589,6 @@ fn render(
     };
     match (state.kind.as_str(), revision) {
         ("file", Some(rev)) => render_file(conn, &mut out, &state, rev)?,
-        ("ext", Some(rev)) => render_ext(conn, &mut out, rev, format)?,
         ("dir", None) => render_directory(conn, &mut out)?,
         _ => return Err(Error::conflict("invalid resource kind or missing revision")),
     }
@@ -671,69 +598,4 @@ fn render(
     });
     render_comments(conn, &mut out)?;
     Ok(out)
-}
-
-pub fn render_resource(
-    conn: &Connection,
-    entry_id: EntryId,
-    revision_id: Option<RevisionId>,
-) -> Result<RenderedResource> {
-    render(conn, entry_id, revision_id, Format::Preview)
-}
-
-/// Evaluate a formatter only for an actual send/freeze. The hook runs after releasing SQLite,
-/// against the pinned node revision. A concurrent change invalidates the result before sealing.
-pub async fn evaluate_resource(app: &App, preview: RenderedResource) -> Result<RenderedResource> {
-    if preview.status != "estimated" {
-        return Ok(preview);
-    }
-    let id = preview.entry_id;
-    let rev = preview
-        .revision_id
-        .ok_or_else(|| Error::conflict("extension formatter has no pinned revision"))?;
-    let node = app.db.call(move |s| ext::node_at(&s.conn, id, rev)).await?;
-    let (ext_id, sub_kind) = ext::split_kind(&node.kind)?;
-    let formatted = match app
-        .extensions
-        .run_node_handler(
-            app,
-            ext_id,
-            "format_context",
-            sub_kind,
-            &node,
-            None,
-            Value::Null,
-        )
-        .await
-    {
-        Ok((result, hash)) => {
-            let expected = preview.dependencies.iter().find_map(|dep| match dep {
-                ResourceDependency::Extension {
-                    target_id,
-                    state: Some(s),
-                } if target_id == ext_id => Some(&s.content_hash),
-                _ => None,
-            });
-            if expected != Some(&hash) {
-                return Err(Error::conflict("extension formatter version changed"));
-            }
-            result
-                .as_str()
-                .or_else(|| result.get("text").and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
-                .map(|s| clip(s, TEXT_PREFIX + 4).to_owned())
-        }
-        Err(_) => None,
-    };
-    app.db
-        .call(move |s| {
-            if dependencies_changed(&s.conn, &preview.dependencies)? {
-                return Err(Error::conflict("extension render dependencies changed"));
-            }
-            let format = formatted
-                .as_deref()
-                .map_or(Format::Unavailable, Format::Evaluated);
-            render(&s.conn, id, Some(rev), format)
-        })
-        .await
 }

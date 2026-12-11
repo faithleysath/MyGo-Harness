@@ -1,57 +1,15 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { errorMessage, formatBytesCompact } from "./api.ts";
+import { formatBytesCompact } from "./api.ts";
 import type { CanvasCard } from "./canvasData.ts";
-import { ExtFrame, SAFE_MODE } from "./ExtHost.tsx";
 import { Icon } from "./Icons.tsx";
 import { useI18n } from "./i18n.ts";
-import type { ExtensionSummary, Theme, VfsEntryInfo, ExtNode } from "./types.ts";
+import type { VfsEntryInfo } from "./types.ts";
 import { ActionMenu } from "./ui.tsx";
 import type { ActionMenuItem } from "./ui.tsx";
 import { classifyVfsEntry, isTabularFile, parseCsv, tabularFormatMeta } from "./vfsUtils.ts";
 import * as vfsApi from "./api/vfs.ts";
 
 export type CardAction = "open" | "merge" | "connect" | "layout" | "remove" | "comments" | "reference" | "duplicate" | "rename" | "delete";
-
-function ExtensionBody({ entry, extensions, branchId, theme, onToast }: {
-  entry: VfsEntryInfo; extensions: ExtensionSummary[]; branchId: string | null; theme: Theme;
-  onToast: (message: string, tone?: "ok" | "danger") => void;
-}) {
-  const { locale, t } = useI18n();
-  const [node, setNode] = useState<ExtNode | null>(null);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    const ac = new AbortController();
-    setNode(null);
-    setError("");
-    if (!entry.entry_id || !entry.revision_id) return;
-    void vfsApi.getResourceExtNode(entry.entry_id, entry.revision_id, { signal: ac.signal })
-      .then(value => { if (!ac.signal.aborted) setNode(value); })
-      .catch(err => { if (!ac.signal.aborted) setError(errorMessage(err)); });
-    return () => ac.abort();
-  }, [entry.entry_id, entry.revision_id]);
-  if (!node || node.revision_id !== entry.revision_id) return <div class="canvas-card-body xs muted">{error || t("Loading…")}</div>;
-  const [, extId, subkind] = node.kind.split(":");
-  const extension = extensions.find(e => e.id === extId && e.enabled);
-  const spec = extension?.node_kinds?.find(k => k.kind === subkind);
-  const refresh = async () => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      await vfsApi.refreshExtNode(node.id, node.revision_id);
-    } catch (e) { onToast(errorMessage(e), "danger"); }
-    finally { setBusy(false); }
-  };
-  return <div class="live-plugin-body" onPointerDown={e => e.stopPropagation()}>
-    {extension && spec?.card_ui && !SAFE_MODE && extension.effective_permissions.includes("ui.panel") ?
-      <ExtFrame key={`${extension.content_hash}:${node.id}:${node.revision_id}`} extId={extension.id} contentHash={extension.content_hash}
-        path={spec.card_ui} nodeId={node.id} node={node} branchId={branchId} theme={theme} locale={locale} title={node.title} className="canvas-plugin-frame" onToast={onToast} /> :
-      <div class="canvas-card-body" style="overflow:auto">
-        {Object.entries(node.props).slice(0, 6).map(([key, value]) => <div key={key} class="live-plugin-kv"><span class="xs muted">{key}</span><span class="xs truncate">{typeof value === "string" ? value : JSON.stringify(value)}</span></div>)}
-      </div>}
-    {extension && <button class="btn-ghost btn-xs" title={t("Refresh live data")} disabled={busy} onClick={refresh}><Icon n="refresh" s={12} />{t("Refresh")}</button>}
-  </div>;
-}
 
 function FileExcerpt({ entry }: { entry: VfsEntryInfo }) {
   const { locale } = useI18n();
@@ -74,11 +32,10 @@ function FileExcerpt({ entry }: { entry: VfsEntryInfo }) {
   </div>;
 }
 
-export function LiveNodeCard({ card, selected, dragging, compact, extensions, branchId, theme, canReference, onAction, onSelect, onGesture, onToast }: {
-  card: CanvasCard; selected: boolean; dragging: boolean; compact: boolean; extensions: ExtensionSummary[]; branchId: string | null; theme: Theme; canReference: boolean;
+export function LiveNodeCard({ card, selected, dragging, compact, canReference, onAction, onSelect, onGesture }: {
+  card: CanvasCard; selected: boolean; dragging: boolean; compact: boolean; canReference: boolean;
   onAction: (action: CardAction, card: CanvasCard) => void; onSelect: () => void;
   onGesture: (event: PointerEvent, type: "move" | "resize" | "wire") => void;
-  onToast: (message: string, tone?: "ok" | "danger") => void;
 }) {
   const { locale, t } = useI18n();
   const zh = locale === "zh";
@@ -100,7 +57,7 @@ export function LiveNodeCard({ card, selected, dragging, compact, extensions, br
   const canPlace = card.kind !== "entry" || !!entry?.entry_id;
   const doc = !!entry && classifyVfsEntry(entry).category === "markdown";
   const canMerge = heads.length > 1 && (doc || card.kind === "branch");
-  const kind = directory ? (zh ? "文件夹" : "Folder") : doc ? t("Doc") : card.kind === "branch" ? t("Branch") : entry?.entry_type === "ext" ? (zh ? "扩展" : "Extension") : entry?.entry_type === "file" ? (zh ? "文件" : "File") : card.kind;
+  const kind = directory ? (zh ? "文件夹" : "Folder") : doc ? t("Doc") : card.kind === "branch" ? t("Branch") : entry?.entry_type === "file" ? (zh ? "文件" : "File") : card.kind;
   const open = card.kind === "branch" || card.kind === "run" || (entry && (directory || entry.entry_type === "file"));
   const menu: ActionMenuItem[] = [];
   if (open) menu.push({ label: t("Open"), icon: "arrowRight", onClick: () => act("open") });
@@ -117,13 +74,12 @@ export function LiveNodeCard({ card, selected, dragging, compact, extensions, br
     style={{ width: card.w, height: card.h, transform: `translate3d(${card.x}px,${card.y}px,0)`, ...(card.placement?.color ? { borderColor: card.placement.color } : {}) }}
     onPointerDown={onSelect} onDblClick={e => { if (open && !(e.target as Element).closest("button, input, iframe")) act("open"); }}>
     <div class="canvas-card-head" onPointerDown={e => { if (canPlace && !(e.target as Element).closest("button")) onGesture(e, "move"); }}>
-      <div class="canvas-card-head-left"><Icon n={directory ? "folder" : doc ? "bookOpen" : card.kind === "branch" ? "gitBranch" : entry?.entry_type === "ext" ? "box" : "fileText"} s={14} /><span class="canvas-card-title truncate" title={title}>{title}</span></div>
+      <div class="canvas-card-head-left"><Icon n={directory ? "folder" : doc ? "bookOpen" : card.kind === "branch" ? "gitBranch" : "fileText"} s={14} /><span class="canvas-card-title truncate" title={title}>{title}</span></div>
       {heads.length > 1 && <button class="btn-ghost btn-xs canvas-head-count" aria-label={zh ? "查看多个版本" : "View heads"} onClick={() => act(canMerge ? "merge" : "open")} disabled={!canMerge && !open}><Icon n="gitPr" s={12} />{heads.length}{headsTruncated ? "+" : ""} {zh ? "个头" : "heads"}</button>}
       <ActionMenu items={menu} ariaLabel={t("Actions")} align="right" />
     </div>
     {!collapsed && !compact && <>
-      {entry?.entry_type === "ext" && entry.revision_id ? <ExtensionBody entry={entry} extensions={extensions} branchId={branchId} theme={theme} onToast={onToast} />
-        : entry?.entry_type === "file" && heads.length <= 1 ? <FileExcerpt entry={entry} />
+      {entry?.entry_type === "file" && heads.length <= 1 ? <FileExcerpt entry={entry} />
         : <div class="canvas-card-body xs muted" style="flex:1;overflow:auto">{kind}{heads.length > 1 && heads.map(h => <div class="mono truncate" key={h} title={h}>{h}</div>)}</div>}
       <div class="row gap-1" style="padding:4px 10px 9px">
         {open && <button class="btn-ghost btn-xs" onClick={() => act("open")}><Icon n="arrowRight" s={12} />{directory ? t("Open folder") : t("Open")}</button>}

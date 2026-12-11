@@ -92,9 +92,6 @@ function ContextEnvelopePill({ text }: { text: string }) {
   } else if (trimmed.startsWith("<context_delta")) {
     label = locale === "zh" ? "实时上下文增量通知" : "Live Context Delta";
     badge = "DELTA";
-  } else if (trimmed.startsWith("<context_checkpoint")) {
-    label = locale === "zh" ? "压缩检查点摘要" : "Compaction Checkpoint";
-    badge = "CHECKPOINT";
   }
   return (
     <div class="ctx-inline-pill">
@@ -114,8 +111,7 @@ function isContextEnvelopeText(text: string): boolean {
     (t.startsWith("<skills_catalog") && t.endsWith("</skills_catalog>")) ||
     (t.startsWith("<skills_delta") && t.endsWith("</skills_delta>")) ||
     (t.startsWith("<resource") && t.endsWith("</resource>")) ||
-    (t.startsWith("<context_delta") && t.endsWith("</context_delta>")) ||
-    (t.startsWith("<context_checkpoint") && t.endsWith("</context_checkpoint>"))
+    (t.startsWith("<context_delta") && t.endsWith("</context_delta>"))
   );
 }
 
@@ -173,7 +169,6 @@ function MessageDetails({ item, onPreview, onFork }: { item: HistoryItem; onPrev
   return <>
     {p.source_head && <p class="mono small">{zh ? "来源头" : "Source head"} · {p.source_head}</p>}
     {p.source_message_id && <p class="mono small">{zh ? "原始消息" : "Original message"} · {p.source_message_id} · {p.kind}</p>}
-    {item.kind === "checkpoint" && <p class="muted small">{zh ? "已压缩消息数" : "Messages summarized"} · {p.covered_count}</p>}
     {typeof inner.summary === "string" ? <Markdown text={inner.summary} />
       : inner.content != null || inner.output != null ? <ContentBlocks blocks={inner.content ?? inner.output} markdown onPreviewImage={onPreview} />
       : <pre class="code-box">{JSON.stringify(inner, null, 2)}</pre>}
@@ -1369,7 +1364,7 @@ export function Timeline({
 
         return [<details key={item.id} data-item-id={item.id} class="card">
           <summary class="card-head"><Icon n="chevron" s={13} cls="chev" />
-            <strong>{item.kind === "merge_import" ? (locale === "zh" ? "合流导入" : "Merge import") : item.kind === "checkpoint" ? (locale === "zh" ? "检查点" : "Checkpoint") : item.kind}</strong>
+            <strong>{item.kind === "merge_import" ? (locale === "zh" ? "合流导入" : "Merge import") : item.kind}</strong>
             <span class="muted mono truncate">{item.payload.source_message_id || item.payload.covered_head || item.id}</span></summary>
           <div class="card-body"><MessageDetails item={item} onPreview={setLightbox} onFork={onForkFromItem} /></div>
         </details>];

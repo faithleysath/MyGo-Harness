@@ -27,24 +27,19 @@ pub(super) struct ScopedBlobRef {
     byte_len: i64,
 }
 
-// Bind time, publication requirement, workspace/catalog visibility and whether to select only missing bytes.
+// Bind time, publication requirement, workspace visibility and whether to select only missing bytes.
 // Each row binds one durable source to its actual owner. Local-only handles never enter this set.
 const LIVE_REFS: &str = "SELECT r.* FROM blob_refs r WHERE r.expires_at IS NULL
-    AND ((r.scope='workspace' AND ?3) OR (r.scope='catalog' AND ?4))
-    AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len))
+    AND r.scope='workspace' AND ?3
+    AND (NOT ?4 OR NOT EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len))
     AND (NOT ?2 OR EXISTS (SELECT 1 FROM sync_digests d WHERE d.scope=r.scope AND d.item_key=CASE r.owner_kind
         WHEN 'revision' THEN json_array('entry_revisions',r.owner_id)
-        WHEN 'ext_file' THEN json_array('extension_files',r.owner_id,r.slot)
         ELSE json_array('blob_refs',r.owner_kind,r.owner_id,r.slot) END))
     AND CASE r.owner_kind
       WHEN 'revision' THEN r.scope='workspace' AND r.slot='' AND EXISTS (
         SELECT 1 FROM entry_revisions v JOIN entries e ON e.id=v.entry_id WHERE v.id=r.owner_id
           AND e.kind='file' AND v.blob_hash=r.blob_hash AND v.byte_len=r.byte_len
           AND ((?2 AND EXISTS(SELECT 1 FROM sync_digests d WHERE d.scope='workspace' AND d.item_key=json_array('entries',e.id))) OR (NOT ?2 AND e.deleted=0)))
-      WHEN 'ext_file' THEN r.scope='catalog' AND EXISTS (
-        SELECT 1 FROM extension_files f JOIN extensions e ON e.id=f.ext_id
-        WHERE f.ext_id=r.owner_id AND f.path=r.slot AND e.scope='cluster' AND e.deleted=0 AND f.deleted=0
-          AND f.content_hash=r.blob_hash AND f.byte_len=r.byte_len)
       WHEN 'inbox_part' THEN r.scope='workspace' AND EXISTS (
         SELECT 1 FROM queued_media q WHERE q.inbox_id=r.owner_id AND q.slot=r.slot
           AND q.digest=lower(hex(r.blob_hash)) AND q.byte_len=r.byte_len AND q.mime_type=r.mime_type AND q.filename=r.filename
@@ -89,7 +84,6 @@ impl ScopedBlobRef {
     fn authorize(&self, holder: &gov::DataScopes, reader: &gov::DataScopes) -> Result<()> {
         let allowed = match self.scope.as_str() {
             "workspace" => Scope::Workspace.permits(reader, holder),
-            "catalog" => Scope::Catalog.permits(reader, holder),
             _ => false,
         };
         if allowed {
@@ -102,7 +96,6 @@ impl ScopedBlobRef {
     fn check_caller(&self, conn: &Connection) -> Result<()> {
         match self.scope.as_str() {
             "workspace" => blobs::require_workspace_read(conn, crate::principal::LOCAL_PRINCIPAL),
-            "catalog" => blobs::require_catalog_read(conn, crate::principal::LOCAL_PRINCIPAL),
             _ => Ok(()),
         }
     }
@@ -110,14 +103,13 @@ impl ScopedBlobRef {
     fn check_owner(&self, conn: &Connection, published: bool) -> Result<()> {
         static SQL: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "SELECT 1 FROM ({LIVE_REFS}) WHERE owner_kind=?6 AND owner_id=?7 AND slot=?8
-             AND blob_hash=?9 AND scope=?10 AND byte_len=?11"
+                "SELECT 1 FROM ({LIVE_REFS}) WHERE owner_kind=?5 AND owner_id=?6 AND slot=?7
+             AND blob_hash=?8 AND scope=?9 AND byte_len=?10"
             )
         });
         let found = conn.prepare_cached(&SQL)?.exists(params![
             crate::utc::now_ms(),
             published,
-            true,
             true,
             false,
             self.source.owner_kind,
@@ -180,24 +172,13 @@ impl SeedScan {
                 }
             }
         }
-        if let Some(after) = self
-            .reference
-            .take()
-            .filter(|_| scopes.sessions_read || scopes.catalog_read)
-        {
+        if let Some(after) = self.reference.take().filter(|_| scopes.sessions_read) {
             let mut stmt = conn.prepare_cached("SELECT r.owner_kind,r.owner_id,r.slot,r.blob_hash,
-                r.expires_at IS NULL AND ((?4 AND r.scope='workspace') OR (?5 AND r.scope='catalog'))
+                r.expires_at IS NULL AND r.scope='workspace'
                 AND NOT EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len)
                 FROM blob_refs r WHERE (r.owner_kind,r.owner_id,r.slot)>(?1,?2,?3)
-                ORDER BY r.owner_kind,r.owner_id,r.slot LIMIT ?6")?;
-            let mut rows = stmt.query(params![
-                after.0,
-                after.1,
-                after.2,
-                scopes.sessions_read,
-                scopes.catalog_read,
-                SCAN as i64
-            ])?;
+                ORDER BY r.owner_kind,r.owner_id,r.slot LIMIT ?4")?;
+            let mut rows = stmt.query(params![after.0, after.1, after.2, SCAN as i64])?;
             let mut pending = 0;
             for n in 1..=SCAN {
                 let Some(r) = rows.next()? else { break };
@@ -228,7 +209,7 @@ impl SyncEngine {
         conn: &Connection,
         scopes: &gov::DataScopes,
     ) -> Result<(i64, i64)> {
-        if !scopes.sessions_read && !scopes.catalog_read {
+        if !scopes.sessions_read {
             return Ok((0, 0));
         }
         static SQL: LazyLock<String> = LazyLock::new(|| {
@@ -241,13 +222,7 @@ impl SyncEngine {
             )
         });
         Ok(conn.prepare_cached(&SQL)?.query_row(
-            params![
-                crate::utc::now_ms(),
-                true,
-                scopes.sessions_read,
-                scopes.catalog_read,
-                true
-            ],
+            params![crate::utc::now_ms(), true, scopes.sessions_read, true],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     }

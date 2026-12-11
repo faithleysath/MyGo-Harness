@@ -154,72 +154,8 @@ fn lww_gov_event_wins(
     }
 }
 
-#[derive(Clone)]
-struct ProjectedExtApproval {
-    ext_id: String,
-    content_hash: String,
-    permissions: Vec<String>,
-    revoked: bool,
-    root_epoch: u64,
-    last_hlc_ts: String,
-    last_event_id: String,
-    last_is_revoke: bool,
-}
-
-impl ProjectedExtApproval {
-    fn admin_can_update(
-        &self,
-        base_root_epoch: u64,
-        hlc_ts: &str,
-        is_revoke: bool,
-        event_id: &str,
-    ) -> bool {
-        base_root_epoch >= self.root_epoch
-            && lww_gov_event_wins(
-                &self.last_hlc_ts,
-                self.last_is_revoke,
-                &self.last_event_id,
-                hlc_ts,
-                is_revoke,
-                event_id,
-            )
-    }
-}
-
-fn apply_ext_revoke(
-    ext_approvals: &mut BTreeMap<String, ProjectedExtApproval>,
-    ext_id: String,
-    content_hash: Option<String>,
-    root_epoch: Option<u64>,
-    hlc_ts: String,
-    event_id: String,
-) {
-    let prev = ext_approvals.get(&ext_id);
-    let epoch = root_epoch.unwrap_or_else(|| prev.map_or(0, |e| e.root_epoch));
-    let hash =
-        content_hash.unwrap_or_else(|| prev.map(|e| e.content_hash.clone()).unwrap_or_default());
-    ext_approvals.insert(
-        ext_id.clone(),
-        ProjectedExtApproval {
-            ext_id,
-            content_hash: hash,
-            permissions: Vec::new(),
-            revoked: true,
-            root_epoch: epoch,
-            last_hlc_ts: hlc_ts,
-            last_event_id: event_id,
-            last_is_revoke: true,
-        },
-    );
-}
-
 fn clear_gov_projections(conn: &Connection) -> Result<()> {
-    for table in [
-        "gov_admins",
-        "gov_nodes",
-        "gov_consumed_tickets",
-        "gov_ext_approvals",
-    ] {
+    for table in ["gov_admins", "gov_nodes", "gov_consumed_tickets"] {
         conn.execute(&format!("DELETE FROM {table}"), [])?;
     }
     Ok(())
@@ -268,7 +204,6 @@ pub(super) fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
 
     let mut admins: BTreeMap<String, ProjectedAdmin> = BTreeMap::new();
     let mut nodes: BTreeMap<String, ProjectedNode> = BTreeMap::new();
-    let mut ext_approvals: BTreeMap<String, ProjectedExtApproval> = BTreeMap::new();
     let mut consumed_tickets: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut last_root_seq = 0;
     let mut genesis_ok = false;
@@ -417,46 +352,6 @@ pub(super) fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                             n.set_revoked(Some(root_seq), body.hlc_ts, event_id);
                         }
                     }
-                }
-            }
-            GovAction::ExtApprove {
-                ext_id,
-                content_hash,
-                permissions,
-            } => {
-                ext_approvals.insert(
-                    ext_id.clone(),
-                    ProjectedExtApproval {
-                        ext_id,
-                        content_hash,
-                        permissions,
-                        revoked: false,
-                        root_epoch: root_seq,
-                        last_hlc_ts: body.hlc_ts,
-                        last_event_id: event_id,
-                        last_is_revoke: false,
-                    },
-                );
-            }
-            GovAction::ExtRevoke {
-                ext_id,
-                content_hash,
-                ..
-            } => {
-                let hash_matches = content_hash.as_deref().is_none_or(|h| {
-                    ext_approvals
-                        .get(&ext_id)
-                        .is_none_or(|cur| cur.content_hash == h)
-                });
-                if hash_matches {
-                    apply_ext_revoke(
-                        &mut ext_approvals,
-                        ext_id,
-                        content_hash,
-                        Some(root_seq),
-                        body.hlc_ts,
-                        event_id,
-                    );
                 }
             }
         }
@@ -609,62 +504,6 @@ pub(super) fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                 n.set_revoked(None, body.hlc_ts, event_id);
                             }
                         }
-                        GovAction::ExtApprove {
-                            ext_id,
-                            content_hash,
-                            permissions,
-                        } => {
-                            if ext_approvals.get(&ext_id).is_none_or(|cur| {
-                                cur.admin_can_update(
-                                    *base_root_epoch,
-                                    &body.hlc_ts,
-                                    false,
-                                    &event_id,
-                                )
-                            }) {
-                                let root_epoch =
-                                    ext_approvals.get(&ext_id).map_or(0, |e| e.root_epoch);
-                                ext_approvals.insert(
-                                    ext_id.clone(),
-                                    ProjectedExtApproval {
-                                        ext_id,
-                                        content_hash,
-                                        permissions,
-                                        revoked: false,
-                                        root_epoch,
-                                        last_hlc_ts: body.hlc_ts,
-                                        last_event_id: event_id,
-                                        last_is_revoke: false,
-                                    },
-                                );
-                            }
-                        }
-                        GovAction::ExtRevoke {
-                            ext_id,
-                            content_hash,
-                            ..
-                        } => {
-                            if ext_approvals.get(&ext_id).is_none_or(|cur| {
-                                content_hash
-                                    .as_deref()
-                                    .is_none_or(|h| cur.content_hash == h)
-                                    && cur.admin_can_update(
-                                        *base_root_epoch,
-                                        &body.hlc_ts,
-                                        true,
-                                        &event_id,
-                                    )
-                            }) {
-                                apply_ext_revoke(
-                                    &mut ext_approvals,
-                                    ext_id,
-                                    content_hash,
-                                    None,
-                                    body.hlc_ts,
-                                    event_id,
-                                );
-                            }
-                        }
                     }
                 }
                 SignerAuthority::EnrollmentTicket {
@@ -798,25 +637,6 @@ pub(super) fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
         )?;
         for (tid, (nid, eid)) in consumed_tickets {
             stmt.execute(params![tid, nid, eid])?;
-        }
-    }
-    {
-        let mut stmt = tx.conn.prepare_cached(
-            "INSERT INTO gov_ext_approvals(
-                ext_id, content_hash, permissions_json, revoked, last_hlc_ts, last_event_id
-             ) VALUES(?1,?2,?3,?4,?5,?6)",
-        )?;
-        for ext in ext_approvals.values() {
-            let perms_json = serde_json::to_string(&ext.permissions)
-                .map_err(|e| Error::internal(format!("serialize ext permissions failed: {e}")))?;
-            stmt.execute(params![
-                ext.ext_id,
-                ext.content_hash,
-                perms_json,
-                i64::from(ext.revoked),
-                ext.last_hlc_ts,
-                ext.last_event_id,
-            ])?;
         }
     }
 

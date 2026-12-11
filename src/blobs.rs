@@ -473,10 +473,6 @@ fn peer_scopes(
     Ok(())
 }
 
-pub(crate) fn require_catalog_read(conn: &Connection, principal: &str) -> Result<()> {
-    peer_scopes(conn, principal, |acl| acl.catalog_read)
-}
-
 pub(crate) fn require_workspace_read(conn: &Connection, principal: &str) -> Result<()> {
     peer_scopes(conn, principal, |acl| acl.sessions_read)
 }
@@ -531,8 +527,7 @@ pub fn resolve_source(
         BlobOwnerKind::InboxPart
         | BlobOwnerKind::InFlight
         | BlobOwnerKind::Plan
-        | BlobOwnerKind::Snapshot
-        | BlobOwnerKind::ExtFile => {
+        | BlobOwnerKind::Snapshot => {
             return Err(Error::forbidden("this owner is not a public media source"));
         }
         _ => {
@@ -565,9 +560,6 @@ pub fn put_ref(
                 | BlobOwnerKind::Snapshot
                 | BlobOwnerKind::Plan,
             BlobScope::Workspace
-        ) | (
-            BlobOwnerKind::ExtFile,
-            BlobScope::Catalog | BlobScope::Local
         )
     ) {
         return Err(Error::bad("invalid durable blob owner or scope"));

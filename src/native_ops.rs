@@ -10,7 +10,7 @@ use crate::{
     App,
     id::{BranchId, MessageId},
 };
-pub(crate) use internal::{dispatch_internal, internal_request};
+
 use std::{
     borrow::Cow,
     sync::{Arc, Mutex},
@@ -255,7 +255,6 @@ pub enum CapPrimitive {
     Proc,
     Mcp,
     MygoApi,
-    Ext,
 }
 
 impl CapPrimitive {
@@ -270,8 +269,6 @@ impl CapPrimitive {
             Some(Self::Mcp)
         } else if method == "mygo.request" {
             Some(Self::MygoApi)
-        } else if method.starts_with("ext.") {
-            Some(Self::Ext)
         } else {
             None
         }
@@ -284,7 +281,6 @@ impl CapPrimitive {
             Self::Proc => "proc",
             Self::Mcp => "mcp",
             Self::MygoApi => "mygo_api",
-            Self::Ext => "ext",
         }
     }
 }

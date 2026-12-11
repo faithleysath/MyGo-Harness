@@ -214,8 +214,7 @@ function sameBranch(a: BranchInfo, b: BranchInfo): boolean {
     a.updated_at === b.updated_at &&
     a.head_message_id === b.head_message_id &&
     a.heads.length === b.heads.length && a.heads.every((head, i) => head === b.heads[i]) &&
-    a.runner_node_id === b.runner_node_id &&
-    JSON.stringify(a.extensions || []) === JSON.stringify(b.extensions || [])
+    a.runner_node_id === b.runner_node_id
   );
 }
 

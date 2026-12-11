@@ -79,9 +79,6 @@ fn collect_tree_for_export(conn: &Connection, path: &str) -> Result<MountBaselin
                     "mount a physical recovered subtree separately",
                 ));
             }
-            if e.entry_type == "ext" {
-                continue;
-            }
             if !rel.split('/').all(host_name) {
                 return Err(Error::bad(
                     "VFS name has no safe native filesystem representation",

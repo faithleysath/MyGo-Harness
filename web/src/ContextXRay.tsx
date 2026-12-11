@@ -133,7 +133,7 @@ function PlanDialog({ branchId, runId, planId, onClose, onOpenBlock, onJumpToIte
         const relevant = change.branch_ids?.includes(branchId) || [change.entry_ids, change.directory_ids, change.comment_entry_ids]
           .some((ids: string[] | undefined) => ids?.some((id) => watched.has(id)));
         if (!relevant) return;
-      } else if (!["resync", "catalog.updated", "extension.updated", "extension.deleted", "skills.updated"].includes(name)) return;
+      } else if (!["resync", "catalog.updated", "skills.updated"].includes(name)) return;
       clearTimeout(timer);
       timer = setTimeout(() => { if (!writing.current) setGeneration((g) => g + 1); }, 150);
     });

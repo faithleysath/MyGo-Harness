@@ -119,7 +119,6 @@ pub struct CapPrimitives {
     pub proc: bool,
     pub mcp: bool,
     pub mygo_api: bool,
-    pub ext: bool,
 }
 
 impl CapPrimitives {
@@ -130,7 +129,6 @@ impl CapPrimitives {
             proc: true,
             mcp: true,
             mygo_api: true,
-            ext: true,
         }
     }
 
@@ -141,7 +139,6 @@ impl CapPrimitives {
             proc: true,
             mcp: true,
             mygo_api: false,
-            ext: true,
         }
     }
 
@@ -156,7 +153,6 @@ impl CapPrimitives {
             CapPrimitive::Proc => self.proc,
             CapPrimitive::Mcp => self.mcp,
             CapPrimitive::MygoApi => self.mygo_api,
-            CapPrimitive::Ext => self.ext,
         }
     }
 
@@ -167,7 +163,6 @@ impl CapPrimitives {
             proc: self.proc && other.proc,
             mcp: self.mcp && other.mcp,
             mygo_api: self.mygo_api && other.mygo_api,
-            ext: self.ext && other.ext,
         }
     }
 }
@@ -371,10 +366,9 @@ impl LocalCapCeiling {
                 "proc" => allowed.proc = false,
                 "mcp" => allowed.mcp = false,
                 "mygo_api" | "mygo" => allowed.mygo_api = false,
-                "ext" | "extensions" => allowed.ext = false,
                 other => {
                     return Err(Error::bad(format!(
-                        "unknown capability in --cap-deny: {other} (expected fs,http,proc,mcp,mygo_api,ext)"
+                        "unknown capability in --cap-deny: {other} (expected fs,http,proc,mcp,mygo_api)"
                     )));
                 }
             }

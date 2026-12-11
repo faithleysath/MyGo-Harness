@@ -175,18 +175,6 @@ async fn execute_orchestration(
     }
 }
 
-pub(crate) async fn execute_local_ext_cancellable(
-    host: &CapabilityContext,
-    op: &str,
-    args: &Value,
-) -> Result<Reply, HostError> {
-    tokio::select! {
-        biased;
-        _ = host.cancel.cancelled() => Err("cancelled".into()),
-        res = crate::extensions::execute_ext_op(&host.app, Some(host.bid), op, args) => res,
-    }
-}
-
 pub(crate) async fn execute_local_mcp_cancellable(
     host: &CapabilityContext,
     node_name: &str,
@@ -236,6 +224,5 @@ async fn dispatch_local(
         CapPrimitive::Http | CapPrimitive::MygoApi => {
             native_ops::execute_local_request_cancellable(host, op, &args, data).await
         }
-        CapPrimitive::Ext => execute_local_ext_cancellable(host, op, &args).await,
     }
 }

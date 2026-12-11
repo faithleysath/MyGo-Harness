@@ -13,7 +13,6 @@ pub(super) struct Base {
     pub inbox: Vec<InboxId>,
     pub end: i64,
     pub model_stamp: String,
-    pub extensions_stamp: String,
     pub subscriptions_stamp: String,
     pub skills_stamp: String,
     pub previous: Option<PlanId>,
@@ -22,7 +21,6 @@ pub(super) struct Base {
 pub(super) struct Baseline {
     pub base: Base,
     pub settings: Settings,
-    pub hooks: bool,
     skills: Arc<crate::vfs::SkillCatalog>,
 }
 
@@ -43,9 +41,7 @@ pub(super) fn baseline(
     let inbox = crate::store::eligible_ids(conn, bid, ceiling)?;
     let end = crate::store::max_context_position(conn, bid)?;
     if inbox.len() > 128 || end < 0 || end as usize + inbox.len() > MAX_ROWS {
-        return Err(Error::bad(
-            "model input exceeds message limit; checkpoint this branch",
-        ));
+        return Err(Error::bad("model input exceeds message limit"));
     }
     let selection = conn.prepare_cached(
         "SELECT m.id,m.provider_id,m.model_key,b.reasoning_effort,b.cache_ttl,m.max_output_tokens,
@@ -72,33 +68,9 @@ pub(super) fn baseline(
     ))?;
     let previous:Option<(PlanId,Option<i64>)>=conn.prepare_cached("SELECT plan_id,input_end_position FROM runs WHERE branch_id=? AND outcome='ok' ORDER BY id DESC LIMIT 1")?.query_row([bid],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let prev_cache_end = previous.and_then(|p| p.1).filter(|p| *p > 0 && *p <= end);
-    let mut system_prompt = crate::model::INSTRUCTIONS.to_owned();
-    let mut system_sources =
+    let system_prompt = crate::model::INSTRUCTIONS.to_owned();
+    let system_sources =
         vec![json!({"source":"builtin","offset":0,"byte_len":system_prompt.len()})];
-    let mut ext_deps = Vec::new();
-    let mut hooks = false;
-    for ext in crate::extensions::registry::resolve_branch_extensions(conn, bid, ceiling)? {
-        if let Some(prompt) = ext
-            .manifest
-            .static_system_prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if system_prompt.len() + prompt.len() + 2 > MAX_PENDING_MATERIAL {
-                return Err(Error::bad("system prompt exceeds plan budget"));
-            }
-            system_prompt.push_str("\n\n");
-            system_sources.push(json!({"source":ext.id,"content_hash":ext.actual_hash,"offset":system_prompt.len(),"byte_len":prompt.len()}));
-            system_prompt.push_str(prompt);
-        }
-        hooks |= ext.manifest.entry.hooks.is_some()
-            && (ext.has_perm("hooks.context") || ext.has_perm("hooks.lifecycle"));
-        let mut perms: Vec<_> = ext.effective_perms.into_iter().collect();
-        perms.sort_unstable();
-        ext_deps.push((ext.id, ext.actual_hash, digest(&ext.config)?, perms));
-    }
-    let extensions_stamp = digest(&ext_deps)?;
     let mut sub=conn.prepare_cached("SELECT target_kind,target_id,muted FROM branch_subscriptions WHERE branch_id=? ORDER BY target_kind,target_id LIMIT ?")?;
     let subs = sub
         .query_map(
@@ -139,13 +111,11 @@ pub(super) fn baseline(
             inbox,
             end,
             model_stamp,
-            extensions_stamp,
             subscriptions_stamp,
             skills_stamp,
             previous: previous.map(|p| p.0),
         },
         settings,
-        hooks,
         skills,
     })
 }
@@ -212,10 +182,7 @@ impl DeltaContent {
         Ok(())
     }
 
-    fn resource(
-        &mut self,
-        resource: &crate::resources::RenderedResource,
-    ) -> Result<std::ops::Range<usize>> {
+    fn resource(&mut self, resource: &crate::resources::RenderedResource) -> Result<()> {
         let mut parts = resource.content_parts();
         // The renderer supplies the leading text followed by each media's own revision handle.
         let text = parts
@@ -226,64 +193,13 @@ impl DeltaContent {
             "<context_delta entry_id=\"{}\">\n{}\n</context_delta>",
             resource.entry_id, resource.text
         ));
-        let start = self.parts.len();
-        self.extend(parts)?;
-        Ok(start..self.parts.len())
+        self.extend(parts)
     }
 }
 
-pub(super) struct Formatter {
-    span: std::ops::Range<usize>,
-    observation: usize,
-    witness: usize,
-    resource: crate::resources::RenderedResource,
-}
 pub(super) struct Materials {
     pub witnesses: Vec<Observation>,
     pub delta: Option<Delta>,
-    pub formatters: Vec<Formatter>,
-}
-
-impl Materials {
-    pub async fn evaluate(&mut self, app: &App) -> Result<()> {
-        let delta = self
-            .delta
-            .as_mut()
-            .ok_or_else(|| Error::internal("missing formatter delta"))?;
-        let content = delta
-            .payload
-            .get_mut("content")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| Error::internal("missing formatter content parts"))?;
-        let original_len = content.len();
-        let mut original = std::mem::take(content).into_iter();
-        let mut consumed = 0;
-        let mut evaluated = DeltaContent::new();
-        for f in self.formatters.drain(..) {
-            if f.span.is_empty() || f.span.start < consumed || f.span.end > original_len {
-                return Err(Error::internal("invalid formatter span"));
-            }
-            evaluated.extend(original.by_ref().take(f.span.start - consumed))?;
-            original.nth(f.span.len() - 1);
-            consumed = f.span.end;
-            let resource = crate::resources::evaluate_resource(app, f.resource)
-                .await
-                .map_err(|e| {
-                    if e.0 == StatusCode::CONFLICT {
-                        drift("extension formatter dependencies")
-                    } else {
-                        e
-                    }
-                })?;
-            evaluated.resource(&resource)?;
-            let obs = resource.observation();
-            self.witnesses[f.witness] = obs.clone();
-            delta.observations[f.observation] = obs;
-        }
-        evaluated.extend(original)?;
-        *content = evaluated.parts;
-        Ok(())
-    }
 }
 
 pub(super) fn resources(
@@ -292,8 +208,6 @@ pub(super) fn resources(
     baseline: &Baseline,
 ) -> Result<Materials> {
     let mut known = BTreeMap::new();
-    let mut fresh = std::collections::BTreeSet::new();
-    let mut formatters = Vec::new();
     let mut stmt=conn.prepare_cached("SELECT target_kind,target_id,seen_revision_id,deps_json,comments_hash FROM branch_observations o WHERE branch_id=?1 AND NOT EXISTS(SELECT 1 FROM branch_subscriptions s WHERE s.branch_id=o.branch_id AND s.target_kind=o.target_kind AND s.target_id=o.target_id AND s.muted=1) AND target_kind IN ('entry','skills_catalog') ORDER BY target_kind,target_id LIMIT 257")?;
     let mut rows = stmt.query([bid])?;
     let mut skills_seen = None;
@@ -322,20 +236,11 @@ pub(super) fn resources(
     // observation from rewinding a newer watermark when consumption finally commits.
     let mut read=conn.prepare_cached("SELECT observations_json FROM inbox WHERE branch_id=? AND id=? AND withdrawn=0 AND consumed_by_message_id IS NULL")?;
     let mut muted=conn.prepare_cached("SELECT 1 FROM branch_subscriptions WHERE branch_id=? AND target_kind='entry' AND target_id=? AND muted=1")?;
-    if let Some(head) = baseline.base.head {
-        let observed:Option<String>=conn.prepare_cached("SELECT observations_json FROM messages WHERE id=? AND kind IN ('user','tool_result')")?.query_row([head],|r|r.get(0)).optional()?;
-        if let Some(raw) = observed {
-            for obs in serde_json::from_str::<Vec<Observation>>(&raw).map_err(invalid_json)? {
-                fresh.insert(obs.target_id);
-            }
-        }
-    }
     for id in &baseline.base.inbox {
         let data: String = read.query_row((bid, id), |r| r.get(0))?;
         let observed: Vec<Observation> = serde_json::from_str(&data).map_err(invalid_json)?;
         for obs in observed {
             if obs.target_kind == "entry" && !muted.exists((bid, &obs.target_id))? {
-                fresh.insert(obs.target_id.clone());
                 known.insert(obs.target_id.clone(), Some(obs));
             }
         }
@@ -351,29 +256,13 @@ pub(super) fn resources(
         if let Some(previous) = old
             && !changed(conn, &previous)?
         {
-            let formatter = fresh.contains(&target)
-                && conn
-                    .prepare_cached(
-                        "SELECT 1 FROM entries WHERE id=? AND kind='ext' AND deleted=0",
-                    )?
-                    .exists([&target])?;
-            if !formatter {
-                witnesses.push(previous);
-                continue;
-            }
+            witnesses.push(previous);
+            continue;
         }
         let id = target.parse().map_err(Error::bad)?;
         let obs = match batch.render(conn, id) {
             Ok((rendered, observation)) => {
-                let span = content.resource(&rendered)?;
-                if rendered.status == "estimated" {
-                    formatters.push(Formatter {
-                        span,
-                        observation: observations.len(),
-                        witness: witnesses.len(),
-                        resource: rendered,
-                    });
-                }
+                content.resource(&rendered)?;
                 observation
             }
             Err(e) if e.0 == StatusCode::NOT_FOUND => {
@@ -437,7 +326,6 @@ pub(super) fn resources(
             )])),
             observations,
         }),
-        formatters,
     })
 }
 
@@ -504,7 +392,7 @@ pub(super) async fn history(
                 let payload = r.get_ref(2)?.as_str().map_err(|e| Error::internal(e.to_string()))?;
                 let len = payload.len() + 128;
                 if total + size + len > MAX_INPUT_BYTES {
-                    return Err(Error::bad("model history exceeds plan text budget; checkpoint this branch"));
+                    return Err(Error::bad("model history exceeds plan text budget"));
                 }
                 if !batch.is_empty() && size + len > 256 * 1024 {
                     break;
