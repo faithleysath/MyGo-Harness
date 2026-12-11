@@ -399,13 +399,12 @@ impl RevisionRow<'_> {
     }
 }
 
-fn append_revision(
+fn append_file_revision(
     tx: &mut DbTx<'_>,
     id: EntryId,
     parents: &[RevisionId],
-    blob: Option<&ResolvedBlobRef>,
+    blob: &ResolvedBlobRef,
     payload: &Value,
-    mime: &str,
     principal: &str,
 ) -> Result<RevisionId> {
     let rev = RevisionId::new()?;
@@ -413,24 +412,22 @@ fn append_revision(
         id: rev,
         entry: id,
         parents,
-        hash: blob.map(|b| &b.hash),
-        byte_len: blob.map_or(0, |b| b.byte_len),
-        mime,
+        hash: Some(&blob.hash),
+        byte_len: blob.byte_len,
+        mime: &blob.mime_type,
         payload: &payload.to_string(),
         author: principal,
         created_at: crate::utc::now_ms(),
     }
     .append(tx)?;
-    if let Some(blob) = blob {
-        blobs::put_ref(
-            tx,
-            BlobOwnerKind::Revision,
-            rev.as_str(),
-            "",
-            blob,
-            BlobScope::Workspace,
-        )?;
-    }
+    blobs::put_ref(
+        tx,
+        BlobOwnerKind::Revision,
+        rev.as_str(),
+        "",
+        blob,
+        BlobScope::Workspace,
+    )?;
     tx.stage_graph();
     Ok(rev)
 }
@@ -515,13 +512,12 @@ fn write_file_from_source_as(
         filename: name,
         ..source.clone()
     };
-    let new_revision = append_revision(
+    let new_revision = append_file_revision(
         tx,
         loc.id().unwrap(),
         parents,
-        Some(&reference),
+        &reference,
         &json!({}),
-        &reference.mime_type,
         principal,
     )?;
     Ok(WrittenFile {
@@ -755,6 +751,10 @@ pub fn remove(tx: &mut DbTx<'_>, raw: &str, recursive: bool) -> Result<usize> {
             }
         }
     }
+    retire_entries(tx, &targets)
+}
+
+fn retire_entries(tx: &mut DbTx<'_>, targets: &[EntryId]) -> Result<usize> {
     let ts = tx.tick_hlc()?;
     let count=tx.prepare_cached("UPDATE entries SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3) WHERE id IN (SELECT value FROM json_each(?1)) AND deleted=0")?
         .execute(params![json!(targets),ts,crate::utc::now_ms()])?;
@@ -788,16 +788,17 @@ pub fn move_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize> {
     Ok(count)
 }
 
-pub fn copy_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize> {
-    copy_tree_as(tx, from, to, crate::principal::LOCAL_PRINCIPAL)
-}
-
-fn copy_tree_as(tx: &mut DbTx<'_>, from: &str, to: &str, principal: &str) -> Result<usize> {
+pub(crate) fn copy_tree_as(
+    tx: &mut DbTx<'_>,
+    from: &str,
+    to: &str,
+    principal: &str,
+) -> Result<usize> {
     blobs::require_workspace_read(tx, principal)?;
     blobs::require_workspace_write(tx, principal)?;
     let from = normalize_path(from)?;
     let to = normalize_path(to)?;
     destination(tx, &from, &to)?;
     let manifest = snapshot::freeze(tx.conn, &from, false)?;
-    snapshot::apply(tx, &manifest, &to, false, principal)
+    snapshot::apply(tx, &manifest, &to, snapshot::Destination::Vacant, principal)
 }

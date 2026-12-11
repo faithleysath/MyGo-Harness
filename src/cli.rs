@@ -262,6 +262,14 @@ impl<I: Iterator<Item = OsString>> CliArgs<I> {
     }
 }
 
+pub(crate) fn nonempty(value: String, error: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err(error.to_owned())
+    } else {
+        Ok(value)
+    }
+}
+
 pub(crate) fn parse() -> std::result::Result<Cli, String> {
     let mut args = std::env::args_os().skip(1);
     let Some(command) = args.next() else {

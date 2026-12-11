@@ -41,11 +41,10 @@ impl ConnectArgs {
     ) -> Result<bool, String> {
         match flag {
             "--url" => {
-                let v = args.take_str(inline, flag)?;
-                if v.trim().is_empty() {
-                    return Err("--url requires a base URL".into());
-                }
-                self.url = Some(v);
+                self.url = Some(crate::cli::nonempty(
+                    args.take_str(inline, flag)?,
+                    "--url requires a base URL",
+                )?);
                 Ok(true)
             }
             "--token" => {

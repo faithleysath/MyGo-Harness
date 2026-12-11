@@ -657,9 +657,7 @@ async fn restore(
             .path
     };
     Ok(Json(
-        snapshot::materialize(&app, id, path.as_deref(), true, &actor.0)
-            .await?
-            .0,
+        restore_snapshot(&app, path.as_deref(), id, &actor.0).await?,
     ))
 }
 #[derive(Deserialize)]
@@ -674,9 +672,7 @@ async fn fork(
     Json(req): Json<ForkReq>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let dest = normalize_path(&req.dest_path)?;
-    let count = snapshot::materialize(&app, id, Some(&dest), false, &actor.0)
-        .await?
-        .1;
+    let count = fork_snapshot(&app, id, &dest, &actor.0).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"snapshot_id":id,"dest_path":dest,"count":count})),

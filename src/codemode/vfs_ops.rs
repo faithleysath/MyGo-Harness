@@ -393,7 +393,7 @@ async fn dispatch(
                         let n = if moving {
                             vfs::move_tree(tx, &from, &to)?
                         } else {
-                            vfs::copy_tree(tx, &from, &to)?
+                            vfs::copy_tree_as(tx, &from, &to, crate::principal::LOCAL_PRINCIPAL)?
                         };
                         Ok((n, from, to))
                     },
@@ -433,13 +433,15 @@ async fn dispatch(
             let id: SnapshotId = parse_id(req_str(&args, "snapshotId")?, "snapshotId")?;
             if op == "vfs.restore" {
                 return json_reply(
-                    vfs::restore_snapshot(app, None, id)
+                    vfs::restore_snapshot(app, None, id, crate::principal::LOCAL_PRINCIPAL)
                         .await
                         .map_err(api_error)?,
                 );
             }
             let path = req_str(&args, "destPath")?;
-            let count = vfs::fork_snapshot(app, id, path).await.map_err(api_error)?;
+            let count = vfs::fork_snapshot(app, id, path, crate::principal::LOCAL_PRINCIPAL)
+                .await
+                .map_err(api_error)?;
             Ok(Reply::value(
                 json!({"snapshot_id":id,"dest_path":path,"count":count}),
             ))

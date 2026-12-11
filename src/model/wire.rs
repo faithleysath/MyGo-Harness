@@ -1,8 +1,7 @@
 use super::{
-    messages::{Messages, event_label, external_event_label, wire_call_id},
+    messages::{Messages, input_label, wire_call_id},
     parts::parts,
 };
-use crate::media::at_part;
 use crate::principal::BlobOwnerKind;
 use crate::{
     Error, Result,
@@ -154,59 +153,43 @@ impl Page {
         kind: &str,
         payload: Value,
     ) -> Result<()> {
-        let (label, content) = match kind {
-            "tool_result" => {
-                let id = payload["call_id"]
-                    .as_str()
-                    .ok_or_else(|| Error::bad("missing tool result call_id"))?;
-                self.json
-                    .extend_from_slice(br#"{"type":"function_call_output","call_id":"#);
-                self.value(wire_call_id(Protocol::OpenaiResponses, id).as_ref())?;
-                self.json.extend_from_slice(br#","output":"#);
-                if payload["output"].is_string() {
-                    self.value(&payload["output"])?;
-                } else {
-                    self.responses_parts(conn, modalities, &payload["output"], None)?;
-                }
-                self.json.push(b'}');
-                return Ok(());
+        if kind == "tool_result" {
+            let id = payload["call_id"]
+                .as_str()
+                .ok_or_else(|| Error::bad("missing tool result call_id"))?;
+            self.json
+                .extend_from_slice(br#"{"type":"function_call_output","call_id":"#);
+            self.value(wire_call_id(Protocol::OpenaiResponses, id).as_ref())?;
+            self.json.extend_from_slice(br#","output":"#);
+            if payload["output"].is_string() {
+                self.value(&payload["output"])?;
+            } else {
+                self.content_array(
+                    conn,
+                    Protocol::OpenaiResponses,
+                    modalities,
+                    parts(&payload["output"])?,
+                    None,
+                )?;
             }
-            "codemode_event" => (Some(event_label(&payload)?), &payload["content"]),
-            "external_event" => (Some(external_event_label(&payload)?), &payload["content"]),
-            _ => (None, &payload["content"]),
-        };
+            self.json.push(b'}');
+            return Ok(());
+        }
+        let label = input_label(kind, &payload)?;
+        let content = &payload["content"];
         self.json.extend_from_slice(br#"{"role":"user","content":"#);
         if label.is_none() && content.is_string() {
             self.value(content)?;
         } else {
-            self.responses_parts(conn, modalities, content, label.as_deref())?;
+            self.content_array(
+                conn,
+                Protocol::OpenaiResponses,
+                modalities,
+                parts(content)?,
+                label.as_deref(),
+            )?;
         }
         self.json.push(b'}');
-        Ok(())
-    }
-    fn responses_parts(
-        &mut self,
-        conn: &MediaInputs,
-        modalities: &Value,
-        content: &Value,
-        label: Option<&str>,
-    ) -> Result<()> {
-        self.json.push(b'[');
-        if let Some(label) = label {
-            self.protocol_text_block(Protocol::OpenaiResponses, label)?;
-        }
-        for (i, part) in parts(content)?.iter().enumerate() {
-            if i > 0 || label.is_some() {
-                self.json.push(b',');
-            }
-            if let Some(s) = super::parts::text(part) {
-                self.protocol_text_block(Protocol::OpenaiResponses, s)?;
-            } else {
-                self.part(conn, Protocol::OpenaiResponses, modalities, part)
-                    .map_err(|e| at_part(i, e))?;
-            }
-        }
-        self.json.push(b']');
         Ok(())
     }
     fn responses(

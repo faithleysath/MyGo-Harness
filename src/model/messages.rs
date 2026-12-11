@@ -32,7 +32,7 @@ pub(super) struct Messages {
     chat_text: bool,
 }
 
-pub(super) fn event_label(payload: &Value) -> Result<String> {
+fn event_label(payload: &Value) -> Result<String> {
     Ok(format!(
         "Codemode {} event from {} (sequence {}).",
         field(payload, "event")?,
@@ -43,7 +43,7 @@ pub(super) fn event_label(payload: &Value) -> Result<String> {
     ))
 }
 
-pub(super) fn external_event_label(payload: &Value) -> Result<String> {
+fn external_event_label(payload: &Value) -> Result<String> {
     let source = field(payload, "source")?;
     let event_type = field(payload, "event_type")?;
     if let Some(group) = payload
@@ -58,6 +58,14 @@ pub(super) fn external_event_label(payload: &Value) -> Result<String> {
         Ok(format!(
             "External event [source={source}, type={event_type}]."
         ))
+    }
+}
+
+pub(super) fn input_label(kind: &str, payload: &Value) -> Result<Option<String>> {
+    match kind {
+        "codemode_event" => event_label(payload).map(Some),
+        "external_event" => external_event_label(payload).map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -130,7 +138,7 @@ impl Page {
         Ok(())
     }
 
-    fn content_array(
+    pub(super) fn content_array(
         &mut self,
         inputs: &MediaInputs,
         protocol: Protocol,
@@ -140,7 +148,7 @@ impl Page {
     ) -> Result<()> {
         self.json.push(b'[');
         if let Some(label) = label {
-            self.text_block(label)?;
+            self.protocol_text_block(protocol, label)?;
         }
         for (i, part) in content.iter().enumerate() {
             if i > 0 || label.is_some() {
@@ -290,12 +298,8 @@ impl Messages {
     ) -> Result<()> {
         let chat = matches!(self.protocol, Protocol::OpenaiChat);
         match kind {
-            "user" | "codemode_event" | "external_event" => {
-                let label = match kind {
-                    "codemode_event" => Some(event_label(payload)?),
-                    "external_event" => Some(external_event_label(payload)?),
-                    _ => None,
-                };
+            "user" | "context_delta" | "codemode_event" | "external_event" => {
+                let label = input_label(kind, payload)?;
                 let before = page.json.len();
                 self.user(
                     page,
@@ -304,13 +308,6 @@ impl Messages {
                     parts(&payload["content"])?,
                     label.as_deref(),
                 )?;
-                if mark_cache && !chat {
-                    mark_ephemeral_cache(page, before, cache_ttl);
-                }
-            }
-            "context_delta" => {
-                let before = page.json.len();
-                self.user(page, inputs, modalities, parts(&payload["content"])?, None)?;
                 if mark_cache && !chat {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }

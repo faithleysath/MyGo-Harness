@@ -487,15 +487,7 @@ fn apply_scan(
                 }
                 fresh.mime_type = old.mime.clone();
                 fresh.filename.clone_from(&live.name);
-                append_revision(
-                    tx,
-                    old.id,
-                    &[base],
-                    Some(&fresh),
-                    &json!({}),
-                    &fresh.mime_type,
-                    author,
-                )?;
+                append_file_revision(tx, old.id, &[base], &fresh, &json!({}), author)?;
                 out.written += 1;
             }
         } else {
@@ -508,15 +500,7 @@ fn apply_scan(
                 out.conflicts += 1;
             }
             let id = insert_entry(tx, parent, name, "file", &fresh.mime_type, &json!({}))?;
-            append_revision(
-                tx,
-                id,
-                &[],
-                Some(&fresh),
-                &json!({}),
-                &fresh.mime_type,
-                author,
-            )?;
+            append_file_revision(tx, id, &[], &fresh, &json!({}), author)?;
             out.written += 1;
         }
     }

@@ -106,21 +106,16 @@ impl Block {
                 item["protocol"] = protocol.as_str().into();
                 return Ok(Some(item));
             }
-            Kind::Tool { id, name } => {
-                let id = if id.is_empty() && truncated {
-                    format!("trunc_{index}")
-                } else if id.is_empty() {
+            Kind::Tool { mut id, mut name } => {
+                if !truncated && (id.is_empty() || name.is_empty()) {
                     return Err(fatal("incomplete tool call ID or name"));
-                } else {
-                    id
-                };
-                let name = if name.is_empty() && truncated {
-                    "codemode".to_owned()
-                } else if name.is_empty() {
-                    return Err(fatal("incomplete tool call ID or name"));
-                } else {
-                    name
-                };
+                }
+                if id.is_empty() {
+                    id = format!("trunc_{index}");
+                }
+                if name.is_empty() {
+                    name.push_str("codemode");
+                }
                 let arguments = if truncated {
                     let valid_obj =
                         serde_json::from_str::<Value>(&self.content).is_ok_and(|v| v.is_object());
@@ -264,33 +259,32 @@ impl Decoder {
     }
 
     pub(super) fn take_items(&mut self) -> Result<(Vec<(usize, Value)>, bool)> {
-        let truncated = match &self.state {
-            State::Chat(chat) => chat.truncated,
-            State::Messages(messages) => messages.truncated,
+        let (protocol, truncated, limit_error) = match &self.state {
+            State::Chat(chat) => (
+                Protocol::OpenaiChat,
+                chat.truncated,
+                "chat completion reached its token limit",
+            ),
+            State::Messages(messages) => (
+                Protocol::AnthropicMessages,
+                messages.truncated,
+                "Anthropic response reached max_tokens limit",
+            ),
         };
-        let has_tools = self
-            .drafts
-            .blocks
-            .iter()
-            .any(|block| matches!(block.kind, Kind::Tool { .. }));
-        if truncated && !has_tools {
-            return Err(fatal(match self.state {
-                State::Chat(_) => "chat completion reached its token limit",
-                State::Messages(_) => "Anthropic response reached max_tokens limit",
-            }));
+        let blocks = &self.drafts.blocks;
+        if truncated
+            && !blocks
+                .iter()
+                .any(|block| matches!(block.kind, Kind::Tool { .. }))
+        {
+            return Err(fatal(limit_error));
         }
-        if !self
-            .drafts
-            .blocks
+        if !blocks
             .iter()
             .any(|block| matches!(block.kind, Kind::Text | Kind::Refusal | Kind::Tool { .. }))
         {
             return Err(fatal("model completed without an answer or tool call"));
         }
-        let protocol = match self.state {
-            State::Chat(_) => Protocol::OpenaiChat,
-            State::Messages(_) => Protocol::AnthropicMessages,
-        };
         let mut items = std::mem::take(&mut self.drafts.blocks)
             .into_iter()
             .enumerate()

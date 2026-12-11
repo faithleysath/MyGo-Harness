@@ -127,19 +127,19 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
-            "-b" | "--branch" => {
-                let v = iter.take_str(inline, flag)?;
-                if v.trim().is_empty() {
-                    return Err("--branch requires a non-empty branch ID".into());
-                }
-                options.branch = Some(v);
-            }
-            "-m" | "--model" => {
-                let v = iter.take_str(inline, flag)?;
-                if v.trim().is_empty() {
-                    return Err("--model requires a model ID or model_key".into());
-                }
-                options.model = Some(v);
+            "-b" | "--branch" | "-m" | "--model" | "--node" => {
+                let (slot, error) = match flag {
+                    "-b" | "--branch" => (
+                        &mut options.branch,
+                        "--branch requires a non-empty branch ID",
+                    ),
+                    "-m" | "--model" => (
+                        &mut options.model,
+                        "--model requires a model ID or model_key",
+                    ),
+                    _ => (&mut options.node, "--node requires a node ID or name"),
+                };
+                *slot = Some(crate::cli::nonempty(iter.take_str(inline, flag)?, error)?);
             }
             "--reasoning" => {
                 options.reasoning = Some(iter.take_str(inline, flag)?);
@@ -153,13 +153,6 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             }
             "--title" => {
                 options.title = Some(iter.take_str(inline, flag)?);
-            }
-            "--node" => {
-                let v = iter.take_str(inline, flag)?;
-                if v.trim().is_empty() {
-                    return Err("--node requires a node ID or name".into());
-                }
-                options.node = Some(v);
             }
             "--timeout" => {
                 let raw_secs = iter.take_str(inline, flag)?;

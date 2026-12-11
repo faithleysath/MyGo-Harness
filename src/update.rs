@@ -307,7 +307,20 @@ fn extract_dmg_binary(dmg: &Path, dir: &Path) -> io::Result<tempfile::NamedTempF
         )));
     }
     let _detach = DetachGuard(mount.path().to_path_buf());
-    let mut src = fs::File::open(mount.path().join("mygo"))?;
+    stage_archive_file(&mount.path().join("mygo"), dir)
+}
+
+fn stage_archive_file(path: &Path, dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "release archive did not contain a regular {} binary",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+        ));
+    }
+    let mut src = fs::File::open(path)?;
     let mut dst = tempfile::Builder::new()
         .prefix(".mygo-update-")
         .suffix(".exe")
@@ -341,20 +354,7 @@ fn extract_tar_gz_binary(archive: &Path, dir: &Path) -> io::Result<tempfile::Nam
             "failed to extract Linux release archive ({status})"
         )));
     }
-    let path = extract.path().join("mygo");
-    if !fs::symlink_metadata(&path)?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "release archive did not contain a regular mygo binary",
-        ));
-    }
-    let mut src = fs::File::open(&path)?;
-    let mut dst = tempfile::Builder::new()
-        .prefix(".mygo-update-")
-        .suffix(".exe")
-        .tempfile_in(dir)?;
-    io::copy(&mut src, dst.as_file_mut())?;
-    Ok(dst)
+    stage_archive_file(&extract.path().join("mygo"), dir)
 }
 
 #[cfg(windows)]
@@ -399,20 +399,7 @@ fn extract_zip_binary(archive: &Path, dir: &Path) -> io::Result<tempfile::NamedT
             "failed to extract Windows release archive ({status})"
         )));
     }
-    let path = extract.path().join("mygo.exe");
-    if !fs::symlink_metadata(&path)?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "release archive did not contain a regular mygo.exe binary",
-        ));
-    }
-    let mut src = fs::File::open(&path)?;
-    let mut dst = tempfile::Builder::new()
-        .prefix(".mygo-update-")
-        .suffix(".exe")
-        .tempfile_in(dir)?;
-    io::copy(&mut src, dst.as_file_mut())?;
-    Ok(dst)
+    stage_archive_file(&extract.path().join("mygo.exe"), dir)
 }
 
 pub(crate) fn work_dir(dest: &Path) -> io::Result<PathBuf> {
@@ -661,62 +648,48 @@ fn install_extracted_binary(
 ) -> io::Result<()> {
     let archive = file.into_temp_path();
     #[cfg(target_os = "macos")]
+    let extracted = extract_dmg_binary(&archive, dir)?;
+    #[cfg(target_os = "linux")]
+    let extracted = extract_tar_gz_binary(&archive, dir)?;
+    #[cfg(windows)]
+    let extracted = extract_zip_binary(&archive, dir)?;
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let extracted = extract_dmg_binary(&archive, dir)?;
         extracted
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o755))?;
-        extracted.as_file().sync_all()?;
-        if let Some(bundle) = crate::macos::bundle::app_bundle_from_executable(dest) {
-            let scope = if crate::macos::bundle::app_bundle_path(Scope::System)
-                .is_ok_and(|p| p == bundle)
-            {
+    }
+    extracted.as_file().sync_all()?;
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = crate::macos::bundle::app_bundle_from_executable(dest) {
+        let scope =
+            if crate::macos::bundle::app_bundle_path(Scope::System).is_ok_and(|p| p == bundle) {
                 Scope::System
             } else {
                 Scope::User
             };
-            let verify = |staged_bin: &Path| verify_staged_binary(staged_bin, version);
-            crate::macos::bundle::install_bundle_from_binary_with_options(
-                scope,
-                extracted.path(),
-                version,
-                crate::macos::bundle::BundleSignPolicy::UpdatePreserve,
-                keep_prev,
-                Some(&verify),
-            )?;
-        } else {
-            verify_staged_binary(extracted.path(), version)?;
-            if let Some(prev) = keep_prev {
-                save_file_backup(dest, prev)?;
-            }
-            extracted.persist(dest).map_err(|e| e.error)?;
-        }
+        let verify = |staged_bin: &Path| verify_staged_binary(staged_bin, version);
+        crate::macos::bundle::install_bundle_from_binary_with_options(
+            scope,
+            extracted.path(),
+            version,
+            crate::macos::bundle::BundleSignPolicy::UpdatePreserve,
+            keep_prev,
+            Some(&verify),
+        )?;
+        return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let extracted = extract_tar_gz_binary(&archive, dir)?;
-        extracted
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
-        extracted.as_file().sync_all()?;
-        verify_staged_binary(extracted.path(), version)?;
-        if let Some(prev) = keep_prev {
-            save_file_backup(dest, prev)?;
-        }
-        extracted.persist(dest).map_err(|e| e.error)?;
+    let staged = extracted.into_temp_path();
+    verify_staged_binary(&staged, version)?;
+    if let Some(prev) = keep_prev {
+        save_file_backup(dest, prev)?;
     }
+    #[cfg(unix)]
+    staged.persist(dest).map_err(|e| e.error)?;
     #[cfg(windows)]
     {
-        let extracted = extract_zip_binary(&archive, dir)?;
-        extracted.as_file().sync_all()?;
-        let temp = extracted.into_temp_path();
-        verify_staged_binary(&temp, version)?;
-        if let Some(prev) = keep_prev {
-            save_file_backup(dest, prev)?;
-        }
-        crate::install::replace_binary(&temp, dest)?;
+        crate::install::replace_binary(&staged, dest)?;
         crate::launcher::notify_updated();
     }
     Ok(())

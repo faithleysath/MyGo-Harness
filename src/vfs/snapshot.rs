@@ -352,26 +352,38 @@ pub async fn get_snapshot(app: &App, id: SnapshotId, principal: &str) -> Result<
     .map_err(|e| Error::internal(e.to_string()))?
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Destination {
+    Vacant,
+    Replace,
+}
+
 pub(super) fn apply(
     tx: &mut DbTx<'_>,
     entries: &[SnapshotEntry],
     dest: &str,
-    replace: bool,
+    destination: Destination,
     principal: &str,
 ) -> Result<usize> {
-    let mut wanted = BTreeMap::new();
-    for e in entries {
-        let path = if e.path.is_empty() {
-            dest.to_owned()
-        } else {
-            normalize_path(&join(dest, &e.path))?
-        };
-        wanted.insert(path, e.kind.as_str());
-    }
+    let paths = entries
+        .iter()
+        .map(|e| {
+            if e.path.is_empty() {
+                Ok(dest.to_owned())
+            } else {
+                normalize_path(&join(dest, &e.path))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
     if let Some(root) = stat(tx.conn, dest)? {
-        if !replace {
+        if destination == Destination::Vacant {
             return Err(Error::conflict("destination already exists"));
         }
+        let wanted: BTreeMap<_, _> = paths
+            .iter()
+            .zip(entries)
+            .map(|(p, e)| (p, e.kind.as_str()))
+            .collect();
         let children = if root.entry_type == "dir" {
             list(tx.conn, dest, true)?
         } else {
@@ -386,18 +398,11 @@ pub(super) fn apply(
             }
         }
         if !retire.is_empty() {
-            let ts = tx.tick_hlc()?;
-            tx.prepare_cached("UPDATE entries SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3) WHERE id IN (SELECT value FROM json_each(?1)) AND deleted=0")?.execute(params![json!(retire),ts,crate::utc::now_ms()])?;
-            tx.stage_graph();
+            retire_entries(tx, &retire)?;
         }
     }
     let mut created = HashMap::new();
-    for e in entries {
-        let path = if e.path.is_empty() {
-            dest.to_owned()
-        } else {
-            join(dest, &e.path)
-        };
+    for (e, path) in entries.iter().zip(paths) {
         let old = stat(tx.conn, &path)?;
         let loc = if let Some(ref existing) = old {
             if existing.entry_type != e.kind {
@@ -442,17 +447,15 @@ pub(super) fn apply(
                     continue;
                 }
             }
-            let mut b = entry_ref(e)?;
-            if let Some(blob) = &mut b {
-                blob.filename = base_name(&path);
-            }
-            append_revision(
+            let mut blob =
+                entry_ref(e)?.ok_or_else(|| Error::conflict("file revision has no source"))?;
+            blob.filename = base_name(&path);
+            append_file_revision(
                 tx,
                 id,
                 old.as_ref().map_or(&[], |o| o.heads.as_slice()),
-                b.as_ref(),
+                &blob,
                 &e.payload_json,
-                &e.mime_type,
                 principal,
             )?;
         }
@@ -460,11 +463,11 @@ pub(super) fn apply(
     Ok(entries.len())
 }
 
-pub(super) async fn materialize(
+async fn materialize(
     app: &App,
     id: SnapshotId,
     dest: Option<&str>,
-    replace: bool,
+    destination: Destination,
     principal: &str,
 ) -> Result<(VfsSnapshotView, usize)> {
     let view = get_snapshot(app, id, principal).await?;
@@ -506,13 +509,13 @@ pub(super) async fn materialize(
                         }
                     }
                 }
-                let count = apply(tx, entries, &path, replace, &principal)?;
+                let count = apply(tx, entries, &path, destination, &principal)?;
                 Ok((view, count, path))
             },
             move |s, (v, n, path)| {
                 s.publish_global(
                     "vfs.updated",
-                    json!({"path":path,"op":if replace {"restore"}else{"fork"},"snapshot_id":v.id}),
+                    json!({"path":path,"op":if destination == Destination::Replace {"restore"}else{"fork"},"snapshot_id":v.id}),
                 );
                 if path == "/" || path == "/skills" || path.starts_with("/skills/") {
                     s.publish_global("skills.updated", json!({"path":path}));
@@ -527,21 +530,21 @@ pub async fn restore_snapshot(
     app: &App,
     dest: Option<&str>,
     id: SnapshotId,
+    principal: &str,
 ) -> Result<VfsSnapshotView> {
-    Ok(
-        materialize(app, id, dest, true, crate::principal::LOCAL_PRINCIPAL)
-            .await?
-            .0,
-    )
+    Ok(materialize(app, id, dest, Destination::Replace, principal)
+        .await?
+        .0)
 }
-pub async fn fork_snapshot(app: &App, id: SnapshotId, dest: &str) -> Result<usize> {
-    Ok(materialize(
-        app,
-        id,
-        Some(dest),
-        false,
-        crate::principal::LOCAL_PRINCIPAL,
+pub async fn fork_snapshot(
+    app: &App,
+    id: SnapshotId,
+    dest: &str,
+    principal: &str,
+) -> Result<usize> {
+    Ok(
+        materialize(app, id, Some(dest), Destination::Vacant, principal)
+            .await?
+            .1,
     )
-    .await?
-    .1)
 }
