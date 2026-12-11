@@ -1,7 +1,9 @@
+mod counts;
 mod history;
 mod inbox;
 mod sentinel;
 mod tools;
+pub(crate) use counts::logical_counts;
 mod workspace;
 
 pub use history::*;
@@ -12,7 +14,6 @@ pub(crate) use workspace::commit_cursor;
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
     fs::OpenOptions,
     ops::Deref,
     path::{Path, PathBuf},
@@ -39,7 +40,6 @@ use crate::{
     },
     events::Hub,
     id::{BranchId, HistoryId, MessageId, ModelId},
-    media::ValidationCache,
 };
 
 // Explicit write context passed to every mutation on the dedicated SQLite thread.
@@ -52,7 +52,6 @@ pub struct DbTx<'a> {
     pub hlc: &'a mut HlcClock,
     pub staged: &'a mut StagedSignals,
     pub(crate) skill_cache: &'a crate::vfs::SkillCache,
-    pub validation_cache: &'a mut ValidationCache,
 }
 
 impl Deref for DbTx<'_> {
@@ -106,10 +105,6 @@ impl DbTx<'_> {
         self.staged.stage_peers_changed();
     }
 
-    pub fn invalidate_validation(&mut self, bid: BranchId) {
-        self.validation_cache.invalidate(bid);
-    }
-
     pub fn savepoint<T>(
         &mut self,
         name: &str,
@@ -126,7 +121,6 @@ impl DbTx<'_> {
                 hlc: self.hlc,
                 staged: &mut child_staged,
                 skill_cache: self.skill_cache,
-                validation_cache: self.validation_cache,
             };
             f(&mut child)
         }
@@ -141,7 +135,6 @@ impl DbTx<'_> {
             }
             Err(err) => {
                 self.hlc.invalidate_persisted();
-                self.validation_cache.clear();
                 self.conn
                     .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"))?;
                 Err(err)
@@ -299,6 +292,9 @@ pub struct PendingWake {
     pub again: bool,
 }
 
+mod runtime;
+use runtime::RuntimeState;
+
 pub struct Store {
     pub conn: Connection,
     db_path: PathBuf,
@@ -308,23 +304,13 @@ pub struct Store {
     node_key: Arc<MlDsaKeyPair>,
     pub hlc: HlcClock,
     pub(crate) skill_cache: crate::vfs::SkillCache,
-    pub validation_cache: ValidationCache,
     pub presence: Arc<PresenceState>,
-    pub pending_wakes: HashMap<BranchId, PendingWake>,
-    pub active: HashMap<BranchId, Control>,
-    pub tasks: HashMap<MessageId, crate::codemode::Task>,
-    pub task_counts: HashMap<BranchId, usize>,
-    pub mcp: crate::mcp::Connections,
-    pub wake_sequences: BTreeMap<BranchId, watch::Sender<u64>>,
-    wake_cleanup_after: Option<BranchId>,
     pub has_octet_length: bool,
-    pub runtime_counts: Option<(u64, i64, crate::observability::LogicalCounts)>,
-    pub branch_run_gen: HashMap<BranchId, u64>,
-    pub branch_reset_gen: HashMap<BranchId, u64>,
+    runtime_counts: Option<(u64, i64, counts::LogicalCounts)>,
     pub streams: Hub,
     workspace_watch: workspace::Watch,
     pub sync_tx: Arc<ClusterSignal>,
-    pub closing: bool,
+    pub(crate) runtime: RuntimeState,
 }
 
 impl Db {
@@ -398,7 +384,6 @@ impl Db {
         presence.set_has_null_attachments(crate::blobs::has_missing_blobs(&tx)?);
         let mut startup_staged = StagedSignals::default();
         let skill_cache = crate::vfs::SkillCache::install(&tx)?;
-        let mut validation_cache = ValidationCache::default();
         {
             let mut db_tx = DbTx {
                 conn: &tx,
@@ -408,7 +393,6 @@ impl Db {
                 hlc: &mut hlc,
                 staged: &mut startup_staged,
                 skill_cache: &skill_cache,
-                validation_cache: &mut validation_cache,
             };
             let now = crate::utc::now_ms();
             loop {
@@ -467,6 +451,7 @@ impl Db {
             .spawn(move || {
                 let _entered = runtime.enter();
                 let mut store = Store {
+                    runtime: RuntimeState::default(),
                     conn,
                     db_path: store_db_path,
                     last_marked_changes,
@@ -474,24 +459,13 @@ impl Db {
                     ceiling,
                     node_key: store_key,
                     hlc,
-                    validation_cache,
                     skill_cache,
                     presence,
-                    pending_wakes: HashMap::new(),
-                    active: HashMap::new(),
-                    tasks: HashMap::new(),
-                    task_counts: HashMap::new(),
-                    mcp: Default::default(),
-                    wake_sequences: BTreeMap::new(),
-                    wake_cleanup_after: None,
                     has_octet_length,
                     runtime_counts: None,
-                    branch_run_gen: HashMap::new(),
-                    branch_reset_gen: HashMap::new(),
                     streams,
                     workspace_watch: Default::default(),
                     sync_tx,
-                    closing: false,
                 };
                 let mut next = None;
                 let mut batch = Vec::new();
@@ -708,7 +682,6 @@ impl Store {
             hlc: &mut self.hlc,
             staged: &mut staged,
             skill_cache: &self.skill_cache,
-            validation_cache: &mut self.validation_cache,
         });
         result
             .and_then(|value| {
@@ -720,13 +693,12 @@ impl Store {
             })
             .inspect_err(|_| {
                 self.hlc.invalidate_persisted();
-                self.validation_cache.clear();
             })
     }
 
     pub fn is_local_busy(&self, bid: BranchId) -> bool {
-        self.active.contains_key(&bid)
-            || self.pending_wakes.contains_key(&bid)
+        self.runtime.active.contains_key(&bid)
+            || self.runtime.pending_wakes.contains_key(&bid)
             || crate::codemode::has_branch_tasks(self, bid)
     }
 
@@ -737,15 +709,15 @@ impl Store {
         ticket: HistoryId,
         source: WakeSource,
     ) {
-        if self.closing
-            || self.active.contains_key(&bid)
+        if self.runtime.closing
+            || self.runtime.active.contains_key(&bid)
             || self.presence.remote_owner(bid).is_some()
             || matches!(source, WakeSource::Inbox)
                 && !branch(&self.conn, bid).is_ok_and(|b| b.status == BranchStatus::Idle)
         {
             return;
         }
-        match self.pending_wakes.entry(bid) {
+        match self.runtime.pending_wakes.entry(bid) {
             std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().again = true,
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(PendingWake {
@@ -787,19 +759,29 @@ impl Store {
     }
 
     pub fn bump_run_gen(&mut self, bid: BranchId) -> u64 {
-        let next = self.branch_run_gen.get(&bid).copied().unwrap_or(0) + 1;
-        self.branch_run_gen.insert(bid, next);
+        let next = self.runtime.branch_run_gen.get(&bid).copied().unwrap_or(0) + 1;
+        self.runtime.branch_run_gen.insert(bid, next);
         next
     }
 
     pub fn bump_reset_gen(&mut self, bid: BranchId) -> u64 {
-        let next = self.branch_reset_gen.get(&bid).copied().unwrap_or(0) + 1;
-        self.branch_reset_gen.insert(bid, next);
+        let next = self
+            .runtime
+            .branch_reset_gen
+            .get(&bid)
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        self.runtime.branch_reset_gen.insert(bid, next);
         next
     }
 
     pub fn reset_gen(&self, bid: BranchId) -> u64 {
-        self.branch_reset_gen.get(&bid).copied().unwrap_or(0)
+        self.runtime
+            .branch_reset_gen
+            .get(&bid)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn view_token(&self, bid: BranchId) -> String {
@@ -817,17 +799,16 @@ impl Store {
         let mut pending = batch.drain(..);
         let mut batch_staged = StagedSignals::default();
         let committed = (|| -> Result<()> {
-            if starting && self.closing {
+            if starting && self.runtime.closing {
                 return Err(Error::new(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     "shutting down".into(),
                 ));
             }
-            let active_map = &self.active;
+            let active_map = &self.runtime.active;
             let local_node_id = self.local_node_id.as_str();
             let ceiling = &self.ceiling;
             let hlc = &mut self.hlc;
-            let validation_cache = &mut self.validation_cache;
             let mut tx = self.conn.transaction()?;
             for write in pending.by_ref() {
                 if let Some((bid, expected_gen)) = write.expected_run_gen {
@@ -846,7 +827,8 @@ impl Store {
                 let active = write.start_branch.is_some_and(|(id, ticket)| {
                     active_map.contains_key(&id)
                         || ticket.is_some_and(|t| {
-                            self.pending_wakes
+                            self.runtime
+                                .pending_wakes
                                 .get(&id)
                                 .is_none_or(|wake| wake.ticket != t)
                         })
@@ -862,7 +844,6 @@ impl Store {
                             hlc,
                             skill_cache: &self.skill_cache,
                             staged: &mut batch_staged,
-                            validation_cache,
                         }),
                         active,
                     );
@@ -870,7 +851,6 @@ impl Store {
                     if !ok {
                         batch_staged.clear();
                         hlc.invalidate_persisted();
-                        validation_cache.clear();
                         return Ok(tx.rollback()?);
                     }
                     break;
@@ -888,7 +868,6 @@ impl Store {
                             hlc,
                             skill_cache: &self.skill_cache,
                             staged: &mut write_staged,
-                            validation_cache,
                         };
                         (write.apply)(Ok(&mut db_tx), active)
                     }
@@ -901,7 +880,6 @@ impl Store {
                     batch_staged.merge(write_staged);
                 } else {
                     hlc.invalidate_persisted();
-                    validation_cache.clear();
                     savepoint.finish()?;
                 }
             }
@@ -912,7 +890,6 @@ impl Store {
         })();
         if let Err(error) = &committed {
             self.hlc.invalidate_persisted();
-            self.validation_cache.clear();
             replies.extend(pending.map(|write| (write.apply)(Err(error.clone()), false).1));
         } else {
             let staged = batch_staged.take();
@@ -924,7 +901,8 @@ impl Store {
     }
 
     pub fn wake_waiters(&mut self, bid: BranchId) {
-        if let std::collections::btree_map::Entry::Occupied(entry) = self.wake_sequences.entry(bid)
+        if let std::collections::btree_map::Entry::Occupied(entry) =
+            self.runtime.wake_sequences.entry(bid)
         {
             if entry.get().receiver_count() > 0 {
                 entry.get().send_modify(|sequence| *sequence += 1);
@@ -935,7 +913,7 @@ impl Store {
     }
 
     pub fn subscribe_wait(&mut self, bid: BranchId) -> watch::Receiver<u64> {
-        if let Some(sender) = self.wake_sequences.get(&bid) {
+        if let Some(sender) = self.runtime.wake_sequences.get(&bid) {
             let mut rx = sender.subscribe();
             rx.borrow_and_update();
             return rx;
@@ -943,19 +921,20 @@ impl Store {
         // Advance a bounded sweep even when many unrelated branches have live waiters.
         use std::ops::Bound::{Excluded, Unbounded};
         for _ in 0..4 {
-            let from = self.wake_cleanup_after.map_or(Unbounded, Excluded);
-            let Some((&id, sender)) = self.wake_sequences.range((from, Unbounded)).next() else {
-                self.wake_cleanup_after = None;
+            let from = self.runtime.wake_cleanup_after.map_or(Unbounded, Excluded);
+            let Some((&id, sender)) = self.runtime.wake_sequences.range((from, Unbounded)).next()
+            else {
+                self.runtime.wake_cleanup_after = None;
                 break;
             };
-            self.wake_cleanup_after = Some(id);
+            self.runtime.wake_cleanup_after = Some(id);
             if sender.receiver_count() == 0 {
-                self.wake_sequences.remove(&id);
+                self.runtime.wake_sequences.remove(&id);
             }
         }
         let (tx, mut rx) = watch::channel(0);
         rx.borrow_and_update();
-        self.wake_sequences.insert(bid, tx);
+        self.runtime.wake_sequences.insert(bid, tx);
         rx
     }
 
@@ -1095,7 +1074,8 @@ impl Store {
     }
 
     pub fn force_refresh_local_presence(&self, bid: BranchId) {
-        let active = self.active.contains_key(&bid) || self.pending_wakes.contains_key(&bid);
+        let active =
+            self.runtime.active.contains_key(&bid) || self.runtime.pending_wakes.contains_key(&bid);
         let active_tasks = crate::codemode::count_branch_tasks(self, bid);
         if !active && active_tasks == 0 {
             self.presence.set_local(bid, None);
@@ -1126,7 +1106,8 @@ impl Store {
         if self.presence.known_peer_count() == 0 && !self.presence.has_any_local_state() {
             return;
         }
-        let active = self.active.contains_key(&bid) || self.pending_wakes.contains_key(&bid);
+        let active =
+            self.runtime.active.contains_key(&bid) || self.runtime.pending_wakes.contains_key(&bid);
         let active_tasks = crate::codemode::count_branch_tasks(self, bid);
         if !active && active_tasks == 0 {
             self.presence.set_local(bid, None);

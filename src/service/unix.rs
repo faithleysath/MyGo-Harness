@@ -135,7 +135,7 @@ fn checked(command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-fn query_service_runtime(path: &Path, pid: u32) -> io::Result<Option<crate::socket::RuntimeInfo>> {
+fn query_service_runtime(path: &Path, pid: u32) -> io::Result<Option<crate::ipc::RuntimeInfo>> {
     for attempt in 0..10 {
         match crate::socket::query_runtime(path) {
             Ok(info) => return Ok(info.filter(|info| info.pid == pid)),
@@ -154,7 +154,7 @@ fn query_service_runtime(path: &Path, pid: u32) -> io::Result<Option<crate::sock
     Ok(None)
 }
 
-pub(crate) fn webui_runtime(scope: Scope) -> io::Result<crate::socket::RuntimeInfo> {
+pub(crate) fn webui_runtime(scope: Scope) -> io::Result<crate::ipc::RuntimeInfo> {
     let service = Service::new(scope)?;
     let installed = service.config.try_exists()?;
     if installed && let Some(pid) = service.running_pid()? {

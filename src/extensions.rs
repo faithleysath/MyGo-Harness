@@ -29,7 +29,7 @@ use crate::{
     App, Error, Json, Query, Result, blobs,
     cluster::gov::GovAction,
     id::{BranchId, EntryId},
-    media::{LOCAL_PRINCIPAL, MediaPrincipal},
+    principal::{LOCAL_PRINCIPAL, MediaPrincipal},
     store::{Db, branch},
     vfs,
 };
@@ -623,7 +623,6 @@ pub fn routes() -> Router<App> {
         .route("/extensions/{id}/disable", post(http_disable))
         .route("/extensions/{id}/pin", post(http_pin))
         .route("/extensions/{id}/reset", post(http_reset_builtin))
-        .route("/extensions/{id}/reset-builtin", post(http_reset_builtin))
         .route("/extensions/{id}/events", post(http_dispatch_event))
         .route("/extensions/{id}/services", get(http_list_services))
         .route(

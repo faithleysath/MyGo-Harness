@@ -1,43 +1,27 @@
-mod messages;
-mod parts;
+use crate::principal::{BlobOwnerKind, BlobScope};
 mod routes;
 mod stream;
 mod validation;
-pub(crate) mod wire;
-
-pub(crate) use routes::{MediaPrincipal, download_source, routes, source_id, upload_pool_stats};
-pub(super) use stream::MediaBlob;
-pub(crate) use validation::{ValidationCache, check_branch, check_call_input};
-pub(crate) use wire::RequestBodyStats;
-
+pub(crate) use routes::{download_source, routes, source_id, upload_pool_stats};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
+pub(super) use stream::MediaBlob;
 
 use crate::{
     Error, Result,
     blobs::{self, BlobSource, PreparedBlob, ResolvedBlobRef},
     id::{EntryId, InboxId, MessageId, RevisionId, UploadId},
-    model::Protocol,
-    store::{Db, DbTx},
+    store::DbTx,
 };
 
-pub const LOCAL_PRINCIPAL: &str = "user";
+use crate::principal::LOCAL_PRINCIPAL;
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = blobs::MAX_BLOB_BYTES;
 const MAX_PARTS: usize = 1024;
-const UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+pub(crate) const UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const SIGNATURE_BYTES: usize = 4096;
 
-pub fn any_concrete_mime(raw: &str) -> Result<mime::Mime> {
-    if raw.len() > 255 || raw.chars().any(char::is_control) {
-        return Err(Error::bad("invalid MIME type"));
-    }
-    raw.trim()
-        .parse::<mime::Mime>()
-        .ok()
-        .filter(|m| !m.essence_str().contains('*'))
-        .ok_or_else(|| Error::bad("expected a concrete MIME type"))
-}
+pub(crate) use crate::mime_types::any_concrete_mime;
 
 pub fn attachment_mime(raw: &str) -> Result<mime::Mime> {
     let mime = any_concrete_mime(raw)?;
@@ -71,11 +55,11 @@ fn new_upload(
     let expires = crate::utc::now_ms() + UPLOAD_TTL_MS;
     blobs::insert_ref(
         tx,
-        "temp_upload",
+        BlobOwnerKind::TempUpload,
         id.as_str(),
         "",
         &reference,
-        "local",
+        BlobScope::Local,
         Some(expires),
         principal,
         None,
@@ -104,11 +88,11 @@ pub(crate) fn require(modalities: &Value, kind: &str) -> Result<()> {
     }
 }
 
-fn at_part(index: usize, error: Error) -> Error {
+pub(crate) fn at_part(index: usize, error: Error) -> Error {
     Error::new(error.0, format!("content[{index}]: {error}"))
 }
 
-fn media_kind(part: &Value) -> Option<&str> {
+pub(crate) fn media_kind(part: &Value) -> Option<&str> {
     part.get("type")?
         .as_str()
         .filter(|kind| matches!(*kind, "image" | "audio" | "video" | "file"))
@@ -128,7 +112,7 @@ fn source_object(raw: &Value) -> Result<BlobSource> {
             .ok_or_else(|| Error::bad(format!("invalid media source {key}")))
     };
     Ok(BlobSource {
-        owner_kind: field("owner_kind", 16)?,
+        owner_kind: field("owner_kind", 16)?.parse().map_err(Error::bad)?,
         owner_id: field("owner_id", 30)?,
         slot: field("slot", 20)?,
     })
@@ -285,7 +269,7 @@ fn replay_inbox_ref(conn: &Connection, source: &BlobSource) -> Result<ResolvedBl
     {
         return Err(Error::conflict("inbox media pin has expired"));
     }
-    blobs::lookup_ref(conn, "inbox_part", id.as_str(), &source.slot)?
+    blobs::lookup_ref(conn, BlobOwnerKind::InboxPart, id.as_str(), &source.slot)?
         .ok_or_else(|| Error::conflict("missing inbox media pin"))
 }
 
@@ -338,13 +322,13 @@ fn bind_parts(tx: &mut DbTx<'_>, owner: Owner, content: &mut Value, principal: &
         let pin = owner.source(index);
         blobs::put_ref(
             tx,
-            &pin.owner_kind,
+            pin.owner_kind,
             &pin.owner_id,
             &pin.slot,
             &r,
-            "workspace",
+            BlobScope::Workspace,
         )?;
-        if source.owner_kind == "temp_upload" {
+        if source.owner_kind == BlobOwnerKind::TempUpload {
             uploads.insert(source.owner_id);
         }
         *part = json!({"type":kind,"source":pin,"blob_hash":blobs::hex_encode(&r.hash),"byte_len":r.byte_len,"mime_type":r.mime_type,"filename":r.filename});
@@ -389,7 +373,7 @@ pub fn consume_inbox_parts(
                 continue;
             }
             let source = source_for_part(tx, part)?;
-            if source.owner_kind != "inbox_part"
+            if source.owner_kind != BlobOwnerKind::InboxPart
                 || source.owner_id != inbox.as_str()
                 || source.slot != index.to_string()
             {
@@ -402,11 +386,11 @@ pub fn consume_inbox_parts(
             let pin = BlobSource::message_part(message, index);
             blobs::put_ref(
                 tx,
-                "message_part",
+                BlobOwnerKind::MessagePart,
                 message.as_str(),
                 &pin.slot,
                 &r,
-                "workspace",
+                BlobScope::Workspace,
             )?;
             part["source"] = json!(pin);
         }
@@ -418,86 +402,4 @@ pub fn release_inbox_parts(tx: &mut DbTx<'_>, inbox: InboxId) -> Result<()> {
     tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='inbox_part' AND owner_id=?1")?
         .execute([inbox])?;
     Ok(())
-}
-
-pub fn can_send_inline_media(
-    protocol: Protocol,
-    modalities: &Value,
-    kind: &str,
-    mime: &str,
-) -> bool {
-    matches!(kind, "image" | "audio" | "video")
-        && mime
-            .split_once('/')
-            .is_some_and(|(family, _)| family == kind)
-        && require(modalities, kind).is_ok()
-        && parts::check_protocol_mime(protocol, mime).is_ok()
-}
-
-fn file_placeholder(r: &ResolvedBlobRef, live_path: Option<&str>) -> String {
-    let name = if r.filename.is_empty() {
-        "file"
-    } else {
-        &r.filename
-    };
-    let description = format!("{name} ({}, {} bytes)", r.mime_type, r.byte_len);
-    match live_path {
-        Some(path) => {
-            format!("[Attached file: {description}. Read the workspace copy at `{path}`.]")
-        }
-        None => format!(
-            "[Attached file: {description}. The binary content was omitted from this request.]"
-        ),
-    }
-}
-
-pub async fn reap_orphan_blobs(db: Db, stopping: tokio_util::sync::CancellationToken) {
-    let mut cursor = (i64::MIN, i64::MIN);
-    let mut delay = Duration::ZERO;
-    loop {
-        tokio::select! {
-            biased;
-            _ = stopping.cancelled() => return,
-            _ = tokio::time::sleep(delay) => (),
-        }
-        let cutoff = crate::utc::now_ms() - UPLOAD_TTL_MS;
-        for _ in 0..16 {
-            if stopping.is_cancelled() {
-                return;
-            }
-            match db
-                .write(
-                    move |tx| {
-                        let expired_plans =
-                            crate::plans::expire_staged(tx, crate::utc::now_ms(), 8)?;
-                        let (removed, next) = blobs::gc_batch(tx, cutoff, cursor, 64)?;
-                        let receipts = crate::vfs::reap_receipts(tx, crate::utc::now_ms())?;
-                        Ok((expired_plans == 8 || removed >= 64 || receipts == 64, next))
-                    },
-                    |_, result| Ok(result),
-                )
-                .await
-            {
-                Ok((_, Some(next))) => {
-                    cursor = next;
-                    delay = Duration::from_secs(1);
-                }
-                Ok((true, None)) => {
-                    cursor = (i64::MIN, i64::MIN);
-                    delay = Duration::from_secs(1);
-                }
-                Ok((false, None)) => {
-                    cursor = (i64::MIN, i64::MIN);
-                    delay = Duration::from_secs(3600);
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(error=%e,"blob garbage collection failed");
-                    delay = Duration::from_secs(60);
-                    break;
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-    }
 }

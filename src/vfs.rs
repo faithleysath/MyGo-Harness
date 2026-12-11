@@ -1,3 +1,4 @@
+use crate::principal::{BlobOwnerKind, BlobScope};
 use std::collections::HashSet;
 
 use axum::body::Bytes;
@@ -125,43 +126,7 @@ fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
-pub fn guess_mime(path: &str) -> &'static str {
-    match path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
-        "ts" | "tsx" => "text/typescript; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "md" | "markdown" => "text/markdown; charset=utf-8",
-        "csv" => "text/csv; charset=utf-8",
-        "tsv" => "text/tab-separated-values; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "ico" => "image/x-icon",
-        "woff2" => "font/woff2",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "m4a" => "audio/mp4",
-        "pdf" => "application/pdf",
-        "zip" => "application/zip",
-        "txt" | "py" | "sh" | "rs" | "toml" | "yaml" | "yml" | "xml" | "sql" => {
-            "text/plain; charset=utf-8"
-        }
-        _ => "application/octet-stream",
-    }
-}
+pub(crate) use crate::mime_types::guess_mime;
 
 fn check_count(entries: usize) -> Result<()> {
     if entries > MAX_ENTRIES {
@@ -391,7 +356,7 @@ fn read_revision(
     let (hash,payload):(Option<[u8;32]>,Option<String>)=conn.prepare_cached("SELECT blob_hash,CASE WHEN length(CAST(payload_json AS BLOB))<=65536 THEN payload_json END FROM entry_revisions WHERE id=? AND entry_id=?")?.query_row(params![rev,entry],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let reference = if let Some(hash) = hash {
         Some(
-            blobs::lookup_ref(conn, "revision", rev.as_str(), "")?
+            blobs::lookup_ref(conn, BlobOwnerKind::Revision, rev.as_str(), "")?
                 .filter(|b| b.hash == hash)
                 .ok_or_else(|| Error::conflict("revision blob reference missing"))?,
         )
@@ -457,7 +422,14 @@ fn append_revision(
     }
     .append(tx)?;
     if let Some(blob) = blob {
-        blobs::put_ref(tx, "revision", rev.as_str(), "", blob, "workspace")?;
+        blobs::put_ref(
+            tx,
+            BlobOwnerKind::Revision,
+            rev.as_str(),
+            "",
+            blob,
+            BlobScope::Workspace,
+        )?;
     }
     tx.stage_graph();
     Ok(rev)
@@ -492,7 +464,10 @@ pub fn write_file_from_source(
     source: &ResolvedBlobRef,
     parents: &[RevisionId],
 ) -> Result<VfsEntryInfo> {
-    Ok(write_file_from_source_as(tx, raw, source, parents, crate::media::LOCAL_PRINCIPAL)?.entry)
+    Ok(
+        write_file_from_source_as(tx, raw, source, parents, crate::principal::LOCAL_PRINCIPAL)?
+            .entry,
+    )
 }
 
 fn write_file_from_source_as(
@@ -584,7 +559,12 @@ async fn get_readable_file(
 async fn hydrate(app: &App, entry: &VfsEntryInfo, hash: [u8; 32]) -> Result<()> {
     if !entry.local_present {
         app.cluster
-            .ensure_blob_ref("revision", current_revision(entry)?.as_str(), "", hash)
+            .ensure_blob_ref(
+                BlobOwnerKind::Revision,
+                current_revision(entry)?.as_str(),
+                "",
+                hash,
+            )
             .await?;
     }
     Ok(())
@@ -595,7 +575,7 @@ pub async fn ensure_and_read_file(
     path: &str,
     max_bytes: usize,
 ) -> Result<(VfsEntryInfo, Bytes)> {
-    let (mut e, hash) = get_readable_file(app, path, crate::media::LOCAL_PRINCIPAL).await?;
+    let (mut e, hash) = get_readable_file(app, path, crate::principal::LOCAL_PRINCIPAL).await?;
     if e.byte_len < 0 || e.byte_len as u64 > max_bytes as u64 {
         return Err(Error::bad("VFS file exceeds the requested byte budget"));
     }
@@ -604,7 +584,7 @@ pub async fn ensure_and_read_file(
     let bytes = app
         .db
         .call(move |s| {
-            let bound = blobs::resolve_source(&s.conn, &source, crate::media::LOCAL_PRINCIPAL)?;
+            let bound = blobs::resolve_source(&s.conn, &source, crate::principal::LOCAL_PRINCIPAL)?;
             if bound.hash != hash {
                 return Err(Error::conflict("file reference changed"));
             }
@@ -809,7 +789,7 @@ pub fn move_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize> {
 }
 
 pub fn copy_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize> {
-    copy_tree_as(tx, from, to, crate::media::LOCAL_PRINCIPAL)
+    copy_tree_as(tx, from, to, crate::principal::LOCAL_PRINCIPAL)
 }
 
 fn copy_tree_as(tx: &mut DbTx<'_>, from: &str, to: &str, principal: &str) -> Result<usize> {

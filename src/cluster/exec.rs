@@ -24,6 +24,22 @@ pub use presence::{
 };
 pub use server::ExecServer;
 
+pub(crate) trait LocalInbox {
+    async fn enqueue_user_local(
+        &self,
+        bid: BranchId,
+        content: Value,
+        entry_ids: Vec<EntryId>,
+        key: Option<String>,
+        principal: String,
+    ) -> Result<(bool, InboxId)>;
+    async fn withdraw_local(&self, bid: BranchId, id: InboxId) -> Result<()>;
+}
+pub(crate) trait LocalBranchSettings {
+    async fn patch_branch_local(&self, bid: BranchId, fields: Map<String, Value>)
+    -> Result<Branch>;
+}
+
 const EXEC_REQ_HEADER_MAX: usize = 8 * 1024 * 1024;
 const EXEC_REQ_BODY_MAX: usize = 1024 * 1024;
 const EXEC_RESP_HEADER_MAX: usize = 8 * 1024 * 1024;

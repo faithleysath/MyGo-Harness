@@ -1,3 +1,4 @@
+use crate::principal::BlobOwnerKind;
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -97,14 +98,17 @@ pub(super) fn save_tool(
             json!({"type":"function_call_output","call_id":call.call,"output":output});
         if !background {
             invalidate(tx, call.bid, call.id)?;
-            if let Some(notice) = store::loop_reminder_for_pending(tx, call.bid, call.id, output)? {
+            if let Some(notice) =
+                crate::agent::loop_guard::loop_reminder_for_pending(tx, call.bid, call.id, output)?
+            {
                 // A maximal media result already occupies all protocol slots.
                 // Its first text part is the standard result summary.
                 if output.as_array().is_some_and(|parts| parts.len() >= 1024) {
                     payload["output"][0]["text"] =
-                        store::attach_harness_notice(&output[0]["text"], notice);
+                        crate::agent::loop_guard::attach_harness_notice(&output[0]["text"], notice);
                 } else {
-                    payload["output"] = store::attach_harness_notice(output, notice);
+                    payload["output"] =
+                        crate::agent::loop_guard::attach_harness_notice(output, notice);
                 }
             }
         }
@@ -422,7 +426,7 @@ pub(super) fn materialize(
                     if let Some(f) = filename {
                         p["filename"] = json!(f);
                     }
-                    if source.owner_kind == "revision" {
+                    if source.owner_kind == BlobOwnerKind::Revision {
                         let rev: RevisionId = source.owner_id.parse().map_err(Error::bad)?;
                         let entry: EntryId = tx
                             .prepare_cached("SELECT entry_id FROM entry_revisions WHERE id=?")?

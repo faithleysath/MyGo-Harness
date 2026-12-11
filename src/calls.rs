@@ -169,7 +169,6 @@ impl Report {
 
 pub fn routes() -> Router<App> {
     Router::new()
-        .merge(crate::plans::routes())
         .route("/runs", get(list))
         .route("/runs/summary", get(summary))
         .route("/runs/{id}", get(one))

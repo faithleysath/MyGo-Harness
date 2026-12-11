@@ -51,7 +51,7 @@ fn pending_batch(
     let mut rows = stmt.query([bid])?;
     let mut ids = Vec::new();
     let mut reason = None;
-    let mut remaining = crate::plans::MAX_INPUT_BYTES as i64;
+    let mut remaining = crate::model::input::MAX_INPUT_BYTES as i64;
     while let Some(row) = rows.next()? {
         if let Some(ceiling) = ceiling {
             if !row.get::<_, bool>(5)? {

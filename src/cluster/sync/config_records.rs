@@ -1,4 +1,5 @@
 use super::*;
+use crate::principal::{BlobOwnerKind, BlobScope};
 use crate::{
     blobs,
     cluster::ledger::{self, ProviderWire, *},
@@ -258,11 +259,11 @@ impl ConfigRecord {
                                 peer,
                                 mgen,
                                 blobs::BlobSource {
-                                    owner_kind: "ext_file".into(),
+                                    owner_kind: BlobOwnerKind::ExtFile,
                                     owner_id: f.ext_id.clone(),
                                     slot: f.path.clone(),
                                 },
-                                "catalog",
+                                BlobScope::Catalog,
                                 hash,
                                 f.byte_len,
                             )

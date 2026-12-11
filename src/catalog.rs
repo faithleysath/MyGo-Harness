@@ -1,7 +1,6 @@
 use crate::{
     App, Error, Json, Query, Result,
     id::{Id, ModelId, Prefix, ProviderId},
-    media,
     model::Protocol,
     pricing,
     store::DbTx,
@@ -290,13 +289,16 @@ fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) 
         ) {
             return Err(Error::conflict(format!("model {model_id}: {reason}")));
         }
+        if crate::media::require(&modalities, "text").is_ok() {
+            continue;
+        }
         let mut branches = conn
             .prepare_cached("SELECT id FROM branches WHERE model_id=? AND deleted=0 ORDER BY id")?;
         let mut brows = branches.query([model_id])?;
         while let Some(brow) = brows.next()? {
             let bid: crate::id::BranchId = brow.get(0)?;
             if crate::cluster::ledger::branch_complete(conn, bid)? {
-                media::check_branch(conn, bid, protocol, &modalities)?;
+                crate::model::validation::check_branch(conn, bid, &modalities)?;
             }
         }
     }
@@ -637,9 +639,6 @@ impl Model {
             return Ok(());
         }
         let modalities = json!(self.input_modalities);
-        let protocol: Protocol = conn
-            .prepare_cached("SELECT protocol FROM llm_providers WHERE id=?")?
-            .query_row([self.provider_id], |r| r.get(0))?;
         let mut branches = conn.prepare_cached(
             "SELECT id,reasoning_effort,cache_ttl FROM branches WHERE model_id=? AND deleted=0 ORDER BY id",
         )?;
@@ -668,7 +667,7 @@ impl Model {
                         "branch {bid} message history is incomplete locally; sync before removing model input modalities"
                     )));
                 }
-                media::check_branch(conn, bid, protocol, &modalities)?;
+                crate::model::validation::check_branch(conn, bid, &modalities)?;
             }
         }
         Ok(())

@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
-    Cli,
+    Cli, CliArgs,
     cluster::gov::{AclPreset, CapPrimitives, DataScopes, ExecScopes, NodeAcl, NodeSelector},
-    exec_cli::{ApiClient, ConnectArgs, Endpoint, run_cli_async, split_flag_eq},
+    daemon_client::{ApiClient, ConnectArgs, Endpoint, run_cli_async},
     style::Style,
 };
 
@@ -581,23 +581,12 @@ fn parse_expiry_spec(raw: &str, flag: &str) -> Result<ExpirySpec, String> {
     Ok(ExpirySpec::Secs(parse_duration_secs(&s, flag)?))
 }
 
-fn take_val(
-    iter: &mut std::vec::IntoIter<String>,
-    flag: &str,
-    inline: Option<String>,
-) -> Result<String, String> {
-    match inline {
-        Some(v) => Ok(v),
-        None => iter
-            .next()
-            .ok_or_else(|| format!("a value is required for '{flag}' but none was supplied")),
-    }
-}
+type ClusterArgs = CliArgs<std::vec::IntoIter<OsString>>;
 
 fn try_parse_common_flag(
     flag: &str,
-    inline: Option<String>,
-    iter: &mut std::vec::IntoIter<String>,
+    inline: Option<OsString>,
+    iter: &mut ClusterArgs,
     connect: &mut ConnectArgs,
     json_out: &mut bool,
 ) -> Result<bool, String> {
@@ -605,8 +594,7 @@ fn try_parse_common_flag(
         *json_out = true;
         return Ok(true);
     }
-    let mut take = |f: &str, v: Option<String>| take_val(iter, f, v);
-    connect.try_parse_flag(flag, inline, &mut take)
+    connect.try_parse_flag(flag, inline, iter)
 }
 
 fn set_single_pos(slot: &mut Option<String>, arg: String, cmd: &str) -> Result<(), String> {
@@ -618,12 +606,12 @@ fn set_single_pos(slot: &mut Option<String>, arg: String, cmd: &str) -> Result<(
 }
 
 fn parse_optional_expires(
-    iter: &mut std::vec::IntoIter<String>,
+    iter: &mut ClusterArgs,
     flag: &str,
-    inline: Option<String>,
+    inline: Option<OsString>,
     slot: &mut Option<i64>,
 ) -> Result<(), String> {
-    let v = take_val(iter, flag, inline)?;
+    let v = iter.take_str(inline, flag)?;
     match parse_expiry_spec(&v, "--expires")? {
         ExpirySpec::Never => *slot = None,
         ExpirySpec::Secs(s) => *slot = Some(s),
@@ -637,27 +625,46 @@ enum PosMode<'a> {
     Arg(&'a mut Option<String>, bool),
 }
 
+enum CommandParseError {
+    Help,
+    Invalid(String),
+}
+impl From<String> for CommandParseError {
+    fn from(error: String) -> Self {
+        Self::Invalid(error)
+    }
+}
+impl From<&str> for CommandParseError {
+    fn from(error: &str) -> Self {
+        Self::Invalid(error.to_owned())
+    }
+}
 fn scan_args(
-    iter: &mut std::vec::IntoIter<String>,
+    iter: &mut ClusterArgs,
     connect: &mut ConnectArgs,
     json_out: &mut bool,
     mut acl: Option<&mut AclOverrides>,
     mut pos: PosMode<'_>,
-    mut on_flag: impl FnMut(
-        &str,
-        Option<String>,
-        &mut std::vec::IntoIter<String>,
-    ) -> Result<bool, String>,
+    mut on_flag: impl FnMut(&str, Option<OsString>, &mut ClusterArgs) -> Result<bool, String>,
     cmd: &str,
-) -> Result<(), String> {
-    while let Some(arg) = iter.next() {
+) -> Result<(), CommandParseError> {
+    while let Some(arg) = iter.next_raw() {
         if let PosMode::Arg(ref mut slot, allow_dash) = pos
-            && (!arg.starts_with('-') || (allow_dash && arg == "-"))
+            && (!arg.as_encoded_bytes().starts_with(b"-") || (allow_dash && arg == "-"))
         {
-            set_single_pos(slot, arg, cmd)?;
+            set_single_pos(
+                slot,
+                arg.into_string()
+                    .map_err(|_| "unexpected non-UTF-8 argument")?,
+                cmd,
+            )?;
             continue;
         }
-        let (flag, inline) = split_flag_eq(&arg);
+        let (flag, inline) = iter.flag(arg)?;
+        let flag = flag.as_str();
+        if matches!(flag, "--help" | "-h") && inline.is_none() {
+            return Err(CommandParseError::Help);
+        }
         if try_parse_common_flag(flag, inline.clone(), iter, connect, json_out)? {
             continue;
         }
@@ -672,18 +679,18 @@ fn scan_args(
             } else {
                 "option"
             };
-            return Err(format!("unexpected {kind} {arg:?} for '{cmd}'"));
+            return Err(format!("unexpected {kind} {flag:?} for '{cmd}'").into());
         }
     }
     Ok(())
 }
 
 fn parse_no_args(
-    iter: &mut std::vec::IntoIter<String>,
+    iter: &mut ClusterArgs,
     connect: &mut ConnectArgs,
     json_out: &mut bool,
     cmd: &str,
-) -> Result<(), String> {
+) -> Result<(), CommandParseError> {
     scan_args(
         iter,
         connect,
@@ -697,33 +704,33 @@ fn parse_no_args(
 
 fn try_parse_acl_flag(
     flag: &str,
-    inline: Option<String>,
-    iter: &mut std::vec::IntoIter<String>,
+    inline: Option<OsString>,
+    iter: &mut ClusterArgs,
     acl: &mut AclOverrides,
 ) -> Result<bool, String> {
     match flag {
         "--role" | "--preset" => {
-            let v = take_val(iter, flag, inline)?;
+            let v = iter.take_str(inline, flag)?;
             acl.role = Some(parse_role(&v)?);
             Ok(true)
         }
         "--tools" => {
-            let v = take_val(iter, flag, inline)?;
+            let v = iter.take_str(inline, flag)?;
             acl.tools = Some(parse_primitives_list(&v, "--tools")?);
             Ok(true)
         }
         "--data" => {
-            let v = take_val(iter, flag, inline)?;
+            let v = iter.take_str(inline, flag)?;
             acl.data = Some(parse_data_scopes(&v)?);
             Ok(true)
         }
         "--exec" => {
-            let v = take_val(iter, flag, inline)?;
+            let v = iter.take_str(inline, flag)?;
             acl.exec = Some(parse_exec_scopes(&v)?);
             Ok(true)
         }
         "--invoke" => {
-            let v = take_val(iter, flag, inline)?;
+            let v = iter.take_str(inline, flag)?;
             acl.invoke = Some(parse_primitives_list(&v, "--invoke")?);
             Ok(true)
         }
@@ -740,74 +747,74 @@ fn try_parse_acl_flag(
 }
 
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
-    let raw: Vec<String> = args
-        .map(|a| {
-            a.into_string()
-                .map_err(|_| "unexpected non-UTF-8 argument".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
+    let mut iter = CliArgs::new(args.collect::<Vec<_>>().into_iter());
     let mut connect = ConnectArgs::default();
     let mut json_out = false;
-    let mut rest = Vec::new();
-    let mut subcmd: Option<String> = None;
-
-    let mut iter = raw.into_iter();
-    while let Some(arg) = iter.next() {
-        if subcmd.is_none() {
-            if arg == "-h" || arg == "--help" {
-                help();
-                return Ok(Cli::Exit(ExitCode::SUCCESS));
-            }
-            if arg.starts_with('-') {
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline, &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                return Err(format!(
-                    "unexpected option {flag:?} before cluster subcommand"
-                ));
-            }
-            subcmd = Some(arg);
-        } else {
-            rest.push(arg);
+    let cmd_name = loop {
+        let Some(arg) = iter.next_raw() else {
+            help();
+            return Ok(Cli::Exit(ExitCode::SUCCESS));
+        };
+        if arg == "-h" || arg == "--help" {
+            help();
+            return Ok(Cli::Exit(ExitCode::SUCCESS));
         }
-    }
-
-    let Some(cmd_name) = subcmd else {
-        help();
-        return Ok(Cli::Exit(ExitCode::SUCCESS));
+        if !arg.as_encoded_bytes().starts_with(b"-") {
+            break arg
+                .into_string()
+                .map_err(|_| "unexpected non-UTF-8 argument")?;
+        }
+        let (flag, inline) = iter.flag(arg)?;
+        if !try_parse_common_flag(&flag, inline, &mut iter, &mut connect, &mut json_out)? {
+            return Err(format!(
+                "unexpected option {flag:?} before cluster subcommand"
+            ));
+        }
     };
-
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
-        subcommand_help(&cmd_name);
-        return Ok(Cli::Exit(ExitCode::SUCCESS));
-    }
-
-    let mut iter = rest.into_iter();
-    let command = match cmd_name.as_str() {
+    let command = match parse_command(&cmd_name, &mut iter, &mut connect, &mut json_out) {
+        Ok(command) => command,
+        Err(CommandParseError::Invalid(reason)) => return Err(reason),
+        Err(CommandParseError::Help) => {
+            subcommand_help(&cmd_name);
+            return Ok(Cli::Exit(ExitCode::SUCCESS));
+        }
+    };
+    connect.validate()?;
+    Ok(Cli::Cluster(Options {
+        connect,
+        json: json_out,
+        command,
+    }))
+}
+fn parse_command(
+    cmd_name: &str,
+    iter: &mut ClusterArgs,
+    connect: &mut ConnectArgs,
+    json_out: &mut bool,
+) -> Result<Command, CommandParseError> {
+    let command = match cmd_name {
         "status" => {
-            parse_no_args(&mut iter, &mut connect, &mut json_out, "cluster status")?;
+            parse_no_args(iter, connect, json_out, "cluster status")?;
             Command::Status
         }
         "self" => {
             let (mut name, mut description, mut domain) = (None, None, None);
             let mut eager_seed = None;
             scan_args(
-                &mut iter,
-                &mut connect,
-                &mut json_out,
+                iter,
+                connect,
+                json_out,
                 None,
                 PosMode::None,
                 |flag, inline, it| {
                     match flag {
-                        "--name" => name = Some(take_val(it, flag, inline)?),
+                        "--name" => name = Some(it.take_str(inline, flag)?),
                         "--desc" | "--description" => {
-                            description = Some(take_val(it, flag, inline)?)
+                            description = Some(it.take_str(inline, flag)?)
                         }
-                        "--domain" => domain = Some(take_val(it, flag, inline)?),
+                        "--domain" => domain = Some(it.take_str(inline, flag)?),
                         "--eager-seed" => {
-                            eager_seed = Some(match take_val(it, flag, inline)?.as_str() {
+                            eager_seed = Some(match it.take_str(inline, flag)?.as_str() {
                                 "on" | "true" => true,
                                 "off" | "false" => false,
                                 _ => return Err("--eager-seed expects on or off".into()),
@@ -832,20 +839,20 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             }
         }
         "identity" => {
-            parse_no_args(&mut iter, &mut connect, &mut json_out, "cluster identity")?;
+            parse_no_args(iter, connect, json_out, "cluster identity")?;
             Command::Identity
         }
         "init" => {
             let (mut label, mut passphrase_stdin) = (None, false);
             scan_args(
-                &mut iter,
-                &mut connect,
-                &mut json_out,
+                iter,
+                connect,
+                json_out,
                 None,
                 PosMode::None,
                 |flag, inline, it| {
                     match flag {
-                        "--label" => label = Some(take_val(it, flag, inline)?),
+                        "--label" => label = Some(it.take_str(inline, flag)?),
                         "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                         _ => return Ok(false),
                     }
@@ -861,9 +868,9 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         "join" => {
             let (mut token, mut force, mut import_existing) = (None, false, false);
             scan_args(
-                &mut iter,
-                &mut connect,
-                &mut json_out,
+                iter,
+                connect,
+                json_out,
                 None,
                 PosMode::Arg(&mut token, true),
                 |flag, inline, _| {
@@ -888,9 +895,9 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         "leave" => {
             let mut yes = false;
             scan_args(
-                &mut iter,
-                &mut connect,
-                &mut json_out,
+                iter,
+                connect,
+                json_out,
                 None,
                 PosMode::None,
                 |flag, inline, _| {
@@ -907,14 +914,14 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         "sync" => {
             let mut branch_id = None;
             scan_args(
-                &mut iter,
-                &mut connect,
-                &mut json_out,
+                iter,
+                connect,
+                json_out,
                 None,
                 PosMode::None,
                 |flag, inline, it| {
                     if matches!(flag, "-b" | "--branch") {
-                        branch_id = Some(take_val(it, flag, inline)?);
+                        branch_id = Some(it.take_str(inline, flag)?);
                         return Ok(true);
                     }
                     Ok(false)
@@ -928,9 +935,9 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             let (mut node_expires_secs, mut ticket_ttl_secs, mut passphrase_stdin) =
                 (None, None, false);
             scan_args(
-                &mut iter,
-                &mut connect,
-                &mut json_out,
+                iter,
+                connect,
+                json_out,
                 Some(&mut acl),
                 PosMode::None,
                 |flag, inline, it| {
@@ -940,7 +947,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         }
                         "--ttl" => {
                             ticket_ttl_secs =
-                                Some(parse_duration_secs(&take_val(it, flag, inline)?, "--ttl")?)
+                                Some(parse_duration_secs(&it.take_str(inline, flag)?, "--ttl")?)
                         }
                         "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                         _ => return Ok(false),
@@ -961,9 +968,9 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             let (mut target_identity, mut node_expires_secs, mut passphrase_stdin) =
                 (None, None, false);
             scan_args(
-                &mut iter,
-                &mut connect,
-                &mut json_out,
+                iter,
+                connect,
+                json_out,
                 Some(&mut acl),
                 PosMode::Arg(&mut target_identity, true),
                 |flag, inline, it| {
@@ -995,15 +1002,15 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             let (mut target, mut acl, mut expires, mut passphrase_stdin) =
                 (None, AclOverrides::default(), ExpirySpec::Keep, false);
             scan_args(
-                &mut iter,
-                &mut connect,
-                &mut json_out,
+                iter,
+                connect,
+                json_out,
                 Some(&mut acl),
                 PosMode::Arg(&mut target, false),
                 |flag, inline, it| {
                     match flag {
                         "--expires" => {
-                            expires = parse_expiry_spec(&take_val(it, flag, inline)?, "--expires")?
+                            expires = parse_expiry_spec(&it.take_str(inline, flag)?, "--expires")?
                         }
                         "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                         _ => return Ok(false),
@@ -1034,14 +1041,14 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             let (mut target, mut reason, mut yes, mut passphrase_stdin) =
                 (None, String::new(), false, false);
             scan_args(
-                &mut iter,
-                &mut connect,
-                &mut json_out,
+                iter,
+                connect,
+                json_out,
                 None,
                 PosMode::Arg(&mut target, false),
                 |flag, inline, it| {
                     match flag {
-                        "--reason" => reason = take_val(it, flag, inline)?,
+                        "--reason" => reason = it.take_str(inline, flag)?,
                         "-y" | "--yes" if inline.is_none() => yes = true,
                         "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                         _ => return Ok(false),
@@ -1060,28 +1067,33 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             }
         }
         "admin" => {
-            let sub = iter.next().ok_or_else(|| {
-                "cluster admin requires a subcommand: 'list' or 'prepare'".to_owned()
-            })?;
+            let sub = iter
+                .next_raw()
+                .map(|s| s.into_string().map_err(|_| "unexpected non-UTF-8 argument"))
+                .transpose()?
+                .ok_or_else(|| {
+                    "cluster admin requires a subcommand: 'list' or 'prepare'".to_owned()
+                })?;
             match sub.as_str() {
+                "--help" | "-h" => return Err(CommandParseError::Help),
                 "list" => {
-                    parse_no_args(&mut iter, &mut connect, &mut json_out, "cluster admin list")?;
+                    parse_no_args(iter, connect, json_out, "cluster admin list")?;
                     Command::AdminList
                 }
                 "prepare" => {
                     let mut force = false;
                     let (mut label, mut cluster_id, mut passphrase_stdin) = (None, None, false);
                     scan_args(
-                        &mut iter,
-                        &mut connect,
-                        &mut json_out,
+                        iter,
+                        connect,
+                        json_out,
                         None,
                         PosMode::None,
                         |flag, inline, it| {
                             match flag {
-                                "--label" => label = Some(take_val(it, flag, inline)?),
+                                "--label" => label = Some(it.take_str(inline, flag)?),
                                 "--force" if inline.is_none() => force = true,
-                                "--cluster-id" => cluster_id = Some(take_val(it, flag, inline)?),
+                                "--cluster-id" => cluster_id = Some(it.take_str(inline, flag)?),
                                 "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                                 _ => return Ok(false),
                             }
@@ -1099,22 +1111,23 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 other => {
                     return Err(format!(
                         "unknown 'cluster admin' subcommand {other:?} (expected 'list' or 'prepare')"
-                    ));
+                    ).into());
                 }
             }
         }
         "root" => {
-            let sub = iter.next().ok_or_else(|| {
+            let sub = iter.next_raw().map(|s|s.into_string().map_err(|_|"unexpected non-UTF-8 argument")).transpose()?.ok_or_else(|| {
                 "cluster root requires a subcommand: 'grant-admin', 'revoke-admin', or 'override'"
                     .to_owned()
             })?;
             match sub.as_str() {
+                "--help" | "-h" => return Err(CommandParseError::Help),
                 "grant-admin" => {
                     let (mut request, mut expires_secs, mut mnemonic_stdin) = (None, None, false);
                     scan_args(
-                        &mut iter,
-                        &mut connect,
-                        &mut json_out,
+                        iter,
+                        connect,
+                        json_out,
                         None,
                         PosMode::Arg(&mut request, true),
                         |flag, inline, it| {
@@ -1147,22 +1160,22 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                     let (mut all, mut keep_node, mut yes, mut mnemonic_stdin) =
                         (false, false, false, false);
                     scan_args(
-                        &mut iter,
-                        &mut connect,
-                        &mut json_out,
+                        iter,
+                        connect,
+                        json_out,
                         None,
                         PosMode::Arg(&mut target, false),
                         |flag, inline, it| {
                             match flag {
                                 "--all" if inline.is_none() => all = true,
                                 "--valid-through" => {
-                                    let v = take_val(it, flag, inline)?;
+                                    let v = it.take_str(inline, flag)?;
                                     valid_through_seq = Some(v.parse().map_err(|_| {
                                         format!("invalid --valid-through value {v:?}")
                                     })?);
                                 }
                                 "--keep-node" if inline.is_none() => keep_node = true,
-                                "--reason" => reason = take_val(it, flag, inline)?,
+                                "--reason" => reason = it.take_str(inline, flag)?,
                                 "-y" | "--yes" if inline.is_none() => yes = true,
                                 "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
                                 _ => return Ok(false),
@@ -1194,21 +1207,19 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                     );
                     let (mut revoke, mut yes, mut mnemonic_stdin) = (false, false, false);
                     scan_args(
-                        &mut iter,
-                        &mut connect,
-                        &mut json_out,
+                        iter,
+                        connect,
+                        json_out,
                         Some(&mut acl),
                         PosMode::Arg(&mut target, false),
                         |flag, inline, it| {
                             match flag {
                                 "--revoke" if inline.is_none() => revoke = true,
                                 "--expires" => {
-                                    expires = parse_expiry_spec(
-                                        &take_val(it, flag, inline)?,
-                                        "--expires",
-                                    )?
+                                    expires =
+                                        parse_expiry_spec(&it.take_str(inline, flag)?, "--expires")?
                                 }
-                                "--reason" => reason = take_val(it, flag, inline)?,
+                                "--reason" => reason = it.take_str(inline, flag)?,
                                 "-y" | "--yes" if inline.is_none() => yes = true,
                                 "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
                                 _ => return Ok(false),
@@ -1246,23 +1257,18 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 other => {
                     return Err(format!(
                         "unknown 'cluster root' subcommand {other:?} (expected grant-admin, revoke-admin, or override)"
-                    ));
+                    ).into());
                 }
             }
         }
         other => {
             return Err(format!(
                 "unknown cluster command {other:?}\nRun 'mygo cluster --help' to see available commands."
-            ));
+            ).into());
         }
     };
 
-    connect.validate()?;
-    Ok(Cli::Cluster(Options {
-        connect,
-        json: json_out,
-        command,
-    }))
+    Ok(command)
 }
 
 // --- Terminal secret & confirmation helpers (zero new crates) ---
@@ -1372,11 +1378,6 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
         line.pop();
     }
     Ok(line)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn read_hidden_tty_line(_prompt: &str) -> Result<Zeroizing<String>, String> {
-    Err("hidden terminal input is not supported on this platform; use --passphrase-stdin / --mnemonic-stdin".into())
 }
 
 fn read_secret_from_stdin() -> Result<Zeroizing<String>, String> {

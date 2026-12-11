@@ -13,7 +13,7 @@ use crate::{
     App, Error, Json, Query, Result, blobs,
     extensions::registry::validate_ext_id,
     id::{EntryId, RevisionId},
-    media::MediaPrincipal,
+    principal::MediaPrincipal,
     store::{DbTx, Store},
     utc::now_ms,
     vfs,

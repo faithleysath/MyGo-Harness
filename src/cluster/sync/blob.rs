@@ -1,3 +1,4 @@
+use crate::principal::{BlobOwnerKind, BlobScope};
 use std::{
     sync::{Arc, LazyLock},
     time::Duration,
@@ -22,7 +23,7 @@ use crate::{
 pub(super) struct ScopedBlobRef {
     source: blobs::BlobSource,
     hash: [u8; 32],
-    scope: String,
+    scope: BlobScope,
     byte_len: i64,
 }
 
@@ -100,8 +101,8 @@ impl ScopedBlobRef {
 
     fn check_caller(&self, conn: &Connection) -> Result<()> {
         match self.scope.as_str() {
-            "workspace" => blobs::require_workspace_read(conn, crate::media::LOCAL_PRINCIPAL),
-            "catalog" => blobs::require_catalog_read(conn, crate::media::LOCAL_PRINCIPAL),
+            "workspace" => blobs::require_workspace_read(conn, crate::principal::LOCAL_PRINCIPAL),
+            "catalog" => blobs::require_catalog_read(conn, crate::principal::LOCAL_PRINCIPAL),
             _ => Ok(()),
         }
     }
@@ -356,13 +357,13 @@ impl SyncEngine {
         peer: &str,
         mgen: i64,
         source: blobs::BlobSource,
-        scope: &str,
+        scope: BlobScope,
         hash: [u8; 32],
         byte_len: i64,
     ) -> Result<blobs::PreparedBlob> {
         let proof = ScopedBlobRef {
             source,
-            scope: scope.into(),
+            scope,
             hash,
             byte_len,
         };
@@ -466,20 +467,20 @@ impl SyncEngine {
                 .query_row([rev], |r| r.get::<_, [u8;32]>(0)).optional()?)
         }).await?;
         if let Some(hash) = hash {
-            self.ensure_blob_ref("revision", rev.as_str(), "", hash)
+            self.ensure_blob_ref(BlobOwnerKind::Revision, rev.as_str(), "", hash)
                 .await?;
         }
         Ok(())
     }
     pub async fn ensure_blob_ref(
         &self,
-        owner_kind: &str,
+        owner_kind: BlobOwnerKind,
         owner_id: &str,
         slot: &str,
         hash: [u8; 32],
     ) -> Result<()> {
         let source = blobs::BlobSource {
-            owner_kind: owner_kind.into(),
+            owner_kind,
             owner_id: owner_id.into(),
             slot: slot.into(),
         };
@@ -501,7 +502,7 @@ impl SyncEngine {
         let missing = self.db.call(move |s| {
             assert_membership_gen(&s.conn, mgen)?;
             if eager && !seed_enabled(&s.conn)? { return Ok(None); }
-            if source.owner_kind == "revision" && source.slot.is_empty() {
+            if source.owner_kind == BlobOwnerKind::Revision && source.slot.is_empty() {
                 static SQL: LazyLock<String> = LazyLock::new(|| format!(
                     "SELECT source_node_id,byte_len FROM ({PENDING_REVISIONS}) WHERE revision_id=?4 AND blob_hash=?5"
                 ));
@@ -511,7 +512,7 @@ impl SyncEngine {
                 ).optional()?;
                 if let Some((writer, byte_len)) = pending {
                     // A private CAS hit is not proof that a new revision owns those bytes.
-                    let proof = ScopedBlobRef { source, scope: "workspace".into(), hash, byte_len };
+                    let proof = ScopedBlobRef { source, scope: BlobScope::Workspace, hash, byte_len };
                     proof.check_caller(&s.conn)?;
                     return Ok(Some((proof, Some(writer))));
                 }
@@ -520,14 +521,14 @@ impl SyncEngine {
                 "SELECT scope,byte_len FROM blob_refs WHERE owner_kind=?1 AND owner_id=?2 AND slot=?3 AND blob_hash=?4
                  AND (expires_at IS NULL OR expires_at>?5)",
             )?.query_row(params![source.owner_kind, source.owner_id, source.slot, hash, crate::utc::now_ms()],
-                          |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()?
+                          |r| Ok((r.get::<_, BlobScope>(0)?, r.get::<_, i64>(1)?))).optional()?
                 .ok_or_else(|| Error::forbidden("blob source unavailable"))?;
             let present = blobs::blob_present(&s.conn, &hash, Some(byte_len))?;
             let proof = ScopedBlobRef { source, scope, hash, byte_len };
             proof.check_caller(&s.conn)?;
-            if proof.scope != "local" { proof.check_owner(&s.conn, eager || !present)?; }
+            if proof.scope != BlobScope::Local { proof.check_owner(&s.conn, eager || !present)?; }
             if present { return Ok(None); }
-            if proof.scope == "local" { return Err(Error::conflict("local-only blob bytes unavailable")); }
+            if proof.scope == BlobScope::Local { return Err(Error::conflict("local-only blob bytes unavailable")); }
             Ok(Some((proof, None)))
         }).await?;
         let Some((proof, writer)) = missing else {
@@ -553,7 +554,7 @@ impl SyncEngine {
                 ).optional()?.ok_or_else(|| Error::conflict("pending revision changed during transfer"))?;
                 blobs::store_prepared(tx, &bytes)?;
                 let keepalive = blobs::ResolvedBlobRef { hash, byte_len: proof.byte_len, mime_type, filename };
-                blobs::put_ref(tx, "revision", &proof.source.owner_id, "", &keepalive, "workspace")?;
+                blobs::put_ref(tx, BlobOwnerKind::Revision, &proof.source.owner_id, "", &keepalive, BlobScope::Workspace)?;
                 tx.execute("DELETE FROM pending_revision_bytes WHERE revision_id=?1", [&proof.source.owner_id])?;
             } else {
                 proof.check_owner(tx, true)?;
@@ -587,7 +588,7 @@ impl SyncEngine {
             };
             after = (*position, slot.clone());
             for (_, owner, slot, hash) in page {
-                self.ensure_blob_ref("message_part", &owner, &slot, hash)
+                self.ensure_blob_ref(BlobOwnerKind::MessagePart, &owner, &slot, hash)
                     .await?;
             }
             if n < LIMIT {

@@ -738,7 +738,7 @@ impl ExecPlane {
         let fast_local = self
             .db
             .call(move |s| {
-                if s.active.contains_key(&bid) {
+                if s.runtime.run(bid).is_some() {
                     let current = branch(&s.conn, bid)?;
                     if current.status == BranchStatus::Pausing {
                         return Err(Error::conflict("branch is pausing"));

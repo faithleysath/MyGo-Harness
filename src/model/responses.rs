@@ -2,7 +2,7 @@ use super::{
     Failure, INSTRUCTIONS, Turn, fatal, has_answer, is_transient_upstream_error, transient,
     upstream_error,
 };
-use crate::{Error, Result, calls::Report, id::BranchId, plans::Settings, tools};
+use crate::{Error, Result, calls::Report, id::BranchId, model::input::Settings, tools};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::OnceLock;

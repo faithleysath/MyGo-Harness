@@ -127,7 +127,7 @@ impl Connections {
         )))
     }
     pub(super) fn record_failure(&mut self, id: McpServerId, revision: i64, reason: &str) {
-        let clean = errors::sanitize_text(reason, 256);
+        let clean = crate::redact::sanitize_text(reason, 256);
         let msg = if clean.is_empty() {
             "connection failed".to_owned()
         } else {
@@ -328,7 +328,9 @@ pub struct ActiveMcpClientView {
 }
 
 pub async fn close(db: &Db) -> Result<()> {
-    let slots = db.call(|s| Ok(std::mem::take(&mut s.mcp.slots))).await?;
+    let slots = db
+        .call(|s| Ok(std::mem::take(&mut s.runtime.mcp.slots)))
+        .await?;
     futures_util::future::join_all(slots.into_values().map(|(slot, _)| async move {
         slot.retire();
         match Arc::try_unwrap(slot) {
@@ -356,13 +358,14 @@ pub async fn reap_idle(db: Db, stop: CancellationToken) {
         }
         if db
             .call(|s| {
-                s.mcp.slots.retain(|_, (slot, last)| {
+                s.runtime.mcp.slots.retain(|_, (slot, last)| {
                     if Arc::strong_count(slot) > 1 {
                         *last = Instant::now();
                     }
                     last.elapsed() < IDLE_TIMEOUT && slot.available()
                 });
-                s.mcp
+                s.runtime
+                    .mcp
                     .failures
                     .retain(|_, f| f.at.elapsed() < FAILURE_BACKOFF);
                 Ok(())
@@ -508,8 +511,10 @@ async fn discover(
                 .call(move |s| {
                     let mut out = HashMap::new();
                     for (name, fp) in lookup_keys {
-                        if let Some(obs) =
-                            s.mcp.lookup_observed_output(server_id, revision, &name, fp)
+                        if let Some(obs) = s
+                            .runtime
+                            .mcp
+                            .lookup_observed_output(server_id, revision, &name, fp)
                         {
                             out.insert(name, obs);
                         }
@@ -615,7 +620,7 @@ pub async fn execute(
     let endpoint = app
         .db
         .call(move |s| {
-            let endpoint = config::endpoint(&s.conn, &lookup_name, &mut s.mcp)?;
+            let endpoint = config::endpoint(&s.conn, &lookup_name, &mut s.runtime.mcp)?;
             if let (Some(allowed), Some(tool)) = (&endpoint.allowed_tools, tool_name)
                 && !allowed.contains(&tool)
             {
@@ -632,21 +637,24 @@ pub async fn execute(
     let slot = app
         .db
         .call(move |s| {
-            let endpoint = config::endpoint(&s.conn, &name, &mut s.mcp)?;
+            let endpoint = config::endpoint(&s.conn, &name, &mut s.runtime.mcp)?;
             if (endpoint.id, endpoint.revision) != (checked.id, checked.revision) {
                 return Err(Error::conflict(
                     "MCP configuration changed during admission",
                 ));
             }
             let already_connected = s
+                .runtime
                 .mcp
                 .slots
                 .get(&(bid, endpoint.id))
                 .is_some_and(|(slot, _)| slot.available() && slot.client.get().is_some());
             if !already_connected {
-                s.mcp.check_failure(endpoint.id, endpoint.revision, &name)?;
+                s.runtime
+                    .mcp
+                    .check_failure(endpoint.id, endpoint.revision, &name)?;
             }
-            s.mcp.acquire(bid, endpoint.id)
+            s.runtime.mcp.acquire(bid, endpoint.id)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -737,7 +745,9 @@ pub async fn execute(
         let _ = app
             .db
             .call(move |s| {
-                s.mcp.record_failure(server_id, server_revision, &reason);
+                s.runtime
+                    .mcp
+                    .record_failure(server_id, server_revision, &reason);
                 Ok(())
             })
             .await;
@@ -746,7 +756,7 @@ pub async fn execute(
             let _ = app
                 .db
                 .call(move |s| {
-                    s.mcp.clear_failure(server_id);
+                    s.runtime.mcp.clear_failure(server_id);
                     Ok(())
                 })
                 .await;
@@ -761,8 +771,12 @@ pub async fn execute(
             let _ = app
                 .db
                 .call(move |s| {
-                    s.mcp
-                        .record_observed_output(server_id, server_revision, &tool_name, &value);
+                    s.runtime.mcp.record_observed_output(
+                        server_id,
+                        server_revision,
+                        &tool_name,
+                        &value,
+                    );
                     Ok(())
                 })
                 .await;

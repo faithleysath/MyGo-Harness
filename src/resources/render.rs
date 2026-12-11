@@ -12,7 +12,7 @@ use crate::{
     App, Error, Result,
     blobs::{self, BlobSource, ResolvedBlobRef},
     id::{EntryId, RevisionId},
-    media::LOCAL_PRINCIPAL,
+    principal::LOCAL_PRINCIPAL,
     vfs,
 };
 

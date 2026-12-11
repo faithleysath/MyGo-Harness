@@ -326,7 +326,7 @@ pub(super) async fn save_pending_and_binding(
         },
         move |s, ()| {
             if let Some(stop) = register_listener {
-                s.mcp.oauth().listeners.insert(id, (listener_generation, stop));
+                s.runtime.mcp.oauth().listeners.insert(id, (listener_generation, stop));
             }
             Ok(())
         },

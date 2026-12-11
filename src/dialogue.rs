@@ -1,3 +1,5 @@
+pub(crate) mod diagnostics;
+pub(crate) mod events;
 mod history;
 mod inbox;
 
@@ -15,15 +17,74 @@ use serde_json::{Value, json};
 use crate::{
     App, Error, Json, Result,
     cluster::exec::WriterTarget,
-    events, graph,
+    graph,
     id::{BranchId, EntryId, InboxId, MessageId},
-    media::{self, MediaPrincipal},
+    principal::MediaPrincipal,
     store::{self, BranchStatus, DbTx, Enqueued, branch},
 };
 
-pub(crate) use inbox::withdraw_local;
+use crate::cluster::exec::LocalInbox;
+impl LocalInbox for App {
+    async fn enqueue_user_local(
+        &self,
+        bid: BranchId,
+        content: Value,
+        entry_ids: Vec<EntryId>,
+        key: Option<String>,
+        principal: String,
+    ) -> Result<(bool, InboxId)> {
+        let digest = request_digest(&key, ("inbox", &principal, &content, &entry_ids))?;
+        let input = UserInput {
+            bid,
+            content,
+            entry_ids,
+            key,
+            digest,
+            principal,
+        };
+        self.db
+            .write(
+                move |tx| {
+                    branch(tx, bid)?;
+                    if let Some(id) =
+                        existing_input(tx, bid, input.key.as_deref(), input.digest.as_deref())?
+                    {
+                        return Ok((false, id));
+                    }
+                    Ok((true, input.insert(tx, false, None)?))
+                },
+                move |s, (created, id)| {
+                    if created {
+                        s.wake_waiters(bid);
+                        s.item_saved(bid, id)?;
+                    }
+                    Ok((created, id))
+                },
+            )
+            .await
+    }
+    async fn withdraw_local(&self, bid: BranchId, id: InboxId) -> Result<()> {
+        self.db
+            .write(
+                move |tx| {
+                    branch(tx, bid)?;
+                    store::withdraw_input(tx, bid, id)
+                },
+                move |s, ()| {
+                    let view = s.bump_view_rev(bid);
+                    s.streams.publish_branch(
+                        bid,
+                        "inbox.withdrawn",
+                        json!({"inbox_id":id,"id":id,"view":view}),
+                    );
+                    Ok(())
+                },
+            )
+            .await
+    }
+}
 
-pub(super) fn routes() -> Router<App> {
+pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/messages", post(append_message))
         .route("/messages/{id}", get(get_message))
@@ -343,45 +404,6 @@ impl UserInput {
     }
 }
 
-pub(crate) async fn enqueue_user_local(
-    app: &App,
-    bid: BranchId,
-    content: Value,
-    entry_ids: Vec<EntryId>,
-    key: Option<String>,
-    principal: String,
-) -> Result<(bool, InboxId)> {
-    let digest = request_digest(&key, ("inbox", &principal, &content, &entry_ids))?;
-    let input = UserInput {
-        bid,
-        content,
-        entry_ids,
-        key,
-        digest,
-        principal,
-    };
-    app.db
-        .write(
-            move |tx| {
-                branch(tx, bid)?;
-                if let Some(id) =
-                    existing_input(tx, bid, input.key.as_deref(), input.digest.as_deref())?
-                {
-                    return Ok((false, id));
-                }
-                Ok((true, input.insert(tx, false, None)?))
-            },
-            move |s, (created, id)| {
-                if created {
-                    s.wake_waiters(bid);
-                    s.item_saved(bid, id)?;
-                }
-                Ok((created, id))
-            },
-        )
-        .await
-}
-
 fn receipt(created: bool, id: InboxId) -> (StatusCode, Json<Value>) {
     (
         if created {
@@ -404,7 +426,7 @@ async fn enqueue(
     let (created, id) = if app.exec.presence().known_peer_count() > 0
         && let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, false).await?
     {
-        if principal != media::LOCAL_PRINCIPAL {
+        if principal != crate::principal::LOCAL_PRINCIPAL {
             return Err(Error::forbidden(
                 "delegated input cannot be forwarded to another execution node",
             ));
@@ -413,7 +435,8 @@ async fn enqueue(
             .enqueue_remote(&peer, bid, req.content, req.entry_ids, key)
             .await?
     } else {
-        enqueue_user_local(&app, bid, req.content, req.entry_ids, key, principal).await?
+        app.enqueue_user_local(bid, req.content, req.entry_ids, key, principal)
+            .await?
     };
     Ok(receipt(created, id))
 }

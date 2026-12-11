@@ -248,7 +248,7 @@ fn append_copy(
     };
     let id = MessageId::new()?;
     if let Some(parts) = message_parts_mut(kind, &mut body) {
-        crate::media::bind_message_parts(tx, id, parts, crate::media::LOCAL_PRINCIPAL)?;
+        crate::media::bind_message_parts(tx, id, parts, crate::principal::LOCAL_PRINCIPAL)?;
     }
     let payload =
         json!({"source_head":source_head,"source_message_id":original,"kind":kind,"payload":body});

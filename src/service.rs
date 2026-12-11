@@ -50,7 +50,10 @@ fn service_help() {
 
 pub fn parse(name: &str, args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
     let mut args = crate::CliArgs::new(args);
+    #[cfg(unix)]
     let mut scope = Scope::User;
+    #[cfg(windows)]
+    let scope = Scope::User;
     let service_action = if name == "service" {
         #[cfg(unix)]
         if args.next_if(|arg| arg == "--system").is_some() {

@@ -1,3 +1,4 @@
+use crate::principal::BlobOwnerKind;
 pub mod api;
 pub mod cap;
 pub mod crypto;
@@ -55,8 +56,8 @@ use crate::{
     store::Db,
 };
 
-fn peer_media_principal(node_id: &str) -> crate::media::MediaPrincipal {
-    crate::media::MediaPrincipal(format!("peer:{node_id}"))
+fn peer_media_principal(node_id: &str) -> crate::principal::MediaPrincipal {
+    crate::principal::MediaPrincipal(format!("peer:{node_id}"))
 }
 
 const DEFAULT_TICKET_TTL_SECS: i64 = 600;
@@ -1355,7 +1356,7 @@ impl Cluster {
 
     pub async fn ensure_blob_ref(
         &self,
-        kind: &str,
+        kind: BlobOwnerKind,
         owner: &str,
         slot: &str,
         hash: [u8; 32],

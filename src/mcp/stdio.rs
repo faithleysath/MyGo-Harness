@@ -89,7 +89,7 @@ pub(super) fn spawn(
     default_cwd: Option<std::path::PathBuf>,
 ) -> io::Result<SpawnedChild> {
     let resolved_cwd =
-        crate::codemode::files::resolve_cwd(default_cwd.as_deref(), config.cwd.as_deref())?;
+        crate::host_paths::resolve_cwd(default_cwd.as_deref(), config.cwd.as_deref())?;
     let secrets: Vec<String> = config
         .env
         .values()
@@ -470,7 +470,7 @@ mod platform {
         inner: Option<std::process::Child>,
         child_pid: Pid,
         pgid: Pid,
-        watcher: Option<crate::codemode::Watcher>,
+        watcher: Option<crate::proc_cage::Watcher>,
         exits: tokio::signal::unix::Signal,
     }
     impl Child {
@@ -497,15 +497,15 @@ mod platform {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let exits = signal(SignalKind::child())?;
-        let watcher = crate::codemode::try_watcher();
+        let watcher = crate::proc_cage::try_watcher();
         let group_raw = watcher
             .as_ref()
-            .map_or(0, crate::codemode::Watcher::group_raw);
+            .map_or(0, crate::proc_cage::Watcher::group_raw);
         let inner = cmd.process_group(group_raw).as_std_mut().spawn()?;
         let child_pid = Pid::from_child(&inner);
         let pgid = watcher
             .as_ref()
-            .map_or(child_pid, crate::codemode::Watcher::group);
+            .map_or(child_pid, crate::proc_cage::Watcher::group);
         let mut guard = Child {
             inner: Some(inner),
             child_pid,
@@ -537,11 +537,11 @@ mod platform {
     }
     impl Child {
         pub(super) async fn leader_exit(&mut self) -> io::Result<()> {
-            crate::codemode::observe_exit(self.child_pid, &mut self.exits).await
+            crate::proc_cage::observe_exit(self.child_pid, &mut self.exits).await
         }
         pub(super) async fn finish(&mut self) -> io::Result<()> {
             if let Some(child) = self.inner.take() {
-                crate::codemode::reap_group(child, self.pgid, self.watcher.take())
+                crate::proc_cage::reap_group(child, self.pgid, self.watcher.take())
                     .await
                     .map_err(io::Error::other)??;
             }
@@ -550,12 +550,11 @@ mod platform {
     }
     impl Drop for Child {
         fn drop(&mut self) {
+            let watcher = self.watcher.take();
             if let Some(child) = self.inner.take() {
-                drop(crate::codemode::reap_group(
-                    child,
-                    self.pgid,
-                    self.watcher.take(),
-                ));
+                drop(crate::proc_cage::reap_group(child, self.pgid, watcher));
+            } else if let Some(watcher) = watcher {
+                tokio::task::spawn_blocking(move || drop(watcher));
             }
         }
     }
@@ -572,7 +571,7 @@ mod platform {
     pub(super) type Stderr = NamedPipeServer;
 
     pub(super) struct Child {
-        inner: crate::codemode::JobProcess,
+        inner: crate::proc_cage::JobProcess,
     }
     impl Child {
         pub(super) fn pid(&self) -> Option<u32> {
@@ -605,7 +604,7 @@ mod platform {
                 env_entries.push((OsString::from(name), value));
             }
         }
-        let (inner, stdout, stdin, stderr) = crate::codemode::spawn_stdio_in_job(
+        let (inner, stdout, stdin, stderr) = crate::proc_cage::spawn_stdio_in_job(
             &config.command,
             &config.args,
             &resolved_cwd,

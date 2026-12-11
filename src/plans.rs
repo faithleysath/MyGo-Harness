@@ -7,7 +7,7 @@ use crate::{
     cluster::gov::LocalCapCeiling,
     graph::Observation,
     id::{BranchId, InboxId, MessageId, ModelId, PlanId, ProviderId, RunId},
-    media::wire::{self, MediaInputs, Wire},
+    model::wire::{self, MediaInputs, Wire},
     model::{self, Protocol},
     store::DbTx,
 };
@@ -24,9 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 
-pub(super) const MAX_ROWS: usize = 16_384;
-pub(super) const MAX_MEDIA: usize = 256;
-pub(super) const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+use crate::model::input::{MAX_INPUT_BYTES, MAX_MEDIA, MAX_ROWS, Settings, SourceRow};
 const MAX_DOCUMENT_BYTES: usize = 40 * 1024 * 1024;
 const VERSION: i64 = 1;
 const TTL: i64 = 15 * 60 * 1000;
@@ -73,72 +71,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| Error::internal(e.to_string()))?
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub(crate) struct Settings {
-    pub model_id: ModelId,
-    pub provider_id: ProviderId,
-    pub endpoint_fingerprint: String,
-    pub model_fingerprint: String,
-    pub protocol: Protocol,
-    pub model: String,
-    pub effort: Option<String>,
-    pub cache_ttl: Option<String>,
-    pub max_output_tokens: Option<i64>,
-    pub modalities: Value,
-    pub system_prompt: String,
-    pub system_sources: Vec<Value>,
-    pub prev_cache_end: Option<i64>,
-}
-#[derive(Clone)]
-pub(crate) struct SourceRow {
-    pub id: String,
-    pub kind: String,
-    pub origin: Option<String>,
-    pub payload: Value,
-    pub byte_len: usize,
-    pub run_id: Option<RunId>,
-    pub send: bool,
-}
-impl SourceRow {
-    pub fn label(kind: &str, source: &str) -> Self {
-        Self {
-            id: source.into(),
-            kind: kind.into(),
-            origin: None,
-            payload: Value::Null,
-            byte_len: 0,
-            run_id: None,
-            send: true,
-        }
-    }
-    fn resource_delta(payload: Value) -> Result<Self> {
-        let byte_len = serde_json::to_vec(&payload).map_err(invalid_json)?.len() + 128;
-        Ok(Self {
-            payload,
-            byte_len,
-            ..Self::label("context_delta", "observed_resources")
-        })
-    }
-
-    pub fn media_parts(&self) -> impl Iterator<Item = &Value> {
-        self.payload
-            .get(if self.kind == "tool_result" {
-                "output"
-            } else {
-                "content"
-            })
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|p| {
-                matches!(
-                    p["type"].as_str(),
-                    Some("image" | "audio" | "video" | "file")
-                )
-            })
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -580,7 +512,7 @@ pub(crate) fn routes() -> Router<App> {
 async fn preview(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
-    principal: crate::media::MediaPrincipal,
+    principal: crate::principal::MediaPrincipal,
 ) -> Result<Response> {
     app.db
         .call(move |s| blobs::require_workspace_read(&s.conn, &principal.0))
@@ -617,7 +549,7 @@ struct StageBody {
 async fn stage(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
-    principal: crate::media::MediaPrincipal,
+    principal: crate::principal::MediaPrincipal,
     body: Bytes,
 ) -> Result<Response> {
     app.db
@@ -677,7 +609,7 @@ async fn stage(
 async fn get_plan(
     State(app): State<App>,
     Path(pid): Path<PlanId>,
-    principal: crate::media::MediaPrincipal,
+    principal: crate::principal::MediaPrincipal,
 ) -> Result<Response> {
     app.db
         .call(move |s| blobs::require_workspace_read(&s.conn, &principal.0))
@@ -687,7 +619,7 @@ async fn get_plan(
 async fn run_plan(
     State(app): State<App>,
     Path(rid): Path<RunId>,
-    principal: crate::media::MediaPrincipal,
+    principal: crate::principal::MediaPrincipal,
 ) -> Result<Response> {
     app.db
         .call(move |s| blobs::require_workspace_read(&s.conn, &principal.0))

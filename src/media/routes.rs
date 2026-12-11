@@ -1,8 +1,9 @@
+use crate::principal::BlobOwnerKind;
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{FromRequestParts, Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -11,40 +12,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use super::{LOCAL_PRINCIPAL, MAX_ATTACHMENT_BYTES, MediaBlob, any_concrete_mime, new_upload};
+use super::{MAX_ATTACHMENT_BYTES, MediaBlob, any_concrete_mime, new_upload};
 use crate::{
     App, Error, Json, Query, Result,
     blobs::{self, BlobSource},
     id::RevisionId,
 };
 
-/// Populated by trusted internal dispatch. IPC and the authenticated HTTP listener represent the local user.
-#[derive(Clone, Debug)]
-pub(crate) struct MediaPrincipal(pub String);
-
-impl<S: Sync> FromRequestParts<S> for MediaPrincipal {
-    type Rejection = Error;
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
-        let ctx = crate::delegation::current()?;
-        let actor = parts
-            .extensions
-            .get::<Self>()
-            .map(|p| p.0.as_str())
-            .unwrap_or(LOCAL_PRINCIPAL);
-        if actor.is_empty() {
-            return Err(Error::forbidden("missing caller principal"));
-        }
-        if let crate::delegation::OriginPrincipal::RemoteNode { node_id } = &ctx.origin {
-            let peer = format!("peer:{node_id}");
-            if actor != peer && actor != LOCAL_PRINCIPAL {
-                return Ok(Self(format!("{peer}/{actor}")));
-            }
-            return Ok(Self(peer));
-        }
-        Ok(Self(actor.to_owned()))
-    }
-}
-
+use crate::principal::MediaPrincipal;
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/uploads", post(upload))
@@ -199,7 +174,7 @@ async fn message_raw(
 }
 
 pub async fn download_source(app: &App, source: &BlobSource, principal: &str) -> Result<Response> {
-    if source.owner_kind == "revision" && source.slot.is_empty() {
+    if source.owner_kind == BlobOwnerKind::Revision && source.slot.is_empty() {
         app.cluster
             .sync
             .hydrate_pending_revision(
@@ -219,7 +194,7 @@ pub async fn download_source(app: &App, source: &BlobSource, principal: &str) ->
         .await?;
     if !present {
         app.cluster
-            .ensure_blob_ref(&source.owner_kind, &source.owner_id, &source.slot, r.hash)
+            .ensure_blob_ref(source.owner_kind, &source.owner_id, &source.slot, r.hash)
             .await?;
     }
     // Recheck ownership after a peer fetch. A live entry or temporary upload can disappear meanwhile.

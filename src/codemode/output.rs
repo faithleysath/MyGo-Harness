@@ -301,7 +301,7 @@ impl Blocks {
                 blob_hash.as_deref().unwrap_or(""),
                 mime.as_deref().unwrap_or(""),
                 filename.as_deref().unwrap_or(""),
-                &source.owner_kind,
+                source.owner_kind.as_str(),
                 &source.owner_id,
                 &source.slot,
             ],
@@ -367,6 +367,6 @@ fn clipped_text(text: &str, available: usize, head: usize, tail: usize, label: &
 }
 
 pub(super) fn valid_mime(kind: &str, mime: &str) -> bool {
-    crate::media::any_concrete_mime(mime)
+    crate::mime_types::any_concrete_mime(mime)
         .is_ok_and(|m| kind == "file" || m.type_().as_str() == kind)
 }

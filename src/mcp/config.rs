@@ -682,14 +682,14 @@ async fn patch_server(
 ) -> Result<Json<McpServerInfo>> {
     app.db
         .call(move |s| {
-            let mut connections = std::mem::take(&mut s.mcp);
+            let mut connections = std::mem::take(&mut s.runtime.mcp);
             let result = s.transaction(|tx| save(tx, Some((id, &mut connections)), fields));
-            s.mcp = connections;
+            s.runtime.mcp = connections;
             let (value, cancel_login) = result?;
             if cancel_login {
-                s.mcp.oauth().cancel_login(id);
+                s.runtime.mcp.oauth().cancel_login(id);
             }
-            s.mcp.forget(id);
+            s.runtime.mcp.forget(id);
             Ok(Json(value))
         })
         .await
@@ -705,8 +705,8 @@ async fn delete_server(State(app): State<App>, Path(id): Path<McpServerId>) -> R
                 Ok(())
             },
             move |s, ()| {
-                s.mcp.oauth().cancel_login(id);
-                s.mcp.forget(id);
+                s.runtime.mcp.oauth().cancel_login(id);
+                s.runtime.mcp.forget(id);
                 Ok(StatusCode::NO_CONTENT)
             },
         )

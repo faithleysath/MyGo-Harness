@@ -1,8 +1,9 @@
 use super::*;
+use crate::principal::BlobOwnerKind;
 use crate::{
     Json, Query,
     id::{BranchId, SnapshotId},
-    media::MediaPrincipal,
+    principal::MediaPrincipal,
 };
 use axum::{
     Router,
@@ -163,7 +164,7 @@ async fn preview(
                     blobs::resolve_source(&s.conn, &blobs::BlobSource::revision(rev), &actor.0)?
                 }
                 PreviewSource::Snapshot(id, slot) => {
-                    blobs::lookup_ref(&s.conn, "snapshot", id.as_str(), &slot)?
+                    blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), &slot)?
                         .ok_or_else(|| Error::conflict("snapshot file reference missing"))?
                 }
             };
@@ -509,7 +510,7 @@ async fn import_nodefs(
             join("/files", name)
         }
     };
-    let file = crate::api::read_host_node_file(&app, &req.node, &req.source_path).await?;
+    let file = crate::host_files::read_host_node_file(&app, &req.node, &req.source_path).await?;
     let mime = file.mime;
     let b = prepare_file(file.bytes).await?;
     let e = app
@@ -621,7 +622,7 @@ async fn snapshot_file(
         .db
         .call(move |s| {
             blobs::require_workspace_read(&s.conn, &reader)?;
-            blobs::lookup_ref(&s.conn, "snapshot", id.as_str(), &verify_slot)?
+            blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), &verify_slot)?
                 .filter(|b| b.hash == hash && b.byte_len == len)
                 .ok_or_else(|| Error::conflict("snapshot file reference missing"))?;
             blobs::blob_present(&s.conn, &hash, Some(len))
@@ -629,7 +630,7 @@ async fn snapshot_file(
         .await?;
     if !present {
         app.cluster
-            .ensure_blob_ref("snapshot", id.as_str(), &slot, hash)
+            .ensure_blob_ref(BlobOwnerKind::Snapshot, id.as_str(), &slot, hash)
             .await?;
     }
     preview(

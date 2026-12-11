@@ -1,4 +1,5 @@
 use super::*;
+use crate::principal::{BlobOwnerKind, BlobScope};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -147,7 +148,12 @@ pub async fn export_mount(app: &App, raw: &str, dir: &Path) -> Result<MountBasel
         if let Some(hash) = e.hash {
             if !e.present {
                 app.cluster
-                    .ensure_blob_ref("revision", e.revision.unwrap().as_str(), "", hash)
+                    .ensure_blob_ref(
+                        BlobOwnerKind::Revision,
+                        e.revision.unwrap().as_str(),
+                        "",
+                        hash,
+                    )
                     .await?;
             }
             let mut file = tokio::fs::OpenOptions::new()
@@ -562,11 +568,11 @@ pub async fn sync_back_mount(
                     let expires = crate::utc::now_ms() + 86_400_000;
                     blobs::insert_ref(
                         tx,
-                        "in_flight",
+                        BlobOwnerKind::InFlight,
                         &owner,
                         &slot,
                         &source,
-                        "local",
+                        BlobScope::Local,
                         Some(expires),
                         &owner,
                         None,

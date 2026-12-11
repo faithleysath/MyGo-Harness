@@ -94,7 +94,10 @@ fn tool_result_text(output: &Value, receipt: bool) -> Result<()> {
             .filter(|s| {
                 matches!(
                     s.strip_prefix("[harness notice] "),
-                    Some(crate::store::LOOP_REMINDER_3 | crate::store::LOOP_REMINDER_5)
+                    Some(
+                        crate::agent::loop_guard::LOOP_REMINDER_3
+                            | crate::agent::loop_guard::LOOP_REMINDER_5
+                    )
                 )
             });
         if bytes - header.map_or(0, str::len) - notice.map_or(0, str::len) <= TOOL_RESULT_TEXT_BYTES

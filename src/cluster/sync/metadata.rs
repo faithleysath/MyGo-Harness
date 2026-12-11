@@ -1,4 +1,5 @@
 use super::*;
+use crate::principal::{BlobOwnerKind, BlobScope};
 use crate::{
     blobs,
     id::{CommentId, LinkId, PlacementId, PlanId, RunId, SnapshotId},
@@ -237,7 +238,7 @@ impl RowChange {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Reference {
-    owner_kind: String,
+    owner_kind: BlobOwnerKind,
     owner_id: String,
     slot: String,
     blob_hash: String,
@@ -309,7 +310,7 @@ impl Reference {
                         .slot
                         .strip_prefix("media:")
                         .and_then(index)
-                        .is_some_and(|i| i < crate::plans::MAX_MEDIA)
+                        .is_some_and(|i| i < crate::model::input::MAX_MEDIA)
                 {
                     return Err(Error::bad("invalid plan blob slot"));
                 }
@@ -350,12 +351,19 @@ impl Reference {
             return Ok(None);
         };
         let source = blobs::BlobSource {
-            owner_kind: reference.owner_kind.clone(),
+            owner_kind: reference.owner_kind,
             owner_id: reference.owner_id.clone(),
             slot: reference.slot.clone(),
         };
         let bytes = engine
-            .verify_source_bytes(peer, mgen, source, "workspace", hash, reference.byte_len)
+            .verify_source_bytes(
+                peer,
+                mgen,
+                source,
+                BlobScope::Workspace,
+                hash,
+                reference.byte_len,
+            )
             .await?;
         Ok(Some((reference, bytes)))
     }
@@ -372,11 +380,11 @@ impl Reference {
         };
         blobs::insert_ref(
             tx,
-            &self.owner_kind,
+            self.owner_kind,
             &self.owner_id,
             &self.slot,
             &reference,
-            "workspace",
+            BlobScope::Workspace,
             None,
             "",
             Some(self.created_at),

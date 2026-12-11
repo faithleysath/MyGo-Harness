@@ -81,7 +81,7 @@ impl HttpClient {
                         &o_fp,
                     )
                     .ok_or_else(|| Error::bad("MCP OAuth login required"))?;
-                    let gate = s.mcp.refresh_gate(&generation);
+                    let gate = s.runtime.mcp.refresh_gate(&generation);
                     Ok((
                         generation,
                         decode::<Binding>(&raw)?,

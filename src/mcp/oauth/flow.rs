@@ -104,8 +104,8 @@ pub(super) async fn start(app: &App, id: McpServerId) -> Result<Login> {
                 ))
             },
             move |s, values| {
-                s.mcp.oauth().cancel_login(id);
-                s.mcp.forget(id);
+                s.runtime.mcp.oauth().cancel_login(id);
+                s.runtime.mcp.forget(id);
                 Ok(values)
             },
         )
@@ -255,7 +255,7 @@ fn serve_callback(
             .await;
         let _ = db
             .call(move |s| {
-                let runtime = s.mcp.oauth();
+                let runtime = s.runtime.mcp.oauth();
                 if runtime
                     .listeners
                     .get(&id)
@@ -366,8 +366,8 @@ pub(super) async fn complete(
                 Ok(())
             },
             move |s, ()| {
-                s.mcp.oauth().cancel_login(id);
-                s.mcp.forget(id);
+                s.runtime.mcp.oauth().cancel_login(id);
+                s.runtime.mcp.forget(id);
                 Ok(())
             },
         )
@@ -419,8 +419,8 @@ pub(super) async fn complete(
         if !current {
             return Err(Error::conflict("OAuth login superseded"));
         }
-        s.mcp.oauth().cancel_login(id);
-        s.mcp.forget(id);
+        s.runtime.mcp.oauth().cancel_login(id);
+        s.runtime.mcp.forget(id);
         Ok(())
     })
     .await

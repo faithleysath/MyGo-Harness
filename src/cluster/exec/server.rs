@@ -8,9 +8,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     EXEC_REQ_BODY_MAX, EXEC_REQ_HEADER_MAX, EXEC_REQ_READ_TIMEOUT, ExecReq, ExecResp,
-    MAX_EXEC_BYTE_PERMITS, MAX_GLOBAL_INBOUND_EXEC, MAX_PEER_INBOUND_EXEC,
-    MAX_PEER_REMOTE_SSE_SUBS, MAX_REMOTE_SSE_SUBS, RunClaim, db_get_task, db_kill_task,
-    db_list_tasks, read_exec_frame, write_exec_frame,
+    LocalBranchSettings, LocalInbox, MAX_EXEC_BYTE_PERMITS, MAX_GLOBAL_INBOUND_EXEC,
+    MAX_PEER_INBOUND_EXEC, MAX_PEER_REMOTE_SSE_SUBS, MAX_REMOTE_SSE_SUBS, RunClaim, db_get_task,
+    db_kill_task, db_list_tasks, read_exec_frame, write_exec_frame,
 };
 use crate::{
     App, Error, Result,
@@ -18,7 +18,7 @@ use crate::{
         WeakMap, ledger::probe_heads, net::FrameReadErr as ReadExecErr, peer_media_principal,
     },
     codemode,
-    events::{BranchEventStream, NextBranchNotice},
+    events::NextBranchNotice,
     id::{BranchId, InboxId},
     store::{Branch, branch},
 };
@@ -302,15 +302,15 @@ impl ExecServer {
                     }
                     let res = match self.prepare_local_write(branch_id) {
                         Ok(()) => {
-                            crate::api::enqueue_user_local(
-                                &self.app,
-                                branch_id,
-                                content,
-                                entry_ids,
-                                idempotency_key,
-                                peer_media_principal(&from_peer).0,
-                            )
-                            .await
+                            self.app
+                                .enqueue_user_local(
+                                    branch_id,
+                                    content,
+                                    entry_ids,
+                                    idempotency_key,
+                                    peer_media_principal(&from_peer).0,
+                                )
+                                .await
                         }
                         Err(err) => Err(err),
                     };
@@ -538,7 +538,7 @@ impl ExecServer {
 
     async fn handle_withdraw_local(&self, bid: BranchId, mid: InboxId) -> Result<()> {
         self.prepare_local_write(bid)?;
-        crate::api::withdraw_local(&self.app, bid, mid).await
+        self.app.withdraw_local(bid, mid).await
     }
 
     async fn handle_patch_local(
@@ -547,7 +547,7 @@ impl ExecServer {
         fields: Map<String, Value>,
     ) -> Result<Branch> {
         self.prepare_local_write(bid)?;
-        crate::api::patch_branch_local(&self.app, bid, fields).await
+        self.app.patch_branch_local(bid, fields).await
     }
 
     async fn handle_subscribe_events(
@@ -556,7 +556,12 @@ impl ExecServer {
         mut send: SendStream,
         peer_cancel: CancellationToken,
     ) {
-        let mut stream = match BranchEventStream::open(&self.app, bid, true).await {
+        let mut stream = match self
+            .app
+            .db
+            .call(move |s| s.open_branch_stream(bid, true, None::<fn() -> _>))
+            .await
+        {
             Ok(Some(s)) => s,
             Ok(None) => {
                 Self::send_err(&mut send, 404, "not found").await;
@@ -587,7 +592,7 @@ impl ExecServer {
                 _ = self.app.stopping.cancelled() => break,
                 _ = peer_cancel.cancelled() => break,
                 _ = send.stopped() => break,
-                ev = stream.next(&self.app) => ev,
+                ev = stream.next(&self.app.stopping) => ev,
             };
             match next {
                 NextBranchNotice::Event(notice) => {

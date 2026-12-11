@@ -409,3 +409,28 @@ pub fn context_body(conn: &Connection, db: Db, items: Vec<(i64, MessageId)>) -> 
             .collect(),
     )
 }
+
+impl super::Store {
+    pub(crate) fn open_branch_stream(
+        &self,
+        bid: crate::id::BranchId,
+        upstream: bool,
+        launch: Option<impl FnOnce() -> (tokio_util::sync::CancellationToken, Option<String>)>,
+    ) -> crate::Result<Option<crate::events::BranchEventStream>> {
+        use crate::{Error, events::BranchEventStream, store::branch};
+        let info = match branch(&self.conn, bid) {
+            Ok(info) => info,
+            Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let payload = serde_json::to_string(&self.branch_view(info))
+            .map_err(|e| Error::internal(e.to_string()))?;
+        Ok(Some(BranchEventStream::listen(
+            &self.streams,
+            bid,
+            payload,
+            upstream,
+            launch,
+        )))
+    }
+}

@@ -1,3 +1,4 @@
+use crate::principal::BlobOwnerKind;
 use std::{collections::BTreeMap, sync::OnceLock};
 
 use axum::body::Bytes;
@@ -391,7 +392,7 @@ impl LoadedExtension {
         }
         if self.scope == "cluster" {
             app.cluster
-                .ensure_blob_ref("ext_file", &self.id, path, file.hash)
+                .ensure_blob_ref(BlobOwnerKind::ExtFile, &self.id, path, file.hash)
                 .await?;
             if let Some(bytes) = read().await? {
                 return Ok(bytes);

@@ -1,70 +1,15 @@
+mod maintenance;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
-    fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Write},
     net::SocketAddr,
     process::{self, Command, Stdio},
 };
 
-const CHILD_ENV: &str = "MYGO_DAEMON_CHILD";
-const LOG: &str = "mygo.log";
-pub(crate) const LOG_ENV: &str = "MYGO_DAEMON_LOG";
-const LOG_LIMIT: u64 = 16 * 1024 * 1024;
-
-pub(crate) enum LogMessage {
-    Line(String),
-    Stop,
-}
-pub(crate) type LogSender = std::sync::mpsc::SyncSender<LogMessage>;
-
-pub(crate) fn start_log(
-    path: &std::path::Path,
-) -> io::Result<(LogSender, std::thread::JoinHandle<()>)> {
-    use std::io::{Read, Seek};
-    if path.file_name() != Some(LOG.as_ref()) {
-        return Err(io::Error::other("invalid daemon log name"));
-    }
-    let mut file = open_log(path)?;
-    let mut control = log_options().read(true).write(true).open(path)?;
-    validate_log(&control)?;
-    let backup = path.with_extension("log.1");
-    let (tx, rx) = std::sync::mpsc::sync_channel(256);
-    let worker = std::thread::Builder::new()
-        .name("daemon-log".into())
-        .spawn(move || {
-            let write = |file: &mut File, control: &mut File, line: &[u8]| -> io::Result<()> {
-                let size = control.metadata()?.len();
-                if size.saturating_add(line.len() as u64) > LOG_LIMIT {
-                    // Keep the inode held by inherited stderr, launchd and service log followers.
-                    // Create a fresh backup without following a pre-existing link.
-                    match std::fs::remove_file(&backup) {
-                        Ok(()) => (),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                        Err(e) => return Err(e),
-                    }
-                    let mut history = log_options().write(true).create_new(true).open(&backup)?;
-                    control.seek(io::SeekFrom::Start(size.saturating_sub(LOG_LIMIT)))?;
-                    io::copy(&mut control.take(LOG_LIMIT), &mut history)?;
-                    control.set_len(0)?;
-                }
-                file.write_all(line)
-            };
-            loop {
-                match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-                    Ok(LogMessage::Line(line)) => {
-                        let _ = write(&mut file, &mut control, line.as_bytes());
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        let _ = write(&mut file, &mut control, &[]);
-                    }
-                    _ => break,
-                }
-            }
-        })?;
-    Ok((tx, worker))
-}
-
+use crate::daemon_log::{LOG, LogMessage, LogSender, open_log, start_log};
+use crate::proc_cage::DAEMON_CHILD_ENV as CHILD_ENV;
+pub(crate) use crate::proc_cage::DAEMON_LOG_ENV as LOG_ENV;
 #[derive(Serialize, Deserialize)]
 pub struct Ready {
     pub listen: SocketAddr,
@@ -110,7 +55,7 @@ fn reply(out: io::Stdout, result: Result<&Ready, String>) -> io::Result<()> {
 
 pub fn start(options: super::DaemonOptions) -> Result<(), Box<dyn std::error::Error>> {
     if options.foreground {
-        return super::run(options, &mut None);
+        return run(options, &mut None);
     }
     if env::var_os(CHILD_ENV).is_none() {
         return Ok(launch()?);
@@ -119,71 +64,13 @@ pub fn start(options: super::DaemonOptions) -> Result<(), Box<dyn std::error::Er
     #[cfg(unix)]
     let result = rustix::process::setsid()
         .map_err(Into::into)
-        .and_then(|_| super::run(options, &mut parent));
+        .and_then(|_| run(options, &mut parent));
     #[cfg(not(unix))]
-    let result = super::run(options, &mut parent);
+    let result = run(options, &mut parent);
     if let (Err(error), Some(out)) = (&result, parent) {
         reply(out, Err(error.to_string()))?;
     }
     result
-}
-
-fn log_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use rustix::fs::OFlags;
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    options
-}
-
-pub(crate) fn open_log(path: &std::path::Path) -> io::Result<File> {
-    let file = log_options().create(true).append(true).open(path)?;
-    validate_log(&file)?;
-    Ok(file)
-}
-
-fn validate_log(file: &File) -> io::Result<()> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::other("expected a regular log file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.nlink() != 1 {
-            return Err(io::Error::other("expected a private log file"));
-        }
-        if metadata.permissions().mode() & 0o7777 != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
-        };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // The file owns the handle and the OS fills the fixed-size output synchronously.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("expected a private log file"));
-        }
-    }
-    Ok(())
 }
 
 fn launch() -> io::Result<()> {
@@ -230,4 +117,488 @@ fn launch() -> io::Result<()> {
             )))
         }
     }
+}
+
+#[cfg(windows)]
+use crate::service;
+#[cfg(unix)]
+use crate::socket;
+use crate::{
+    DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, DaemonOptions, api, catalog, cluster, codemode, docs,
+    events, extensions, mcp, observability, store, store::Db, system, update, utc, webui,
+};
+use std::{fmt, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+struct StderrSubscriber(std::sync::atomic::AtomicU64, Option<LogSender>);
+
+struct LineVisitor {
+    message: String,
+    fields: String,
+}
+
+impl tracing::field::Visit for LineVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        use std::fmt::Write;
+        if field.name() == "message" {
+            let _ = write!(&mut self.message, "{value:?}");
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            let _ = write!(&mut self.fields, "{}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message.push_str(value);
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            self.fields.push_str(field.name());
+            self.fields.push('=');
+            self.fields.push_str(value);
+        }
+    }
+}
+
+impl tracing::Subscriber for StderrSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::INFO
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(
+            self.0
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .max(1),
+        )
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        use std::io::Write;
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        let mut visitor = LineVisitor {
+            message: String::new(),
+            fields: String::new(),
+        };
+        event.record(&mut visitor);
+        let ts = utc::format_rfc3339_ms(utc::now_ms());
+        let level = event.metadata().level();
+        let sep = if visitor.message.is_empty() || visitor.fields.is_empty() {
+            ""
+        } else {
+            " "
+        };
+        let mut line = format!("{ts} {level:>5} {}{sep}{}", visitor.message, visitor.fields);
+        if let Some(sender) = &self.1 {
+            if line.len() > 16 * 1024 {
+                line.truncate(line.floor_char_boundary(16 * 1024));
+                line.shrink_to_fit();
+            }
+            line.push('\n');
+            let _ = sender.try_send(LogMessage::Line(line));
+        } else {
+            let _ = writeln!(io::stderr().lock(), "{line}");
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[derive(Clone)]
+pub(crate) struct App {
+    pub(crate) internal_router: std::sync::Weak<axum::Router>,
+    pub(crate) db: Db,
+    pub(crate) cluster: Arc<cluster::Cluster>,
+    pub(crate) exec: Arc<cluster::exec::ExecPlane>,
+    pub(crate) codemode: Arc<codemode::Engine>,
+    pub(crate) extensions: Arc<extensions::ExtensionManager>,
+    pub(crate) client: reqwest::Client,
+    pub(crate) mcp_probes: Arc<tokio::sync::Semaphore>,
+    pub(crate) discovery: Arc<catalog::Discovery>,
+    pub(crate) system: Arc<system::SystemState>,
+    pub(crate) streams: events::Hub,
+    pub(crate) stopping: CancellationToken,
+    pub(crate) workers: TaskTracker,
+}
+
+impl App {
+    pub async fn shutdown(&self) -> crate::Result<()> {
+        let mut stopped = self
+            .db
+            .call(|s| {
+                s.runtime.closing = true;
+                crate::codemode::shutdown_tasks(s, false)?;
+                for bid in s.runtime.active_branches().collect::<Vec<_>>() {
+                    crate::agent::request_pause(s, bid, false, "daemon shutting down")?;
+                }
+                Ok(())
+            })
+            .await;
+        self.stopping.cancel();
+        self.extensions.shutdown();
+        self.workers.close();
+        if tokio::time::timeout(Duration::from_secs(5), self.workers.wait())
+            .await
+            .is_err()
+        {
+            let forced = self
+                .db
+                .call(|s| {
+                    let result = crate::codemode::shutdown_tasks(s, true);
+                    s.runtime.force_stop_runs();
+                    result
+                })
+                .await;
+            stopped = stopped.and(forced);
+            if tokio::time::timeout(Duration::from_secs(5), self.workers.wait())
+                .await
+                .is_err()
+            {
+                tracing::warn!("shutdown deadline reached with unfinished work");
+            }
+        }
+        stopped.and(crate::mcp::close(&self.db).await)
+    }
+}
+fn run(
+    options: DaemonOptions,
+    parent: &mut Option<io::Stdout>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(serve(options, parent));
+    // Blocking filesystem calls may outlive their cancelled owner on an unresponsive volume.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn bind_tcp(listen: Option<SocketAddr>) -> io::Result<tokio::net::TcpListener> {
+    if let Some(addr) = listen {
+        return tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("bind TCP {addr}: {e}")));
+    }
+    for offset in 0..DEFAULT_PORT_ATTEMPTS {
+        let Some(port) = DEFAULT_PORT.checked_add(offset) else {
+            break;
+        };
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(io::Error::new(e.kind(), format!("bind TCP {addr}: {e}"))),
+            Ok(listener) => return Ok(listener),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        format!(
+            "all loopback ports {DEFAULT_PORT}..={} are in use",
+            DEFAULT_PORT.saturating_add(DEFAULT_PORT_ATTEMPTS - 1)
+        ),
+    ))
+}
+
+struct StartedDaemon {
+    app: App,
+    _internal_router: Arc<axum::Router>,
+    _cap_server: Arc<cluster::cap::CapServer>,
+    _exec_server: Arc<cluster::exec::ExecServer>,
+    server: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>>,
+    signal: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>>,
+}
+
+async fn serve(
+    options: DaemonOptions,
+    parent: &mut Option<io::Stdout>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    observability::mark_started();
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let pending_update = update::begin_pending_update(Path::new("."))?;
+    let started = match start_daemon_components(options, parent).await {
+        Ok(parts) => {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            if let Some(pending) = pending_update.as_ref() {
+                update::settle_pending_update(Path::new("."), pending);
+            }
+            parts
+        }
+        Err(err) => {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            if let Some(pending) = pending_update.as_ref()
+                && pending.attempts >= update::MAX_PENDING_ATTEMPTS
+            {
+                let note = update::rollback_pending_update(Path::new("."), pending);
+                return Err(format!("{err} ({note})").into());
+            }
+            return Err(err);
+        }
+    };
+    let StartedDaemon {
+        app,
+        _internal_router,
+        _cap_server,
+        _exec_server,
+        server,
+        signal,
+    } = started;
+    tokio::pin!(server);
+    let (exit, workers) = tokio::select! {
+        result = &mut server => (result, app.shutdown().await),
+        signal_result = signal => {
+            let (workers, http) = tokio::join!(app.shutdown(), tokio::time::timeout(Duration::from_secs(6), server));
+            (signal_result.and(http.unwrap_or(Ok(()))), workers)
+        }
+    };
+    app.cluster.shutdown().await;
+    let mark = app
+        .db
+        .flush_wal_mark()
+        .await
+        .inspect_err(|err| tracing::warn!(%err, "final WAL sentinel mark failed on shutdown"));
+    exit?;
+    workers?;
+    mark?;
+    Ok(())
+}
+
+async fn start_daemon_components(
+    options: DaemonOptions,
+    parent: &mut Option<io::Stdout>,
+) -> std::result::Result<StartedDaemon, Box<dyn std::error::Error>> {
+    let generated = options.token.is_none();
+    let token = match options.token {
+        Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()) => value,
+        Some(_) => {
+            return Err("--token must contain visible ASCII characters without spaces".into());
+        }
+        None => {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes)?;
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+    };
+    let listener = bind_tcp(options.listen).await?;
+    let listen = listener.local_addr()?;
+    #[cfg(unix)]
+    let unix = (!options.no_unix_socket)
+        .then(|| socket::SocketFile::bind(options.unix_socket.as_deref()))
+        .transpose()?;
+    let threads = options.js_threads.map_or_else(
+        || std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
+        |n| n.get(),
+    );
+    let app = {
+        let make_client = || {
+            reqwest::Client::builder()
+                // Record each attempt against the frozen input plan.
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        };
+        let streams = events::Hub::new()?;
+        let signal = Arc::new(cluster::ClusterSignal::new());
+        let presence = cluster::exec::PresenceState::new();
+        let db = Db::open(
+            Path::new("mygo.sqlite3"),
+            options.allow_db_rollback,
+            streams.clone(),
+            signal.clone(),
+            presence.clone(),
+            options.cap_ceiling.clone(),
+        )?;
+        let client = make_client()?;
+        let stopping = CancellationToken::new();
+        let workers = TaskTracker::new();
+        let cluster = cluster::Cluster::start(
+            cluster::ClusterStart {
+                db: db.clone(),
+                streams: streams.clone(),
+                signal,
+                presence: presence.clone(),
+                config: cluster::ClusterConfig {
+                    local_only: options.cluster_local,
+                    bind_addr: options.cluster_bind,
+                    public_addrs: options.cluster_public_addrs,
+                    cap_ceiling: options.cap_ceiling,
+                },
+                stopping: stopping.clone(),
+            },
+            &workers,
+        )
+        .await?;
+        let exec = cluster::exec::ExecPlane::new(
+            db.clone(),
+            cluster.net.clone(),
+            presence,
+            cluster.sync.clone(),
+            stopping.clone(),
+            workers.clone(),
+        );
+        cluster.net.attach_exec_plane(Arc::downgrade(&exec));
+        let data_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let extensions = Arc::new(extensions::ExtensionManager::new(&data_dir));
+        extensions.init(&db).await?;
+        let mut app = App {
+            internal_router: std::sync::Weak::new(),
+            codemode: Arc::new(codemode::Engine::new(threads, make_client()?)?),
+            extensions,
+            mcp_probes: Arc::new(tokio::sync::Semaphore::new(4)),
+            discovery: Arc::default(),
+            system: Arc::default(),
+            db,
+            cluster,
+            exec: exec.clone(),
+            client,
+            streams,
+            stopping,
+            workers,
+        };
+        let (routes, internal_router) = api::bind_routes(&mut app);
+        app.extensions.start_cron_loop(app.clone());
+        exec.spawn_loops();
+        let cap_server = Arc::new(cluster::cap::CapServer::new(app.clone()));
+        app.cluster
+            .net
+            .attach_cap_handler(Arc::downgrade(&cap_server));
+        let exec_server = Arc::new(cluster::exec::ExecServer::new(app.clone()));
+        app.cluster
+            .net
+            .attach_exec_handler(Arc::downgrade(&exec_server));
+        (app, routes, internal_router, cap_server, exec_server)
+    };
+    let (app, routes, _internal_router, _cap_server, _exec_server) = app;
+    app.workers
+        .spawn(mcp::reap_idle(app.db.clone(), app.stopping.clone()));
+    app.workers.spawn(maintenance::reap_orphan_blobs(
+        app.db.clone(),
+        app.stopping.clone(),
+    ));
+    app.workers.spawn(catalog::reap_idle(
+        app.discovery.clone(),
+        app.stopping.clone(),
+    ));
+    app.workers
+        .spawn(store::keep_wal_mark(app.db.clone(), app.stopping.clone()));
+    let web = webui::routes();
+    let docs = listen.ip().is_loopback().then(docs::routes);
+    #[cfg(not(windows))]
+    let signal = shutdown_signal()?;
+    #[cfg(windows)]
+    let signal = {
+        let service_stop = service::publish_runtime(
+            listen,
+            Arc::from(token.as_str()),
+            app.cluster.net.clone(),
+            app.stopping.clone(),
+            app.workers.clone(),
+        )?;
+        async move {
+            match service_stop {
+                Some(stop) => stop.await.map_err(io::Error::other),
+                None => shutdown_signal()?.await,
+            }
+        }
+    };
+    Ready {
+        listen,
+        #[cfg(unix)]
+        socket: unix
+            .as_ref()
+            .map(|(_, file)| file.path.display().to_string()),
+        token: generated.then(|| token.clone()),
+    }
+    .announce(parent)?;
+    let token = Arc::<str>::from(token);
+    let mut tcp_routes = routes
+        .clone()
+        .layer(axum::middleware::from_fn_with_state(
+            token.clone(),
+            api::authorize_tcp,
+        ))
+        .merge(web.clone());
+    if let Some(docs) = docs {
+        tcp_routes = tcp_routes.merge(docs);
+    }
+    let tcp_server = axum::serve(listener, tcp_routes)
+        .with_graceful_shutdown(app.stopping.clone().cancelled_owned());
+    #[cfg(unix)]
+    let unix_net = app.cluster.net.clone();
+    #[cfg(unix)]
+    let unix_stopping = app.stopping.clone();
+    let server: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>> = Box::pin(async move {
+        #[cfg(unix)]
+        if let Some((listener, _socket_file)) = unix {
+            let unix_server = axum::serve(
+                listener,
+                routes
+                    .merge(web)
+                    .merge(socket::runtime_route(listen, token, unix_net)),
+            )
+            .with_graceful_shutdown(unix_stopping.cancelled_owned());
+            return tokio::try_join!(tcp_server.into_future(), unix_server.into_future())
+                .map(|_| ());
+        }
+        tcp_server.await
+    });
+    let signal: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>> = Box::pin(signal);
+    Ok(StartedDaemon {
+        app,
+        _internal_router,
+        _cap_server,
+        _exec_server,
+        server,
+        signal,
+    })
+}
+
+fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! { _ = interrupt.recv() => Ok(()), _ = term.recv() => Ok(()) }
+        })
+    }
+    #[cfg(not(unix))]
+    Ok(tokio::signal::ctrl_c())
+}
+
+pub(crate) fn run_command(options: DaemonOptions) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let logger = match std::env::var_os(LOG_ENV)
+        .map(|p| start_log(Path::new(&p)))
+        .transpose()
+    {
+        Ok(logger) => logger,
+        Err(e) => return crate::cli_error(e),
+    };
+    let _ = tracing::subscriber::set_global_default(StderrSubscriber(
+        std::sync::atomic::AtomicU64::new(1),
+        logger.as_ref().map(|(sender, _)| sender.clone()),
+    ));
+    let status = match start(options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "server failed");
+            ExitCode::FAILURE
+        }
+    };
+    if let Some((sender, worker)) = logger {
+        let _ = sender.send(LogMessage::Stop);
+        let _ = worker.join();
+    }
+    status
 }

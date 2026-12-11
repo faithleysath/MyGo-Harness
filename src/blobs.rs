@@ -1,3 +1,4 @@
+use crate::principal::{BlobOwnerKind, BlobScope};
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, blob::ZeroBlob, params};
@@ -346,7 +347,7 @@ pub fn read_exact_bounded(
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlobSource {
-    pub owner_kind: String,
+    pub owner_kind: BlobOwnerKind,
     pub owner_id: String,
     pub slot: String,
 }
@@ -354,28 +355,28 @@ pub struct BlobSource {
 impl BlobSource {
     pub fn revision(id: RevisionId) -> Self {
         Self {
-            owner_kind: "revision".into(),
+            owner_kind: BlobOwnerKind::Revision,
             owner_id: id.to_string(),
             slot: String::new(),
         }
     }
     pub fn message_part(id: MessageId, index: usize) -> Self {
         Self {
-            owner_kind: "message_part".into(),
+            owner_kind: BlobOwnerKind::MessagePart,
             owner_id: id.to_string(),
             slot: index.to_string(),
         }
     }
     pub fn upload(id: UploadId) -> Self {
         Self {
-            owner_kind: "temp_upload".into(),
+            owner_kind: BlobOwnerKind::TempUpload,
             owner_id: id.to_string(),
             slot: String::new(),
         }
     }
     pub(crate) fn inbox_part(id: InboxId, index: usize) -> Self {
         Self {
-            owner_kind: "inbox_part".into(),
+            owner_kind: BlobOwnerKind::InboxPart,
             owner_id: id.to_string(),
             slot: index.to_string(),
         }
@@ -408,7 +409,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResolvedBlobRef> {
 
 pub fn lookup_ref(
     conn: &Connection,
-    kind: &str,
+    kind: BlobOwnerKind,
     owner: &str,
     slot: &str,
 ) -> Result<Option<ResolvedBlobRef>> {
@@ -494,13 +495,15 @@ pub fn resolve_source(
     source: &BlobSource,
     principal: &str,
 ) -> Result<ResolvedBlobRef> {
-    match source.owner_kind.as_str() {
-        "message_part" | "revision" => require_workspace_read(conn, principal)?,
-        "temp_upload" => require_active_caller(conn, principal)?,
+    match source.owner_kind {
+        BlobOwnerKind::MessagePart | BlobOwnerKind::Revision => {
+            require_workspace_read(conn, principal)?
+        }
+        BlobOwnerKind::TempUpload => require_active_caller(conn, principal)?,
         _ => (),
     }
-    let allowed = match source.owner_kind.as_str() {
-        "revision" if source.slot.is_empty() => {
+    let allowed = match source.owner_kind {
+        BlobOwnerKind::Revision if source.slot.is_empty() => {
             let id = source.owner_id.parse::<RevisionId>().map_err(Error::bad)?;
             conn.prepare_cached(
                 "SELECT 1 FROM entry_revisions v JOIN entries e ON e.id=v.entry_id
@@ -510,7 +513,7 @@ pub fn resolve_source(
             )?
             .exists([id])?
         }
-        "message_part" => {
+        BlobOwnerKind::MessagePart => {
             let id = source.owner_id.parse::<MessageId>().map_err(Error::bad)?;
             source.part_index()?;
             conn.prepare_cached("SELECT 1 FROM blob_refs r JOIN messages m ON m.id=r.owner_id
@@ -519,13 +522,17 @@ pub fn resolve_source(
                      OR EXISTS(SELECT 1 FROM branch_context c JOIN branches b ON b.id=c.branch_id
                                WHERE c.message_id=m.id AND b.deleted=0))")?.exists((id, &source.slot))?
         }
-        "temp_upload" if source.slot.is_empty() => {
+        BlobOwnerKind::TempUpload if source.slot.is_empty() => {
             let id = source.owner_id.parse::<UploadId>().map_err(Error::bad)?;
             conn.prepare_cached("SELECT 1 FROM blob_refs WHERE owner_kind='temp_upload' AND owner_id=?1
                 AND slot='' AND scope='local' AND created_by=?2 AND created_by<>'' AND expires_at>?3")?
                 .exists((id, principal, crate::utc::now_ms()))?
         }
-        "inbox_part" | "in_flight" | "plan" | "snapshot" | "ext_file" => {
+        BlobOwnerKind::InboxPart
+        | BlobOwnerKind::InFlight
+        | BlobOwnerKind::Plan
+        | BlobOwnerKind::Snapshot
+        | BlobOwnerKind::ExtFile => {
             return Err(Error::forbidden("this owner is not a public media source"));
         }
         _ => {
@@ -534,8 +541,7 @@ pub fn resolve_source(
             ));
         }
     };
-    if allowed
-        && let Some(r) = lookup_ref(conn, &source.owner_kind, &source.owner_id, &source.slot)?
+    if allowed && let Some(r) = lookup_ref(conn, source.owner_kind, &source.owner_id, &source.slot)?
     {
         return Ok(r);
     }
@@ -544,18 +550,25 @@ pub fn resolve_source(
 
 pub fn put_ref(
     tx: &mut DbTx<'_>,
-    kind: &str,
+    kind: BlobOwnerKind,
     owner: &str,
     slot: &str,
     blob: &ResolvedBlobRef,
-    scope: &str,
+    scope: BlobScope,
 ) -> Result<()> {
     if !matches!(
         (kind, scope),
         (
-            "revision" | "message_part" | "inbox_part" | "snapshot" | "plan",
-            "workspace"
-        ) | ("ext_file", "catalog" | "local")
+            BlobOwnerKind::Revision
+                | BlobOwnerKind::MessagePart
+                | BlobOwnerKind::InboxPart
+                | BlobOwnerKind::Snapshot
+                | BlobOwnerKind::Plan,
+            BlobScope::Workspace
+        ) | (
+            BlobOwnerKind::ExtFile,
+            BlobScope::Catalog | BlobScope::Local
+        )
     ) {
         return Err(Error::bad("invalid durable blob owner or scope"));
     }
@@ -568,11 +581,11 @@ pub fn put_ref(
 )]
 pub(crate) fn insert_ref(
     tx: &mut DbTx<'_>,
-    kind: &str,
+    kind: BlobOwnerKind,
     owner: &str,
     slot: &str,
     blob: &ResolvedBlobRef,
-    scope: &str,
+    scope: BlobScope,
     expires: Option<i64>,
     creator: &str,
     source_created_at: Option<i64>,
@@ -584,7 +597,7 @@ pub(crate) fn insert_ref(
     {
         return Err(Error::bad("invalid blob reference metadata"));
     }
-    crate::media::any_concrete_mime(&blob.mime_type)?;
+    crate::mime_types::any_concrete_mime(&blob.mime_type)?;
     let present = blob_present(tx, &blob.hash, Some(blob.byte_len))?;
     if !present {
         let known = tx
@@ -603,7 +616,7 @@ pub(crate) fn insert_ref(
         .exists(params![kind,owner,slot,&blob.hash,blob.byte_len,&blob.mime_type,&blob.filename,scope,expires,creator,source_created_at])? {
         return Err(Error::conflict("blob reference slot is already bound"));
     }
-    if changed != 0 && scope == "workspace" && kind != "revision" {
+    if changed != 0 && scope == BlobScope::Workspace && kind != BlobOwnerKind::Revision {
         tx.stage_graph();
     }
     tx.staged.attachment_presence_changed |= !present && changed != 0;

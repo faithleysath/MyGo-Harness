@@ -1,39 +1,15 @@
 pub(crate) mod files;
 pub(crate) mod io;
 pub mod ledger;
-#[cfg(unix)]
-mod lifeline;
 mod live;
 pub(crate) mod native;
 mod output;
 mod process;
-#[cfg(unix)]
-pub(crate) use lifeline::{Watcher, try_watcher};
-#[cfg(unix)]
-pub(crate) use process::{observe_exit, reap_group};
 mod streams;
 pub(crate) mod vfs_ops;
 pub(crate) mod vm;
 #[cfg(windows)]
 mod windows;
-#[cfg(windows)]
-pub(crate) use windows::{JobProcess, spawn_stdio_in_job};
-
-/// Internal daemon/service markers that must not leak into user commands spawned via `proc.exec`.
-pub(crate) const STRIPPED_ENV: &[&str] = &[
-    "MYGO_DAEMON_CHILD",
-    crate::daemon::LOG_ENV,
-    "MYGO_SERVICE_CHILD",
-    "MYGO_LAUNCHER_RESTART",
-];
-
-/// Non-interactive defaults for `proc.exec` (overridable via explicit `opts.env`).
-const DEFAULT_NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
-    ("GIT_TERMINAL_PROMPT", "0"),
-    ("GCM_INTERACTIVE", "Never"),
-    ("SSH_ASKPASS_REQUIRE", "never"),
-];
-
 use crate::utc;
 use crate::{
     App, Error, Result,
@@ -109,8 +85,8 @@ impl Engine {
 }
 
 pub(crate) fn task_pool_stats(s: &Store) -> (usize, usize, usize, usize) {
-    let active = s.tasks.len();
-    let background = s.tasks.values().filter(|t| t.background).count();
+    let active = s.runtime.tasks.len();
+    let background = s.runtime.tasks.values().filter(|t| t.background).count();
     let foreground = active.saturating_sub(background);
     (active, foreground, background, MAX_TASKS)
 }
@@ -315,6 +291,7 @@ impl Host {
             .db
             .call(move |s| {
                 let task = s
+                    .runtime
                     .tasks
                     .get(&origin)
                     .ok_or_else(|| Error::conflict("task no longer active"))?;
@@ -343,10 +320,11 @@ impl Host {
             .db
             .call(move |s| {
                 let task = s
+                    .runtime
                     .tasks
                     .get(&origin)
                     .ok_or_else(|| Error::conflict("task no longer active"))?;
-                if s.closing
+                if s.runtime.closing
                     || task.reason.is_some()
                     || task.expired()
                     || task.cancel.is_cancelled()
@@ -396,7 +374,11 @@ impl Host {
                         &observations,
                     )
                 })?;
-                let task = s.tasks.get_mut(&origin).expect("task checked above");
+                let task = s
+                    .runtime
+                    .tasks
+                    .get_mut(&origin)
+                    .expect("task checked above");
                 task.background = true;
                 task.delivered();
                 task.changed.notify_one();
@@ -443,7 +425,7 @@ fn emit_task_event(
     origin: MessageId,
     blocks: &Blocks,
 ) -> Result<HistoryId> {
-    let task = &s.tasks[&origin];
+    let task = &s.runtime.tasks[&origin];
     let now = Instant::now();
     // Burst of eight events; regain one token every second.
     let tokens = (task.tokens + now.duration_since(task.refilled).as_secs_f64()).min(8.0);
@@ -455,7 +437,11 @@ fn emit_task_event(
     let id = task.observations.clone().deliver(s, |tx, reads| {
         ledger::message(tx, bid, origin, blocks.view(), reads)
     })?;
-    let task = s.tasks.get_mut(&origin).expect("task checked above");
+    let task = s
+        .runtime
+        .tasks
+        .get_mut(&origin)
+        .expect("task checked above");
     task.tokens = tokens - 1.0;
     task.refilled = now;
     event_saved(s, worker, bid, id, true);
@@ -465,7 +451,7 @@ fn emit_task_event(
 fn background_task_counts(s: &Store, bid: BranchId) -> (usize, usize) {
     let mut total = 0;
     let mut branch_count = 0;
-    for t in s.tasks.values().filter(|t| t.background) {
+    for t in s.runtime.tasks.values().filter(|t| t.background) {
         total += 1;
         if t.origin.bid == bid {
             branch_count += 1;
@@ -475,8 +461,8 @@ fn background_task_counts(s: &Store, bid: BranchId) -> (usize, usize) {
 }
 
 fn notify_if_idle(s: &Store, bid: BranchId) {
-    if !s.active.contains_key(&bid)
-        && !s.pending_wakes.contains_key(&bid)
+    if s.runtime.run(bid).is_none()
+        && !s.runtime.has_wake(bid)
         && !has_branch_tasks(s, bid)
         && let Ok(info) = branch(&s.conn, bid)
     {
@@ -590,21 +576,26 @@ impl Task {
 }
 
 pub fn stop_branch(s: &mut Store, bid: BranchId) {
-    for t in s.tasks.values_mut().filter(|t| t.origin.bid == bid) {
+    for t in s.runtime.tasks.values_mut().filter(|t| t.origin.bid == bid) {
         t.stop("killed");
     }
 }
 
 pub fn has_branch_tasks(s: &Store, bid: BranchId) -> bool {
-    s.task_counts.contains_key(&bid)
+    s.runtime.task_counts.contains_key(&bid)
 }
 
 pub fn count_branch_tasks(s: &Store, bid: BranchId) -> usize {
-    s.task_counts.get(&bid).copied().unwrap_or(0)
+    s.runtime.task_counts.get(&bid).copied().unwrap_or(0)
 }
 
 pub fn branch_tasks_snapshot(s: &Store, bid: BranchId, include_output: bool) -> Value {
-    let mut tasks: Vec<_> = s.tasks.values().filter(|t| t.origin.bid == bid).collect();
+    let mut tasks: Vec<_> = s
+        .runtime
+        .tasks
+        .values()
+        .filter(|t| t.origin.bid == bid)
+        .collect();
     tasks.sort_unstable_by_key(|t| t.origin.id);
     Value::Array(
         tasks
@@ -631,13 +622,17 @@ pub fn get_task_status(s: &Store, bid: BranchId, id: MessageId) -> Result<Option
 }
 
 pub fn stop_task(s: &mut Store, bid: BranchId, id: MessageId) -> Option<Value> {
-    let task = s.tasks.get_mut(&id).filter(|t| t.origin.bid == bid)?;
+    let task = s
+        .runtime
+        .tasks
+        .get_mut(&id)
+        .filter(|t| t.origin.bid == bid)?;
     task.stop(if task.expired() { "expired" } else { "killed" });
     Some(json!({"id": id.task_id(), "status": "stopping"}))
 }
 pub fn shutdown_tasks(s: &mut Store, hard: bool) -> Result<()> {
     let mut paused = std::collections::BTreeSet::new();
-    for t in s.tasks.values_mut() {
+    for t in s.runtime.tasks.values_mut() {
         if t.background || hard {
             t.stop("interrupted");
             if t.background {
@@ -670,7 +665,7 @@ fn full_status(s: &Store, bid: BranchId, id: MessageId) -> Result<Value> {
 }
 
 fn owned(s: &Store, bid: BranchId, id: MessageId) -> Option<&Task> {
-    s.tasks.get(&id).filter(|t| t.origin.bid == bid)
+    s.runtime.tasks.get(&id).filter(|t| t.origin.bid == bid)
 }
 
 pub(super) async fn status_from_host(
@@ -705,7 +700,7 @@ pub(super) async fn status_from_host(
                     "No new output or state change since the last status check. Call codemode_wait ({} for completion/events, or with trigger_code for live output) instead of polling task.status."
                 );
             } else {
-                s.tasks.get_mut(&id).unwrap().last_status_fingerprint = Some(fingerprint);
+                s.runtime.tasks.get_mut(&id).unwrap().last_status_fingerprint = Some(fingerprint);
             }
             Ok(info)
         })
@@ -746,9 +741,9 @@ impl Wait {
         let bid = self.call.bid;
         let waited_ms = self.start.elapsed().as_millis();
         let control = s
-            .active
-            .get(&bid)
-            .filter(|c| !s.closing && !c.soft.is_cancelled());
+            .runtime
+            .run(bid)
+            .filter(|c| !s.runtime.closing && !c.soft.is_cancelled());
         let reply = if let Some(control) = control {
             if let Some(reason) = pending_reason(&s.conn, bid, &s.ceiling)? {
                 let message = match reason {
@@ -980,7 +975,7 @@ pub(super) async fn renew_from_host(
                 return Ok(json!({"id": id.task_id(), "status": "not_active"}));
             };
             let now = Instant::now();
-            if s.closing || task.reason.is_some() || now >= *task.deadline.borrow() {
+            if s.runtime.closing || task.reason.is_some() || now >= *task.deadline.borrow() {
                 return Ok(json!({"status": "error", "error": "task is stopping or expired"}));
             }
             if task_superseded(&s.conn, s.reset_gen(bid), task)? {
@@ -995,7 +990,7 @@ pub(super) async fn renew_from_host(
                 "expires_at": utc::format_rfc3339_ms(expires_ms), "remaining_seconds": seconds
             });
             s.transaction(|tx| ledger::invalidate(tx, bid, id))?;
-            s.tasks.get_mut(&id).unwrap().lease(now, duration);
+            s.runtime.tasks.get_mut(&id).unwrap().lease(now, duration);
             Ok(response)
         })
         .await
@@ -1016,7 +1011,7 @@ pub(super) async fn kill_from_host(
         .app
         .db
         .call(move |s| {
-            let Some(task) = s.tasks.get_mut(&id).filter(|t| t.origin.bid == bid) else {
+            let Some(task) = s.runtime.tasks.get_mut(&id).filter(|t| t.origin.bid == bid) else {
                 return Ok(Some(json!({"id": id.task_id(), "status": "not_active"})));
             };
             if task.reason.is_some() || self_kill {
@@ -1055,7 +1050,7 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         if control.is_cancelled() {
             return Ok(());
         }
-        if s.closing {
+        if s.runtime.closing {
             return call.reply(s, json!({"status":"error","error":"daemon closing"}));
         }
         let (deleted, directory_id): (bool, String) = s
@@ -1114,8 +1109,8 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             refilled: now,
         };
         let (done, finish) = oneshot::channel();
-        if s.tasks.insert(id, task).is_none() {
-            *s.task_counts.entry(bid).or_default() += 1;
+        if s.runtime.tasks.insert(id, task).is_none() {
+            *s.runtime.task_counts.entry(bid).or_default() += 1;
         }
         s.refresh_local_presence(bid);
         s.wake_waiters(bid);
@@ -1149,15 +1144,19 @@ fn task_superseded(conn: &Connection, reset_gen: u64, task: &Task) -> Result<boo
 }
 
 fn tick(s: &mut Store, app: &App, id: MessageId) -> Result<Option<Instant>> {
-    let bid = s.tasks[&id].origin.bid;
+    let bid = s.runtime.tasks[&id].origin.bid;
     let cur_gen = s.reset_gen(bid);
-    if task_superseded(&s.conn, cur_gen, &s.tasks[&id])? {
-        s.tasks.get_mut(&id).unwrap().stop("superseded");
+    if task_superseded(&s.conn, cur_gen, &s.runtime.tasks[&id])? {
+        s.runtime.tasks.get_mut(&id).unwrap().stop("superseded");
         return Ok(None);
     }
     let now = Instant::now();
-    if s.tasks[&id].kill.as_ref().is_some_and(|k| now >= k.until) {
-        let task = s.tasks.get_mut(&id).unwrap();
+    if s.runtime.tasks[&id]
+        .kill
+        .as_ref()
+        .is_some_and(|k| now >= k.until)
+    {
+        let task = s.runtime.tasks.get_mut(&id).unwrap();
         let _ = task
             .kill
             .take()
@@ -1166,34 +1165,34 @@ fn tick(s: &mut Store, app: &App, id: MessageId) -> Result<Option<Instant>> {
             .send(json!({"id": id.task_id(), "status": "stopping"}));
     }
     let can_detach = {
-        let task = &s.tasks[&id];
-        task.can_detach(s.closing) && now >= task.created + FRONT_WAIT
+        let task = &s.runtime.tasks[&id];
+        task.can_detach(s.runtime.closing) && now >= task.created + FRONT_WAIT
     };
     if can_detach {
         let (bg_total, bg_branch) = background_task_counts(s, bid);
         if bg_total >= MAX_TASKS || bg_branch >= MAX_BRANCH_TASKS {
-            let task = s.tasks.get_mut(&id).unwrap();
+            let task = s.runtime.tasks.get_mut(&id).unwrap();
             task.stop_error = Some("task capacity reached");
             task.stop("failed");
-            return Ok(task.next_timer(s.closing));
+            return Ok(task.next_timer(s.runtime.closing));
         }
-        let receipt = s.tasks[&id].receipt();
-        let origin = s.tasks[&id].origin.clone();
-        let saved = s.tasks[&id]
+        let receipt = s.runtime.tasks[&id].receipt();
+        let origin = s.runtime.tasks[&id].origin.clone();
+        let saved = s.runtime.tasks[&id]
             .observations
             .clone()
             .deliver(s, |tx, reads| origin.save(tx, &receipt, true, reads))?;
-        let task = s.tasks.get_mut(&id).unwrap();
+        let task = s.runtime.tasks.get_mut(&id).unwrap();
         task.background = true;
         task.delivered();
         notice(s, bid, saved);
     }
-    let task = s.tasks.get_mut(&id).unwrap();
+    let task = s.runtime.tasks.get_mut(&id).unwrap();
     if task.expired() {
         task.stop("expired");
     }
     if task.reason.is_some() {
-        return Ok(task.next_timer(s.closing));
+        return Ok(task.next_timer(s.runtime.closing));
     }
     let deadline = *task.deadline.borrow();
     let crossed = WARNINGS[task.warning..]
@@ -1218,10 +1217,10 @@ fn tick(s: &mut Store, app: &App, id: MessageId) -> Result<Option<Instant>> {
                 &[],
             )
         })?;
-        s.tasks.get_mut(&id).unwrap().warning += crossed;
+        s.runtime.tasks.get_mut(&id).unwrap().warning += crossed;
         event_saved(s, app, bid, saved, true);
     }
-    Ok(s.tasks[&id].next_timer(s.closing))
+    Ok(s.runtime.tasks[&id].next_timer(s.runtime.closing))
 }
 
 async fn supervise(
@@ -1292,22 +1291,26 @@ fn pack_output(mut summary: Value, mut parts: Vec<Value>) -> Value {
 }
 
 fn remove_task(s: &mut Store, id: MessageId) -> Task {
-    let task = s.tasks.remove(&id).unwrap();
+    let task = s.runtime.tasks.remove(&id).unwrap();
     let bid = task.origin.bid;
-    let count = s.task_counts.get_mut(&bid).expect("registered task count");
+    let count = s
+        .runtime
+        .task_counts
+        .get_mut(&bid)
+        .expect("registered task count");
     *count -= 1;
     if *count == 0 {
-        s.task_counts.remove(&bid);
+        s.runtime.task_counts.remove(&bid);
     }
     task
 }
 
 fn complete(s: &mut Store, app: &App, id: MessageId, result: &Outcome) -> Result<()> {
     let (bid, cur_gen) = {
-        let task = &s.tasks[&id];
+        let task = &s.runtime.tasks[&id];
         (task.origin.bid, s.reset_gen(task.origin.bid))
     };
-    let superseded = task_superseded(&s.conn, cur_gen, &s.tasks[&id])?;
+    let superseded = task_superseded(&s.conn, cur_gen, &s.runtime.tasks[&id])?;
     if superseded {
         let mut task = remove_task(s, id);
         s.refresh_local_presence(bid);
@@ -1322,7 +1325,7 @@ fn complete(s: &mut Store, app: &App, id: MessageId, result: &Outcome) -> Result
         return Ok(());
     }
     let (kill_reply, saved) = {
-        let task = &s.tasks[&id];
+        let task = &s.runtime.tasks[&id];
         let origin = task.origin.clone();
         let background = task.background;
         let has_kill = task.kill.is_some();

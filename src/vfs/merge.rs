@@ -1,5 +1,6 @@
 use super::*;
-use crate::{Json, media::MediaPrincipal};
+use crate::principal::BlobOwnerKind;
+use crate::{Json, principal::MediaPrincipal};
 use axum::extract::{Path, State};
 use std::collections::{HashMap, HashSet};
 
@@ -308,7 +309,7 @@ pub(super) async fn merge(
             return Err(Error::bad("text merge input exceeds 1 MiB"));
         }
         app.cluster
-            .ensure_blob_ref("revision", rev.as_str(), "", proof.hash)
+            .ensure_blob_ref(BlobOwnerKind::Revision, rev.as_str(), "", proof.hash)
             .await?;
         *dest = app
             .db

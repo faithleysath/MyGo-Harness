@@ -18,21 +18,7 @@ use tokio::net::UnixListener;
 
 pub const RUNTIME_PATH: &str = "/_runtime";
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct RuntimeInfo {
-    pub pid: u32,
-    pub listen: SocketAddr,
-    pub token: String,
-    #[serde(default)]
-    pub p2p_port: Option<u16>,
-    #[serde(default = "default_p2p_port")]
-    pub p2p_default_port: u16,
-}
-
-fn default_p2p_port() -> u16 {
-    crate::cluster::DEFAULT_P2P_PORT
-}
-
+use crate::ipc::RuntimeInfo;
 pub fn runtime_route(
     listen: SocketAddr,
     token: Arc<str>,
@@ -64,29 +50,12 @@ pub(crate) fn query_json<T: serde::de::DeserializeOwned>(
     path: &Path,
     route: &str,
 ) -> io::Result<Option<T>> {
-    let mut stream = UnixStream::connect(path)?;
-    let timeout = Some(Duration::from_secs(2));
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
-    write!(
-        stream,
-        "GET {route} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut buf = Vec::new();
-    (&stream).take(65_536).read_to_end(&mut buf)?;
-    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed HTTP response",
-        ));
-    };
-    let head = std::str::from_utf8(&buf[..split])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let status = head.lines().next().unwrap_or_default();
-    if !(status.starts_with("HTTP/1.0 200") || status.starts_with("HTTP/1.1 200")) {
+    let timeout = Duration::from_secs(2);
+    let (code, body) = exchange(path, "GET", route, None, timeout, timeout, 65_536)?;
+    if code != 200 {
         return Ok(None);
     }
-    let value: T = serde_json::from_slice(&buf[split + 4..]).map_err(|_| {
+    let value: T = serde_json::from_slice(&body).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid daemon response for {route}"),
@@ -103,9 +72,51 @@ pub(crate) fn call_json<T: serde::de::DeserializeOwned>(
     body: Option<&serde_json::Value>,
     timeout: Duration,
 ) -> io::Result<Option<T>> {
+    let (code, body_bytes) = exchange(
+        path,
+        method,
+        route,
+        body,
+        timeout,
+        Duration::from_secs(10),
+        262_144,
+    )?;
+    if code == 204 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&code) {
+        let msg = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| format!("daemon returned HTTP {code} for {method} {route}"));
+        return Err(io::Error::other(msg));
+    }
+    let value: T = serde_json::from_slice(&body_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid daemon response for {route}: {e}"),
+        )
+    })?;
+    Ok(Some(value))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn query_runtime(path: &Path) -> io::Result<Option<RuntimeInfo>> {
+    query_json(path, RUNTIME_PATH)
+}
+
+fn exchange(
+    path: &Path,
+    method: &str,
+    route: &str,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+    write_timeout: Duration,
+    limit: u64,
+) -> io::Result<(u16, axum::body::Bytes)> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(write_timeout))?;
     let payload = body
         .map(|v| serde_json::to_vec(v).map_err(|e| io::Error::other(e.to_string())))
         .transpose()?;
@@ -123,7 +134,7 @@ pub(crate) fn call_json<T: serde::de::DeserializeOwned>(
         )?;
     }
     let mut buf = Vec::new();
-    (&stream).take(262_144).read_to_end(&mut buf)?;
+    (&stream).take(limit).read_to_end(&mut buf)?;
     let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -132,35 +143,18 @@ pub(crate) fn call_json<T: serde::de::DeserializeOwned>(
     };
     let head = std::str::from_utf8(&buf[..split])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let status_line = head.lines().next().unwrap_or_default();
-    let code = status_line
-        .split_whitespace()
-        .nth(1)
+    let mut status = head
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_ascii_whitespace();
+    let version = status.next();
+    let code = status
+        .next()
         .and_then(|s| s.parse::<u16>().ok())
+        .filter(|_| matches!(version, Some("HTTP/1.0" | "HTTP/1.1")))
         .unwrap_or(0);
-    let body_bytes = &buf[split + 4..];
-    if code == 204 {
-        return Ok(None);
-    }
-    if !(200..300).contains(&code) {
-        let msg = serde_json::from_slice::<serde_json::Value>(body_bytes)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-            .unwrap_or_else(|| format!("daemon returned HTTP {code} for {method} {route}"));
-        return Err(io::Error::other(msg));
-    }
-    let value: T = serde_json::from_slice(body_bytes).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid daemon response for {route}: {e}"),
-        )
-    })?;
-    Ok(Some(value))
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn query_runtime(path: &Path) -> io::Result<Option<RuntimeInfo>> {
-    query_json(path, RUNTIME_PATH)
+    Ok((code, axum::body::Bytes::from(buf).slice(split + 4..)))
 }
 
 fn runtime_dir(uid: u32) -> io::Result<PathBuf> {

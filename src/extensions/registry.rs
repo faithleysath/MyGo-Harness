@@ -131,20 +131,7 @@ fn default_version() -> String {
     "1.0.0".into()
 }
 
-pub fn validate_ext_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        || !id.as_bytes()[0].is_ascii_alphanumeric()
-    {
-        return Err(Error::bad(
-            "ext_id must be 1..=64 chars of lowercase [a-z0-9-_] starting with alphanumeric",
-        ));
-    }
-    Ok(())
-}
+pub(crate) use crate::principal::validate_ext_id;
 
 pub fn validate_file_path(path: &str) -> Result<()> {
     if path.is_empty()
@@ -818,4 +805,58 @@ pub(super) fn upsert_extension(
         tx.stage_catalog();
     }
     Ok(())
+}
+
+use crate::{
+    cluster::gov::CapPrimitives,
+    delegation::{ActorKind, ExtensionApproval},
+};
+pub fn extension_caps(ext: &LoadedExtension) -> CapPrimitives {
+    CapPrimitives {
+        fs: false,
+        http: ext.has_perm("http.outbound"),
+        proc: ext.has_perm("proc.service"),
+        mcp: false,
+        mygo_api: ext.has_perm("mygo.api"),
+        ext: ext.has_perm("mygo.api"),
+    }
+}
+
+impl ExtensionApproval for ActorKind {
+    fn approved_caps(
+        &self,
+        conn: &Connection,
+        ceiling: &LocalCapCeiling,
+        remote: bool,
+    ) -> Result<Option<CapPrimitives>> {
+        let (ext_id, content_hash, perms): (_, _, &[String]) = match self {
+            ActorKind::Extension {
+                ext_id,
+                content_hash,
+                approved_perms,
+            } => (ext_id, content_hash, approved_perms),
+            ActorKind::ExtIframe {
+                ext_id,
+                content_hash,
+            } => (ext_id, content_hash, &[]),
+            _ => return Ok(None),
+        };
+        let ext = load_extension(conn, ext_id, ceiling)?
+            .filter(|e| {
+                e.enabled
+                    && e.is_trusted()
+                    && e.actual_hash == *content_hash
+                    && perms.iter().all(|p| e.has_perm(p))
+            })
+            .ok_or_else(|| Error::forbidden("extension approval changed"))?;
+        if matches!(self, ActorKind::ExtIframe { .. })
+            && !(ext.has_perm("ui.panel") && ext.has_perm("mygo.api"))
+        {
+            return Err(Error::forbidden("iframe requires ui.panel and mygo.api"));
+        }
+        if remote && ext.scope == "local" {
+            return Err(Error::forbidden("local extension outside peer scope"));
+        }
+        Ok(Some(extension_caps(&ext)))
+    }
 }

@@ -10,7 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::super::{check_limit, check_view_token, default_limit};
+use crate::branches::{check_limit, check_view_token, default_limit};
 
 fn check_page_mode(has_after: bool, has_before: bool, tail: bool, limit: i64) -> Result<()> {
     let modes = usize::from(has_after) + usize::from(has_before) + usize::from(tail);

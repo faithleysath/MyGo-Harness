@@ -43,7 +43,10 @@ fn help() {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
     let mut args = crate::CliArgs::new(args);
+    #[cfg(unix)]
     let mut scope = Scope::User;
+    #[cfg(windows)]
+    let scope = Scope::User;
     let mut channel = None;
     let mut source = None;
     while let Some((flag, inline)) = args.next_flag()? {

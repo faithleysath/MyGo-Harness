@@ -1,6 +1,11 @@
 mod completion;
+pub(crate) mod input;
+mod messages;
+mod parts;
 mod request;
 mod responses;
+pub(crate) mod validation;
+pub(crate) mod wire;
 
 use crate::{
     App, Error, Result,
@@ -83,7 +88,10 @@ impl rusqlite::ToSql for Protocol {
     }
 }
 
-pub(crate) fn request_prefix(bid: BranchId, settings: &crate::plans::Settings) -> Result<Vec<u8>> {
+pub(crate) fn request_prefix(
+    bid: BranchId,
+    settings: &crate::model::input::Settings,
+) -> Result<Vec<u8>> {
     match settings.protocol {
         Protocol::OpenaiResponses => responses::prefix(bid, settings),
         _ => request::prefix(settings),
@@ -99,7 +107,7 @@ pub struct Input {
     pub api_key: Option<String>,
     pub cache_ttl: Option<String>,
     pub head: Option<MessageId>,
-    pub wire: Arc<crate::media::wire::Wire>,
+    pub wire: Arc<crate::model::wire::Wire>,
     pub prefix_bytes: usize,
 }
 #[derive(Default)]
@@ -712,7 +720,7 @@ fn extract_upstream_headers(headers: &reqwest::header::HeaderMap) -> Option<Valu
 struct CallTelemetry {
     protocol: Protocol,
     build_ms: i64,
-    body_stats: Arc<crate::media::RequestBodyStats>,
+    body_stats: Arc<crate::model::wire::RequestBodyStats>,
     response_bytes: Arc<AtomicU64>,
     ttfb_ms: Option<i64>,
     http_version: Option<&'static str>,
@@ -747,7 +755,7 @@ impl CallTelemetry {
         }
         let upload_ms = if self.body_stats.streamed.load(Ordering::Relaxed) {
             let done = self.body_stats.body_done_ms.load(Ordering::Relaxed);
-            if done != crate::media::RequestBodyStats::UNSET_MS {
+            if done != crate::model::wire::RequestBodyStats::UNSET_MS {
                 let raw = i64::try_from(done)
                     .unwrap_or(i64::MAX)
                     .saturating_sub(self.build_ms)
@@ -899,8 +907,8 @@ impl App {
         out.report.protocol = protocol;
         out.report.cache_ttl = input.cache_ttl.clone();
         let call_origin = std::time::Instant::now();
-        let body_stats = crate::media::RequestBodyStats::new();
-        let body = crate::media::wire::replay(
+        let body_stats = crate::model::wire::RequestBodyStats::new();
+        let body = crate::model::wire::replay(
             self.db.clone(),
             input.plan_id,
             input.wire.clone(),
@@ -947,7 +955,7 @@ impl App {
             let mut header_deadline: Option<Instant> = None;
             loop {
                 let done_uploading = stats.body_done_ms.load(Ordering::Relaxed)
-                    != crate::media::RequestBodyStats::UNSET_MS;
+                    != crate::model::wire::RequestBodyStats::UNSET_MS;
                 let (next_wake, timeout_reason) = if done_uploading {
                     let deadline =
                         *header_deadline.get_or_insert_with(|| Instant::now() + HEADER_WAIT);
@@ -981,7 +989,7 @@ impl App {
                             if reason == "model request upload timeout" {
                                 let cur = stats.request_bytes.load(Ordering::Relaxed);
                                 let done = stats.body_done_ms.load(Ordering::Relaxed)
-                                    != crate::media::RequestBodyStats::UNSET_MS;
+                                    != crate::model::wire::RequestBodyStats::UNSET_MS;
                                 if done || cur > last_bytes {
                                     last_bytes = cur;
                                     last_progress = Instant::now();

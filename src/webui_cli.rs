@@ -1,4 +1,4 @@
-use crate::{Cli, install::Scope, service, style::Style};
+use crate::{Cli, install::Scope, style::Style};
 use std::{
     ffi::OsString,
     io::{self, IsTerminal},
@@ -84,33 +84,20 @@ impl Options {
                 "run 'sudo mygo webui --system --no-open' and open the link in your own browser",
             ));
         }
-        #[cfg(unix)]
-        let info = if let Some(path) = self.socket {
-            crate::socket::query_runtime(&path)
-                .and_then(|info| {
-                    info.ok_or_else(|| {
-                        io::Error::other("daemon did not provide runtime information")
-                    })
-                })
-                .map_err(|e| io::Error::new(e.kind(), format!("query {}: {e}", path.display())))?
-        } else {
-            service::webui_runtime(self.scope).map_err(|e| {
-                if self.scope == Scope::System && e.kind() == io::ErrorKind::PermissionDenied {
-                    io::Error::new(
-                        e.kind(),
-                        format!(
-                            "{e}; try this query with sudo: sudo mygo webui --system --no-open"
-                        ),
-                    )
-                } else {
-                    e
-                }
-            })?
-        };
-        #[cfg(windows)]
-        let info = service::runtime(self.scope).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => io::Error::new(e.kind(), "service is not running. Run 'mygo service start' or double-click mygo.exe to start the tray launcher"),
-            _ => e,
+        let info = crate::daemon_client::local_runtime(
+            self.scope,
+            #[cfg(unix)]
+            self.socket.as_deref(),
+        ).map_err(|err| {
+            #[cfg(unix)]
+            if self.scope == Scope::System && err.kind() == io::ErrorKind::PermissionDenied {
+                return io::Error::new(err.kind(), format!("{err}; try sudo mygo webui --system --no-open"));
+            }
+            #[cfg(windows)]
+            if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) {
+                return io::Error::new(err.kind(), "service is not running. Run 'mygo service start' or double-click mygo.exe to start the tray launcher");
+            }
+            err
         })?;
         let link = WebLink::new(info.listen, &info.token)?;
         if self.no_open {
@@ -146,7 +133,7 @@ impl WebLink {
                 "invalid WebUI address or token",
             ));
         }
-        let address = crate::exec_cli::normalize_local_addr(address);
+        let address = crate::daemon_client::normalize_local_addr(address);
         let encoded: String = form_urlencoded::byte_serialize(token.as_bytes()).collect();
         Ok(Self {
             address,

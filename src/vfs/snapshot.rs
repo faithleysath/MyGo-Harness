@@ -1,3 +1,4 @@
+use crate::principal::{BlobOwnerKind, BlobScope};
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
@@ -130,7 +131,14 @@ pub async fn create_snapshot(
     branch_id: Option<BranchId>,
     label: &str,
 ) -> Result<VfsSnapshotView> {
-    create_as(app, raw, branch_id, label, crate::media::LOCAL_PRINCIPAL).await
+    create_as(
+        app,
+        raw,
+        branch_id,
+        label,
+        crate::principal::LOCAL_PRINCIPAL,
+    )
+    .await
 }
 
 pub(super) async fn create_as(
@@ -185,11 +193,11 @@ pub(super) async fn create_as(
         let manifest=ResolvedBlobRef {
             hash, byte_len: prepared.len() as i64, mime_type: "application/json".into(), filename: "manifest.json".into(),
         };
-        blobs::put_ref(tx,"snapshot",id.as_str(),"manifest",&manifest,"workspace")?;
+        blobs::put_ref(tx,BlobOwnerKind::Snapshot,id.as_str(),"manifest",&manifest,BlobScope::Workspace)?;
         for e in &entries {
             if let Some(mut b)=entry_ref(e)? {
                 if e.path.is_empty(){b.filename=base_name(&root_path);}
-                blobs::put_ref(tx,"snapshot",id.as_str(),&slot(e.revision_id.unwrap()),&b,"workspace")?;
+                blobs::put_ref(tx,BlobOwnerKind::Snapshot,id.as_str(),&slot(e.revision_id.unwrap()),&b,BlobScope::Workspace)?;
             }
         }
         tx.stage_graph();
@@ -306,7 +314,7 @@ pub async fn get_snapshot(app: &App, id: SnapshotId, principal: &str) -> Result<
                 .conn
                 .prepare_cached("SELECT manifest_blob_hash FROM snapshots WHERE id=?")?
                 .query_row([id], |r| r.get(0))?;
-            let b = blobs::lookup_ref(&s.conn, "snapshot", id.as_str(), "manifest")?
+            let b = blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), "manifest")?
                 .filter(|b| b.hash == hash && (0..=MAX_METADATA as i64).contains(&b.byte_len))
                 .ok_or_else(|| Error::conflict("missing or invalid snapshot manifest reference"))?;
             Ok((
@@ -318,7 +326,7 @@ pub async fn get_snapshot(app: &App, id: SnapshotId, principal: &str) -> Result<
         .await?;
     if !present {
         app.cluster
-            .ensure_blob_ref("snapshot", id.as_str(), "manifest", hash)
+            .ensure_blob_ref(BlobOwnerKind::Snapshot, id.as_str(), "manifest", hash)
             .await?;
     }
     let reader = principal.to_owned();
@@ -326,7 +334,8 @@ pub async fn get_snapshot(app: &App, id: SnapshotId, principal: &str) -> Result<
         .db
         .call(move |s| {
             blobs::require_workspace_read(&s.conn, &reader)?;
-            let manifest = blobs::lookup_ref(&s.conn, "snapshot", id.as_str(), "manifest")?;
+            let manifest =
+                blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), "manifest")?;
             if !manifest.is_some_and(|r| r.hash == hash) {
                 return Err(Error::conflict("snapshot manifest source changed"));
             }
@@ -485,7 +494,7 @@ pub(super) async fn materialize(
                     if let Some(b) = entry_ref(e)? {
                         let retained = blobs::lookup_ref(
                             tx.conn,
-                            "snapshot",
+                            BlobOwnerKind::Snapshot,
                             id.as_str(),
                             &slot(e.revision_id.unwrap()),
                         )?
@@ -524,15 +533,19 @@ pub async fn restore_snapshot(
     id: SnapshotId,
 ) -> Result<VfsSnapshotView> {
     Ok(
-        materialize(app, id, dest, true, crate::media::LOCAL_PRINCIPAL)
+        materialize(app, id, dest, true, crate::principal::LOCAL_PRINCIPAL)
             .await?
             .0,
     )
 }
 pub async fn fork_snapshot(app: &App, id: SnapshotId, dest: &str) -> Result<usize> {
-    Ok(
-        materialize(app, id, Some(dest), false, crate::media::LOCAL_PRINCIPAL)
-            .await?
-            .1,
+    Ok(materialize(
+        app,
+        id,
+        Some(dest),
+        false,
+        crate::principal::LOCAL_PRINCIPAL,
     )
+    .await?
+    .1)
 }

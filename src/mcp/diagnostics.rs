@@ -103,7 +103,7 @@ async fn test_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Res
     super::require_endpoint(&app, &endpoint).await?;
     app.db
         .call(move |s| {
-            s.mcp.clear_failure(id);
+            s.runtime.mcp.clear_failure(id);
             Ok(())
         })
         .await?;
@@ -147,7 +147,7 @@ async fn test_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Res
                 let _ = app
                     .db
                     .call(move |s| {
-                        s.mcp.record_failure(id, endpoint_revision, &reason);
+                        s.runtime.mcp.record_failure(id, endpoint_revision, &reason);
                         Ok(())
                     })
                     .await;

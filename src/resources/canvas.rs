@@ -12,7 +12,7 @@ use super::{directory_key, ensure_directory, entry_heads, next_cursor, page_limi
 use crate::{
     App, Error, Json, Query, Result, blobs,
     id::{BranchId, EntryId, LinkId, MessageId, PlacementId},
-    media::MediaPrincipal,
+    principal::MediaPrincipal,
     store::DbTx,
     vfs,
 };

@@ -48,8 +48,6 @@ pub fn tombstone_branch(tx: &mut DbTx<'_>, bid: BranchId) -> Result<bool> {
         )?
         .execute(params![bid, ts, crate::utc::now_ms()])?;
         tx.stage_graph();
-        tx.invalidate_validation(bid);
-        tx.stage_graph();
     }
     Ok(deleted.is_some())
 }

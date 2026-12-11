@@ -12,7 +12,7 @@ use super::{entry_kind, next_cursor, page_limit};
 use crate::{
     App, Error, Json, Query, Result, blobs,
     id::{CommentId, EntryId, MessageId, RevisionId},
-    media::MediaPrincipal,
+    principal::MediaPrincipal,
     store::{DbTx, Store},
     utc::now_ms,
 };

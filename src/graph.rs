@@ -164,7 +164,7 @@ fn restore_projection(tx: &mut DbTx<'_>, bid: BranchId, ids: &[MessageId]) -> Re
         }
     }
     drop((index, read));
-    tx.invalidate_validation(bid);
+
     Ok(())
 }
 
@@ -243,7 +243,7 @@ fn refresh_head_projection(tx: &mut DbTx<'_>, bid: BranchId) -> Result<()> {
     } else {
         reset_projection(tx, bid)?;
     }
-    tx.invalidate_validation(bid);
+
     Ok(())
 }
 
@@ -352,7 +352,6 @@ pub(crate) fn append_prepared(
     tx.stage_graph();
     if msg.kind == "checkpoint" {
         reset_projection(tx, bid)?;
-        tx.invalidate_validation(bid);
     }
     tx.prepare_cached(
         "INSERT INTO branch_context(branch_id,position,message_id)
@@ -381,7 +380,7 @@ pub fn append_message(
         payload,
         observations,
         run_id,
-        crate::media::LOCAL_PRINCIPAL,
+        crate::principal::LOCAL_PRINCIPAL,
     )
 }
 

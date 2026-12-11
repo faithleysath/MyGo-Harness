@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use serde_json::{Value, json};
 
 use super::{INSTRUCTIONS, Protocol};
-use crate::{Error, Result, plans::Settings, tools};
+use crate::{Error, Result, model::input::Settings, tools};
 
 fn tools_prefix(protocol: Protocol) -> &'static [u8] {
     static CHAT_TOOLS: OnceLock<Vec<u8>> = OnceLock::new();

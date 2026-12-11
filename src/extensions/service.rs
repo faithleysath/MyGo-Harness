@@ -239,7 +239,11 @@ impl ServiceManager {
                 content_hash: ext.actual_hash.clone(),
                 approved_perms: vec!["proc.service".into()],
             };
-            Arc::new(parent.narrow(actor, &crate::delegation::extension_caps(ext), None)?)
+            Arc::new(parent.narrow(
+                actor,
+                &crate::extensions::registry::extension_caps(ext),
+                None,
+            )?)
         };
         crate::delegation::scope(
             ctx,
@@ -504,7 +508,7 @@ impl ServiceManager {
             if starting.is_cancelled() {
                 return Err(Error::conflict("service start cancelled"));
             }
-            let watcher = crate::codemode::try_watcher();
+            let watcher = crate::proc_cage::try_watcher();
             let mut cmd = Command::new(&prog);
             cmd.args(&args)
                 .current_dir(&cwd)
@@ -515,7 +519,7 @@ impl ServiceManager {
             for (k, v) in env_map {
                 cmd.env(k, v);
             }
-            for name in crate::codemode::STRIPPED_ENV {
+            for name in crate::proc_cage::STRIPPED_ENV {
                 cmd.env_remove(name);
             }
             let child = cmd
@@ -542,7 +546,7 @@ impl ServiceManager {
         let (stdin, stdout, stderr) = match pipes {
             Ok(pipes) => pipes,
             Err(err) => {
-                let _ = crate::codemode::reap_group(child, pgid, watcher).await;
+                let _ = crate::proc_cage::reap_group(child, pgid, watcher).await;
                 return Err(err.into());
             }
         };
@@ -556,7 +560,7 @@ impl ServiceManager {
             stdout,
             stderr,
             move || async move {
-                let _ = crate::codemode::reap_group(child, pgid, watcher).await;
+                let _ = crate::proc_cage::reap_group(child, pgid, watcher).await;
             },
         );
         Ok(Some(child_pid))
@@ -582,7 +586,7 @@ impl ServiceManager {
             if starting.is_cancelled() {
                 return Err(Error::conflict("service start cancelled"));
             }
-            crate::codemode::spawn_stdio_in_job(&spec.program, &spec.args, &cwd, env_entries)
+            crate::proc_cage::spawn_stdio_in_job(&spec.program, &spec.args, &cwd, env_entries)
                 .map_err(|e| Error::bad(format!("failed to spawn service {}: {e}", spec.program)))
         })
         .await

@@ -1413,7 +1413,7 @@ export function resumeBranch(bid: string): void {
   }
   const targetNode = state.runNodeByBid[bid];
   void apiFetch(`/branches/${bid}/run`, {
-    method: "PUT",
+    method: "POST",
     ...(targetNode ? { body: { node: targetNode } } : {}),
   }).catch((e) => setBannerErr(errorMessage(e)));
 }
@@ -1563,7 +1563,7 @@ export async function sendFrozenPlan(bid: string, planId: string): Promise<void>
   const node = state.runNodeByBid[bid];
   const version = globalSync?.getBranchVersion(bid) ?? 0;
   const updated = await apiFetch<BranchInfo>(`/branches/${encodeURIComponent(bid)}/run`, {
-    method: "PUT", body: { plan_id: planId, ...(node ? { node } : {}) },
+    method: "POST", body: { plan_id: planId, ...(node ? { node } : {}) },
   });
   globalSync?.onLocalPatch(updated, version);
   if (state.frozenPlans[bid] === planId) selectFrozenPlan(bid, null);
@@ -1614,7 +1614,7 @@ export async function onSubmitComposer(bid: string, startRun: boolean): Promise<
       if (reviewed) await sendFrozenPlan(bid, reviewed);
       else {
         const node = state.runNodeByBid[bid];
-        await apiFetch(`/branches/${encodeURIComponent(bid)}/run`, { method: "PUT", body: node ? { node } : {} });
+        await apiFetch(`/branches/${encodeURIComponent(bid)}/run`, { method: "POST", body: node ? { node } : {} });
       }
     }
     return true;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::Json;
+use crate::principal::BlobOwnerKind;
 use axum::{
     Router,
     extract::{Path, State},
@@ -51,7 +52,7 @@ impl SkillCache {
     }
 
     pub fn get(&self, conn: &Connection) -> Result<Arc<SkillCatalog>> {
-        blobs::require_workspace_read(conn, crate::media::LOCAL_PRINCIPAL)?;
+        blobs::require_workspace_read(conn, crate::principal::LOCAL_PRINCIPAL)?;
         let epoch = conn
             .prepare_cached("SELECT value FROM temp.skill_epoch")?
             .query_row([], |r| r.get(0))?;
@@ -174,7 +175,7 @@ fn summarize(
         let source = blobs::resolve_source(
             conn,
             &blobs::BlobSource::revision(current_revision(md)?),
-            crate::media::LOCAL_PRINCIPAL,
+            crate::principal::LOCAL_PRINCIPAL,
         )?;
         blobs::read_prefix(conn, &source.hash, PREFIX)?.map_or_else(Bytes::new, |(b, _)| b)
     } else {
@@ -296,7 +297,7 @@ fn skills_catalog_fingerprint(skills: &[SkillSummary], conflicts: &[SkillIssue])
 }
 
 pub async fn ensure_skills_md_blobs(app: &App) -> Result<()> {
-    ensure_for(app, crate::media::LOCAL_PRINCIPAL).await
+    ensure_for(app, crate::principal::LOCAL_PRINCIPAL).await
 }
 
 async fn ensure_for(app: &App, principal: &str) -> Result<()> {
@@ -311,7 +312,7 @@ async fn ensure_for(app: &App, principal: &str) -> Result<()> {
     for (rev, hash) in missing {
         if let Err(err) = app
             .cluster
-            .ensure_blob_ref("revision", rev.as_str(), "", hash)
+            .ensure_blob_ref(BlobOwnerKind::Revision, rev.as_str(), "", hash)
             .await
         {
             tracing::debug!(%rev, error=%err, "skill manifest bytes unavailable");
@@ -333,7 +334,10 @@ pub(super) fn routes() -> Router<App> {
         .route("/skills/{name}/files", put(put_files))
 }
 
-async fn index(State(app): State<App>, actor: crate::media::MediaPrincipal) -> Result<Json<Value>> {
+async fn index(
+    State(app): State<App>,
+    actor: crate::principal::MediaPrincipal,
+) -> Result<Json<Value>> {
     ensure_for(&app, &actor.0).await?;
     let data = app
         .db
@@ -349,7 +353,7 @@ async fn index(State(app): State<App>, actor: crate::media::MediaPrincipal) -> R
 
 async fn get_skill(
     State(app): State<App>,
-    actor: crate::media::MediaPrincipal,
+    actor: crate::principal::MediaPrincipal,
     Path(name): Path<String>,
 ) -> Result<Json<Value>> {
     validate_skill_name(&name)?;
@@ -418,7 +422,7 @@ async fn prepare_files(files: BTreeMap<String, String>) -> Result<BTreeMap<Strin
 
 async fn create(
     State(app): State<App>,
-    actor: crate::media::MediaPrincipal,
+    actor: crate::principal::MediaPrincipal,
     Json(req): Json<CreateSkill>,
 ) -> Result<(StatusCode, Json<SkillSummary>)> {
     validate_skill_name(&req.name)?;
@@ -458,7 +462,7 @@ async fn create(
 async fn put_files(
     State(app): State<App>,
     Path(name): Path<String>,
-    actor: crate::media::MediaPrincipal,
+    actor: crate::principal::MediaPrincipal,
     Json(req): Json<PutFiles>,
 ) -> Result<Json<SkillSummary>> {
     validate_skill_name(&name)?;
@@ -515,7 +519,7 @@ async fn put_files(
 
 async fn delete(
     State(app): State<App>,
-    actor: crate::media::MediaPrincipal,
+    actor: crate::principal::MediaPrincipal,
     Path(name): Path<String>,
 ) -> Result<StatusCode> {
     validate_skill_name(&name)?;

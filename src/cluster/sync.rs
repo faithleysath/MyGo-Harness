@@ -1651,7 +1651,7 @@ impl SyncEngine {
                     merge_mcp_server_wire(tx, &wire)
                 })?;
                 if let Some(ch) = ch {
-                    s.mcp.apply_sync_change(ch);
+                    s.runtime.mcp.apply_sync_change(ch);
                 }
                 if changed {
                     s.publish_global("mcp.updated", json!({ "id": server_id }));

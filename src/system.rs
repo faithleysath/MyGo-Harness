@@ -141,10 +141,6 @@ impl SystemState {
                 None => "standalone",
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        {
-            "standalone"
-        }
     }
 }
 
@@ -274,8 +270,6 @@ async fn get_info(State(app): State<App>) -> Result<Json<SystemInfo>> {
         update::platform_asset().is_ok(),
         app.system.running_scope().await.is_some(),
     );
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let (can_update, can_restart) = (false, false);
 
     let active_branches: i64 = app
         .db
@@ -315,14 +309,6 @@ async fn check_updates(
     State(app): State<App>,
     Query(query): Query<UpdatesQuery>,
 ) -> Result<Json<serde_json::Value>> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        let _ = (app, query);
-        return Err(Error::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "update checks are not supported on this platform".into(),
-        ));
-    }
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let refresh = is_truthy(query.refresh.as_deref());
@@ -409,14 +395,6 @@ async fn start_update(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
 ) -> Result<(StatusCode, Json<UpdateJobStatus>)> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        let _ = app;
-        return Err(Error::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "self-update is not supported on this platform".into(),
-        ));
-    }
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let asset = update::platform_asset()
@@ -597,14 +575,6 @@ async fn trigger_restart(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
 ) -> Result<(StatusCode, Json<UpdateJobStatus>)> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        let _ = app;
-        return Err(Error::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "service restart is not supported on this platform".into(),
-        ));
-    }
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let Some(scope) = app.system.running_scope().await else {

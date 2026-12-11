@@ -1,4 +1,5 @@
 use super::*;
+use crate::principal::{BlobOwnerKind, BlobScope};
 use rusqlite::params;
 
 pub(super) async fn load(app: &App, pid: PlanId) -> Result<Frozen> {
@@ -12,7 +13,7 @@ pub(super) async fn load(app: &App, pid: PlanId) -> Result<Frozen> {
         )?.query_row([pid],|r|Ok((r.get::<_,[u8;32]>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,i64>(3)?,r.get::<_,BranchId>(4)?,r.get::<_,ModelId>(5)?,r.get::<_,Protocol>(6)?,r.get::<_,String>(7)?)))?;
         if state=="expired" || (state=="staged" && expires.is_some_and(|t|t<=crate::utc::now_ms())){return Err(Error::conflict("staged plan expired"));}
         if version!=VERSION {return Err(Error::conflict("unsupported frozen plan renderer version"));}
-        let root=blobs::lookup_ref(&s.conn,"plan",pid.as_str(),"segments")?.ok_or_else(||Error::conflict("plan segment root is missing"))?;
+        let root=blobs::lookup_ref(&s.conn,BlobOwnerKind::Plan,pid.as_str(),"segments")?.ok_or_else(||Error::conflict("plan segment root is missing"))?;
         if root.hash!=hash || root.byte_len<0 || root.byte_len as usize>MAX_DOCUMENT_BYTES{return Err(Error::conflict("invalid plan segment root"));}
         Ok((hash,state,root.byte_len as usize,owner,model,protocol,fp))
     }).await?;
@@ -86,20 +87,20 @@ pub(super) fn insert_plan(
     };
     blobs::put_ref(
         tx,
-        "plan",
+        BlobOwnerKind::Plan,
         frozen.id.as_str(),
         "segments",
         &root,
-        "workspace",
+        BlobScope::Workspace,
     )?;
     for (i, r) in d.wire.media.iter().enumerate() {
         blobs::put_ref(
             tx,
-            "plan",
+            BlobOwnerKind::Plan,
             frozen.id.as_str(),
             &format!("media:{i}"),
             media.root(r)?,
-            "workspace",
+            BlobScope::Workspace,
         )?;
     }
     Ok(())
@@ -220,7 +221,7 @@ pub(crate) fn begin_attempt(
         let mid = MessageId::new()?;
         let mut body = delta.payload.clone();
         if let Some(parts) = body.get_mut("content") {
-            crate::media::bind_message_parts(tx, mid, parts, crate::media::LOCAL_PRINCIPAL)?;
+            crate::media::bind_message_parts(tx, mid, parts, crate::principal::LOCAL_PRINCIPAL)?;
         }
         crate::graph::append_prepared(
             tx,

@@ -1,3 +1,4 @@
+use crate::cluster::exec::LocalInbox;
 use axum::{
     body::Body,
     extract::{Path, State},
@@ -6,14 +7,13 @@ use axum::{
 };
 use rusqlite::{Connection, params};
 use serde::Deserialize;
-use serde_json::json;
 
-use super::super::{check_limit, default_limit};
+use crate::branches::{check_limit, default_limit};
 use crate::{
     App, Error, Query, Result,
     cluster::exec::WriterTarget,
     id::{BranchId, InboxId},
-    store::{self, branch},
+    store::branch,
 };
 
 const MAX_PAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -148,27 +148,7 @@ pub(super) async fn withdraw(
 ) -> Result<StatusCode> {
     match app.exec.resolve_branch_writer(bid, true).await? {
         WriterTarget::Remote(peer) => app.exec.withdraw_remote(&peer, bid, id).await?,
-        WriterTarget::Local => withdraw_local(&app, bid, id).await?,
+        WriterTarget::Local => app.withdraw_local(bid, id).await?,
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-pub(crate) async fn withdraw_local(app: &App, bid: BranchId, id: InboxId) -> Result<()> {
-    app.db
-        .write(
-            move |tx| {
-                branch(tx, bid)?;
-                store::withdraw_input(tx, bid, id)
-            },
-            move |s, ()| {
-                let view = s.bump_view_rev(bid);
-                s.streams.publish_branch(
-                    bid,
-                    "inbox.withdrawn",
-                    json!({"inbox_id":id,"id":id,"view":view}),
-                );
-                Ok(())
-            },
-        )
-        .await
 }

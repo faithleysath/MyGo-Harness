@@ -400,7 +400,9 @@ pub(crate) async fn refresh_shared_as_coordinator(
     use crate::cluster::{ledger, sync::OAuthRefreshStatus};
 
     let gen_owned = generation.to_owned();
-    let gate = db.call(move |s| Ok(s.mcp.refresh_gate(&gen_owned))).await?;
+    let gate = db
+        .call(move |s| Ok(s.runtime.mcp.refresh_gate(&gen_owned)))
+        .await?;
     let _guard = gate.lock_owned().await;
 
     let gen_owned = generation.to_owned();

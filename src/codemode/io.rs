@@ -523,7 +523,7 @@ async fn local_request(
     } else {
         execute_mygo_prepared(
             &host.app,
-            crate::media::MediaPrincipal(super::media_principal(host.origin)),
+            crate::principal::MediaPrincipal(super::media_principal(host.origin)),
             args,
             upload,
             data,
@@ -700,7 +700,7 @@ pub(crate) async fn execute_http_prepared(
 
 pub(crate) async fn execute_mygo_prepared(
     app: &crate::App,
-    principal: crate::media::MediaPrincipal,
+    principal: crate::principal::MediaPrincipal,
     args: &Value,
     upload: Option<(BoxUploadStream, Option<CancellationToken>)>,
     data: Option<Vec<u8>>,
@@ -892,7 +892,7 @@ fn bound_target(raw: String) -> String {
 }
 
 fn sanitize_http_url(url: &Url) -> String {
-    bound_target(crate::mcp::errors::sanitize_url(url))
+    bound_target(crate::redact::sanitize_url(url))
 }
 
 fn sanitize_mygo_path(path: &str) -> String {
@@ -947,7 +947,7 @@ fn format_http_message(
     let detail_budget = MAX_HTTP_ERROR_BYTES
         .saturating_sub(prefix.len() + suffix.len())
         .max(32);
-    let clean = crate::mcp::errors::sanitize_text(detail, detail_budget);
+    let clean = crate::redact::sanitize_text(detail, detail_budget);
     let clean = truncate_utf8_ellipsis(&clean, detail_budget);
     format!("{prefix}{clean}{suffix}")
 }
@@ -1029,7 +1029,7 @@ fn classify_reqwest_error(e: reqwest::Error, target: &str, reading_body: bool) -
         if let Some(io_err) = err.downcast_ref::<io::Error>() {
             inspect_io_error(io_err, &mut is_tls, &mut io_kind);
         }
-        let clean = crate::mcp::errors::sanitize_text(&err.to_string(), MAX_HTTP_ERROR_BYTES);
+        let clean = crate::redact::sanitize_text(&err.to_string(), MAX_HTTP_ERROR_BYTES);
         if !clean.is_empty() && !(next.is_some() && is_generic_wrapper(&clean)) {
             push_dedup_segment(&mut segments, clean);
         }
@@ -1129,7 +1129,7 @@ pub(crate) fn validate_command(
         Some(value) => Some(value.as_str().ok_or("cwd must be a valid path")?),
         None => None,
     };
-    let cwd = files::resolve_cwd(app.codemode.home_dir(), cwd_arg).map_err(|e| {
+    let cwd = crate::host_paths::resolve_cwd(app.codemode.home_dir(), cwd_arg).map_err(|e| {
         if e.to_string() == "cwd must be a valid path" {
             e.to_string()
         } else {
@@ -1364,17 +1364,6 @@ async fn command_local(
     )
     .await?;
     Ok(out)
-}
-
-pub(crate) fn program_not_found_error(program: &str, error: &io::Error) -> String {
-    let hint = if program.bytes().any(|b| {
-        b.is_ascii_whitespace() || matches!(b, b'|' | b'&' | b';' | b'>' | b'<' | b'$' | b'`')
-    }) {
-        " (proc.exec does not invoke a shell; pass arguments as an array or run sh/bash/cmd.exe explicitly)"
-    } else {
-        ""
-    };
-    format!("program_not_found: {program}: {error}{hint}")
 }
 
 pub(super) async fn drain(

@@ -1,5 +1,6 @@
 use super::{Blocks, Host, HostError, Job, Outcome, Reply};
 use crate::id::{EntryId, MessageId, RevisionId, UploadId};
+use crate::principal::BlobOwnerKind;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rquickjs::{
     Array, AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Object, Persistent,
@@ -1473,10 +1474,17 @@ fn try_parse_block<'js>(
                 ) else {
                     return reject("invalid blob source handle");
                 };
-                let valid = match owner_kind.as_str() {
-                    "revision" => owner_id.parse::<RevisionId>().is_ok() && slot.is_empty(),
-                    "temp_upload" => owner_id.parse::<UploadId>().is_ok() && slot.is_empty(),
-                    "message_part" => {
+                let Ok(owner_kind) = owner_kind.parse::<BlobOwnerKind>() else {
+                    return reject("invalid blob source handle");
+                };
+                let valid = match owner_kind {
+                    BlobOwnerKind::Revision => {
+                        owner_id.parse::<RevisionId>().is_ok() && slot.is_empty()
+                    }
+                    BlobOwnerKind::TempUpload => {
+                        owner_id.parse::<UploadId>().is_ok() && slot.is_empty()
+                    }
+                    BlobOwnerKind::MessagePart => {
                         owner_id.parse::<MessageId>().is_ok()
                             && slot.parse::<usize>().is_ok_and(|n| n.to_string() == slot)
                     }

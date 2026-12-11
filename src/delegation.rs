@@ -3,7 +3,7 @@ use crate::{
     cluster::gov::{self, CapPrimitive, CapPrimitives, DataScopes, LocalCapCeiling},
     id::BranchId,
 };
-use axum::{extract::Request, middleware::Next, response::Response};
+use axum::{extract::Request, middleware::Next};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -69,17 +69,14 @@ pub fn restrict_worker(ctx: DelegationContext) -> Result<()> {
         .map_err(|_| Error::forbidden("missing run delegation"))?
 }
 
-pub fn extension_caps(ext: &crate::extensions::registry::LoadedExtension) -> CapPrimitives {
-    CapPrimitives {
-        fs: false,
-        http: ext.has_perm("http.outbound"),
-        proc: ext.has_perm("proc.service"),
-        mcp: false,
-        mygo_api: ext.has_perm("mygo.api"),
-        ext: ext.has_perm("mygo.api"),
-    }
+pub(crate) trait ExtensionApproval {
+    fn approved_caps(
+        &self,
+        conn: &Connection,
+        ceiling: &LocalCapCeiling,
+        remote: bool,
+    ) -> Result<Option<CapPrimitives>>;
 }
-
 impl DelegationContext {
     pub fn direct(app: &App) -> Self {
         let acl = app
@@ -281,36 +278,8 @@ impl DelegationContext {
             self.can_exec_control &= local.exec.control;
         }
         for actor in self.ancestors.iter().chain([&self.actor]) {
-            let (ext_id, content_hash, perms): (_, _, &[String]) = match actor {
-                ActorKind::Extension {
-                    ext_id,
-                    content_hash,
-                    approved_perms,
-                } => (ext_id, content_hash, approved_perms),
-                ActorKind::ExtIframe {
-                    ext_id,
-                    content_hash,
-                } => (ext_id, content_hash, &[]),
-                _ => continue,
-            };
-            {
-                let ext = crate::extensions::registry::load_extension(conn, ext_id, ceiling)?
-                    .filter(|e| {
-                        e.enabled
-                            && e.is_trusted()
-                            && e.actual_hash == *content_hash
-                            && perms.iter().all(|p| e.has_perm(p))
-                    })
-                    .ok_or_else(|| Error::forbidden("extension approval changed"))?;
-                if matches!(actor, ActorKind::ExtIframe { .. })
-                    && !(ext.has_perm("ui.panel") && ext.has_perm("mygo.api"))
-                {
-                    return Err(Error::forbidden("iframe requires ui.panel and mygo.api"));
-                }
-                self.effective_caps = self.effective_caps.intersect(&extension_caps(&ext));
-                if self.is_remote() && ext.scope == "local" {
-                    return Err(Error::forbidden("local extension outside peer scope"));
-                }
+            if let Some(caps) = actor.approved_caps(conn, ceiling, self.is_remote())? {
+                self.effective_caps = self.effective_caps.intersect(&caps);
             }
         }
         Ok(())
@@ -420,54 +389,4 @@ impl Domain {
             },
         ))
     }
-}
-
-pub async fn dispatch(
-    axum::extract::State(app): axum::extract::State<App>,
-    mut req: Request,
-    next: Next,
-) -> Result<Response> {
-    let mut ctx = req
-        .extensions()
-        .get::<DelegationContext>()
-        .ok_or_else(|| Error::forbidden("missing request delegation"))?
-        .checked(&app)
-        .await?;
-    match (
-        req.headers().get("x-mygo-extension-id"),
-        req.headers().get("x-mygo-extension-hash"),
-    ) {
-        (None, None) => {}
-        (Some(id), Some(hash)) => {
-            let id = id
-                .to_str()
-                .map_err(|_| Error::bad("invalid extension id"))?
-                .to_owned();
-            crate::extensions::registry::validate_ext_id(&id)?;
-            let hash = hash
-                .to_str()
-                .map_err(|_| Error::bad("invalid extension hash"))?
-                .to_owned();
-            ctx.require_cap(CapPrimitive::Ext)?;
-            ctx = ctx
-                .narrow(
-                    ActorKind::ExtIframe {
-                        ext_id: id.clone(),
-                        content_hash: hash,
-                    },
-                    &ctx.effective_caps,
-                    None,
-                )?
-                .checked(&app)
-                .await?;
-            req.extensions_mut()
-                .insert(crate::media::MediaPrincipal(format!("ext:{id}")));
-        }
-        _ => {
-            return Err(Error::bad(
-                "iframe requests require both extension id and content hash",
-            ));
-        }
-    }
-    Ok(scope(Arc::new(ctx), next.run(req)).await)
 }

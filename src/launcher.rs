@@ -40,7 +40,7 @@ use windows_sys::Win32::{
 const CLASS: &str = "MyGOHarness.Launcher.Window";
 const MUTEX: &str = "Local\\MyGOHarness.Launcher";
 const UPDATE_MESSAGE: &str = "MyGOHarness.Launcher.BinaryUpdated";
-const RESTART_ENV: &str = "MYGO_LAUNCHER_RESTART";
+use crate::proc_cage::RESTART_ENV;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const WORK_MESSAGE: u32 = WM_APP + 2;
 const OPEN: usize = 1;

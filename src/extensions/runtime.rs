@@ -607,7 +607,7 @@ impl ExtRunner {
         }
 
         parent.require_cap(crate::cluster::gov::CapPrimitive::Ext)?;
-        let caps = crate::delegation::extension_caps(ext);
+        let caps = crate::extensions::registry::extension_caps(ext);
         let mut perms: Vec<_> = ext.effective_perms.iter().cloned().collect();
         perms.sort_unstable();
         let delegated = parent
@@ -1329,7 +1329,7 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
         .method(method)
         .uri(uri)
         .extension((*crate::delegation::current()?).clone())
-        .extension(crate::media::MediaPrincipal(ctx.principal()));
+        .extension(crate::principal::MediaPrincipal(ctx.principal()));
     if let Some(hdrs) = args.get("headers").and_then(Value::as_object) {
         for (k, v) in hdrs {
             if let (Ok(hn), Some(vs)) = (HeaderName::from_bytes(k.as_bytes()), v.as_str())

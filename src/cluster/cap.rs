@@ -846,7 +846,7 @@ impl CapServer {
         (caller_sessions_r, caller_sessions_w, principal): (
             bool,
             bool,
-            crate::media::MediaPrincipal,
+            crate::principal::MediaPrincipal,
         ),
         mut send: SendStream,
         mut recv: RecvStream,
@@ -1265,7 +1265,7 @@ impl CapServer {
     )]
     async fn handle_http_stream(
         &self,
-        principal: crate::media::MediaPrincipal,
+        principal: crate::principal::MediaPrincipal,
         method: String,
         args: Value,
         data: Option<PermittedBytes>,

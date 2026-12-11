@@ -1,9 +1,7 @@
+use crate::media::{media_kind, require};
 use serde_json::Value;
 
-use super::{
-    can_send_inline_media, file_placeholder, media_kind,
-    wire::{MediaInputs, Page},
-};
+use super::wire::{MediaInputs, Page};
 use crate::{Error, Result, blobs::ResolvedBlobRef, model::Protocol};
 
 pub(crate) fn check_protocol_mime(protocol: Protocol, mime: &str) -> Result<()> {
@@ -207,5 +205,35 @@ impl Page {
         }
         self.json.extend_from_slice(b"}}");
         Ok(())
+    }
+}
+pub fn can_send_inline_media(
+    protocol: Protocol,
+    modalities: &Value,
+    kind: &str,
+    mime: &str,
+) -> bool {
+    matches!(kind, "image" | "audio" | "video")
+        && mime
+            .split_once('/')
+            .is_some_and(|(family, _)| family == kind)
+        && require(modalities, kind).is_ok()
+        && check_protocol_mime(protocol, mime).is_ok()
+}
+
+pub(super) fn file_placeholder(r: &ResolvedBlobRef, live_path: Option<&str>) -> String {
+    let name = if r.filename.is_empty() {
+        "file"
+    } else {
+        &r.filename
+    };
+    let description = format!("{name} ({}, {} bytes)", r.mime_type, r.byte_len);
+    match live_path {
+        Some(path) => {
+            format!("[Attached file: {description}. Read the workspace copy at `{path}`.]")
+        }
+        None => format!(
+            "[Attached file: {description}. The binary content was omitted from this request.]"
+        ),
     }
 }

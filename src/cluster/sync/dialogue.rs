@@ -67,7 +67,7 @@ impl BranchRecord {
         model_id=CASE WHEN excluded.selection_ts>selection_ts THEN excluded.model_id ELSE model_id END,reasoning_effort=CASE WHEN excluded.selection_ts>selection_ts THEN excluded.reasoning_effort ELSE reasoning_effort END,cache_ttl=CASE WHEN excluded.selection_ts>selection_ts THEN excluded.cache_ttl ELSE cache_ttl END,selection_ts=max(selection_ts,excluded.selection_ts),
         attached_extensions_json=CASE WHEN excluded.attached_extensions_ts>attached_extensions_ts THEN excluded.attached_extensions_json ELSE attached_extensions_json END,attached_extensions_ts=max(attached_extensions_ts,excluded.attached_extensions_ts),
         status=CASE WHEN excluded.status_ts>status_ts THEN excluded.status ELSE status END,last_error=CASE WHEN excluded.status_ts>status_ts THEN excluded.last_error ELSE last_error END,status_ts=max(status_ts,excluded.status_ts),updated_at=max(updated_at,excluded.updated_at),deleted=max(deleted,excluded.deleted),deleted_ts=max(deleted_ts,excluded.deleted_ts)",params![self.id,self.directory_id,self.directory_ts,self.title,self.title_ts,self.model_id,self.reasoning_effort,self.cache_ttl,self.selection_ts,self.attached_extensions_json,self.attached_extensions_ts,self.status,self.last_error,self.status_ts,self.created_at,self.updated_at,self.deleted,self.deleted_ts])?;
-        tx.invalidate_validation(self.id);
+
         Ok(true)
     }
 }

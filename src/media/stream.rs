@@ -21,14 +21,14 @@ pub(crate) struct MediaBlob {
 }
 
 impl MediaBlob {
-    pub(super) fn from_resolved(conn: &Connection, reference: ResolvedBlobRef) -> Result<Self> {
+    pub(crate) fn from_resolved(conn: &Connection, reference: ResolvedBlobRef) -> Result<Self> {
         if !blobs::blob_present(conn, &reference.hash, Some(reference.byte_len))? {
             return Err(Error::conflict("media source bytes unavailable locally"));
         }
         Ok(Self { reference })
     }
 
-    pub(super) fn encoded_chunks(self, db: Db) -> impl Stream<Item = Result<Bytes>> {
+    pub(crate) fn encoded_chunks(self, db: Db) -> impl Stream<Item = Result<Bytes>> {
         self.chunks(db, true, None)
     }
 

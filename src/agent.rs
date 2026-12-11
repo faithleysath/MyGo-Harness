@@ -1,3 +1,4 @@
+pub(crate) mod loop_guard;
 use crate::{
     App, Error, Json, Query, Result, calls,
     id::{BranchId, HistoryId, MessageId},
@@ -103,7 +104,7 @@ pub async fn start_branch_as(
 pub async fn start(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
-    principal: crate::media::MediaPrincipal,
+    principal: crate::principal::MediaPrincipal,
     body: Bytes,
 ) -> Result<Json<Branch>> {
     let req: StartRunBody = if body.is_empty() {
@@ -159,12 +160,12 @@ impl App {
                 let result = app.exec.start_wake_run(&app, bid, ticket).await;
                 let stopping = app.stopping.is_cancelled();
                 let again = app.db.call(move |s| {
-                    let Some(pending) = s.pending_wakes.get_mut(&bid).filter(|w| w.ticket == ticket) else { return Ok(false); };
-                    if std::mem::take(&mut pending.again) && !stopping && !s.closing && !s.active.contains_key(&bid)
+                    let Some(retry) = s.runtime.wake_retry(bid,ticket) else { return Ok(false); };
+                    if retry && !stopping && !s.runtime.closing && s.runtime.run(bid).is_none()
                         && s.presence.remote_owner(bid).is_none() && branch(&s.conn, bid).is_ok_and(|current| current.status == BranchStatus::Idle) {
                         return Ok(true);
                     }
-                    s.pending_wakes.remove(&bid);
+                    s.runtime.clear_wake(bid,None);
                     s.refresh_local_presence(bid);
                     if let Err(e) = result && !stopping {
                         tracing::error!(%bid, error=%e, "could not start branch for a pending event");
@@ -175,7 +176,7 @@ impl App {
                                 | axum::http::StatusCode::GATEWAY_TIMEOUT
                                 | axum::http::StatusCode::CONFLICT
                         );
-                        if !s.closing
+                        if !s.runtime.closing
                             && branch(&s.conn, bid)?.status == BranchStatus::Idle
                             && store::has_pending(&s.conn, bid, &s.ceiling)?
                         {
@@ -258,7 +259,7 @@ impl App {
         let prepared = if selection.reviewed() {
             self.db
                 .call(move |s| {
-                    if s.active.contains_key(&bid) {
+                    if s.runtime.run(bid).is_some() {
                         Err(Error::conflict("branch already running"))
                     } else {
                         Ok(())
@@ -354,13 +355,7 @@ impl App {
                 move |s, (current, effect)| {
                     // This committed start observed all earlier notifications. A later
                     // event gets a fresh ticket, even while the cluster gate winds down.
-                    if ticket.is_none()
-                        || s.pending_wakes
-                            .get(&bid)
-                            .is_some_and(|w| Some(w.ticket) == ticket)
-                    {
-                        s.pending_wakes.remove(&bid);
-                    }
+                    s.runtime.clear_wake(bid, ticket);
                     match effect {
                         StartEffect::None => {
                             s.refresh_local_presence_with(
@@ -387,7 +382,7 @@ impl App {
                                 hard: CancellationToken::new(),
                                 run_gen,
                             };
-                            s.active.insert(bid, control.clone());
+                            s.runtime.register_run(bid, control.clone());
                             s.refresh_local_presence_with(
                                 bid,
                                 BranchStatus::Running,
@@ -505,9 +500,7 @@ fn finalize_run_state(
     state: &str,
     now: i64,
 ) -> Result<()> {
-    if s.active.get(&bid).is_some_and(|c| c.run_gen == run_gen) {
-        s.active.remove(&bid);
-    }
+    s.runtime.finish_run(bid, run_gen);
     if state == "idle" {
         s.refresh_local_presence_with(bid, BranchStatus::Idle, "", now);
         s.notify_status(bid, "idle", "", now);
@@ -608,9 +601,9 @@ impl App {
             .await
     }
 }
-fn request_pause(s: &mut Store, bid: BranchId, hard: bool, reason: &str) -> Result<()> {
-    s.pending_wakes.remove(&bid);
-    if let Some(control) = s.active.get(&bid).cloned() {
+pub(crate) fn request_pause(s: &mut Store, bid: BranchId, hard: bool, reason: &str) -> Result<()> {
+    s.runtime.clear_wake(bid, None);
+    if let Some(control) = s.runtime.run(bid).cloned() {
         if !control.soft.is_cancelled() {
             s.status(bid, "pausing", reason)?;
             control.soft.cancel();
@@ -630,46 +623,6 @@ fn request_pause(s: &mut Store, bid: BranchId, hard: bool, reason: &str) -> Resu
 }
 
 impl App {
-    pub async fn shutdown(&self) -> Result<()> {
-        let mut stopped = self
-            .db
-            .call(|s| {
-                s.closing = true;
-                crate::codemode::shutdown_tasks(s, false)?;
-                for bid in s.active.keys().copied().collect::<Vec<_>>() {
-                    request_pause(s, bid, false, "daemon shutting down")?;
-                }
-                Ok(())
-            })
-            .await;
-        self.stopping.cancel();
-        self.extensions.shutdown();
-        self.workers.close();
-        if tokio::time::timeout(Duration::from_secs(5), self.workers.wait())
-            .await
-            .is_err()
-        {
-            let forced = self
-                .db
-                .call(|s| {
-                    let result = crate::codemode::shutdown_tasks(s, true);
-                    for c in s.active.values() {
-                        c.hard.cancel();
-                    }
-                    result
-                })
-                .await;
-            stopped = stopped.and(forced);
-            if tokio::time::timeout(Duration::from_secs(5), self.workers.wait())
-                .await
-                .is_err()
-            {
-                tracing::warn!("shutdown deadline reached with unfinished work");
-            }
-        }
-        stopped.and(crate::mcp::close(&self.db).await)
-    }
-
     fn spawn_handoff(&self, bid: BranchId, target_node: String) {
         let app = self.clone();
         self.workers.spawn(crate::delegation::inherit(async move {
@@ -714,13 +667,9 @@ impl App {
             let settled = self
                 .db
                 .call(move |s| {
-                    if s.active
-                        .get(&bid)
-                        .is_none_or(|run| run.run_gen != control.run_gen)
-                    {
+                    if !s.runtime.finish_run(bid, control.run_gen) {
                         return Ok(());
                     }
-                    s.active.remove(&bid);
                     let result = pause_failed_run(s, bid, &control, problem);
                     s.refresh_local_presence(bid);
                     result
@@ -910,7 +859,7 @@ impl App {
             if interrupted || (output.tools && streamed.is_err()) {
                 self.db
                     .call(move |s| {
-                        if s.active.get(&bid).is_none_or(|run| run.run_gen != run_gen) {
+                        if s.runtime.run(bid).is_none_or(|run| run.run_gen != run_gen) {
                             return Ok(());
                         }
                         let missing = s.transaction(|tx| {
@@ -1056,12 +1005,12 @@ impl App {
                             return Ok((saved, "settling", now));
                         }
                         let loop_guard_reason = if tools && !soft.is_cancelled() {
-                            let streak = store::recent_tool_streak(conn, bid)?;
+                            let streak = loop_guard::recent_tool_streak(conn, bid)?;
                             let count = streak.repeat.max(streak.error);
-                            if count >= store::LOOP_STOP_THRESHOLD {
+                            if count >= loop_guard::LOOP_STOP_THRESHOLD {
                                 let kind = match (
-                                    streak.repeat >= store::LOOP_STOP_THRESHOLD,
-                                    streak.error >= store::LOOP_STOP_THRESHOLD,
+                                    streak.repeat >= loop_guard::LOOP_STOP_THRESHOLD,
+                                    streak.error >= loop_guard::LOOP_STOP_THRESHOLD,
                                 ) {
                                     (true, true) => "repeated and failing",
                                     (false, true) => "failing",

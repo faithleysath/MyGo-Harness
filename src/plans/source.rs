@@ -1,5 +1,5 @@
 use super::*;
-use crate::{cluster::gov::LocalCapCeiling, graph::Observation, media::wire::MediaInputs};
+use crate::{cluster::gov::LocalCapCeiling, graph::Observation, model::wire::MediaInputs};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};

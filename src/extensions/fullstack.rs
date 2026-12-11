@@ -11,7 +11,7 @@ use axum::{
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::{Map, Value, json};
 
-use crate::{App, Error, Result, media::MediaPrincipal};
+use crate::{App, Error, Result, principal::MediaPrincipal};
 
 use super::{
     load_ext_for_reader, load_trusted_ext,

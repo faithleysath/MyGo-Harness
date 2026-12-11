@@ -112,7 +112,7 @@ pub(super) async fn logout(app: &App, id: McpServerId) -> Result<()> {
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let gate = generation.as_ref().map(|g| s.mcp.refresh_gate(g));
+            let gate = generation.as_ref().map(|g| s.runtime.mcp.refresh_gate(g));
             Ok((generation, gate, Duration::from_millis(ms.min(5_000).into())))
         })
         .await?;
@@ -128,8 +128,8 @@ pub(super) async fn logout(app: &App, id: McpServerId) -> Result<()> {
         .write(
             move |conn| take(conn, id, generation.as_deref(), timeout),
             move |s, grant| {
-                s.mcp.oauth().cancel_login(id);
-                s.mcp.forget(id);
+                s.runtime.mcp.oauth().cancel_login(id);
+                s.runtime.mcp.forget(id);
                 Ok(grant)
             },
         )

@@ -939,7 +939,7 @@ impl SyncEngine {
                 };
                 if changed {
                     if let Some(c) = mcp {
-                        s.mcp.apply_sync_change(c);
+                        s.runtime.mcp.apply_sync_change(c);
                         s.publish_global("mcp.updated", json!({"id":c.id}));
                     }
                     if let Some((name, id)) = event {

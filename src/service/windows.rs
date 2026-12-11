@@ -22,7 +22,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
@@ -65,7 +64,7 @@ use crate::install::{self, Key, Scope, wide};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "MyGo Harness";
-const SERVICE_ENV: &str = "MYGO_SERVICE_CHILD";
+use crate::proc_cage::SERVICE_ENV;
 const LOG: &str = "mygo.log";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DETACHED_PROCESS: u32 = 0x00000008;
@@ -94,22 +93,7 @@ pub(crate) fn trigger_self_restart(scope: Scope) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct RuntimeInfo {
-    pid: u32,
-    pub(crate) listen: SocketAddr,
-    pub(crate) token: String,
-    pub(crate) version: Option<String>,
-    #[serde(default)]
-    pub(crate) p2p_port: Option<u16>,
-    #[serde(default = "default_p2p_port")]
-    pub(crate) p2p_default_port: u16,
-}
-
-fn default_p2p_port() -> u16 {
-    crate::cluster::DEFAULT_P2P_PORT
-}
-
+use crate::ipc::RuntimeInfo;
 fn current_user_sid() -> io::Result<String> {
     let mut raw = null_mut();
     // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle and `&mut raw` receives an owned token handle.
@@ -681,14 +665,14 @@ fn start(scope: Scope) -> io::Result<()> {
     }
     let dir = data_dir(scope)?;
     fs::create_dir_all(&dir)?;
-    let log = crate::daemon::open_log(&dir.join(LOG))?;
+    let log = crate::daemon_log::open_log(&dir.join(LOG))?;
     let binary = scope.binary()?;
     let mut child = {
         let _binary_lock = install::binary_lock(&binary)?;
         Command::new(binary)
             .args(["daemon", "--foreground", "--listen", "127.0.0.1:0"])
             .env(SERVICE_ENV, std::process::id().to_string())
-            .env(crate::daemon::LOG_ENV, LOG)
+            .env(crate::proc_cage::DAEMON_LOG_ENV, LOG)
             .current_dir(&dir)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())

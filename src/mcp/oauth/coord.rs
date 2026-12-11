@@ -296,7 +296,7 @@ pub(crate) async fn coordinate_refresh(
             .db()
             .call({
                 let generation = gen_owned.clone();
-                move |s| Ok(s.mcp.refresh_gate(&generation))
+                move |s| Ok(s.runtime.mcp.refresh_gate(&generation))
             })
             .await?;
         let _claim_guard = gate.lock_owned().await;

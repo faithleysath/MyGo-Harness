@@ -1,8 +1,9 @@
+use crate::media::at_part;
 use serde_json::{Value, value::RawValue};
 use std::borrow::Cow;
 
 use super::{
-    at_part, can_send_inline_media, file_placeholder,
+    parts::{can_send_inline_media, file_placeholder},
     parts::{parts, text},
     wire::{MediaInputs, Page},
 };

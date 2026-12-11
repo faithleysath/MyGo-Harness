@@ -7,12 +7,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
 };
 
-#[cfg(target_vendor = "apple")]
-use rustix::process::test_kill_process_group;
-use rustix::{
-    io::Errno,
-    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
-};
+use rustix::process::Pid;
 use serde_json::Value;
 use tokio::{
     io::AsyncWriteExt,
@@ -23,12 +18,14 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    DEFAULT_NON_INTERACTIVE_ENV, STRIPPED_ENV,
     io::drain,
-    lifeline::{Watcher, try_watcher},
     live::{CommandPreview, Stream},
 };
 
+use crate::proc_cage::{
+    DEFAULT_NON_INTERACTIVE_ENV, STRIPPED_ENV, Watcher, observe_exit, program_not_found_error,
+    reap_group, try_watcher,
+};
 pub(super) async fn execute(
     program: &str,
     argv: &[String],
@@ -85,7 +82,7 @@ pub(super) async fn execute(
                 if e.kind() == io::ErrorKind::NotFound
                     && command.get_current_dir().is_none_or(|cwd| cwd.is_dir())
                 {
-                    super::io::program_not_found_error(&program, &e)
+                    program_not_found_error(&program, &e)
                 } else {
                     format!("spawn_failed: {program}: {e}")
                 }
@@ -181,26 +178,6 @@ fn pipes(child: &mut Child) -> io::Result<(Option<ChildStdin>, ChildStdout, Chil
     ))
 }
 
-pub(crate) async fn observe_exit(
-    pid: Pid,
-    exits: &mut tokio::signal::unix::Signal,
-) -> io::Result<()> {
-    let flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-    loop {
-        match waitid(WaitId::Pid(pid), flags) {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => {
-                exits
-                    .recv()
-                    .await
-                    .ok_or_else(|| io::Error::other("SIGCHLD listener closed"))?;
-            }
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
 async fn clean_group(
     child: Child,
     pgid: Pid,
@@ -210,26 +187,4 @@ async fn clean_group(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
-}
-
-// Signal while the leader is still waitable. Dropping the JoinHandle leaves its reap running.
-pub(crate) fn reap_group(
-    mut child: Child,
-    pgid: Pid,
-    watcher: Option<Watcher>,
-) -> tokio::task::JoinHandle<io::Result<ExitStatus>> {
-    let killed = kill_process_group(pgid, Signal::KILL);
-    tokio::task::spawn_blocking(move || {
-        let status = child
-            .wait()
-            .map_err(|e| io::Error::other(format!("wait_failed: {e}")))?;
-        drop(watcher);
-        match killed {
-            Ok(()) | Err(Errno::SRCH) => Ok(status),
-            // Darwin can report EPERM when only the zombie leader remains.
-            #[cfg(target_vendor = "apple")]
-            Err(Errno::PERM) if test_kill_process_group(pgid) == Err(Errno::SRCH) => Ok(status),
-            Err(e) => Err(io::Error::other(format!("group_cleanup_failed: {e}"))),
-        }
-    })
 }

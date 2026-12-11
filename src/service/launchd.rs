@@ -1,6 +1,6 @@
 use super::{Scope, Service, checked, path_text, terminal};
 use crate::{
-    daemon::open_log,
+    daemon_log::open_log,
     install::{atomic_write, home, private_dir},
 };
 use rustix::{fs::RenameFlags, process::geteuid};

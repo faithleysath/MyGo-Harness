@@ -1,14 +1,15 @@
 use super::{
-    at_part,
     messages::{Messages, checkpoint_text, event_label, external_event_label, wire_call_id},
     parts::parts,
 };
+use crate::media::at_part;
+use crate::principal::BlobOwnerKind;
 use crate::{
     Error, Result,
     blobs::{self, ResolvedBlobRef},
     id::{PlanId, ProviderId},
     model::Protocol,
-    plans::{Settings, SourceRow},
+    model::input::{Settings, SourceRow},
     store::Db,
 };
 use axum::body::Bytes;
@@ -49,10 +50,10 @@ impl MediaInputs {
         if self.0.contains_key(&key) {
             return Ok(());
         }
-        if self.0.len() >= crate::plans::MAX_MEDIA {
+        if self.0.len() >= crate::model::input::MAX_MEDIA {
             return Err(Error::bad("too many media sources in model input"));
         }
-        let reference = super::resolve_replay_part(conn, part)?;
+        let reference = crate::media::resolve_replay_part(conn, part)?;
         let available = blobs::blob_present(conn, &reference.hash, Some(reference.byte_len))?;
         let vfs_path = part
             .get("vfs_path")
@@ -372,8 +373,8 @@ pub(crate) struct Wire {
 impl Wire {
     pub(crate) fn validate(&self) -> Result<()> {
         let invalid = || Error::conflict("invalid frozen protocol segments");
-        if self.segments.len() > crate::plans::MAX_ROWS * 2 + 1024
-            || self.media.len() > crate::plans::MAX_MEDIA
+        if self.segments.len() > crate::model::input::MAX_ROWS * 2 + 1024
+            || self.media.len() > crate::model::input::MAX_MEDIA
         {
             return Err(invalid());
         }
@@ -393,8 +394,8 @@ impl Wire {
         let mut insertions = 0usize;
         for s in &self.segments {
             literals = literals.checked_add(s.wire.len()).ok_or_else(invalid)?;
-            if literals > crate::plans::MAX_INPUT_BYTES + 4096
-                || s.media_sources.len() > crate::plans::MAX_MEDIA
+            if literals > crate::model::input::MAX_INPUT_BYTES + 4096
+                || s.media_sources.len() > crate::model::input::MAX_MEDIA
                 || s.media_sources.iter().any(|&n| n >= self.media.len())
             {
                 return Err(invalid());
@@ -431,7 +432,7 @@ impl Wire {
         if let Some(i) = self.media.iter().position(|m| *m == reference) {
             return Ok(i);
         }
-        if self.media.len() >= crate::plans::MAX_MEDIA {
+        if self.media.len() >= crate::model::input::MAX_MEDIA {
             return Err(Error::bad("too many media references in model input"));
         }
         self.media.push(reference);
@@ -769,7 +770,7 @@ pub(crate) fn compile(
         if i + 1 == history_len && deferred.is_empty() {
             cache_prefix(key, &wire, &messages);
         }
-        if encoded_text > crate::plans::MAX_INPUT_BYTES {
+        if encoded_text > crate::model::input::MAX_INPUT_BYTES {
             return Err(Error::bad(
                 "compiled model text exceeds the plan byte budget",
             ));
@@ -795,7 +796,7 @@ pub(crate) fn compile(
             }
         }
         encoded_text += page.json.len();
-        if encoded_text > crate::plans::MAX_INPUT_BYTES {
+        if encoded_text > crate::model::input::MAX_INPUT_BYTES {
             return Err(Error::bad("extension output exceeds the plan byte budget"));
         }
         wire.add(
@@ -898,7 +899,7 @@ pub(crate) fn replay(
                             .call(move |s| {
                                 let r = blobs::lookup_ref(
                                     &s.conn,
-                                    "plan",
+                                    BlobOwnerKind::Plan,
                                     pid.as_str(),
                                     &format!("media:{idx}"),
                                 )?
@@ -906,7 +907,7 @@ pub(crate) fn replay(
                                 if MediaRef::from(&r) != wire.media[idx] {
                                     return Err(Error::conflict("frozen plan media root changed"));
                                 }
-                                super::MediaBlob::from_resolved(&s.conn, r)
+                                crate::media::MediaBlob::from_resolved(&s.conn, r)
                             })
                             .await?;
                         Ok(futures_util::future::Either::Right(
