@@ -5,7 +5,7 @@
 <h1 align="center">MyGo Harness</h1>
 
 <p align="center">
-  Minimal, single-binary Rust AI agent harness with P2P clustering.
+  Single-binary Rust AI agent workbench with a versioned workspace, QuickJS extensions, and a post-quantum P2P cluster.
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 
 ---
 
-**MyGo Harness** is a self-contained Rust daemon—no Node, Python, or Docker required—shipping with an embedded Preact WebUI, interactive OpenAPI docs (`/docs`), a single-writer SQLite ledger, a QuickJS `codemode` sandbox, and a post-quantum `iroh` QUIC private cluster. Link your Mac, NAS, cloud VPS, and isolated Worker nodes under offline Root recovery and fine-grained ACLs, run multi-node tasks from the browser or terminal, and let background agents keep working after you close the tab.
+**MyGo Harness** is a self-contained Rust daemon—no Node, Python, or Docker required. It ships with an embedded Preact WebUI, interactive OpenAPI docs (`/docs`), a single-writer SQLite store with content-addressed blobs, a versioned workspace with spatial directory canvases, a QuickJS `codemode` sandbox and zero-trust extension runtime, and a post-quantum `iroh` QUIC private cluster. Link your Mac, NAS, cloud VPS, and isolated Worker nodes under offline Root recovery and fine-grained ACLs, collaborate with agents across browser and terminal, and let background work continue after you close the tab.
 
 ### Quick Start
 
@@ -34,12 +34,12 @@ Manage everything directly with `mygo` (run `mygo <command> --help` for full opt
 
 ```sh
 mygo exec "summarize ./README.md"  # run a prompt from your terminal (-b <bid>, --json, --timeout)
-mygo cluster status                # manage cluster join, tickets, ACLs, and admins over SSH (--json)
+mygo cluster status                # manage cluster join, tickets, ACLs, seeding, and admins (--json)
 mygo webui                         # open the local WebUI and sign in automatically
 mygo permissions                   # (macOS) local self-signing & unattended permissions wizard
 mygo service status                # view WebUI address, Bearer token, and P2P UDP port
 mygo update                        # verify BLAKE3SUMS and self-update in place
-mygo uninstall                     # remove the background service and executable
+mygo uninstall                     # stop the service and remove the executable (keeps data and logs)
 ```
 
 On **Windows**, download the `.zip` archive (`x86_64` or `aarch64`) from [GitHub Releases](https://github.com/faithleysath/MyGo-Harness/releases), extract it, and double-click `mygo.exe`—the built-in tray launcher installs to your user directory, updates `PATH`, starts the service, and opens the WebUI signed in automatically.
@@ -53,11 +53,11 @@ mygo daemon --foreground  # foreground mode, logs to stderr
 
 ### Highlights
 
-- **Single Binary & Zero External Runtime**: Pure Rust daemon with an embedded Preact WebUI, interactive Scalar OpenAPI docs (`/docs`), and an append-only SQLite ledger with batched single-writer commits.
-- **Versioned Workspace, Directory Canvases & Branching Conversations**: Edit Markdown source natively, arrange any directory on its spatial canvas, and anchor comments to exact file revisions. Conversations share prefixes when forked, explicitly import merged messages with provenance, and freeze immutable input plans so you can inspect exactly what a model received for each run.
-- **Minimal 2-Tool `codemode` & QuickJS Extensions**: Exposes only `codemode` and `codemode_wait` to models even with extensions installed; progressive QuickJS extensions add sandbox tools, lifecycle hooks, local/CRDT storage, managed services, custom canvas nodes, and embedded UIs under explicit human and governance trust.
-- **Post-Quantum P2P Cluster & Fine-Grained ACL**: Standalone by default, binding QUIC lazily on cluster init/join with post-quantum TLS and node identities, offline 24-word Root recovery, passphrase-sealed Admin keys, signed governance logs, role/primitive ACLs (including zero-data-leak Worker nodes), zero-infra NAT traversal, CRDT sync, and single-hop remote node WebUI switching.
-- **Multi-Protocol Models, MCP & Cross-Platform CLI**: Native OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages with prompt-cache optimization and exact integer nano-USD billing; `stdio` and `streamable-http` MCP with OAuth 2.1; unified CLI across macOS, Linux, and Windows (plus macOS `.app` bundling and local self-signing).
+- **Single Binary & Zero External Runtime**: Pure Rust daemon bundling a Preact WebUI, interactive Scalar OpenAPI docs (`/docs`), batched single-writer SQLite persistence, and BLAKE3 content-addressed blob storage.
+- **Versioned Workspace, Directory Canvases & Auditable Branches**: Store files, Markdown documents, skills, and custom extension entries with immutable revisions, three-way text merges, snapshots, spatial directory canvases, and revision-anchored comments. Branching conversations share single-parent prefixes, explicitly import merged messages with provenance, and freeze immutable input plans for exact Context X-Ray inspection.
+- **Minimal 2-Tool `codemode` & Zero-Trust QuickJS Extensions**: Expose only `codemode` and `codemode_wait` to models while keeping workspace operations (`vfs`, including `proc.exec` checkout and revision-checked sync-back), branch/task controls, and multi-node host primitives inside disposable QuickJS sandboxes. Progressive QuickJS extensions—installable directly or published from VFS—add tools, hooks, local/synced storage, managed services, scheduled jobs, HTTP routes, custom canvas nodes, and isolated UI panels under digest-bound trust and attenuated delegation.
+- **Post-Quantum P2P Cluster & Scoped Reconciliation**: Run standalone by default and bind QUIC lazily on cluster init or join with post-quantum TLS and node identities, offline 24-word Root recovery, passphrase-sealed Admin vaults, signed governance logs, and four-plane ACLs (including zero-data-leak Worker nodes). Built-in zero-infra NAT/NAT4 traversal, scoped prefix-hash reconciliation with optional eager seeding, and single-hop remote node WebUI switching keep your machines connected without a central server.
+- **Multi-Protocol Models, MCP & Cross-Platform Integration**: Stateless replay across OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages with prompt-cache optimization and exact integer nano-USD billing; `stdio` and `streamable-http` MCP with OAuth 2.1; unified CLI across macOS, Linux, and Windows, plus macOS `.app` bundling, local self-signing, and unattended TCC permissions management.
 
 ### Architecture Decisions
 
