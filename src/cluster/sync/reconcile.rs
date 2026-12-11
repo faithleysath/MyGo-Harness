@@ -133,7 +133,7 @@ pub(super) enum Scope {
 impl Scope {
     const ALL: [Self; 4] = [Self::Catalog, Self::Secrets, Self::Workspace, Self::Calls];
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Workspace => "workspace",
             Self::Catalog => "catalog",

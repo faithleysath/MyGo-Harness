@@ -15,7 +15,7 @@ use super::{
 use crate::{
     App, Error, Result,
     cluster::{
-        WeakMap, ledger::probe_heads, net::FrameReadErr as ReadExecErr, peer_media_principal,
+        InboundLimit, ledger::probe_heads, net::FrameReadErr as ReadExecErr, peer_media_principal,
     },
     codemode,
     events::NextBranchNotice,
@@ -25,10 +25,8 @@ use crate::{
 
 pub struct ExecServer {
     app: App,
-    global_sem: Arc<Semaphore>,
-    peer_sems: WeakMap<String, Semaphore>,
-    sse_sem: Arc<Semaphore>,
-    peer_sse_sems: WeakMap<String, Semaphore>,
+    inbound: InboundLimit<MAX_GLOBAL_INBOUND_EXEC, MAX_PEER_INBOUND_EXEC>,
+    subscriptions: InboundLimit<MAX_REMOTE_SSE_SUBS, MAX_PEER_REMOTE_SSE_SUBS>,
     byte_budget: Arc<Semaphore>,
 }
 
@@ -39,30 +37,17 @@ impl ExecServer {
     pub fn new(app: App) -> Self {
         Self {
             app,
-            global_sem: Arc::new(Semaphore::new(MAX_GLOBAL_INBOUND_EXEC)),
-            peer_sems: WeakMap::default(),
-            sse_sem: Arc::new(Semaphore::new(MAX_REMOTE_SSE_SUBS)),
-            peer_sse_sems: WeakMap::default(),
+            inbound: Default::default(),
+            subscriptions: Default::default(),
             byte_budget: Arc::new(Semaphore::new(MAX_EXEC_BYTE_PERMITS)),
         }
     }
 
     pub fn inbound_used(&self) -> usize {
-        MAX_GLOBAL_INBOUND_EXEC.saturating_sub(self.global_sem.available_permits())
+        self.inbound.used()
     }
-
     pub fn remote_sse_used(&self) -> usize {
-        MAX_REMOTE_SSE_SUBS.saturating_sub(self.sse_sem.available_permits())
-    }
-
-    fn peer_sem(&self, node_id: &str) -> Arc<Semaphore> {
-        self.peer_sems
-            .get_or_insert_with(node_id, || Semaphore::new(MAX_PEER_INBOUND_EXEC))
-    }
-
-    fn peer_sse_sem(&self, node_id: &str) -> Arc<Semaphore> {
-        self.peer_sse_sems
-            .get_or_insert_with(node_id, || Semaphore::new(MAX_PEER_REMOTE_SSE_SUBS))
+        self.subscriptions.used()
     }
 
     async fn send_reply(send: &mut SendStream, resp: &ExecResp) {
@@ -103,22 +88,20 @@ impl ExecServer {
         mut recv: RecvStream,
         peer_cancel: CancellationToken,
     ) {
-        let Ok(global_permit) = self.global_sem.try_acquire() else {
-            Self::send_err(
-                &mut send,
-                429,
+        let Some(permits) = self
+            .inbound
+            .admit(
+                &from_peer,
                 "remote exec global concurrency limit reached",
+                "remote exec peer concurrency limit reached",
+                |message| Self::send_err(&mut send, 429, message),
             )
-            .await;
-            return;
-        };
-        let peer_sem = self.peer_sem(&from_peer);
-        let Ok(peer_permit) = peer_sem.try_acquire() else {
-            Self::send_err(&mut send, 429, "remote exec peer concurrency limit reached").await;
+            .await
+        else {
             return;
         };
 
-        let req = match tokio::time::timeout(
+        let read = tokio::time::timeout(
             EXEC_REQ_READ_TIMEOUT,
             read_exec_frame::<ExecReq>(
                 &mut recv,
@@ -126,8 +109,8 @@ impl ExecServer {
                 EXEC_REQ_BODY_MAX,
                 &self.byte_budget,
             ),
-        )
-        .await
+        );
+        let req = match tokio::select! { biased; _ = peer_cancel.cancelled() => return, res = read => res }
         {
             Ok(Ok(req)) => req,
             Ok(Err(ReadExecErr::Protocol(message))) => {
@@ -394,19 +377,19 @@ impl ExecServer {
                         Self::send_err(&mut send, 403, "peer lacks sessions_read permission").await;
                         return;
                     }
-                    let Ok(_sse_permit) = self.sse_sem.try_acquire() else {
-                        Self::send_err(&mut send, 429, "remote SSE relay limit reached").await;
+                    let Some(_subscription) = self
+                        .subscriptions
+                        .admit(
+                            &from_peer,
+                            "remote SSE relay limit reached",
+                            "remote SSE relay per-peer limit reached",
+                            |message| Self::send_err(&mut send, 429, message),
+                        )
+                        .await
+                    else {
                         return;
                     };
-                    let peer_sse_sem = self.peer_sse_sem(&from_peer);
-                    let Ok(_peer_sse_permit) = peer_sse_sem.try_acquire() else {
-                        Self::send_err(&mut send, 429, "remote SSE relay per-peer limit reached")
-                            .await;
-                        return;
-                    };
-                    // Long-lived SSE streams use their own semaphores and must not hold short-RPC permits.
-                    drop(peer_permit);
-                    drop(global_permit);
+                    drop(permits);
                     self.handle_subscribe_events(branch_id, send, peer_cancel)
                         .await;
                 }

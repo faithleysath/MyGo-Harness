@@ -12,11 +12,10 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
-use crate::{App, cluster::WeakMap};
+use crate::{App, cluster::InboundLimit};
 
 pub struct CapServer {
     app: App,
-    global_sem: Arc<Semaphore>,
-    peer_sems: WeakMap<String, Semaphore>,
+    inbound: InboundLimit<{ wire::MAX_GLOBAL_INBOUND_CAP }, { wire::MAX_PEER_INBOUND_CAP }>,
     byte_budget: Arc<Semaphore>,
 }

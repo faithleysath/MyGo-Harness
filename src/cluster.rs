@@ -30,7 +30,7 @@ use std::{
 
 use rusqlite::params;
 use serde::Serialize;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
@@ -64,6 +64,51 @@ fn peer_media_principal(node_id: &str) -> crate::principal::MediaPrincipal {
 const DEFAULT_TICKET_TTL_SECS: i64 = 600;
 const MIN_TICKET_TTL_SECS: i64 = 30;
 const MAX_TICKET_TTL_SECS: i64 = 3600;
+
+// Each plane (and the long-lived SSE lane) owns a separate instance. Keep the
+// global permit until even a per-peer admission rejection has been delivered.
+struct InboundLimit<const GLOBAL: usize, const PER_PEER: usize> {
+    global: Semaphore,
+    peers: WeakMap<String, Semaphore>,
+}
+
+impl<const GLOBAL: usize, const PER_PEER: usize> Default for InboundLimit<GLOBAL, PER_PEER> {
+    fn default() -> Self {
+        Self {
+            global: Semaphore::new(GLOBAL),
+            peers: WeakMap::default(),
+        }
+    }
+}
+
+impl<const GLOBAL: usize, const PER_PEER: usize> InboundLimit<GLOBAL, PER_PEER> {
+    fn used(&self) -> usize {
+        GLOBAL - self.global.available_permits()
+    }
+
+    async fn admit<F: Future<Output = ()>>(
+        &self,
+        peer: &str,
+        global_error: &'static str,
+        peer_error: &'static str,
+        reject: impl FnOnce(&'static str) -> F,
+    ) -> Option<(SemaphorePermit<'_>, OwnedSemaphorePermit)> {
+        let Ok(global) = self.global.try_acquire() else {
+            reject(global_error).await;
+            return None;
+        };
+        let peer = self
+            .peers
+            .get_or_insert_with(peer, || Semaphore::new(PER_PEER));
+        match peer.try_acquire_owned() {
+            Ok(permit) => Some((global, permit)),
+            Err(_) => {
+                reject(peer_error).await;
+                None
+            }
+        }
+    }
+}
 
 struct WeakEntries<K, V> {
     values: BTreeMap<K, Weak<V>>,

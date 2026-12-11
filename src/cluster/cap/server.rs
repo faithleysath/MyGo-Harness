@@ -1,17 +1,13 @@
 use super::CapServer;
 use super::wire::{
     CAP_CHUNK_MAX, CAP_REQ_READ_TIMEOUT, CapClientMsg, CapReq, CapServerMsg, DelegatedRequest,
-    HostErrorWire, MAX_CAP_BYTE_PERMITS, MAX_GLOBAL_INBOUND_CAP, MAX_PEER_INBOUND_CAP,
-    read_cap_frame, write_cap_frame,
+    HostErrorWire, MAX_CAP_BYTE_PERMITS, MAX_GLOBAL_INBOUND_CAP, read_cap_frame, write_cap_frame,
 };
 use super::wire::{CAP_REQ_BODY_MAX, CAP_REQ_HEADER_MAX};
 use super::wire::{sleep_deadline, write_chunked_frames};
 use crate::{
     App,
-    cluster::{
-        WeakMap,
-        net::{FrameReadErr as ReadFrameErr, PermittedBytes},
-    },
+    cluster::net::{FrameReadErr as ReadFrameErr, PermittedBytes},
     id::{BranchId, MessageId},
     native_ops::{
         self as ops, HostError, Reply, files,
@@ -53,19 +49,13 @@ impl CapServer {
     pub fn new(app: App) -> Self {
         Self {
             app,
-            global_sem: Arc::new(Semaphore::new(MAX_GLOBAL_INBOUND_CAP)),
-            peer_sems: WeakMap::default(),
+            inbound: Default::default(),
             byte_budget: Arc::new(Semaphore::new(MAX_CAP_BYTE_PERMITS)),
         }
     }
 
     pub fn inbound_used(&self) -> usize {
-        MAX_GLOBAL_INBOUND_CAP.saturating_sub(self.global_sem.available_permits())
-    }
-
-    fn peer_sem(&self, node_id: &str) -> Arc<Semaphore> {
-        self.peer_sems
-            .get_or_insert_with(node_id, || Semaphore::new(MAX_PEER_INBOUND_CAP))
+        self.inbound.used()
     }
 
     async fn send_err(send: &mut SendStream, err: impl Into<HostError>) {
@@ -96,27 +86,22 @@ impl CapServer {
         mut recv: RecvStream,
         peer_cancel: CancellationToken,
     ) {
-        let Ok(_global) = self.global_sem.try_acquire() else {
-            Self::send_err(
-                &mut send,
+        let Some(_permits) = self
+            .inbound
+            .admit(
+                &from_peer,
                 "remote capability global concurrency limit reached",
-            )
-            .await;
-            return;
-        };
-        let peer_sem = self.peer_sem(&from_peer);
-        let Ok(_peer) = peer_sem.try_acquire() else {
-            Self::send_err(
-                &mut send,
                 "remote capability peer concurrency limit reached",
+                |message| Self::send_err(&mut send, message),
             )
-            .await;
+            .await
+        else {
             return;
         };
 
         let call_cancel = peer_cancel.child_token();
         let _cancel_on_exit = call_cancel.clone().drop_guard();
-        let req = match tokio::time::timeout(
+        let read = tokio::time::timeout(
             CAP_REQ_READ_TIMEOUT,
             read_cap_frame::<DelegatedRequest<CapReq>>(
                 &mut recv,
@@ -124,8 +109,8 @@ impl CapServer {
                 CAP_REQ_BODY_MAX,
                 &self.byte_budget,
             ),
-        )
-        .await
+        );
+        let req = match tokio::select! { biased; _ = peer_cancel.cancelled() => return, res = read => res }
         {
             Ok(Ok(req)) => req,
             Ok(Err(ReadFrameErr::Protocol(msg))) => {

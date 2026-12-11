@@ -688,9 +688,7 @@ impl Store {
         result
             .and_then(|value| {
                 advance_commit_seq(&tx, before)?;
-                let changes = self.workspace_watch.collect(&tx)?;
-                tx.commit()?;
-                changes.publish(&self.streams);
+                self.workspace_watch.commit(tx, &self.streams)?;
                 Ok((value, staged))
             })
             .inspect_err(|_| {
@@ -835,20 +833,24 @@ impl Store {
                                 .is_none_or(|wake| wake.ticket != t)
                         })
                 });
-                // With one job the outer transaction is already its rollback boundary.
-                if singleton {
-                    let (ok, reply) = (write.apply)(
+                let apply = |conn: Result<&Connection>, staged: &mut CommitSignals| match conn {
+                    Ok(conn) => (write.apply)(
                         Ok(&mut DbTx {
-                            conn: &tx,
+                            conn,
                             node_key: &self.node_key,
                             node_id: local_node_id,
                             ceiling,
                             hlc,
                             skill_cache: &self.skill_cache,
-                            staged: &mut batch_staged,
+                            staged,
                         }),
                         active,
-                    );
+                    ),
+                    Err(err) => (write.apply)(Err(err), active),
+                };
+                // A singleton already has the outer transaction as its rollback boundary.
+                if singleton {
+                    let (ok, reply) = apply(Ok(&tx), &mut batch_staged);
                     replies.push(reply);
                     if !ok {
                         batch_staged.clear();
@@ -860,21 +862,10 @@ impl Store {
                 // A failed multi-statement operation must not leave part of its reply in the DB.
                 let mut write_staged = CommitSignals::default();
                 let savepoint = tx.savepoint();
-                let (ok, reply) = match &savepoint {
-                    Ok(sp) => {
-                        let mut db_tx = DbTx {
-                            conn: sp,
-                            node_key: &self.node_key,
-                            node_id: local_node_id,
-                            ceiling,
-                            hlc,
-                            skill_cache: &self.skill_cache,
-                            staged: &mut write_staged,
-                        };
-                        (write.apply)(Ok(&mut db_tx), active)
-                    }
-                    Err(e) => (write.apply)(Err(Error::internal(e.to_string())), active),
-                };
+                let conn = savepoint
+                    .as_deref()
+                    .map_err(|e| Error::internal(e.to_string()));
+                let (ok, reply) = apply(conn, &mut write_staged);
                 replies.push(reply);
                 let savepoint = savepoint?;
                 if ok {
@@ -885,10 +876,7 @@ impl Store {
                     savepoint.finish()?;
                 }
             }
-            let changes = self.workspace_watch.collect(&tx)?;
-            tx.commit()?;
-            changes.publish(&self.streams);
-            Ok(())
+            self.workspace_watch.commit(tx, &self.streams)
         })();
         if let Err(error) = &committed {
             self.hlc.invalidate_persisted();

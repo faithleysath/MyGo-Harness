@@ -8,60 +8,22 @@ use crate::{
 use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 
+use crate::cluster::records::{MergePolicy, Projection};
+
 pub(super) struct RowChange {
-    table: &'static str,
-    key: &'static str,
-    clock: &'static str,
-    columns: &'static str,
+    projection: &'static Projection,
+    policy: MergePolicy,
     row: Value,
 }
 impl RowChange {
     pub fn decode(kind: &str, row: Value, scope: Scope) -> Result<Option<Self>> {
-        let (table, key, clock, columns) = match (scope, kind) {
-            (Scope::Workspace, "placement.upsert") => (
-                "placements",
-                "id",
-                "hlc_ts",
-                "id,directory_id,target_kind,target_id,x,y,w,h,collapsed,color,deleted,hlc_ts",
-            ),
-            (Scope::Workspace, "link.upsert") => (
-                "canvas_links",
-                "id",
-                "hlc_ts",
-                "id,directory_id,from_placement_id,to_placement_id,label,deleted,hlc_ts",
-            ),
-            (Scope::Workspace, "comment.upsert") => (
-                "comments",
-                "id",
-                "hlc_ts",
-                "id,entry_id,revision_id,anchor_json,author,body,status,reply,resolved_by_message_id,created_at,updated_at,deleted,hlc_ts",
-            ),
-            (Scope::Workspace, "subscription.upsert") => (
-                "branch_subscriptions",
-                "branch_id,target_kind,target_id",
-                "hlc_ts",
-                "branch_id,target_kind,target_id,muted,hlc_ts",
-            ),
-            (Scope::Workspace, "plan.upsert") => (
-                "input_plans",
-                "id",
-                "state",
-                "id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,deps_fingerprint,est_input_tokens,state,expires_at,created_at",
-            ),
-            (Scope::Workspace, "snapshot.create") => (
-                "snapshots",
-                "id",
-                "",
-                "id,root_entry_id,root_path_hint,root_kind,branch_id,label,manifest_blob_hash,file_count,created_at",
-            ),
-            (Scope::Calls, "run.receipt") => (
-                "runs",
-                "id",
-                "outcome",
-                "id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics,input_head_message_id,origin_sig",
-            ),
-            _ => return Ok(None),
+        let Some(projection) = crate::cluster::records::projection(scope.name(), kind) else {
+            return Ok(None);
         };
+        let Some(policy) = projection.merge else {
+            return Ok(None);
+        };
+        let columns = projection.columns;
         let obj = row
             .as_object()
             .ok_or_else(|| Error::bad("metadata must be an object"))?;
@@ -71,7 +33,7 @@ impl RowChange {
             return Err(Error::bad("unexpected metadata fields"));
         }
         let id = row["id"].as_str().unwrap_or("");
-        let valid = match table {
+        let valid = match projection.table {
             "placements" => {
                 id.parse::<PlacementId>().is_ok()
                     && row["w"].as_f64().is_some_and(|v| v > 0.0)
@@ -104,10 +66,8 @@ impl RowChange {
             return Err(Error::bad("invalid replicated metadata"));
         }
         Ok(Some(Self {
-            table,
-            key,
-            clock,
-            columns,
+            projection,
+            policy,
             row,
         }))
     }
@@ -117,20 +77,21 @@ impl RowChange {
         writer: &str,
         ceiling: &gov::LocalCapCeiling,
     ) -> Result<bool> {
-        if self.table == "runs" && !crate::cluster::proofs::accept_run(tx, &self.row, ceiling)? {
+        if self.policy == MergePolicy::SignedRun
+            && !crate::cluster::proofs::accept_run(tx, &self.row, ceiling)?
+        {
             return Ok(true);
         }
-        if self.clock == "hlc_ts" {
+        if matches!(self.policy, MergePolicy::Tombstone | MergePolicy::Clock) {
             tx.observe_hlc(
                 self.row["hlc_ts"]
                     .as_str()
                     .ok_or_else(|| Error::bad("missing record clock"))?,
             )?;
         }
-        let has_delete = matches!(self.table, "placements" | "canvas_links" | "comments");
         let mut values = Vec::new();
         let mut updates = Vec::new();
-        for col in self.columns.split(',') {
+        for col in self.projection.columns.split(',') {
             let val = match &self.row[col] {
                 Value::Null => SqlValue::Null,
                 Value::String(s) if matches!(col, "segments_blob_hash" | "manifest_blob_hash") => {
@@ -151,10 +112,10 @@ impl RowChange {
                 _ => return Err(Error::bad("invalid metadata type")),
             };
             values.push(val);
-            if !self.key.split(',').any(|k| k == col) {
+            if !self.projection.keys.split(',').any(|k| k == col) {
                 updates.push(if col == "deleted" {
                     "deleted=max(deleted,excluded.deleted)".into()
-                } else if has_delete {
+                } else if self.policy == MergePolicy::Tombstone {
                     format!(
                         "{col}=CASE WHEN excluded.hlc_ts>hlc_ts THEN excluded.{col} ELSE {col} END"
                     )
@@ -163,22 +124,21 @@ impl RowChange {
                 });
             }
         }
-        if matches!(self.table, "snapshots" | "input_plans") {
+        if matches!(self.policy, MergePolicy::Immutable | MergePolicy::Plan) {
             self.check_frozen_fields(tx, &values)?;
         }
-        let condition = match self.clock {
-            "hlc_ts" if has_delete => "excluded.hlc_ts>hlc_ts OR excluded.deleted>deleted",
-            "hlc_ts" => "excluded.hlc_ts>hlc_ts",
-            "state" => {
+        let condition = match self.policy {
+            MergePolicy::Tombstone => "excluded.hlc_ts>hlc_ts OR excluded.deleted>deleted",
+            MergePolicy::Clock => "excluded.hlc_ts>hlc_ts",
+            MergePolicy::Plan => {
                 "(state='staged' AND excluded.state='expired') OR (state<>'committed' AND excluded.state='committed')"
             }
-            "outcome" => {
+            MergePolicy::SignedRun => {
                 "origin_node_id=excluded.origin_node_id AND outcome='running' AND excluded.outcome<>'running'"
             }
-            "" => "0",
-            _ => unreachable!(),
+            MergePolicy::Immutable => "0",
         };
-        let replica = if self.table == "runs" {
+        let replica = if self.policy == MergePolicy::SignedRun {
             values.push(SqlValue::Text(writer.to_owned()));
             ",replica_writer"
         } else {
@@ -186,16 +146,16 @@ impl RowChange {
         };
         let sql = format!(
             "INSERT INTO {}({}{replica}) VALUES({}) ON CONFLICT({}) DO UPDATE SET {} WHERE {condition}",
-            self.table,
-            self.columns,
+            self.projection.table,
+            self.projection.columns,
             vec!["?"; values.len()].join(","),
-            self.key,
+            self.projection.keys,
             updates.join(",")
         );
         let changed = tx
             .prepare_cached(&sql)?
             .execute(rusqlite::params_from_iter(&values))?;
-        if changed != 0 && self.table == "input_plans" && self.row["state"] == "expired" {
+        if changed != 0 && self.policy == MergePolicy::Plan && self.row["state"] == "expired" {
             tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='plan' AND owner_id=?")?
                 .execute([&values[0]])?;
         }
@@ -205,6 +165,7 @@ impl RowChange {
     fn check_frozen_fields(&self, tx: &DbTx<'_>, values: &[SqlValue]) -> Result<()> {
         // Both record types have an immutable body. A committed plan clears its staging deadline.
         let fields = self
+            .projection
             .columns
             .split(',')
             .enumerate()
@@ -222,7 +183,7 @@ impl RowChange {
             .join(" AND ");
         let sql = format!(
             "SELECT 1 FROM {} WHERE id=?1 AND NOT ({fields})",
-            self.table
+            self.projection.table
         );
         if tx
             .prepare_cached(&sql)?

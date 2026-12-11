@@ -191,7 +191,14 @@ impl Watch {
         Ok(())
     }
 
-    pub(super) fn collect(&self, conn: &Connection) -> Result<Changes> {
+    pub(super) fn commit(&self, tx: rusqlite::Transaction<'_>, streams: &Hub) -> Result<()> {
+        let changes = self.collect(&tx)?;
+        tx.commit()?;
+        changes.publish(streams);
+        Ok(())
+    }
+
+    fn collect(&self, conn: &Connection) -> Result<Changes> {
         if !self.0 {
             return Ok(Changes::default());
         }

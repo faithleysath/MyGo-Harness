@@ -17,7 +17,10 @@ use crate::{
         },
     },
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr, endpoint::Connection};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, TransportAddr,
+    endpoint::{Connection, RecvStream, SendStream},
+};
 use std::{
     collections::HashSet,
     net::SocketAddr,
@@ -522,30 +525,49 @@ impl ClusterNet {
         }
     }
 
-    pub fn evict_cap_conn(&self, node_id: &str, conn: &Connection) {
-        self.evict_aux_conn(AuxKind::Cap, node_id, conn);
-    }
-
     pub fn evict_exec_conn(&self, node_id: &str, conn: &Connection) {
         self.evict_aux_conn(AuxKind::Exec, node_id, conn);
     }
 
-    pub async fn get_or_dial_cap_connection(
+    // Reacquisition is confined to CAP stream opening: no application bytes
+    // have been sent. Once these halves are returned the caller owns delivery.
+    pub(in crate::cluster) async fn open_aux_stream(
         self: &Arc<Self>,
+        kind: AuxKind,
         peer: &PeerInfo,
         cancel: &CancellationToken,
-    ) -> std::result::Result<(Connection, CancellationToken), String> {
-        self.get_or_dial_aux_connection(AuxKind::Cap, peer, cancel)
-            .await
-    }
-
-    pub async fn get_or_dial_exec_connection(
-        self: &Arc<Self>,
-        peer: &PeerInfo,
-        cancel: &CancellationToken,
-    ) -> std::result::Result<(Connection, CancellationToken), String> {
-        self.get_or_dial_aux_connection(AuxKind::Exec, peer, cancel)
-            .await
+    ) -> std::result::Result<(Connection, CancellationToken, SendStream, RecvStream), String> {
+        let mut retry = matches!(kind, AuxKind::Cap);
+        loop {
+            let (conn, revoked) = self.get_or_dial_aux_connection(kind, peer, cancel).await?;
+            if matches!(kind, AuxKind::Exec) && revoked.is_cancelled() {
+                return Err(format!("connection to '{}' closed", peer.name));
+            }
+            let stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                _ = revoked.cancelled() => match kind {
+                    AuxKind::Exec => return Err("peer disconnected".into()),
+                    AuxKind::Cap => Err("peer cap connection closed".into()),
+                },
+                result = conn.open_bi() => result.map_err(|e| e.to_string()),
+            };
+            match stream {
+                Ok((send, recv)) => return Ok((conn, revoked, send, recv)),
+                Err(error) => {
+                    self.evict_aux_conn(kind, &peer.node_id, &conn);
+                    if !retry {
+                        return Err(match kind {
+                            AuxKind::Cap => {
+                                format!("failed to open stream to {}: {error}", peer.name)
+                            }
+                            AuxKind::Exec => format!("exec stream open failed: {error}"),
+                        });
+                    }
+                    retry = false;
+                }
+            }
+        }
     }
 
     async fn get_or_dial_aux_connection(

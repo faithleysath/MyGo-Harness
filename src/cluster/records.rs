@@ -6,17 +6,27 @@ use std::sync::OnceLock;
 mod index;
 pub(crate) use index::{leaves, summary};
 
-struct Projection {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MergePolicy {
+    Clock,
+    Tombstone,
+    Plan,
+    Immutable,
+    SignedRun,
+}
+
+pub(super) struct Projection {
     scope: &'static str,
-    table: &'static str,
+    pub(super) table: &'static str,
     kind: &'static str,
-    columns: &'static str,
-    keys: &'static str,
+    pub(super) columns: &'static str,
+    pub(super) keys: &'static str,
     filter: &'static str,
+    pub(super) merge: Option<MergePolicy>,
     sql: OnceLock<String>,
 }
 macro_rules! project {
-    ($scope:literal,$table:literal,$kind:literal,$columns:literal,$keys:literal,$filter:literal) => {
+    ($scope:literal,$table:literal,$kind:literal,$columns:literal,$keys:literal,$filter:literal $(,$merge:ident)?) => {
         Projection {
             scope: $scope,
             table: $table,
@@ -24,9 +34,12 @@ macro_rules! project {
             columns: $columns,
             keys: $keys,
             filter: $filter,
+            merge: project!(@merge $($merge)?),
             sql: OnceLock::new(),
         }
     };
+    (@merge) => { None };
+    (@merge $policy:ident) => { Some(MergePolicy::$policy) };
 }
 static PROJECTIONS: [Projection; 20] = [
     project!(
@@ -51,7 +64,8 @@ static PROJECTIONS: [Projection; 20] = [
         "snapshot.create",
         "id,root_entry_id,root_path_hint,root_kind,branch_id,label,manifest_blob_hash,file_count,created_at",
         "id",
-        "1"
+        "1",
+        Immutable
     ),
     project!(
         "workspace",
@@ -59,7 +73,8 @@ static PROJECTIONS: [Projection; 20] = [
         "placement.upsert",
         "id,directory_id,target_kind,target_id,x,y,w,h,collapsed,color,deleted,hlc_ts",
         "id",
-        "1"
+        "1",
+        Tombstone
     ),
     project!(
         "workspace",
@@ -67,7 +82,8 @@ static PROJECTIONS: [Projection; 20] = [
         "link.upsert",
         "id,directory_id,from_placement_id,to_placement_id,label,deleted,hlc_ts",
         "id",
-        "1"
+        "1",
+        Tombstone
     ),
     project!(
         "workspace",
@@ -75,7 +91,8 @@ static PROJECTIONS: [Projection; 20] = [
         "comment.upsert",
         "id,entry_id,revision_id,anchor_json,author,body,status,reply,resolved_by_message_id,created_at,updated_at,deleted,hlc_ts",
         "id",
-        "1"
+        "1",
+        Tombstone
     ),
     project!(
         "workspace",
@@ -131,7 +148,8 @@ static PROJECTIONS: [Projection; 20] = [
         "subscription.upsert",
         "branch_id,target_kind,target_id,muted,hlc_ts",
         "branch_id,target_kind,target_id",
-        "1"
+        "1",
+        Clock
     ),
     project!(
         "workspace",
@@ -139,7 +157,8 @@ static PROJECTIONS: [Projection; 20] = [
         "plan.upsert",
         "id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,deps_fingerprint,est_input_tokens,state,expires_at,created_at",
         "id",
-        "1"
+        "1",
+        Plan
     ),
     project!(
         "workspace",
@@ -187,7 +206,8 @@ static PROJECTIONS: [Projection; 20] = [
         "run.receipt",
         "id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics,input_head_message_id,origin_sig",
         "id",
-        "origin_sig<>''"
+        "origin_sig<>''",
+        SignedRun
     ),
 ];
 
@@ -262,11 +282,14 @@ fn key_json(parts: &[&str]) -> Result<String> {
     serde_json::to_string(parts).map_err(|e| Error::internal(e.to_string()))
 }
 
-pub(crate) fn item_key(scope: &str, kind: &str, row: &Value) -> Result<String> {
-    let p = PROJECTIONS
+pub(super) fn projection(scope: &str, kind: &str) -> Option<&'static Projection> {
+    PROJECTIONS
         .iter()
         .find(|p| p.scope == scope && p.kind == kind)
-        .ok_or_else(|| Error::bad("unknown record kind for domain"))?;
+}
+
+pub(crate) fn item_key(scope: &str, kind: &str, row: &Value) -> Result<String> {
+    let p = projection(scope, kind).ok_or_else(|| Error::bad("unknown record kind for domain"))?;
     let mut parts = vec![p.table];
     for key in p.keys.split(',') {
         parts.push(

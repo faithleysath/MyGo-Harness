@@ -12,39 +12,15 @@ pub(super) async fn open_cap_bi(
     peer: &PeerInfo,
     cancel: &CancellationToken,
 ) -> std::result::Result<(Connection, CancellationToken, SendStream, RecvStream), HostError> {
-    for attempt in 0..2 {
-        let (conn, peer_cancel) =
-            net.get_or_dial_cap_connection(peer, cancel)
-                .await
-                .map_err(|msg| {
-                    if cancel.is_cancelled() {
-                        HostError::from("cancelled")
-                    } else {
-                        HostError::coded("ENODEUNREACH", msg)
-                    }
-                })?;
-        let bi = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err("cancelled".into()),
-            _ = peer_cancel.cancelled() => Err("peer cap connection closed".to_owned()),
-            res = conn.open_bi() => res.map_err(|e| e.to_string()),
-        };
-        match bi {
-            Ok((send, recv)) => return Ok((conn, peer_cancel, send, recv)),
-            Err(_) if attempt == 0 => {
-                net.evict_cap_conn(&peer.node_id, &conn);
-                continue;
+    net.open_aux_stream(crate::cluster::net::AuxKind::Cap, peer, cancel)
+        .await
+        .map_err(|msg| {
+            if cancel.is_cancelled() {
+                HostError::from("cancelled")
+            } else {
+                HostError::coded("ENODEUNREACH", msg)
             }
-            Err(e) => {
-                net.evict_cap_conn(&peer.node_id, &conn);
-                return Err(HostError::coded(
-                    "ENODEUNREACH",
-                    format!("failed to open stream to {}: {e}", peer.name),
-                ));
-            }
-        }
-    }
-    unreachable!()
+        })
 }
 
 pub(super) async fn open_and_send_cap(

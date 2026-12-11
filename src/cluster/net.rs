@@ -122,7 +122,7 @@ struct PeerConnectState {
 }
 
 #[derive(Clone, Copy)]
-enum AuxKind {
+pub(super) enum AuxKind {
     Cap,
     Exec,
 }

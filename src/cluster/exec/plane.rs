@@ -460,31 +460,11 @@ impl ExecPlane {
                 format!("target node '{}' is offline", peer.name),
             ));
         }
-        let (conn, peer_cancel) = self
+        let (conn, _, send, recv) = self
             .net
-            .get_or_dial_exec_connection(&peer, cancel)
+            .open_aux_stream(crate::cluster::net::AuxKind::Exec, &peer, cancel)
             .await
             .map_err(|e| Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?;
-        let combined = cancel.child_token();
-        if peer_cancel.is_cancelled() {
-            return Err(Error::new(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                format!("connection to '{}' closed", peer.name),
-            ));
-        }
-        let (send, recv) = tokio::select! {
-            biased;
-            _ = combined.cancelled() => {
-                return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "cancelled".into()));
-            }
-            _ = peer_cancel.cancelled() => {
-                return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "peer disconnected".into()));
-            }
-            r = conn.open_bi() => r.map_err(|e| {
-                self.net.evict_exec_conn(&peer.node_id, &conn);
-                Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("exec stream open failed: {e}"))
-            })?,
-        };
         Ok((conn, send, recv))
     }
 
