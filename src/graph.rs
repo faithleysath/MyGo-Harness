@@ -14,10 +14,9 @@ use crate::{
     store::DbTx,
 };
 
-pub use history::routes;
-pub(crate) use history::validate_transition;
+pub(crate) use history::{Change, validate_transition};
 pub(crate) use validation::validate_prepared_message;
-pub use validation::{replay_message, validate_message};
+pub(crate) use validation::{replay_message, validate_message};
 
 pub(crate) const MAX_BRANCH_SUBSCRIPTIONS: usize = 256;
 const MAX_PREFIX: usize = 32_768;
@@ -84,7 +83,7 @@ fn fold_observations(conn: &Connection, bid: BranchId, observations: &[Observati
 }
 
 /// Empty branches have no head. A writer must choose how to reconcile concurrent heads.
-pub fn single_head(conn: &Connection, bid: BranchId) -> Result<Option<MessageId>> {
+pub(crate) fn single_head(conn: &Connection, bid: BranchId) -> Result<Option<MessageId>> {
     let mut stmt = conn.prepare_cached(
         "SELECT h.message_id FROM branches b LEFT JOIN branch_heads h ON h.branch_id=b.id
          WHERE b.id=? AND b.deleted=0 LIMIT 2",
@@ -102,7 +101,7 @@ pub fn single_head(conn: &Connection, bid: BranchId) -> Result<Option<MessageId>
     Ok(first)
 }
 
-pub fn prefix(conn: &Connection, head: MessageId) -> Result<Vec<MessageId>> {
+fn prefix(conn: &Connection, head: MessageId) -> Result<Vec<MessageId>> {
     let mut stmt = conn.prepare_cached("SELECT parent_id,depth FROM messages WHERE id=?")?;
     let mut ids = Vec::new();
     let mut next = Some(head);
@@ -242,7 +241,7 @@ fn refresh_head_projection(tx: &mut DbTx<'_>, bid: BranchId) -> Result<()> {
     Ok(())
 }
 
-pub fn set_head(tx: &mut DbTx<'_>, bid: BranchId, head: Option<MessageId>) -> Result<()> {
+pub(crate) fn set_head(tx: &mut DbTx<'_>, bid: BranchId, head: Option<MessageId>) -> Result<()> {
     let old = single_head(tx, bid)?;
     if old == head {
         return Ok(());
@@ -355,7 +354,7 @@ pub(crate) fn append_prepared(
     Ok(msg.id)
 }
 
-pub fn append_message(
+pub(crate) fn append_message(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     parent: Option<MessageId>,
@@ -380,7 +379,7 @@ pub fn append_message(
     clippy::too_many_arguments,
     reason = "each append must carry the expected prefix, immutable facts and authenticated media principal"
 )]
-pub fn append_message_as(
+pub(crate) fn append_message_as(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     parent: Option<MessageId>,

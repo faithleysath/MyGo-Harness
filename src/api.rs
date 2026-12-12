@@ -56,7 +56,6 @@ pub fn routes(app: App) -> Router {
             post(agent::start).delete(agent::pause),
         )
         .merge(tasks::routes())
-        .merge(crate::graph::routes())
         .merge(crate::vfs::routes())
         .merge(crate::resources::routes())
         .merge(crate::media::routes())

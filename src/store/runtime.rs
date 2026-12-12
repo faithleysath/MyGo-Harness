@@ -1,8 +1,7 @@
 use super::{
-    Branch, BranchId, BranchStatus, Db, Enqueued, ExternalEventInput, HistoryId, MessageId,
-    PendingWake, Store, WakeDispatch, WakeSource, branch, tasks,
+    Branch, BranchId, BranchStatus, Db, HistoryId, MessageId, PendingWake, Store, branch, tasks,
 };
-use crate::{Error, Result, id::InboxId};
+use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -71,32 +70,6 @@ impl RuntimeState {
 }
 
 impl Db {
-    pub(crate) async fn enqueue_event(
-        &self,
-        bid: BranchId,
-        input: ExternalEventInput,
-        principal: String,
-        wake: bool,
-        dispatch: WakeDispatch,
-    ) -> Result<(bool, InboxId)> {
-        self.write(
-            move |tx| super::insert_external_event_as(tx, bid, input, &principal),
-            move |s, saved| {
-                let id = match saved {
-                    Enqueued::Created(id) => id,
-                    Enqueued::Existing(id) => return Ok((false, id)),
-                };
-                let ticket = HistoryId::Inbox(id);
-                s.item_saved(bid, ticket)?;
-                if wake {
-                    s.wake_waiters(bid);
-                    s.register_wake(&dispatch, bid, ticket, WakeSource::Inbox);
-                }
-                Ok((true, id))
-            },
-        )
-        .await
-    }
     pub(crate) async fn active_run(&self, bid: BranchId) -> Result<Option<Branch>> {
         self.call(move |s| {
             if s.runtime.run(bid).is_some() {

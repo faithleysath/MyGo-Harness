@@ -1,5 +1,5 @@
 use crate::{
-    App, Error, Result,
+    App, Result,
     events::{BranchEventStream, NextBranchNotice, Notice, text_frame},
     id::{BranchId, MessageId},
 };
@@ -44,10 +44,7 @@ fn sse_response(stream: impl Stream<Item = Bytes> + Send + 'static) -> Response 
 
 pub async fn subscribe_global(State(app): State<App>) -> Result<Response> {
     // Register on the writer thread so every change after this read is already queued.
-    let (rx, cursor) = app
-        .db
-        .call(crate::store::Store::open_workspace_stream)
-        .await?;
+    let (rx, cursor) = app.db.open_workspace_stream().await?;
     Ok(sse_response(futures_util::stream::unfold(
         (Some(cursor), rx, app),
         |(ready, mut rx, app)| async move {
@@ -65,11 +62,7 @@ pub async fn subscribe_global(State(app): State<App>) -> Result<Response> {
                 Ok(msg) => msg.into_frame(),
                 Err(RecvError::Lagged(_)) => {
                     app.streams.record_lagged();
-                    let (fresh, cursor) = app
-                        .db
-                        .call(crate::store::Store::open_workspace_stream)
-                        .await
-                        .ok()?;
+                    let (fresh, cursor) = app.db.open_workspace_stream().await.ok()?;
                     rx = fresh;
                     cursor_frame("resync", cursor)
                 }
@@ -129,15 +122,12 @@ pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Res
     let shared = (app.exec.presence().known_peer_count() > 0).then(|| app.clone());
     let local = app
         .db
-        .call(move |s| {
-            s.open_branch_stream(
-                bid,
-                false,
-                shared.map(|app| move || launch_relay(&app, bid)),
-            )
-        })
-        .await?
-        .ok_or_else(|| Error::from(rusqlite::Error::QueryReturnedNoRows))?;
+        .open_branch_stream(
+            bid,
+            false,
+            shared.map(|app| move || launch_relay(&app, bid)),
+        )
+        .await?;
     let initial_view = local.initial_view().to_owned();
     let cluster_rx = app.exec.presence().subscribe_cluster_active();
     enum BranchSsePhase {

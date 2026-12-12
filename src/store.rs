@@ -5,8 +5,12 @@ use signals::CommitSignals;
 mod counts;
 mod execution;
 pub(crate) use execution::{CallOutcome, CommitStep, DeferredReport, StepOutcome};
+mod branches;
+mod diagnostics;
+mod dialogue;
 mod history;
 mod inbox;
+mod inbox_page;
 pub(crate) mod mcp;
 mod sentinel;
 pub(crate) mod tasks;
@@ -14,8 +18,10 @@ mod tools;
 pub(crate) use counts::logical_counts;
 mod workspace;
 
-pub use history::*;
-pub use inbox::*;
+pub(crate) use dialogue::{AppendInput, TurnInput, TurnReceipt};
+pub(crate) use history::{HistoryPage, HistoryQuery};
+pub(crate) use inbox::*;
+pub(crate) use inbox_page::Status as InboxStatus;
 pub use sentinel::keep_wal_mark;
 pub use tools::*;
 pub(crate) use workspace::commit_cursor;
@@ -716,7 +722,9 @@ impl Store {
             return;
         }
         match self.runtime.pending_wakes.entry(bid) {
-            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().again = true,
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.get_mut().again = true;
+            }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(PendingWake {
                     ticket,
@@ -929,7 +937,7 @@ impl Store {
     pub fn item_saved(&self, bid: BranchId, id: impl Into<HistoryId>) -> Result<()> {
         if self.streams.has_branch_subscribers(bid) {
             let id = id.into();
-            let row = history_message(&self.conn, id)?;
+            let row = history::history_message(&self.conn, id)?;
             let (event, message) = match id {
                 HistoryId::Message(mid) => ("message.saved", Some(mid)),
                 HistoryId::Inbox(_) => ("inbox.saved", None),
@@ -998,7 +1006,7 @@ impl Store {
         view
     }
 
-    pub fn is_branch_busy(&self, bid: BranchId, status: &BranchStatus) -> bool {
+    fn is_branch_busy(&self, bid: BranchId, status: &BranchStatus) -> bool {
         self.is_local_busy(bid)
             || matches!(status, BranchStatus::Running | BranchStatus::Pausing)
             || self.presence.local_owner(bid).is_some()
@@ -1176,7 +1184,7 @@ pub fn branch(conn: &Connection, bid: BranchId) -> Result<Branch> {
 }
 
 impl Store {
-    pub fn branch_page(&self, after: &str, limit: i64) -> Result<Vec<Branch>> {
+    fn branch_page(&self, after: &str, limit: i64) -> Result<Vec<Branch>> {
         let mut branches = self
             .conn
             .prepare_cached(branch_sql!(
@@ -1191,7 +1199,7 @@ impl Store {
     }
 }
 
-pub fn branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Branch> {
+fn branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Branch> {
     let heads: Vec<MessageId> = serde_json::from_str(row.get_ref(9)?.as_str()?).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
     })?;

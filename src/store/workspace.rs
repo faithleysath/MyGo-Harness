@@ -307,10 +307,13 @@ impl Changes {
     }
 }
 
-impl super::Store {
-    pub(crate) fn open_workspace_stream(&mut self) -> Result<(broadcast::Receiver<Notice>, i64)> {
-        self.workspace_watch.start(&self.conn)?;
-        let (_, rx) = self.streams.subscribe_global();
-        Ok((rx, commit_cursor(&self.conn)?))
+impl super::Db {
+    pub(crate) async fn open_workspace_stream(&self) -> Result<(broadcast::Receiver<Notice>, i64)> {
+        self.call(|s| {
+            s.workspace_watch.start(&s.conn)?;
+            let (_, rx) = s.streams.subscribe_global();
+            Ok((rx, commit_cursor(&s.conn)?))
+        })
+        .await
     }
 }

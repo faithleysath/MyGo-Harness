@@ -1,7 +1,7 @@
 use crate::{
     App, Error, Query, Result,
     id::{BranchId, HistoryId},
-    store::{self, branch},
+    store,
 };
 use axum::{
     extract::{Path, State},
@@ -10,7 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::branches::{check_limit, check_view_token, default_limit};
+use crate::branches::{check_limit, default_limit};
 
 fn check_page_mode(has_after: bool, has_before: bool, tail: bool, limit: i64) -> Result<()> {
     let modes = usize::from(has_after) + usize::from(has_before) + usize::from(tail);
@@ -49,7 +49,26 @@ pub(super) struct ContextPage {
     view: Option<String>,
 }
 
-fn json_response(body: axum::body::Body, view: &str) -> Response {
+fn json_response(db: store::Db, page: store::HistoryPage, view: &str) -> Response {
+    use axum::body::Body;
+    let body = if let Some(cursor) = page.more {
+        let stream = futures_util::stream::try_unfold(
+            (db, Some(page.first), Some(cursor)),
+            |(db, first, cursor)| async move {
+                if let Some(bytes) = first {
+                    return Ok::<_, Error>(Some((bytes, (db, None, cursor))));
+                }
+                let Some(cursor) = cursor else {
+                    return Ok(None);
+                };
+                let next = cursor.read(&db).await?;
+                Ok(Some((next.first, (db, None, next.more))))
+            },
+        );
+        Body::from_stream(stream)
+    } else {
+        Body::from(page.first)
+    };
     let mut res = ([(header::CONTENT_TYPE, "application/json")], body).into_response();
     if let Ok(hv) = HeaderValue::from_str(view) {
         res.headers_mut().insert("x-history-view", hv);
@@ -105,44 +124,18 @@ pub(super) async fn history(
             .map(String::from)
             .collect()
     });
-    let has_filter = page.q.as_deref().is_some_and(|s| !s.trim().is_empty())
-        || parsed_kinds.as_ref().is_some_and(|v| !v.is_empty())
-        || page.all_branches;
-    let expected_view = page.view.clone();
-    let db = app.db.clone();
-    let (body, view) = app
-        .db
-        .call(move |s| {
-            branch(&s.conn, bid)?;
-            let view = check_view_token(s, bid, expected_view.as_deref())?;
-            let items = if let Some(ref ids) = parsed_ids {
-                store::history_by_ids(&s.conn, bid, ids)?
-            } else if has_filter {
-                store::history_search_snapshot(
-                    &s.conn,
-                    bid,
-                    page.after,
-                    page.before,
-                    page.tail,
-                    page.limit,
-                    page.q.as_deref(),
-                    parsed_kinds.as_deref(),
-                    page.all_branches,
-                )?
-            } else {
-                store::history_snapshot(
-                    &s.conn,
-                    bid,
-                    page.after,
-                    page.before,
-                    page.tail,
-                    page.limit,
-                )?
-            };
-            Ok((store::history_body(&s.conn, db, items)?, view))
-        })
-        .await?;
-    Ok(json_response(body, &view))
+    let query = store::HistoryQuery {
+        after: page.after,
+        before: page.before,
+        tail: page.tail,
+        limit: page.limit,
+        ids: parsed_ids,
+        query: page.q,
+        kinds: parsed_kinds,
+        all_branches: page.all_branches,
+    };
+    let (body, view) = app.db.history_page(bid, page.view, query).await?;
+    Ok(json_response(app.db, body, &view))
 }
 
 pub(super) async fn context(
@@ -161,23 +154,16 @@ pub(super) async fn context(
             "expected after >= 0, before > 0, and limit 1..200",
         ));
     }
-    let expected_view = page.view.clone();
-    let db = app.db.clone();
     let (body, view) = app
         .db
-        .call(move |s| {
-            branch(&s.conn, bid)?;
-            let view = check_view_token(s, bid, expected_view.as_deref())?;
-            let items = store::context_snapshot(
-                &s.conn,
-                bid,
-                page.after,
-                page.before,
-                page.tail,
-                page.limit,
-            )?;
-            Ok((store::context_body(&s.conn, db, items)?, view))
-        })
+        .context_page(
+            bid,
+            page.view,
+            page.after,
+            page.before,
+            page.tail,
+            page.limit,
+        )
         .await?;
-    Ok(json_response(body, &view))
+    Ok(json_response(app.db, body, &view))
 }

@@ -8,9 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     EXEC_REQ_BODY_MAX, EXEC_REQ_HEADER_MAX, EXEC_REQ_READ_TIMEOUT, ExecReq, ExecResp,
-    LocalBranchSettings, LocalInbox, MAX_EXEC_BYTE_PERMITS, MAX_GLOBAL_INBOUND_EXEC,
-    MAX_PEER_INBOUND_EXEC, MAX_PEER_REMOTE_SSE_SUBS, MAX_REMOTE_SSE_SUBS, RunClaim,
-    read_exec_frame, write_exec_frame,
+    MAX_EXEC_BYTE_PERMITS, MAX_GLOBAL_INBOUND_EXEC, MAX_PEER_INBOUND_EXEC,
+    MAX_PEER_REMOTE_SSE_SUBS, MAX_REMOTE_SSE_SUBS, RunClaim, read_exec_frame, write_exec_frame,
 };
 use crate::{
     App, Error, Result,
@@ -281,6 +280,7 @@ impl ExecServer {
                     let res = match self.prepare_local_write(branch_id) {
                         Ok(()) => {
                             self.app
+                                .db
                                 .enqueue_user_local(
                                     branch_id,
                                     content,
@@ -516,7 +516,7 @@ impl ExecServer {
 
     async fn handle_withdraw_local(&self, bid: BranchId, mid: InboxId) -> Result<()> {
         self.prepare_local_write(bid)?;
-        self.app.withdraw_local(bid, mid).await
+        self.app.db.withdraw_local(bid, mid).await
     }
 
     async fn handle_patch_local(
@@ -525,7 +525,7 @@ impl ExecServer {
         fields: Map<String, Value>,
     ) -> Result<Branch> {
         self.prepare_local_write(bid)?;
-        self.app.patch_branch_local(bid, fields).await
+        self.app.db.patch_branch_local(bid, fields).await
     }
 
     async fn handle_subscribe_events(
@@ -537,14 +537,10 @@ impl ExecServer {
         let mut stream = match self
             .app
             .db
-            .call(move |s| s.open_branch_stream(bid, true, None::<fn() -> _>))
+            .open_branch_stream(bid, true, None::<fn() -> _>)
             .await
         {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                Self::send_err(&mut send, 404, "not found").await;
-                return;
-            }
+            Ok(s) => s,
             Err(e) => {
                 Self::send_reply(&mut send, &Self::to_wire_err(e)).await;
                 return;

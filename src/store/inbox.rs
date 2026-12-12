@@ -26,11 +26,11 @@ pub enum Enqueued {
 
 // A remote start anchor names the shared queue; a local executor selects from that queue under
 // its own current permissions. A temporarily ineligible row is reconsidered on every attempt.
-pub fn pending_ids(conn: &Connection, bid: BranchId) -> Result<Vec<InboxId>> {
+pub(crate) fn pending_ids(conn: &Connection, bid: BranchId) -> Result<Vec<InboxId>> {
     pending_batch(conn, bid, None, PENDING_LIMIT).map(|batch| batch.0)
 }
 
-pub fn eligible_ids(
+pub(crate) fn eligible_ids(
     conn: &Connection,
     bid: BranchId,
     ceiling: &crate::cluster::gov::LocalCapCeiling,
@@ -62,7 +62,7 @@ fn pending_batch(
             let media = metadata["media_parts"].as_i64().unwrap_or(0);
             if media > 0 && !conn.prepare_cached("SELECT count(*)=?2 FROM blob_refs WHERE owner_kind='inbox_part' AND owner_id=?1")?.query_row((row.get::<_,InboxId>(0)?,media), |r| r.get::<_,bool>(0))? { continue; }
             match proofs::effective_authority(conn, &metadata, author, ceiling) {
-                Err(e) if e.0 == axum::http::StatusCode::FORBIDDEN => continue,
+                Err(e) if e.is_forbidden() => continue,
                 result => {
                     result?;
                 }
@@ -95,7 +95,7 @@ fn pending_batch(
     Ok((ids, reason))
 }
 
-pub fn has_pending(
+pub(crate) fn has_pending(
     conn: &Connection,
     bid: BranchId,
     ceiling: &crate::cluster::gov::LocalCapCeiling,
@@ -103,7 +103,7 @@ pub fn has_pending(
     Ok(!pending_batch(conn, bid, Some(ceiling), 1)?.0.is_empty())
 }
 
-pub fn pending_reason(
+pub(crate) fn pending_reason(
     conn: &Connection,
     bid: BranchId,
     ceiling: &crate::cluster::gov::LocalCapCeiling,
@@ -111,7 +111,7 @@ pub fn pending_reason(
     Ok(pending_batch(conn, bid, Some(ceiling), PENDING_LIMIT)?.1)
 }
 
-pub fn enqueue_input_as(
+pub(crate) fn enqueue_input_as(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     kind: &str,
@@ -160,13 +160,13 @@ pub fn enqueue_input_as(
     )
 }
 
-pub struct UserDelivery<'a> {
+pub(super) struct UserDelivery<'a> {
     pub new_turn: bool,
     pub request_hash: Option<&'a str>,
     pub target: Option<&'a str>,
 }
 
-pub fn enqueue_user_as(
+pub(super) fn enqueue_user_as(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     payload: &Value,
@@ -391,7 +391,11 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     Ok(Enqueued::Created(id))
 }
 
-pub fn consume_inbox(tx: &mut DbTx<'_>, bid: BranchId, ids: &[InboxId]) -> Result<Vec<MessageId>> {
+pub(crate) fn consume_inbox(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    ids: &[InboxId],
+) -> Result<Vec<MessageId>> {
     if ids.len() > PENDING_LIMIT {
         return Err(Error::bad("inbox batch exceeds delivery limit"));
     }
@@ -475,7 +479,7 @@ pub(super) fn consume_one(
     Ok(mid)
 }
 
-pub fn withdraw_input(tx: &mut DbTx<'_>, bid: BranchId, id: InboxId) -> Result<()> {
+pub(super) fn withdraw_input(tx: &mut DbTx<'_>, bid: BranchId, id: InboxId) -> Result<()> {
     if !tx
         .prepare_cached("SELECT 1 FROM inbox WHERE branch_id=? AND id=? AND kind='user'")?
         .exists((bid, id))?
@@ -497,7 +501,7 @@ pub(crate) fn withdraw_pending(tx: &mut DbTx<'_>, id: InboxId) -> Result<()> {
 }
 
 /// Result payload and observations stay together while parallel tools finish in any order.
-pub fn stage_tool_result(
+pub(crate) fn stage_tool_result(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     call_message_id: MessageId,
@@ -552,7 +556,7 @@ pub struct ExternalEventInput {
     pub idempotency_key: Option<String>,
 }
 
-pub fn insert_external_event_as(
+pub(super) fn insert_external_event_as(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     input: ExternalEventInput,

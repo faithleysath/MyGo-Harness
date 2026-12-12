@@ -1,8 +1,8 @@
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
-use axum::body::{Body, Bytes};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::value::RawValue;
+use tokio_util::bytes::Bytes;
 
 use super::Db;
 use crate::{
@@ -143,7 +143,7 @@ fn page_limit(n: i64) -> Result<usize> {
         .ok_or_else(|| Error::bad("history limit must be 1..200"))
 }
 
-pub fn history_snapshot(
+fn history_snapshot(
     conn: &Connection,
     bid: BranchId,
     after: Option<HistoryId>,
@@ -159,11 +159,7 @@ pub fn history_snapshot(
     Ok(ids)
 }
 
-pub fn history_by_ids(
-    conn: &Connection,
-    bid: BranchId,
-    ids: &[HistoryId],
-) -> Result<Vec<HistoryId>> {
+fn history_by_ids(conn: &Connection, bid: BranchId, ids: &[HistoryId]) -> Result<Vec<HistoryId>> {
     if ids.len() > PAGE_LIMIT {
         return Err(Error::bad("too many history IDs"));
     }
@@ -232,24 +228,16 @@ fn global_page(
     Ok(ids)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "read-only query mirrors the history filters"
-)]
-pub fn history_search_snapshot(
+fn history_search_snapshot(
     conn: &Connection,
     bid: BranchId,
-    after: Option<HistoryId>,
-    before: Option<HistoryId>,
-    tail: bool,
-    limit: i64,
-    query: Option<&str>,
-    kinds: Option<&[String]>,
-    all_branches: bool,
+    page: &HistoryQuery,
 ) -> Result<Vec<HistoryId>> {
-    let limit = page_limit(limit)?;
-    let desc = tail || before.is_some();
-    let mut edge = before.or(after);
+    let limit = page_limit(page.limit)?;
+    let desc = page.tail || page.before.is_some();
+    let mut edge = page.before.or(page.after);
+    let query = page.query.as_deref();
+    let kinds = page.kinds.as_deref();
     let terms: Vec<_> = query
         .unwrap_or("")
         .split_whitespace()
@@ -265,7 +253,7 @@ pub fn history_search_snapshot(
          FROM inbox WHERE id=?1 AND withdrawn=0 AND consumed_by_message_id IS NULL LIMIT 1",
     )?;
     'scan: loop {
-        let ids = if all_branches {
+        let ids = if page.all_branches {
             global_page(conn, edge, desc, PAGE_LIMIT)?
         } else {
             local_page(conn, bid, edge, desc, PAGE_LIMIT)?
@@ -313,7 +301,7 @@ pub fn history_search_snapshot(
     Ok(found)
 }
 
-pub fn context_snapshot(
+fn context_snapshot(
     conn: &Connection,
     bid: BranchId,
     after: Option<i64>,
@@ -335,7 +323,7 @@ enum SavedRow {
     Context(i64, MessageId),
 }
 
-fn chunk(conn: &Connection, rows: &[SavedRow], mut pos: usize) -> Result<(usize, Bytes)> {
+fn chunk(conn: &Connection, rows: Vec<SavedRow>, mut pos: usize) -> Result<HistoryPage> {
     let mut out = Vec::new();
     if pos == 0 {
         out.push(b'[');
@@ -354,33 +342,15 @@ fn chunk(conn: &Connection, rows: &[SavedRow], mut pos: usize) -> Result<(usize,
     if pos == rows.len() {
         out.push(b']');
     }
-    Ok((pos, out.into()))
+    let more = (pos < rows.len()).then_some(HistoryCursor { rows, pos });
+    Ok(HistoryPage {
+        first: out.into(),
+        more,
+    })
 }
 
-fn stream_page(conn: &Connection, db: Db, rows: Vec<SavedRow>) -> Result<Body> {
-    let (pos, first) = chunk(conn, &rows, 0)?;
-    if pos == rows.len() {
-        return Ok(Body::from(first));
-    }
-    let rows = Arc::new(rows);
-    let stream = futures_util::stream::try_unfold(
-        (db, rows, pos, Some(first)),
-        |(db, rows, pos, first)| async move {
-            if let Some(bytes) = first {
-                return Ok::<_, Error>(Some((bytes, (db, rows, pos, None))));
-            }
-            if pos == rows.len() {
-                return Ok(None);
-            }
-            let refs = Arc::clone(&rows);
-            let (next, bytes) = db.call(move |s| chunk(&s.conn, &refs, pos)).await?;
-            Ok(Some((bytes, (db, rows, next, None))))
-        },
-    );
-    Ok(Body::from_stream(stream))
-}
-
-pub fn history_body(conn: &Connection, db: Db, ids: Vec<HistoryId>) -> Result<Body> {
+// Freeze mutable inbox rows with the view. Immutable messages need only their IDs.
+fn history_rows(conn: &Connection, ids: Vec<HistoryId>) -> Result<Vec<SavedRow>> {
     let mut rows = Vec::with_capacity(ids.len());
     let mut remaining = SEARCH_BYTES;
     let mut pending = conn.prepare_cached(INBOX_ROW)?;
@@ -396,41 +366,110 @@ pub fn history_body(conn: &Connection, db: Db, ids: Vec<HistoryId>) -> Result<Bo
             }
         }
     }
-    stream_page(conn, db, rows)
+    Ok(rows)
 }
 
-pub fn context_body(conn: &Connection, db: Db, items: Vec<(i64, MessageId)>) -> Result<Body> {
-    stream_page(
-        conn,
-        db,
-        items
-            .into_iter()
-            .map(|(p, id)| SavedRow::Context(p, id))
-            .collect(),
-    )
+pub(crate) struct HistoryQuery {
+    pub(crate) after: Option<HistoryId>,
+    pub(crate) before: Option<HistoryId>,
+    pub(crate) tail: bool,
+    pub(crate) limit: i64,
+    pub(crate) ids: Option<Vec<HistoryId>>,
+    pub(crate) query: Option<String>,
+    pub(crate) kinds: Option<Vec<String>>,
+    pub(crate) all_branches: bool,
 }
 
-impl super::Store {
-    pub(crate) fn open_branch_stream(
+pub(crate) struct HistoryPage {
+    pub(crate) first: Bytes,
+    pub(crate) more: Option<HistoryCursor>,
+}
+
+pub(crate) struct HistoryCursor {
+    rows: Vec<SavedRow>,
+    pos: usize,
+}
+
+impl HistoryCursor {
+    pub(crate) async fn read(self, db: &Db) -> Result<HistoryPage> {
+        db.call(move |s| chunk(&s.conn, self.rows, self.pos)).await
+    }
+}
+
+fn check_view_token(s: &super::Store, bid: BranchId, expected: Option<&str>) -> Result<String> {
+    super::branch(&s.conn, bid)?;
+    let view = s.view_token(bid);
+    if let Some(exp) = expected
+        && exp != view
+    {
+        return Err(Error::conflict("history view changed; reload from tail"));
+    }
+    Ok(view)
+}
+
+impl Db {
+    pub(crate) async fn history_page(
         &self,
-        bid: crate::id::BranchId,
+        bid: BranchId,
+        expected: Option<String>,
+        page: HistoryQuery,
+    ) -> Result<(HistoryPage, String)> {
+        self.call(move |s| {
+            let view = check_view_token(s, bid, expected.as_deref())?;
+            let ids = if let Some(ids) = page.ids {
+                history_by_ids(&s.conn, bid, &ids)?
+            } else if page.query.as_deref().is_some_and(|q| !q.trim().is_empty())
+                || page.kinds.as_ref().is_some_and(|v| !v.is_empty())
+                || page.all_branches
+            {
+                history_search_snapshot(&s.conn, bid, &page)?
+            } else {
+                history_snapshot(&s.conn, bid, page.after, page.before, page.tail, page.limit)?
+            };
+            let rows = history_rows(&s.conn, ids)?;
+            Ok((chunk(&s.conn, rows, 0)?, view))
+        })
+        .await
+    }
+
+    pub(crate) async fn context_page(
+        &self,
+        bid: BranchId,
+        expected: Option<String>,
+        after: Option<i64>,
+        before: Option<i64>,
+        tail: bool,
+        limit: i64,
+    ) -> Result<(HistoryPage, String)> {
+        self.call(move |s| {
+            let view = check_view_token(s, bid, expected.as_deref())?;
+            let items = context_snapshot(&s.conn, bid, after, before, tail, limit)?;
+            let rows = items
+                .into_iter()
+                .map(|(p, id)| SavedRow::Context(p, id))
+                .collect();
+            Ok((chunk(&s.conn, rows, 0)?, view))
+        })
+        .await
+    }
+
+    // Subscribe before yielding the writer thread, including when sharing a remote relay.
+    pub(crate) async fn open_branch_stream(
+        &self,
+        bid: BranchId,
         upstream: bool,
-        launch: Option<impl FnOnce() -> (tokio_util::sync::CancellationToken, Option<String>)>,
-    ) -> crate::Result<Option<crate::events::BranchEventStream>> {
-        use crate::{Error, events::BranchEventStream, store::branch};
-        let info = match branch(&self.conn, bid) {
-            Ok(info) => info,
-            Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let payload = serde_json::to_string(&self.branch_view(info))
-            .map_err(|e| Error::internal(e.to_string()))?;
-        Ok(Some(BranchEventStream::listen(
-            &self.streams,
-            bid,
-            payload,
-            upstream,
-            launch,
-        )))
+        launch: Option<
+            impl FnOnce() -> (tokio_util::sync::CancellationToken, Option<String>) + Send + 'static,
+        >,
+    ) -> Result<crate::events::BranchEventStream> {
+        self.call(move |s| {
+            let info = super::branch(&s.conn, bid)?;
+            let payload = serde_json::to_string(&s.branch_view(info))
+                .map_err(|e| Error::internal(e.to_string()))?;
+            Ok(crate::events::BranchEventStream::listen(
+                &s.streams, bid, payload, upstream, launch,
+            ))
+        })
+        .await
     }
 }

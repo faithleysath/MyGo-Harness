@@ -1,13 +1,8 @@
 use mygo_tools::ToolPairs;
 use std::collections::HashSet;
 
-use axum::{
-    Router,
-    extract::{Path, State},
-    routing::{post, put},
-};
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
@@ -15,10 +10,9 @@ use super::{
     replay_message, restore_projection, single_head,
 };
 use crate::{
-    App, Error, Json, Result,
-    cluster::exec::WriterTarget,
+    Error, Result,
     id::{BranchId, MessageId, RunId},
-    store::{BranchStatus, DbTx, branch},
+    store::{BranchStatus, Db, DbTx, branch},
 };
 
 const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
@@ -236,12 +230,12 @@ fn append_copy(
 }
 
 #[derive(Serialize)]
-pub struct Change {
-    pub head_message_id: MessageId,
-    pub appended: usize,
+pub(crate) struct Change {
+    head_message_id: MessageId,
+    appended: usize,
 }
 
-pub fn merge(
+fn merge(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     target_head: Option<MessageId>,
@@ -314,83 +308,75 @@ pub fn merge(
     })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MergeRequest {
-    source_head: MessageId,
-    target_head: Option<MessageId>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Subscription {
-    target_kind: String,
-    target_id: String,
-    muted: bool,
-}
-
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/branches/{bid}/merge", post(merge_route))
-        .route("/branches/{bid}/subscriptions", put(subscription_route))
-}
-
-async fn change(
-    app: App,
-    bid: BranchId,
-    apply: impl FnOnce(&mut DbTx<'_>) -> Result<Change> + Send + 'static,
-) -> Result<Json<Change>> {
-    if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
-        return Err(Error::conflict(format!("branch is running on {peer}")));
-    }
-    app.db
-        .write(apply, move |s, change| {
-            s.bump_view_rev(bid);
-            s.streams.publish_branch(bid, "branch.reset", json!({}));
-            s.publish_global(
-                "graph.changed",
-                json!({"branch_id":bid,"head_message_id":change.head_message_id}),
-            );
-            Ok(Json(change))
-        })
+impl Db {
+    pub(crate) async fn merge_history(
+        &self,
+        bid: BranchId,
+        target_head: Option<MessageId>,
+        source_head: MessageId,
+    ) -> Result<Change> {
+        self.write(
+            move |tx| merge(tx, bid, target_head, source_head),
+            move |s, change| {
+                s.bump_view_rev(bid);
+                s.streams.publish_branch(bid, "branch.reset", json!({}));
+                s.publish_global(
+                    "graph.changed",
+                    json!({"branch_id":bid,"head_message_id":change.head_message_id}),
+                );
+                Ok(change)
+            },
+        )
         .await
-}
-async fn merge_route(
-    State(app): State<App>,
-    Path(bid): Path<BranchId>,
-    Json(req): Json<MergeRequest>,
-) -> Result<Json<Change>> {
-    change(app, bid, move |tx| {
-        merge(tx, bid, req.target_head, req.source_head)
-    })
-    .await
-}
-async fn subscription_route(
-    State(app): State<App>,
-    Path(bid): Path<BranchId>,
-    Json(req): Json<Subscription>,
-) -> Result<axum::http::StatusCode> {
-    app.db.write(move |tx| {
-        branch(tx,bid)?;
-        match req.target_kind.as_str() {
-            "entry" => {
-                let id: crate::id::EntryId = req.target_id.parse().map_err(Error::bad)?;
-                if !tx.prepare_cached("SELECT 1 FROM entries WHERE id=? AND deleted=0")?.exists([id])?
-                    && !tx.prepare_cached("SELECT 1 FROM branch_observations WHERE branch_id=?1 AND target_kind='entry' AND target_id=?2")?.exists((bid,id))? {
-                    return Err(Error::not_found("entry not found"));
+    }
+
+    pub(crate) async fn set_branch_subscription(
+        &self,
+        bid: BranchId,
+        target_kind: String,
+        target_id: String,
+        muted: bool,
+    ) -> Result<()> {
+        self.write(
+            move |tx| {
+                branch(tx, bid)?;
+                match target_kind.as_str() {
+                    "entry" => {
+                        let id: crate::id::EntryId = target_id.parse().map_err(Error::bad)?;
+                        if !tx.prepare_cached("SELECT 1 FROM entries WHERE id=? AND deleted=0")?.exists([id])?
+                            && !tx.prepare_cached(
+                                "SELECT 1 FROM branch_observations WHERE branch_id=?1 AND target_kind='entry' AND target_id=?2",
+                            )?.exists((bid, id))?
+                        {
+                            return Err(Error::not_found("entry not found"));
+                        }
+                    }
+                    "skills_catalog" if target_id == "/skills" => (),
+                    _ => return Err(Error::bad("invalid subscription target")),
                 }
-            }
-            "skills_catalog" if req.target_id == "/skills" => (),
-            _=>return Err(Error::bad("invalid subscription target")),
-        }
-        let ts=tx.tick_hlc()?;
-        if !tx.prepare_cached("SELECT 1 FROM branch_subscriptions WHERE branch_id=? AND target_kind=? AND target_id=?")?.exists((bid,&req.target_kind,&req.target_id))?
-            && tx.prepare_cached("SELECT 1 FROM branch_subscriptions WHERE branch_id=? LIMIT 1 OFFSET ?")?.exists((bid,super::MAX_BRANCH_SUBSCRIPTIONS as i64-1))? {
-            return Err(Error::bad("branch subscription limit reached"));
-        }
-        let params = params![bid,req.target_kind,req.target_id,req.muted,ts];
-        tx.prepare_cached("INSERT INTO branch_subscriptions(branch_id,target_kind,target_id,muted,hlc_ts) VALUES(?1,?2,?3,?4,?5)
-            ON CONFLICT(branch_id,target_kind,target_id) DO UPDATE SET muted=excluded.muted,hlc_ts=excluded.hlc_ts")?.execute(params)?;
-        tx.stage_graph();
-        Ok(())
-    },move |s,()| { s.bump_view_rev(bid); s.streams.publish_branch(bid,"branch.reset",json!({})); Ok(axum::http::StatusCode::NO_CONTENT) }).await
+                let ts = tx.tick_hlc()?;
+                if !tx.prepare_cached(
+                    "SELECT 1 FROM branch_subscriptions WHERE branch_id=? AND target_kind=? AND target_id=?",
+                )?.exists((bid, &target_kind, &target_id))?
+                    && tx.prepare_cached(
+                        "SELECT 1 FROM branch_subscriptions WHERE branch_id=? LIMIT 1 OFFSET ?",
+                    )?.exists((bid, super::MAX_BRANCH_SUBSCRIPTIONS as i64 - 1))?
+                {
+                    return Err(Error::bad("branch subscription limit reached"));
+                }
+                tx.prepare_cached(
+                    "INSERT INTO branch_subscriptions(branch_id,target_kind,target_id,muted,hlc_ts) VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(branch_id,target_kind,target_id) DO UPDATE SET muted=excluded.muted,hlc_ts=excluded.hlc_ts",
+                )?.execute(params![bid, target_kind, target_id, muted, ts])?;
+                tx.stage_graph();
+                Ok(())
+            },
+            move |s, ()| {
+                s.bump_view_rev(bid);
+                s.streams.publish_branch(bid, "branch.reset", json!({}));
+                Ok(())
+            },
+        )
+        .await
+    }
 }
