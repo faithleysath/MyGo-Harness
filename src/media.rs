@@ -190,6 +190,7 @@ pub async fn download_source(app: &App, source: &BlobSource, principal: &str) ->
         .await?;
     if !present {
         app.cluster
+            .sync
             .ensure_blob_ref(source.owner_kind, &source.owner_id, &source.slot, r.hash)
             .await?;
     }

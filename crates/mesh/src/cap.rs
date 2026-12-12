@@ -5,13 +5,13 @@ mod proxy;
 mod server;
 mod streams;
 mod wire;
-pub(crate) use proxy::proxy_remote_http;
+pub use proxy::{ProxiedHttpResponse, ProxyBody};
 
 use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
-use crate::cluster::{Cluster, InboundLimit};
+use crate::{Cluster, InboundLimit};
 
 pub struct CapServer {
     cluster: Arc<Cluster>,

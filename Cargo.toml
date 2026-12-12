@@ -2,7 +2,8 @@
 members = [
     "crates/base", "crates/types", "crates/tools", "crates/events",
     "crates/netpath", "crates/trust", "crates/model", "crates/host",
-    "crates/sandbox", "crates/state", "crates/mcp", "crates/engine", "crates/build-tools",
+    "crates/sandbox", "crates/state", "crates/mcp", "crates/engine",
+    "crates/mesh", "crates/build-tools",
 ]
 default-members = ["."]
 resolver = "3"
@@ -26,6 +27,7 @@ mygo-host = { path = "crates/host" }
 mygo-state = { path = "crates/state" }
 mygo-mcp = { path = "crates/mcp" }
 mygo-engine = { path = "crates/engine" }
+mygo-mesh = { path = "crates/mesh" }
 mygo-sandbox = { path = "crates/sandbox" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
@@ -77,7 +79,6 @@ path = "src/main.rs"
 
 [dependencies]
 mygo-base = { workspace = true, features = ["blake3", "url"] }
-mygo-netpath.workspace = true
 mygo-types.workspace = true
 mygo-state.workspace = true
 mygo-tools.workspace = true
@@ -87,14 +88,13 @@ mygo-host.workspace = true
 mygo-sandbox.workspace = true
 mygo-mcp.workspace = true
 mygo-engine.workspace = true
+mygo-mesh.workspace = true
 axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
-iroh = { workspace = true, features = ["unstable-net-report", "metrics"] }
-postcard.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

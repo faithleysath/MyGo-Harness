@@ -1,6 +1,6 @@
 use super::wire::{CapReq, write_request};
-use crate::cluster::net::ClusterNet;
-use axum::body::Bytes;
+use crate::net::ClusterNet;
+use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use mygo_tools::HostError;
 use mygo_trust::identity::PeerInfo;
@@ -11,7 +11,7 @@ pub(super) async fn open_cap_bi(
     peer: &PeerInfo,
     cancel: &CancellationToken,
 ) -> std::result::Result<(Connection, CancellationToken, SendStream, RecvStream), HostError> {
-    net.open_aux_stream(crate::cluster::net::AuxKind::Cap, peer, cancel)
+    net.open_aux_stream(crate::net::AuxKind::Cap, peer, cancel)
         .await
         .map_err(|msg| {
             if cancel.is_cancelled() {

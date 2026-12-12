@@ -11,11 +11,11 @@ use super::wire::{
     CapReq, CapServerMsg, client_byte_budget, read_cap_frame, read_next_server_msg,
     write_cap_frame, write_request,
 };
-use crate::cluster::{
+use crate::{
     Cluster,
     net::{ClusterNet, FrameReadErr as ReadFrameErr},
 };
-use axum::body::Bytes;
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use iroh::endpoint::{RecvStream, SendStream};
 use mygo_engine::{CapabilityContext, Nodes};

@@ -2,7 +2,7 @@ use super::transport::write_framed_chunks;
 use super::transport::{read_frame_bounded, write_frame_timed};
 use super::{ClusterNet, RPC_READ_DEADLINE, RPC_WRITE_DEADLINE};
 use crate::{Error, Result};
-use axum::body::Bytes;
+use bytes::Bytes;
 use iroh::{
     EndpointId,
     endpoint::{RecvStream, SendStream},
@@ -22,7 +22,7 @@ const SYNC: u8 = 0;
 const CONTROL: u8 = 1;
 const CONTROL_LIMIT: usize = 64 * 1024;
 
-pub(in crate::cluster) struct PeerStream {
+pub(crate) struct PeerStream {
     pub from_peer: String,
     pub send: SendStream,
     pub recv: RecvStream,
@@ -30,7 +30,7 @@ pub(in crate::cluster) struct PeerStream {
     pub gen_cancel: CancellationToken,
 }
 
-pub(in crate::cluster) trait SyncHandler: Send + Sync {
+pub(crate) trait SyncHandler: Send + Sync {
     fn handle(self: Arc<Self>, stream: PeerStream) -> futures_util::future::BoxFuture<'static, ()>;
 }
 
@@ -68,10 +68,7 @@ async fn write_request(send: &mut SendStream, kind: u8, header: Bytes) -> Result
         .map_err(Error::internal)
 }
 
-pub(in crate::cluster) async fn write_sync_request(
-    send: &mut SendStream,
-    header: Bytes,
-) -> Result<()> {
+pub(crate) async fn write_sync_request(send: &mut SendStream, header: Bytes) -> Result<()> {
     tokio::time::timeout(RPC_WRITE_DEADLINE, write_request(send, SYNC, header))
         .await
         .map_err(|_| Error::internal("cluster write timed out"))??;

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::body::Bytes;
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use mygo_state::store::mcp::oauth::RefreshCoordination;
@@ -21,12 +21,9 @@ use super::{
     decode_remote_branch, read_exec_frame, wire_error, write_exec_frame,
 };
 use crate::{
-    Error, Result,
-    cluster::{
-        WeakMap,
-        net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
-        sync::SyncEngine,
-    },
+    Error, Result, WeakMap,
+    net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
+    sync::SyncEngine,
 };
 use mygo_state::cluster::{
     exec::GatePurpose,
@@ -116,7 +113,7 @@ impl mygo_mcp::oauth::Coordinator for ExecPlane {
         generation: &'a str,
         rejected_token_hash: Option<[u8; 32]>,
     ) -> BoxFuture<'a, Result<RefreshCoordination>> {
-        Box::pin(crate::cluster::sync::oauth::coordinate_refresh(
+        Box::pin(crate::sync::oauth::coordinate_refresh(
             &self.sync,
             id,
             generation,
@@ -150,7 +147,7 @@ impl mygo_mcp::oauth::Coordinator for ExecPlane {
 }
 
 impl ExecPlane {
-    pub fn new(
+    pub(crate) fn new(
         db: Db,
         net: Arc<ClusterNet>,
         presence: Arc<PresenceState>,
@@ -176,7 +173,7 @@ impl ExecPlane {
         arc
     }
 
-    pub fn spawn_loops(self: &Arc<Self>) {
+    pub(crate) fn spawn_loops(self: &Arc<Self>) {
         let plane = self.clone();
         self.workers.spawn(async move {
             plane.presence_loop().await;
@@ -187,7 +184,7 @@ impl ExecPlane {
         &self.presence
     }
 
-    pub fn remote_runner_id(&self, bid: BranchId) -> Option<String> {
+    fn remote_runner_id(&self, bid: BranchId) -> Option<String> {
         self.presence.remote_owner(bid).map(|(id, _)| id)
     }
 
@@ -196,20 +193,20 @@ impl ExecPlane {
             .get_or_insert_with(&bid, || AsyncMutex::new(()))
     }
 
-    pub async fn on_peer_connected(&self, peer_id: String) {
+    pub(crate) async fn on_peer_connected(&self, peer_id: String) {
         self.acked_seq.lock().unwrap().remove(&peer_id);
         self.pending_peer_sync.lock().unwrap().insert(peer_id);
         self.presence.local_changed.notify_one();
     }
 
-    pub fn on_peer_offline(&self, peer_id: &str) {
+    pub(crate) fn on_peer_offline(&self, peer_id: &str) {
         self.pending_peer_sync.lock().unwrap().remove(peer_id);
         self.acked_seq.lock().unwrap().remove(peer_id);
         let changed = self.presence.clear_peer(peer_id);
         self.publish_presence_changes(changed);
     }
 
-    pub fn on_membership_switched(&self) {
+    pub(crate) fn on_membership_switched(&self) {
         self.pending_peer_sync.lock().unwrap().clear();
         self.acked_seq.lock().unwrap().clear();
         let changed = self.presence.clear_all_remote();
@@ -432,15 +429,15 @@ impl ExecPlane {
         let peer = self.db.exec_peer(peer_id.to_owned()).await?;
         if !self.net.is_peer_online(&peer.node_id) {
             return Err(Error::new(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                http::StatusCode::SERVICE_UNAVAILABLE,
                 format!("target node '{}' is offline", peer.name),
             ));
         }
         let (conn, _, send, recv) = self
             .net
-            .open_aux_stream(crate::cluster::net::AuxKind::Exec, &peer, cancel)
+            .open_aux_stream(crate::net::AuxKind::Exec, &peer, cancel)
             .await
-            .map_err(|e| Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?;
+            .map_err(|e| Error::new(http::StatusCode::SERVICE_UNAVAILABLE, e))?;
         Ok((conn, send, recv))
     }
 
@@ -469,7 +466,7 @@ impl ExecPlane {
             *active_conn.lock().unwrap() = Some(conn.clone());
             if let Err(e) = write_framed_chunks(&mut send, bytes, Bytes::new(), "exec").await {
                 self.net.evict_exec_conn(peer_id, &conn);
-                return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, e));
+                return Err(Error::new(http::StatusCode::SERVICE_UNAVAILABLE, e));
             }
             let _ = send.finish();
             match read_exec_frame::<ExecResp>(
@@ -485,7 +482,7 @@ impl ExecPlane {
                 Err(ReadExecErr::Protocol(msg)) => Err(Error::internal(msg)),
                 Err(ReadExecErr::Transport(msg)) => {
                     self.net.evict_exec_conn(peer_id, &conn);
-                    Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg))
+                    Err(Error::new(http::StatusCode::SERVICE_UNAVAILABLE, msg))
                 }
             }
         })
@@ -502,7 +499,7 @@ impl ExecPlane {
                     self.net.evict_exec_conn(peer_id, &conn);
                 }
                 Err(Error::new(
-                    axum::http::StatusCode::GATEWAY_TIMEOUT,
+                    http::StatusCode::GATEWAY_TIMEOUT,
                     format!("remote exec request to {peer_id} timed out"),
                 ))
             }
@@ -601,7 +598,7 @@ impl ExecPlane {
                 ResolvedNode::Remote(peer) => {
                     if !self.net.is_peer_online(&peer.node_id) {
                         return Err(Error::new(
-                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            http::StatusCode::SERVICE_UNAVAILABLE,
                             format!("target node '{}' is offline", peer.name),
                         ));
                     }
@@ -927,7 +924,7 @@ impl ExecPlane {
                     continue;
                 }
                 return Err(Error::new(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    http::StatusCode::SERVICE_UNAVAILABLE,
                     "timed out verifying branch occupancy with online cluster peers; retry".into(),
                 ));
             }
@@ -992,7 +989,7 @@ impl ExecPlane {
         if let Some(peer_id) = target {
             if !self.net.is_peer_online(&peer_id) {
                 return Err(Error::new(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    http::StatusCode::SERVICE_UNAVAILABLE,
                     format!(
                         "branch is running on node {peer_id}, which is not directly reachable from this node"
                     ),
@@ -1164,7 +1161,7 @@ impl ExecPlane {
         };
         if !self.net.is_peer_online(&peer_id) {
             return Err(Error::new(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                http::StatusCode::SERVICE_UNAVAILABLE,
                 format!(
                     "branch is active on node {peer_id}, which is not directly reachable from this node"
                 ),
@@ -1235,14 +1232,25 @@ impl ExecPlane {
         self.db.kill_task(bid, &tid).await
     }
 
-    pub(crate) async fn run_event_relay(
-        &self,
-        hub: Hub,
+    pub fn launch_relay(self: &Arc<Self>, bid: BranchId) -> (CancellationToken, Option<String>) {
+        let mut runner = self.presence.watch_remote_runner(bid);
+        let peer = runner.borrow_and_update().clone();
+        let cancel = self.stopping.child_token();
+        self.workers.spawn(
+            self.clone()
+                .run_event_relay(bid, runner, peer.clone(), cancel.clone()),
+        );
+        (cancel, peer)
+    }
+
+    async fn run_event_relay(
+        self: Arc<Self>,
         bid: BranchId,
         mut runner: watch::Receiver<Option<String>>,
         mut peer: Option<String>,
         cancel: CancellationToken,
     ) {
+        let hub = &self.sync.streams;
         let mut failures = 0u32;
         loop {
             tokio::select! {
@@ -1259,7 +1267,7 @@ impl ExecPlane {
                             tokio::time::sleep(Duration::from_millis(250 << (failures - 1).min(3))).await;
                         }
                         let Ok(_slot) = self.outbound_sse.acquire().await else { return; };
-                        self.relay_events(&hub, bid, id, &cancel, &mut failures).await;
+                        self.relay_events(hub, bid, id, &cancel, &mut failures).await;
                     }
                 }, if peer.is_some() => { failures = failures.saturating_add(1); }
             }

@@ -13,12 +13,13 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::http::ApiResult;
-use crate::{App, Error, Json, Result, cluster::sync::SyncSummary};
+use crate::{App, Error, Json, Result};
+use futures_util::{StreamExt, TryStreamExt};
+use mygo_mesh::SyncSummary;
 use mygo_state::{
     cluster::gov::{GovNodeRecord, encode_identity_export},
     cluster::identity::{
         ClusterSnapshot, LocalNode, SelfGovernanceSummary, current_arch, current_os,
-        encode_endpoint_addrs,
     },
     cluster::presence::PeerWorkload,
 };
@@ -74,7 +75,7 @@ fn build_self_node_status(
         "os": current_os(),
         "arch": current_arch(),
         "meta_seq": local.meta_seq,
-        "addrs": encode_endpoint_addrs(&app.cluster.net.endpoint_addr()),
+        "addrs": app.cluster.net.endpoint_addrs(),
         "p2p_port": app.cluster.net.bound_p2p_port(),
         "default_p2p_port": app.cluster.net.default_p2p_port(),
         "bound_addrs": app.cluster.net.bound_addrs(),
@@ -178,8 +179,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         let expired = expires_at.is_some_and(|exp| now_ms >= exp);
         let is_admin = active_admin_nodes.contains(p.node_id.as_str());
         let can_proxy_api = can_proxy_peer(&p.node_id, &acl, revoked, expired);
-        let net = app.exec.presence().peer_net(&p.node_id);
-        let workload = app.exec.presence().peer_workload(&p.node_id);
+        let net = app.cluster.exec.presence().peer_net(&p.node_id);
+        let workload = app.cluster.exec.presence().peer_workload(&p.node_id);
         let sort_key = (revoked, !online, p.name.clone(), p.node_id.clone());
         peer_map.insert(
             p.node_id.clone(),
@@ -697,7 +698,7 @@ async fn proxy_node_api(
     Path((node_id, rest)): Path<(String, String)>,
     request: Request,
 ) -> ApiResult<Response> {
-    if !super::is_valid_node_id(&node_id) {
+    if !mygo_trust::crypto::is_valid_node_id(&node_id) {
         return Err(Error::bad("invalid node_id").into());
     }
     let clean_rest = rest.trim_start_matches('/');
@@ -730,26 +731,29 @@ async fn proxy_node_api(
         }
     }
 
-    let proxied = crate::cluster::cap::proxy_remote_http(
-        &app.cluster.net,
-        &app.stopping,
-        &peer,
-        parts.method.as_str(),
-        &target_path,
-        forwarded_headers,
-        body,
-    )
-    .await
-    .map_err(|err| {
-        let status = match err.code() {
-            Some("EACCES") => StatusCode::FORBIDDEN,
-            Some("ENODEUNREACH") => StatusCode::SERVICE_UNAVAILABLE,
-            Some("EINVAL") => StatusCode::BAD_REQUEST,
-            Some("ETIMEDOUT") => StatusCode::GATEWAY_TIMEOUT,
-            _ => StatusCode::BAD_GATEWAY,
-        };
-        Error::new(status, err.message().to_owned())
-    })?;
+    let proxied = app
+        .cluster
+        .net
+        .proxy_remote_http(
+            &peer,
+            parts.method.as_str(),
+            &target_path,
+            forwarded_headers,
+            body.into_data_stream()
+                .map_err(std::io::Error::other)
+                .boxed(),
+        )
+        .await
+        .map_err(|err| {
+            let status = match err.code() {
+                Some("EACCES") => StatusCode::FORBIDDEN,
+                Some("ENODEUNREACH") => StatusCode::SERVICE_UNAVAILABLE,
+                Some("EINVAL") => StatusCode::BAD_REQUEST,
+                Some("ETIMEDOUT") => StatusCode::GATEWAY_TIMEOUT,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            Error::new(status, err.message().to_owned())
+        })?;
 
     // Never allow a remote node to forge HTTP 401 and wipe the host browser session.
     let status = if proxied.status == StatusCode::UNAUTHORIZED.as_u16() {
@@ -785,7 +789,12 @@ async fn proxy_node_api(
         }
     }
     builder
-        .body(proxied.body)
+        .body(
+            proxied
+                .body
+                .map(axum::body::Body::from_stream)
+                .unwrap_or_default(),
+        )
         .map_err(|e| Error::internal(format!("build proxy response: {e}")))
         .map_err(Into::into)
 }

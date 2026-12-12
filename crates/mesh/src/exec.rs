@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     Error, Result,
-    cluster::net::{FrameReadErr as ReadExecErr, read_json_frame, write_json_frame},
+    net::{FrameReadErr as ReadExecErr, read_json_frame, write_json_frame},
 };
 use mygo_types::{Branch, BranchStatus};
 
@@ -175,10 +175,10 @@ async fn read_exec_frame<T: DeserializeOwned>(
 }
 
 fn wire_error(status: u16, message: String) -> Error {
-    let code = axum::http::StatusCode::from_u16(status)
+    let code = http::StatusCode::from_u16(status)
         .ok()
         .filter(|s| s.is_client_error() || s.is_server_error())
-        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+        .unwrap_or(http::StatusCode::BAD_GATEWAY);
     Error::new(code, message)
 }
 

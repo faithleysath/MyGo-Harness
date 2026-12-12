@@ -5,11 +5,8 @@ use axum::{Router, extract::State, routing::get};
 use serde_json::{Value, json};
 
 use crate::http::ApiResult;
-use crate::{
-    App, Json,
-    cluster::{cap::CapServer, exec::ExecServer, net::MAX_GLOBAL_INFLIGHT_RPC},
-    media,
-};
+use crate::{App, Json, media};
+use mygo_mesh::{Inbound, MAX_GLOBAL_INFLIGHT_RPC};
 use mygo_state::{
     cluster::identity::{current_arch, current_os},
     store::RuntimeSnapshot,
@@ -282,7 +279,7 @@ async fn runtime_snapshot(State(app): State<App>) -> ApiResult<Json<Value>> {
                 "active_drafts": hub.active_drafts,
                 "active_draft_bytes": hub.active_draft_bytes,
                 "remote_relays": remote_relays,
-                "remote_relays_limit": ExecServer::MAX_REMOTE_SSE,
+                "remote_relays_limit": Inbound::MAX_REMOTE_SSE,
                 "lagged_resyncs": hub.lagged_resyncs,
                 "relayed_dedups": hub.relayed_dedups,
             },
@@ -290,9 +287,9 @@ async fn runtime_snapshot(State(app): State<App>) -> ApiResult<Json<Value>> {
                 "outbound_used": outbound_used,
                 "outbound_limit": MAX_GLOBAL_INFLIGHT_RPC,
                 "inbound_cap_used": inbound_cap_used,
-                "inbound_cap_limit": CapServer::MAX_INBOUND,
+                "inbound_cap_limit": Inbound::MAX_CAP,
                 "inbound_exec_used": inbound_exec_used,
-                "inbound_exec_limit": ExecServer::MAX_INBOUND,
+                "inbound_exec_limit": Inbound::MAX_EXEC,
             },
         },
         "mcp": mcp_json,

@@ -228,6 +228,7 @@ pub(super) async fn merge(
             .await?;
         let proof = app.db.merge_input(rev, principal.0.clone()).await?;
         app.cluster
+            .sync
             .ensure_blob_ref(BlobOwnerKind::Revision, rev.as_str(), "", proof.hash())
             .await?;
         *dest = proof.read(&app.db).await?;

@@ -13,7 +13,7 @@ use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 impl SyncEngine {
-    pub(in crate::cluster) fn wake_eager_seed(&self) {
+    pub fn wake_eager_seed(&self) {
         self.seed_changed.notify_one();
     }
 
@@ -172,7 +172,7 @@ impl SyncEngine {
         ))
     }
 
-    pub(crate) async fn hydrate_pending_revision(
+    pub async fn hydrate_pending_revision(
         &self,
         rev: mygo_types::id::RevisionId,
         principal: String,
@@ -219,7 +219,7 @@ impl SyncEngine {
         missing.commit(&self.db, peer, bytes).await
     }
 
-    pub async fn ensure_branch_blobs(&self, bid: BranchId) -> Result<()> {
+    pub(crate) async fn ensure_branch_blobs(&self, bid: BranchId) -> Result<()> {
         // Query and fetch bounded pages. A failed fetch leaves its reference pending for retry.
         let mut after = (0i64, String::new());
         loop {

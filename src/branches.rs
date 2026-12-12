@@ -1,14 +1,12 @@
 use crate::http::ApiResult;
-use crate::{
-    App, Error, Json, Query, Result,
-    cluster::exec::{DeleteGateGuard, WriterTarget},
-};
+use crate::{App, Error, Json, Query, Result};
 use axum::{
     Router,
     extract::{Path, State},
     http::StatusCode,
     routing::get,
 };
+use mygo_mesh::{DeleteGateGuard, WriterTarget};
 use mygo_types::Branch;
 use mygo_types::id::BranchId;
 use serde::Deserialize;
@@ -48,16 +46,24 @@ async fn patch_branch(
         return Err(Error::bad("expected branch settings").into());
     }
     let probe_remote = fields.contains_key("head_message_id");
-    match app.exec.resolve_branch_writer(bid, probe_remote).await? {
+    match app
+        .cluster
+        .exec
+        .resolve_branch_writer(bid, probe_remote)
+        .await?
+    {
         WriterTarget::Remote(peer_id) => Ok(Json(
-            app.exec.patch_branch_remote(&peer_id, bid, fields).await?,
+            app.cluster
+                .exec
+                .patch_branch_remote(&peer_id, bid, fields)
+                .await?,
         )),
         WriterTarget::Local => Ok(Json(app.db.patch_branch_local(bid, fields).await?)),
     }
 }
 
 async fn delete_branch(State(app): State<App>, Path(bid): Path<BranchId>) -> ApiResult<StatusCode> {
-    let delete_gate = app.exec.acquire_delete_gate(bid).await?;
+    let delete_gate = app.cluster.exec.acquire_delete_gate(bid).await?;
     // The SQLite job can outlive its HTTP caller. Keep its grant through commit or rollback.
     app.workers
         .clone()

@@ -1,8 +1,8 @@
 #[cfg(target_os = "macos")]
 use crate::macos;
 use crate::{
-    BIN_NAME, DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, VERSION, cluster, cluster_cli, exec_cli,
-    install, service, style::Style, update, webui_cli,
+    BIN_NAME, DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, VERSION, cluster_cli, exec_cli, install,
+    service, style::Style, update, webui_cli,
 };
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -93,7 +93,7 @@ fn daemon_help() {
         "--cluster-bind <IP:PORT>",
         &format!(
             "Bind the cluster endpoint to this UDP address (default: dual-stack UDP {})",
-            cluster::DEFAULT_P2P_PORT
+            mygo_mesh::DEFAULT_P2P_PORT
         ),
     );
     s.row(

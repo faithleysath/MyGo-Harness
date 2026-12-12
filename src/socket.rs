@@ -22,7 +22,7 @@ use crate::ipc::RuntimeInfo;
 pub fn runtime_route(
     listen: SocketAddr,
     token: Arc<str>,
-    net: Arc<crate::cluster::net::ClusterNet>,
+    net: Arc<mygo_mesh::ClusterNet>,
 ) -> axum::Router {
     axum::Router::new().route(
         RUNTIME_PATH,

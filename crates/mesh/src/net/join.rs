@@ -212,7 +212,7 @@ impl ClusterNet {
         (compact_issuer, out)
     }
 
-    pub(in crate::cluster) async fn request_ticket_admission(
+    pub(crate) async fn request_ticket_admission(
         self: &Arc<Self>,
         ticket: &TicketWire,
     ) -> Result<(PeerInfo, Vec<PeerInfo>, Vec<SignedGovEvent>, OccupiedNames)> {
@@ -271,7 +271,7 @@ impl ClusterNet {
                             Err(e) => {
                                 conn.close(1u32.into(), b"stream open failed");
                                 last_err = Some(Error::new(
-                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                    http::StatusCode::SERVICE_UNAVAILABLE,
                                     format!("join stream open failed: {e}"),
                                 ));
                             }
@@ -281,14 +281,14 @@ impl ClusterNet {
                 Ok(Err(e)) => {
                     self.dns.invalidate(&issuer_stub.domain);
                     last_err = Some(Error::new(
-                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        http::StatusCode::SERVICE_UNAVAILABLE,
                         format!("ticket issuer unreachable: {e}"),
                     ));
                 }
                 Err(_) => {
                     self.dns.invalidate(&issuer_stub.domain);
                     last_err = Some(Error::new(
-                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        http::StatusCode::SERVICE_UNAVAILABLE,
                         "timed out reaching ticket issuer".into(),
                     ));
                 }
@@ -326,7 +326,7 @@ impl ClusterNet {
                 Ok(Err(e)) => {
                     self.dns.invalidate(&bp.domain);
                     last_err = Some(Error::new(
-                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        http::StatusCode::SERVICE_UNAVAILABLE,
                         format!("bootstrap peer unreachable: {e}"),
                     ));
                     continue;
@@ -334,7 +334,7 @@ impl ClusterNet {
                 Err(_) => {
                     self.dns.invalidate(&bp.domain);
                     last_err = Some(Error::new(
-                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        http::StatusCode::SERVICE_UNAVAILABLE,
                         "timed out reaching bootstrap peer".into(),
                     ));
                     continue;
@@ -382,8 +382,8 @@ impl ClusterNet {
             {
                 Ok(ok) => return Ok(ok),
                 Err(err)
-                    if err.0 == axum::http::StatusCode::CONFLICT
-                        || err.0 == axum::http::StatusCode::BAD_REQUEST =>
+                    if err.0 == http::StatusCode::CONFLICT
+                        || err.0 == http::StatusCode::BAD_REQUEST =>
                 {
                     return Err(err);
                 }
@@ -395,7 +395,7 @@ impl ClusterNet {
 
         Err(last_err.unwrap_or_else(|| {
             Error::new(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                http::StatusCode::SERVICE_UNAVAILABLE,
                 "ticket issuer and all bootstrap peers unreachable".into(),
             )
         }))
@@ -437,7 +437,7 @@ impl ClusterNet {
             .await
             .map_err(|_| {
                 Error::new(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    http::StatusCode::SERVICE_UNAVAILABLE,
                     "join handshake timed out".into(),
                 )
             })??;
@@ -468,7 +468,7 @@ impl ClusterNet {
                 conn.close(1u32.into(), b"join rejected");
                 let msg = reason.unwrap_or_else(|| "ticket rejected by issuer".into());
                 if msg.starts_with("proxy:") {
-                    return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg));
+                    return Err(Error::new(http::StatusCode::SERVICE_UNAVAILABLE, msg));
                 }
                 return Err(Error::conflict(msg));
             }
@@ -562,16 +562,16 @@ impl ClusterNet {
                 })))
             }
             Ok(Ok(_)) => Err(Error::new(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                http::StatusCode::SERVICE_UNAVAILABLE,
                 "unexpected admission response".into(),
             )),
-            Ok(Err(e)) => Err(if e.0 == axum::http::StatusCode::BAD_REQUEST {
+            Ok(Err(e)) => Err(if e.0 == http::StatusCode::BAD_REQUEST {
                 Error::conflict(e.1)
             } else {
-                Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, e.1)
+                Error::new(http::StatusCode::SERVICE_UNAVAILABLE, e.1)
             }),
             Err(_) => Err(Error::new(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                http::StatusCode::SERVICE_UNAVAILABLE,
                 "cluster admission timed out".into(),
             )),
         }
@@ -963,7 +963,7 @@ impl ClusterNet {
         let cid = cluster_id.clone();
         let admission = async {
             let hlc_ts = self.db.ticket_admission_hlc(mgen).await?;
-            let admit_ev = crate::cluster::run_crypto(move || {
+            let admit_ev = crate::run_crypto(move || {
                 let enroll_kp = MlDsaKeyPair::from_seed(&ticket.enroll_seed)?;
                 Ok(sign_gov_event_ticket(
                     &enroll_kp,
@@ -985,8 +985,7 @@ impl ClusterNet {
             .await?;
             let event_id = admit_ev.event_id.clone();
             let verified =
-                crate::cluster::verify_events(&self.db, &cluster_id, &root_pk, vec![admit_ev])
-                    .await?;
+                crate::verify_events(&self.db, &cluster_id, &root_pk, vec![admit_ev]).await?;
             let bootstrap_peers = self
                 .collect_bootstrap_peer_infos(MAX_GRANT_BOOTSTRAP_PEERS)
                 .await;
@@ -1018,7 +1017,7 @@ impl ClusterNet {
             Err(err) => {
                 reject(
                     send,
-                    if err.0 == axum::http::StatusCode::CONFLICT {
+                    if err.0 == http::StatusCode::CONFLICT {
                         &err.1
                     } else {
                         "issuer could not admit this peer"

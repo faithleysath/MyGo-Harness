@@ -126,8 +126,8 @@ use crate::service;
 #[cfg(unix)]
 use crate::socket;
 use crate::{
-    DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, DaemonOptions, api, catalog, cluster, docs, observability,
-    system, update, webui,
+    DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, DaemonOptions, api, catalog, docs, observability, system,
+    update, webui,
 };
 use mygo_state::{store, store::Db};
 use std::{fmt, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
@@ -220,8 +220,7 @@ impl tracing::Subscriber for StderrSubscriber {
 pub(crate) struct App {
     pub(crate) engine: Arc<mygo_engine::Engine>,
     pub(crate) db: Db,
-    pub(crate) cluster: Arc<cluster::Cluster>,
-    pub(crate) exec: Arc<cluster::exec::ExecPlane>,
+    pub(crate) cluster: Arc<mygo_mesh::Cluster>,
     pub(crate) client: reqwest::Client,
     pub(crate) mcp: Arc<mygo_mcp::Mcp>,
     pub(crate) discovery: Arc<catalog::Discovery>,
@@ -294,8 +293,7 @@ async fn bind_tcp(listen: Option<SocketAddr>) -> io::Result<tokio::net::TcpListe
 struct StartedDaemon {
     app: App,
     _internal_router: Arc<api::InternalRouter>,
-    _cap_server: Arc<cluster::cap::CapServer>,
-    _exec_server: Arc<cluster::exec::ExecServer>,
+    _inbound: mygo_mesh::Inbound,
     server: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>>,
     signal: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>>,
 }
@@ -329,8 +327,7 @@ async fn serve(
     let StartedDaemon {
         app,
         _internal_router,
-        _cap_server,
-        _exec_server,
+        _inbound,
         server,
         signal,
     } = started;
@@ -399,19 +396,19 @@ async fn start_daemon_components(
             signal.clone(),
             presence.clone(),
             options.cap_ceiling.clone(),
-            cluster::default_node_name,
+            mygo_mesh::default_node_name,
         )?;
         let client = make_client()?;
         let stopping = CancellationToken::new();
         let workers = TaskTracker::new();
-        let cluster = cluster::Cluster::start(
-            cluster::ClusterStart {
+        let cluster = mygo_mesh::Cluster::start(
+            mygo_mesh::ClusterStart {
                 identity,
                 db: db.clone(),
                 streams: streams.clone(),
                 signal,
-                presence: presence.clone(),
-                config: cluster::ClusterConfig {
+                presence,
+                config: mygo_mesh::ClusterConfig {
                     local_only: options.cluster_local,
                     bind_addr: options.cluster_bind,
                     public_addrs: options.cluster_public_addrs,
@@ -422,20 +419,11 @@ async fn start_daemon_components(
             &workers,
         )
         .await?;
-        let exec = cluster::exec::ExecPlane::new(
-            db.clone(),
-            cluster.net.clone(),
-            presence,
-            cluster.sync.clone(),
-            stopping.clone(),
-            workers.clone(),
-        );
-        cluster.net.attach_exec_plane(Arc::downgrade(&exec));
         let native = mygo_host::Environment::new(make_client()?);
         let mcp = mygo_mcp::Mcp::new(
             db.clone(),
             client.clone(),
-            exec.clone(),
+            cluster.exec.clone(),
             workers.clone(),
             stopping.clone(),
             mygo_mcp::Settings {
@@ -464,7 +452,7 @@ async fn start_daemon_components(
             workers.clone(),
             stopping.clone(),
             threads,
-            exec.clone(),
+            cluster.exec.clone(),
         )?;
         let app = App {
             engine,
@@ -473,31 +461,16 @@ async fn start_daemon_components(
             system: Arc::default(),
             db,
             cluster,
-            exec: exec.clone(),
             client,
             streams,
             stopping,
             workers,
         };
         let routes = api::bind_routes(&app, &internal_router);
-        exec.spawn_loops();
-        let cap_server = Arc::new(cluster::cap::CapServer::new(
-            app.cluster.clone(),
-            app.engine.capabilities().clone(),
-        ));
-        app.cluster
-            .net
-            .attach_cap_handler(Arc::downgrade(&cap_server));
-        let exec_server = Arc::new(cluster::exec::ExecServer::new(
-            exec.clone(),
-            app.engine.clone(),
-        ));
-        app.cluster
-            .net
-            .attach_exec_handler(Arc::downgrade(&exec_server));
-        (app, routes, internal_router, cap_server, exec_server)
+        let inbound = app.cluster.attach(&app.engine);
+        (app, routes, internal_router, inbound)
     };
-    let (app, routes, _internal_router, _cap_server, _exec_server) = app;
+    let (app, routes, _internal_router, _inbound) = app;
     app.workers
         .spawn(mygo_mcp::reap_idle(app.db.clone(), app.stopping.clone()));
     app.workers.spawn(maintenance::reap_orphan_blobs(
@@ -575,8 +548,7 @@ async fn start_daemon_components(
     Ok(StartedDaemon {
         app,
         _internal_router,
-        _cap_server,
-        _exec_server,
+        _inbound,
         server,
         signal,
     })

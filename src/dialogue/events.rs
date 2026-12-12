@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::broadcast::error::RecvError;
-use tokio_util::sync::CancellationToken;
+
 fn sse_response(stream: impl Stream<Item = Bytes> + Send + 'static) -> Response {
     let interval = Duration::from_secs(15);
     let frames = futures_util::stream::unfold(
@@ -72,20 +72,6 @@ pub async fn subscribe_global(State(app): State<App>) -> ApiResult<Response> {
     )))
 }
 
-fn launch_relay(app: &App, bid: BranchId) -> (CancellationToken, Option<String>) {
-    let mut runner = app.exec.presence().watch_remote_runner(bid);
-    let peer = runner.borrow_and_update().clone();
-    let cancel = app.stopping.child_token();
-    let exec = app.exec.clone();
-    let hub = app.streams.clone();
-    let initial = peer.clone();
-    let token = cancel.clone();
-    app.workers.spawn(async move {
-        exec.run_event_relay(hub, bid, runner, initial, token).await;
-    });
-    (cancel, peer)
-}
-
 struct SeenSavedMessages {
     order: VecDeque<MessageId>,
     set: HashSet<MessageId>,
@@ -118,17 +104,18 @@ impl SeenSavedMessages {
 }
 
 pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> ApiResult<Response> {
-    let shared = (app.exec.presence().known_peer_count() > 0).then(|| app.clone());
+    let shared =
+        (app.cluster.exec.presence().known_peer_count() > 0).then(|| app.cluster.exec.clone());
     let local = app
         .db
         .open_branch_stream(
             bid,
             false,
-            shared.map(|app| move || launch_relay(&app, bid)),
+            shared.map(|exec| move || exec.launch_relay(bid)),
         )
         .await?;
     let initial_view = local.initial_view().to_owned();
-    let cluster_rx = app.exec.presence().subscribe_cluster_active();
+    let cluster_rx = app.cluster.exec.presence().subscribe_cluster_active();
     enum BranchSsePhase {
         SendReady,
         Solo(tokio::sync::watch::Receiver<bool>),
@@ -182,7 +169,8 @@ pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Api
                     }
                     BranchSsePhase::ActivateCluster => {
                         if !st.local.has_relay() {
-                            st.local.enable_relay(|| launch_relay(&st.app, bid));
+                            st.local
+                                .enable_relay(|| st.app.cluster.exec.launch_relay(bid));
                         }
                         let snap = st.local.take_initial_snapshot();
                         st.phase = BranchSsePhase::Cluster(SeenSavedMessages::new());

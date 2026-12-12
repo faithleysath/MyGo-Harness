@@ -15,7 +15,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::http::ApiResult;
-use crate::{App, Error, Json, Result, cluster::exec::WriterTarget, principal::MediaPrincipal};
+use crate::{App, Error, Json, Result, principal::MediaPrincipal};
+use mygo_mesh::WriterTarget;
 use mygo_state::{
     graph,
     store::{self, TurnInput, TurnReceipt},
@@ -69,9 +70,9 @@ fn read_parent<'de, D: Deserializer<'de>>(
 }
 
 async fn require_local_writer(app: &App, bid: BranchId) -> Result<()> {
-    if app.exec.presence().known_peer_count() > 0
+    if app.cluster.exec.presence().known_peer_count() > 0
         && matches!(
-            app.exec.resolve_branch_writer(bid, true).await?,
+            app.cluster.exec.resolve_branch_writer(bid, true).await?,
             WriterTarget::Remote(_)
         )
     {
@@ -152,8 +153,9 @@ async fn enqueue(
     Json(req): Json<QueueRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let key = idempotency_key(&headers)?;
-    let (created, id) = if app.exec.presence().known_peer_count() > 0
-        && let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, false).await?
+    let (created, id) = if app.cluster.exec.presence().known_peer_count() > 0
+        && let WriterTarget::Remote(peer) =
+            app.cluster.exec.resolve_branch_writer(bid, false).await?
     {
         if principal != mygo_state::store::principal::LOCAL_PRINCIPAL {
             return Err(Error::forbidden(
@@ -161,7 +163,8 @@ async fn enqueue(
             )
             .into());
         }
-        app.exec
+        app.cluster
+            .exec
             .enqueue_remote(&peer, bid, req.content, req.entry_ids, key)
             .await?
     } else {
@@ -275,7 +278,7 @@ async fn merge_route(
     Path(bid): Path<BranchId>,
     Json(req): Json<MergeRequest>,
 ) -> ApiResult<Json<graph::Change>> {
-    if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
+    if let WriterTarget::Remote(peer) = app.cluster.exec.resolve_branch_writer(bid, true).await? {
         return Err(Error::conflict(format!("branch is running on {peer}")).into());
     }
     Ok(Json(

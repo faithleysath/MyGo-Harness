@@ -235,14 +235,9 @@ impl SyncEngine {
             let chunk = data.slice(offset..data.len().min(offset + RPC_BODY_MAX));
             tokio::time::timeout(RPC_WRITE_DEADLINE, async {
                 if offset == 0 {
-                    crate::cluster::net::write_framed_chunks(
-                        send,
-                        header.clone(),
-                        Bytes::new(),
-                        "record",
-                    )
-                    .await
-                    .map_err(|_| Error::internal("record header write failed"))?;
+                    crate::net::write_framed_chunks(send, header.clone(), Bytes::new(), "record")
+                        .await
+                        .map_err(|_| Error::internal("record header write failed"))?;
                 }
                 send.write_all_chunks(&mut [chunk])
                     .await

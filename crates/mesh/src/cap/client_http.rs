@@ -9,10 +9,10 @@ use super::wire::{
 };
 use super::wire::{sleep_deadline, write_chunked_frames};
 use crate::{
-    cluster::net::ClusterNet,
-    cluster::net::{FrameReadErr as ReadFrameErr, PermittedBytes},
+    net::ClusterNet,
+    net::{FrameReadErr as ReadFrameErr, PermittedBytes},
 };
-use axum::body::Bytes;
+use bytes::Bytes;
 use futures_util::StreamExt;
 use iroh::endpoint::{RecvStream, SendStream};
 use mygo_engine::CapabilityContext;

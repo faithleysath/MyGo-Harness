@@ -178,7 +178,7 @@ impl ClusterNet {
                 .needs_admission_proof(nid.clone(), ep.clone())
                 .await?;
         let verified = if needs_proof {
-            Some(crate::cluster::verify_events(&self.db, &cid, &rpk, proof).await?)
+            Some(crate::verify_events(&self.db, &cid, &rpk, proof).await?)
         } else {
             None
         };
@@ -192,7 +192,7 @@ impl ClusterNet {
         label: HandshakeLabel,
         transcript: [u8; 32],
     ) -> Result<TaggedSig> {
-        crate::cluster::run_crypto(self.signer.signing_job(label, transcript)).await
+        crate::run_crypto(self.signer.signing_job(label, transcript)).await
     }
 
     pub(super) async fn verify_transcript(
@@ -201,10 +201,7 @@ impl ClusterNet {
         transcript: [u8; 32],
         sig: TaggedSig,
     ) -> Result<()> {
-        crate::cluster::run_crypto(move || {
-            Ok(verify_tagged(&key, label.bytes(), &transcript, &sig)?)
-        })
-        .await
+        crate::run_crypto(move || Ok(verify_tagged(&key, label.bytes(), &transcript, &sig)?)).await
     }
 
     pub(super) async fn authenticate_outbound(

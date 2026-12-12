@@ -5,7 +5,7 @@ use super::{
     AuxConnMap, AuxKind, AuxLockMap, AuxPeerEntry, CLUSTER_ALPN, ClusterNet, DIAL_TIMEOUT,
     DialGuard, HANDSHAKE_TIMEOUT, PeerEntry, RECONNECT_INTERVAL,
 };
-use crate::{Error, Result, cluster::DEFAULT_P2P_PORT};
+use crate::{DEFAULT_P2P_PORT, Error, Result};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, TransportAddr,
     endpoint::{Connection, RecvStream, SendStream},
@@ -21,7 +21,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 impl ClusterNet {
-    pub fn direct_peer_ids(&self, exclude: Option<&str>) -> Vec<String> {
+    pub(crate) fn direct_peer_ids(&self, exclude: Option<&str>) -> Vec<String> {
         let current_gen = self.membership_gen();
         let peers = self.peers.lock().unwrap();
         let mut ids: Vec<String> = peers
@@ -51,7 +51,7 @@ impl ClusterNet {
             .map(f)
     }
 
-    pub fn peer_direct_rtt(&self, node_id: &str) -> Option<f64> {
+    pub(crate) fn peer_direct_rtt(&self, node_id: &str) -> Option<f64> {
         self.with_active_peer(node_id, |e| conn_direct_rtt_ms(&e.conn))
             .flatten()
     }
@@ -71,17 +71,17 @@ impl ClusterNet {
         self.with_active_peer(node_id, |e| e.conn.remote_id().to_string())
     }
 
-    pub fn peer_direct_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
+    pub(crate) fn peer_direct_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
         self.with_active_peer(node_id, |e| conn_direct_remote_addr(&e.conn))
             .flatten()
     }
 
-    pub fn peer_global_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
+    pub(crate) fn peer_global_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
         self.with_active_peer(node_id, |e| conn_global_remote_addr(&e.conn))
             .flatten()
     }
 
-    pub fn update_peer_helpers(
+    pub(crate) fn update_peer_helpers(
         &self,
         helper_node_id: &str,
         direct_iroh_peers: Vec<String>,
@@ -149,11 +149,11 @@ impl ClusterNet {
 }
 
 impl ClusterNet {
-    pub fn take_connected_peers(&self) -> Vec<String> {
+    pub(crate) fn take_connected_peers(&self) -> Vec<String> {
         self.connected_peers.lock().unwrap().peers.drain().collect()
     }
 
-    pub async fn wait_peer_connected(&self) {
+    pub(crate) async fn wait_peer_connected(&self) {
         self.connect_notify.notified().await;
     }
 
@@ -171,11 +171,11 @@ impl ClusterNet {
         ids
     }
 
-    pub fn is_peer_online(&self, node_id: &str) -> bool {
+    pub(crate) fn is_peer_online(&self, node_id: &str) -> bool {
         self.with_active_peer(node_id, |_| ()).is_some()
     }
 
-    pub fn get_connection(&self, node_id: &str, current_gen: i64) -> Option<Connection> {
+    pub(crate) fn get_connection(&self, node_id: &str, current_gen: i64) -> Option<Connection> {
         let peers = self.peers.lock().unwrap();
         if self.membership_gen() != current_gen {
             return None;
@@ -210,13 +210,13 @@ impl ClusterNet {
         }
     }
 
-    pub fn wake_dialer(&self) {
+    pub(crate) fn wake_dialer(&self) {
         if self.endpoint().is_some() {
             self.dial_wake.notify_one();
         }
     }
 
-    pub fn switch_membership(
+    pub(crate) fn switch_membership(
         &self,
         new_gen: i64,
         cluster_id: String,
@@ -257,7 +257,7 @@ impl ClusterNet {
         self.dial_wake.notify_one();
     }
 
-    pub fn disconnect_peer(&self, node_id: &str) {
+    pub(crate) fn disconnect_peer(&self, node_id: &str) {
         let ep = if let Some(entry) = self.peers.lock().unwrap().remove(node_id) {
             let ep = entry.conn.remote_id();
             entry.conn.close(3u32.into(), b"peer removed");
@@ -268,7 +268,7 @@ impl ClusterNet {
         self.notify_peer_offline(node_id, ep);
     }
 
-    pub fn disconnect_all_peers(&self, reason: &[u8]) {
+    pub(crate) fn disconnect_all_peers(&self, reason: &[u8]) {
         let entries: Vec<(String, PeerEntry)> = self.peers.lock().unwrap().drain().collect();
         for (nid, entry) in entries {
             let ep = entry.conn.remote_id();
@@ -516,13 +516,13 @@ impl ClusterNet {
         }
     }
 
-    pub fn evict_exec_conn(&self, node_id: &str, conn: &Connection) {
+    pub(crate) fn evict_exec_conn(&self, node_id: &str, conn: &Connection) {
         self.evict_aux_conn(AuxKind::Exec, node_id, conn);
     }
 
     // Reacquisition is confined to CAP stream opening: no application bytes
     // have been sent. Once these halves are returned the caller owns delivery.
-    pub(in crate::cluster) async fn open_aux_stream(
+    pub(crate) async fn open_aux_stream(
         self: &Arc<Self>,
         kind: AuxKind,
         peer: &PeerInfo,

@@ -1,11 +1,15 @@
-pub mod api;
-pub mod cap;
-pub mod exec;
-pub mod net;
-pub mod sync;
+mod cap;
+mod exec;
+mod net;
+mod sync;
+
+pub use cap::{ProxiedHttpResponse, ProxyBody};
+pub use exec::{DeleteGateGuard, ExecPlane, WriterTarget};
+pub use net::{ClusterNet, MAX_GLOBAL_INFLIGHT_RPC};
+pub use sync::{SyncEngine, SyncSummary};
 
 pub const DEFAULT_P2P_PORT: u16 = 26947;
-pub const DEFAULT_P2P_PORT_ATTEMPTS: u16 = 50;
+const DEFAULT_P2P_PORT_ATTEMPTS: u16 = 50;
 
 use mygo_engine::LocalNodePolicy;
 use mygo_events::Hub;
@@ -31,7 +35,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, Semaphor
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
-use crate::{Error, Result, cluster::net::ActiveTicket};
+use mygo_state::store::{Error, Result};
 use mygo_state::{
     cluster::gov::{
         LocalAdminVaultRecord, TicketWire, decode_admin_request, decode_identity_export,
@@ -43,6 +47,7 @@ use mygo_trust::crypto::{
     MlDsaKeyPair, RootKeyPair, create_admin_vault, generate_random_32, generate_ticket_id,
     is_valid_admin_key_id, is_valid_cluster_id, is_valid_node_id, validate_admin_passphrase,
 };
+use net::ActiveTicket;
 
 const DEFAULT_TICKET_TTL_SECS: i64 = 600;
 const MIN_TICKET_TTL_SECS: i64 = 30;
@@ -227,8 +232,22 @@ pub struct Cluster {
     db: Db,
     workers: TaskTracker,
     join_gate: Arc<AsyncMutex<()>>,
-    pub net: Arc<net::ClusterNet>,
-    pub sync: Arc<sync::SyncEngine>,
+    pub net: Arc<ClusterNet>,
+    pub sync: Arc<SyncEngine>,
+    pub exec: Arc<ExecPlane>,
+}
+
+// The daemon owns these services. The network only holds weak references back to them.
+#[must_use = "dropping the services detaches incoming capability and execution requests"]
+pub struct Inbound {
+    _cap: Arc<cap::CapServer>,
+    _exec: Arc<exec::ExecServer>,
+}
+
+impl Inbound {
+    pub const MAX_CAP: usize = cap::CapServer::MAX_INBOUND;
+    pub const MAX_EXEC: usize = exec::ExecServer::MAX_INBOUND;
+    pub const MAX_REMOTE_SSE: usize = exec::ExecServer::MAX_REMOTE_SSE;
 }
 
 // Keep remote proofs and handshakes from filling Tokio's blocking pool. Hold the
@@ -264,7 +283,7 @@ async fn verify_events(
     run_crypto(move || batch.verify()).await
 }
 
-pub(crate) fn default_node_name() -> String {
+pub fn default_node_name() -> String {
     let raw = std::env::var("MYGO_NODE_NAME")
         .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())
@@ -300,20 +319,20 @@ impl Cluster {
             node_id: local.node_id.clone(),
             ceiling: start.cap_ceiling,
         });
-        let net = net::ClusterNet::new(
+        let net = ClusterNet::new(
             start.db.clone(),
             start.identity,
             policy.clone(),
             start.config,
             start.signal.clone(),
-            start.presence,
+            start.presence.clone(),
             start.stopping.clone(),
         );
-        let sync = sync::SyncEngine::new(
+        let sync = SyncEngine::new(
             start.db.clone(),
             start.streams,
             net.clone(),
-            start.signal.clone(),
+            start.signal,
             policy.clone(),
         );
         let handler: Arc<dyn net::SyncHandler> = sync.clone();
@@ -321,7 +340,16 @@ impl Cluster {
         if bind_on_start {
             net.ensure_endpoint().await?;
         }
-        sync.spawn_loops(start.stopping.clone(), workers);
+        let exec = ExecPlane::new(
+            start.db.clone(),
+            net.clone(),
+            start.presence,
+            sync.clone(),
+            start.stopping.clone(),
+            workers.clone(),
+        );
+        net.attach_exec_plane(Arc::downgrade(&exec));
+        sync.spawn_loops(start.stopping, workers);
         Ok(Arc::new(Self {
             local: policy,
             db: start.db,
@@ -329,10 +357,26 @@ impl Cluster {
             join_gate: Arc::new(AsyncMutex::new(())),
             net,
             sync,
+            exec,
         }))
     }
 
-    pub(crate) async fn list_nodes(&self) -> Result<Vec<serde_json::Value>> {
+    pub fn attach(self: &Arc<Self>, engine: &Arc<mygo_engine::Engine>) -> Inbound {
+        self.exec.spawn_loops();
+        let cap = Arc::new(cap::CapServer::new(
+            self.clone(),
+            engine.capabilities().clone(),
+        ));
+        let exec = Arc::new(exec::ExecServer::new(self.exec.clone(), engine.clone()));
+        self.net.attach_cap_handler(Arc::downgrade(&cap));
+        self.net.attach_exec_handler(Arc::downgrade(&exec));
+        Inbound {
+            _cap: cap,
+            _exec: exec,
+        }
+    }
+
+    async fn list_nodes(&self) -> Result<Vec<serde_json::Value>> {
         let nodes = self.db.list_cluster_nodes().await?;
         Ok(nodes
             .into_iter()
@@ -1008,19 +1052,9 @@ impl Cluster {
             .await
             .map_err(|e| Error::internal(format!("leave task aborted: {e}")))?
     }
-
-    pub async fn ensure_blob_ref(
-        &self,
-        kind: BlobOwnerKind,
-        owner: &str,
-        slot: &str,
-        hash: [u8; 32],
-    ) -> Result<()> {
-        self.sync.ensure_blob_ref(kind, owner, slot, hash).await
-    }
 }
 
-impl mygo_engine::Attachments for sync::SyncEngine {
+impl mygo_engine::Attachments for SyncEngine {
     fn ensure_blob_ref<'a>(
         &'a self,
         kind: BlobOwnerKind,

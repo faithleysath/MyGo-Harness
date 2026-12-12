@@ -13,10 +13,7 @@ use super::{
     MAX_EXEC_BYTE_PERMITS, MAX_GLOBAL_INBOUND_EXEC, MAX_PEER_INBOUND_EXEC,
     MAX_PEER_REMOTE_SSE_SUBS, MAX_REMOTE_SSE_SUBS, RunClaim, read_exec_frame, write_exec_frame,
 };
-use crate::{
-    Error, Result,
-    cluster::{InboundLimit, net::FrameReadErr as ReadExecErr},
-};
+use crate::{Error, InboundLimit, Result, net::FrameReadErr as ReadExecErr};
 use mygo_types::Branch;
 
 pub struct ExecServer {

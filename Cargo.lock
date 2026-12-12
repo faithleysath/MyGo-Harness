@@ -1771,20 +1771,18 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "getrandom 0.4.3",
- "iroh",
  "mygo-base",
  "mygo-build-tools",
  "mygo-engine",
  "mygo-events",
  "mygo-host",
  "mygo-mcp",
- "mygo-netpath",
+ "mygo-mesh",
  "mygo-sandbox",
  "mygo-state",
  "mygo-tools",
  "mygo-trust",
  "mygo-types",
- "postcard",
  "reqwest",
  "rustix",
  "rustls",
@@ -1841,6 +1839,34 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "mygo-mesh"
+version = "0.2.1"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
+ "iroh",
+ "mygo-base",
+ "mygo-engine",
+ "mygo-events",
+ "mygo-host",
+ "mygo-mcp",
+ "mygo-netpath",
+ "mygo-state",
+ "mygo-tools",
+ "mygo-trust",
+ "mygo-types",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]

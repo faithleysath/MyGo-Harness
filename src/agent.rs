@@ -64,7 +64,8 @@ pub async fn pause(
         return Err(Error::forbidden("exec.control required").into());
     }
     Ok(Json(
-        app.exec
+        app.cluster
+            .exec
             .pause_run(bid, matches!(q.mode, PauseMode::Hard))
             .await?,
     ))

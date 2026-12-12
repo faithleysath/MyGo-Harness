@@ -28,14 +28,16 @@ async fn list_tasks(
     Path(bid): Path<BranchId>,
     Query(q): Query<ListTasksQuery>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(app.exec.list_tasks(bid, q.include_output).await?))
+    Ok(Json(
+        app.cluster.exec.list_tasks(bid, q.include_output).await?,
+    ))
 }
 
 async fn get_task(
     State(app): State<App>,
     Path((bid, tid)): Path<(BranchId, String)>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(app.exec.get_task(bid, tid).await?))
+    Ok(Json(app.cluster.exec.get_task(bid, tid).await?))
 }
 
 async fn kill_task(
@@ -45,5 +47,5 @@ async fn kill_task(
     if !crate::delegation::current()?.can_exec_control {
         return Err(Error::forbidden("exec.control required").into());
     }
-    Ok(Json(app.exec.kill_task(bid, tid).await?))
+    Ok(Json(app.cluster.exec.kill_task(bid, tid).await?))
 }

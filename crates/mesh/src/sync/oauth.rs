@@ -1,4 +1,4 @@
-use crate::{Error, Result, cluster::sync::SyncEngine};
+use crate::{Error, Result, sync::SyncEngine};
 use mygo_mcp::oauth::{OAuthRefreshOutcome, OAuthRefreshStatus, refresh_shared};
 use mygo_state::store::mcp::oauth::RefreshCoordination;
 use mygo_state::{
@@ -99,7 +99,7 @@ pub(super) async fn handle_refresh_rpc(
     Ok(coord)
 }
 
-pub(in crate::cluster) async fn coordinate_refresh(
+pub(crate) async fn coordinate_refresh(
     sync: &SyncEngine,
     server_id: McpServerId,
     generation: &str,

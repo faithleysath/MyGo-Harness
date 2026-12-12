@@ -13,5 +13,5 @@ pub struct RuntimeInfo {
 }
 
 fn default_p2p_port() -> u16 {
-    crate::cluster::DEFAULT_P2P_PORT
+    mygo_mesh::DEFAULT_P2P_PORT
 }

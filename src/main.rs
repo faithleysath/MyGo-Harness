@@ -4,7 +4,9 @@ mod agent;
 mod api;
 mod calls;
 mod catalog;
-mod cluster;
+mod cluster {
+    pub mod api;
+}
 mod cluster_cli;
 mod daemon;
 mod delegation;

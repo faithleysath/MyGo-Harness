@@ -1,9 +1,6 @@
 use super::{CAP_ALPN, CLUSTER_ALPN, ClusterNet, EXEC_ALPN, JOIN_ALPN, RPC_BYTE_UNIT};
-use crate::{
-    Error, Result,
-    cluster::{DEFAULT_P2P_PORT, DEFAULT_P2P_PORT_ATTEMPTS},
-};
-use axum::body::Bytes;
+use crate::{DEFAULT_P2P_PORT, DEFAULT_P2P_PORT_ATTEMPTS, Error, Result};
+use bytes::Bytes;
 use iroh::{
     Endpoint, RelayMode,
     endpoint::{BindOpts, IdleTimeout, QuicTransportConfig, RecvStream, SendStream, presets},
@@ -20,7 +17,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(in crate::cluster) async fn write_framed_chunks(
+pub(crate) async fn write_framed_chunks(
     send: &mut SendStream,
     header: Bytes,
     body: Bytes,
@@ -43,7 +40,7 @@ pub(in crate::cluster) async fn write_framed_chunks(
         .map_err(|e| format!("{label} stream write failed: {e}"))
 }
 
-pub async fn write_frame_timed(
+pub(crate) async fn write_frame_timed(
     send: &mut SendStream,
     header: Bytes,
     body: Option<Bytes>,
@@ -72,11 +69,11 @@ pub struct PermittedBytes {
 }
 
 impl PermittedBytes {
-    pub fn into_parts(self) -> (Vec<u8>, Option<OwnedSemaphorePermit>) {
+    pub(crate) fn into_parts(self) -> (Vec<u8>, Option<OwnedSemaphorePermit>) {
         (self.bytes, self._permit)
     }
 
-    pub fn into_vec(self) -> Vec<u8> {
+    pub(crate) fn into_vec(self) -> Vec<u8> {
         self.bytes
     }
 }
@@ -94,7 +91,7 @@ pub struct FramePermits {
     _body: Option<OwnedSemaphorePermit>,
 }
 
-pub async fn write_json_frame(
+pub(crate) async fn write_json_frame(
     send: &mut SendStream,
     header: &impl Serialize,
     body: Option<Bytes>,
@@ -145,7 +142,7 @@ async fn read_frame_section(
     Ok((buf, Some(permit)))
 }
 
-pub async fn read_json_frame<T: serde::de::DeserializeOwned>(
+pub(crate) async fn read_json_frame<T: serde::de::DeserializeOwned>(
     recv: &mut RecvStream,
     max_header: usize,
     max_body: usize,
@@ -179,7 +176,7 @@ pub async fn read_json_frame<T: serde::de::DeserializeOwned>(
     ))
 }
 
-pub async fn read_frame_bounded(
+pub(crate) async fn read_frame_bounded(
     recv: &mut RecvStream,
     max_header: usize,
     max_body: usize,
@@ -325,7 +322,7 @@ impl ClusterNet {
         Ok((ep, Vec::new()))
     }
 
-    pub(in crate::cluster) async fn ensure_endpoint(self: &Arc<Self>) -> Result<&Endpoint> {
+    pub(crate) async fn ensure_endpoint(self: &Arc<Self>) -> Result<&Endpoint> {
         let mut starting_loops = None;
         let init = self.endpoint.get_or_try_init(|| async {
             let (endpoint, restored) = self.bind_endpoint().await?;

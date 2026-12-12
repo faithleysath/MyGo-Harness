@@ -4,12 +4,13 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use mygo_mesh::WriterTarget;
 use mygo_types::id::{BranchId, InboxId};
 use serde::Deserialize;
 
 use crate::branches::{check_limit, default_limit};
 use crate::http::ApiResult;
-use crate::{App, Query, cluster::exec::WriterTarget};
+use crate::{App, Query};
 use mygo_state::store::InboxStatus;
 
 #[derive(Deserialize)]
@@ -51,8 +52,8 @@ pub(super) async fn withdraw(
     State(app): State<App>,
     Path((bid, id)): Path<(BranchId, InboxId)>,
 ) -> ApiResult<StatusCode> {
-    match app.exec.resolve_branch_writer(bid, true).await? {
-        WriterTarget::Remote(peer) => app.exec.withdraw_remote(&peer, bid, id).await?,
+    match app.cluster.exec.resolve_branch_writer(bid, true).await? {
+        WriterTarget::Remote(peer) => app.cluster.exec.withdraw_remote(&peer, bid, id).await?,
         WriterTarget::Local => app.db.withdraw_local(bid, id).await?,
     }
     Ok(StatusCode::NO_CONTENT)

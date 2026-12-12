@@ -1,8 +1,8 @@
 mod control;
 pub(super) use control::{PeerStream, SyncHandler, write_sync_request};
 mod transport;
-pub(in crate::cluster) use transport::write_framed_chunks;
-pub use transport::{
+pub(crate) use transport::write_framed_chunks;
+pub(crate) use transport::{
     FrameReadErr, PermittedBytes, read_frame_bounded, read_json_frame, write_frame_timed,
     write_json_frame,
 };
@@ -38,11 +38,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Result,
-    cluster::DEFAULT_P2P_PORT,
-    cluster::WeakMap,
-    cluster::cap::CapServer,
-    cluster::exec::{ExecPlane, ExecServer},
+    DEFAULT_P2P_PORT, Error, Result, WeakMap,
+    cap::CapServer,
+    exec::{ExecPlane, ExecServer},
 };
 use mygo_state::{
     cluster::ClusterSignal,
@@ -178,11 +176,11 @@ pub struct ClusterNet {
     secret_key: SecretKey,
     signer: HandshakeSigner,
     local_iroh_id: String,
-    config: crate::cluster::ClusterConfig,
+    config: crate::ClusterConfig,
     auth: Mutex<NetAuthState>,
     active_tickets: Mutex<HashMap<String, ActiveTicket>>,
     membership_gen_fast: AtomicI64,
-    pub(super) local: Arc<crate::cluster::LocalNodePolicy>,
+    pub(super) local: Arc<crate::LocalNodePolicy>,
     relay_hub: Arc<PeerRelayHub>,
     punch_hub: Arc<Nat4DirectHub>,
     portmap_lease: Mutex<Option<PortMapLease>>,
@@ -212,7 +210,7 @@ pub struct ClusterNet {
     dial_wake: Notify,
     signal: Arc<ClusterSignal>,
     presence: Arc<PresenceState>,
-    stopping: CancellationToken,
+    pub(super) stopping: CancellationToken,
     tasks: TaskTracker,
     global_rpc_sem: Arc<Semaphore>,
     peer_rpc_sems: WeakMap<String, Semaphore>,
@@ -231,15 +229,15 @@ impl Drop for DialGuard {
 }
 
 impl ClusterNet {
-    pub fn new(
+    pub(crate) fn new(
         db: Db,
         NetworkIdentity {
             local,
             transport: secret_key,
             signer,
         }: NetworkIdentity,
-        policy: Arc<crate::cluster::LocalNodePolicy>,
-        config: crate::cluster::ClusterConfig,
+        policy: Arc<crate::LocalNodePolicy>,
+        config: crate::ClusterConfig,
         signal: Arc<ClusterSignal>,
         presence: Arc<PresenceState>,
         stopping: CancellationToken,
@@ -309,19 +307,23 @@ impl ClusterNet {
         *self.handler.lock().unwrap() = Some(handler);
     }
 
-    pub fn attach_cap_handler(&self, handler: Weak<CapServer>) {
+    pub(crate) fn attach_cap_handler(&self, handler: Weak<CapServer>) {
         *self.cap_handler.lock().unwrap() = Some(handler);
     }
 
-    pub fn attach_exec_handler(&self, handler: Weak<ExecServer>) {
+    pub(crate) fn attach_exec_handler(&self, handler: Weak<ExecServer>) {
         *self.exec_handler.lock().unwrap() = Some(handler);
     }
 
-    pub fn attach_exec_plane(&self, plane: Weak<ExecPlane>) {
+    pub(crate) fn attach_exec_plane(&self, plane: Weak<ExecPlane>) {
         *self.exec_plane.lock().unwrap() = Some(plane);
     }
 
-    pub fn endpoint_addr(&self) -> EndpointAddr {
+    pub fn endpoint_addrs(&self) -> Vec<String> {
+        mygo_state::cluster::identity::encode_endpoint_addrs(&self.endpoint_addr())
+    }
+
+    pub(super) fn endpoint_addr(&self) -> EndpointAddr {
         self.endpoint().map_or_else(
             || EndpointAddr::new(self.secret_key.public()),
             Endpoint::addr,
@@ -370,7 +372,7 @@ impl ClusterNet {
         out.into_iter().map(|s| s.to_string()).collect()
     }
 
-    pub fn register_active_ticket(&self, ticket: ActiveTicket) -> Result<()> {
+    pub(crate) fn register_active_ticket(&self, ticket: ActiveTicket) -> Result<()> {
         let now = mygo_base::utc::now_ms();
         let mut map = self.active_tickets.lock().unwrap();
         map.retain(|_, t| t.ticket_expires_at > now);
@@ -392,7 +394,7 @@ impl ClusterNet {
         self.config.local_only
     }
 
-    pub fn membership_gen(&self) -> i64 {
+    pub(crate) fn membership_gen(&self) -> i64 {
         self.membership_gen_fast.load(Ordering::Acquire)
     }
 
@@ -406,16 +408,16 @@ impl ClusterNet {
         )
     }
 
-    pub fn rpc_byte_budget(&self) -> &Arc<Semaphore> {
+    pub(crate) fn rpc_byte_budget(&self) -> &Arc<Semaphore> {
         &self.rpc_byte_budget
     }
 
-    pub fn peer_rpc_sem(&self, node_id: &str) -> Arc<Semaphore> {
+    pub(crate) fn peer_rpc_sem(&self, node_id: &str) -> Arc<Semaphore> {
         self.peer_rpc_sems
             .get_or_insert_with(node_id, || Semaphore::new(MAX_PEER_INFLIGHT_RPC))
     }
 
-    pub async fn shutdown(&self) {
+    pub(crate) async fn shutdown(&self) {
         self.stopping.cancel();
         self.auth.lock().unwrap().gen_cancel.cancel();
         self.active_tickets.lock().unwrap().clear();

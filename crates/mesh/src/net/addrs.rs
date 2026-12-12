@@ -53,7 +53,7 @@ impl ClusterNet {
         }
     }
 
-    pub async fn record_observed_addr(&self, raw: Option<&str>) {
+    pub(crate) async fn record_observed_addr(&self, raw: Option<&str>) {
         let Some(raw) = raw else {
             return;
         };

@@ -221,7 +221,7 @@ fn direct_parent_pid() -> io::Result<u32> {
 pub fn publish_runtime(
     listen: SocketAddr,
     token: Arc<str>,
-    net: Arc<crate::cluster::net::ClusterNet>,
+    net: Arc<mygo_mesh::ClusterNet>,
     stopping: CancellationToken,
     workers: TaskTracker,
 ) -> io::Result<Option<oneshot::Receiver<()>>> {

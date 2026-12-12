@@ -440,6 +440,7 @@ async fn snapshot_file(
         .await?;
     if !present {
         app.cluster
+            .sync
             .ensure_blob_ref(
                 BlobOwnerKind::Snapshot,
                 id.as_str(),

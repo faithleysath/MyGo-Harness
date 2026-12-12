@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::body::Bytes;
+use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -14,13 +14,10 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    Error, Result,
-    cluster::{
-        WeakMap,
-        net::{
-            ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
-            RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
-        },
+    Error, Result, WeakMap,
+    net::{
+        ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
+        RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
     },
 };
 use mygo_mcp::oauth::{OAuthRefreshOutcome, OAuthRefreshStatus};
@@ -214,9 +211,9 @@ pub struct PeerSyncStats {
 }
 
 pub struct SyncEngine {
-    local: Arc<crate::cluster::LocalNodePolicy>,
+    local: Arc<crate::LocalNodePolicy>,
     db: Db,
-    streams: Hub,
+    pub(super) streams: Hub,
     net: Arc<ClusterNet>,
     signal: Arc<ClusterSignal>,
     gov_locks: WeakMap<String, AsyncMutex<()>>,
@@ -241,12 +238,12 @@ pub struct SyncEngine {
 }
 
 impl SyncEngine {
-    pub fn new(
+    pub(crate) fn new(
         db: Db,
         streams: Hub,
         net: Arc<ClusterNet>,
         signal: Arc<ClusterSignal>,
-        local: Arc<crate::cluster::LocalNodePolicy>,
+        local: Arc<crate::LocalNodePolicy>,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
@@ -304,7 +301,7 @@ impl SyncEngine {
             .get_or_insert_with(&server_id, || AsyncMutex::new(()))
     }
 
-    pub fn on_membership_switched(&self) {
+    pub(crate) fn on_membership_switched(&self) {
         let mut st = self.inbound.lock().unwrap();
         st.gov_peers.clear();
         st.gov_fifo.clear();
@@ -370,7 +367,11 @@ impl SyncEngine {
         }
     }
 
-    pub fn spawn_loops(self: &Arc<Self>, stopping: CancellationToken, workers: &TaskTracker) {
+    pub(crate) fn spawn_loops(
+        self: &Arc<Self>,
+        stopping: CancellationToken,
+        workers: &TaskTracker,
+    ) {
         workers.spawn(Arc::clone(self).maintain_eager_seed(stopping.clone()));
         workers.spawn(
             stopping
@@ -652,7 +653,7 @@ impl SyncEngine {
                 .open_bi()
                 .await
                 .map_err(|e| Error::internal(format!("open RPC stream failed: {e}")))?;
-            crate::cluster::net::write_sync_request(&mut send, req_bytes).await?;
+            crate::net::write_sync_request(&mut send, req_bytes).await?;
             let frame =
                 read_frame_bounded(&mut recv, header_limit, body_limit, &byte_budget, timeout)
                     .await?;
@@ -685,8 +686,8 @@ impl SyncEngine {
         }
     }
 
-    async fn handle_rpc(self: Arc<Self>, stream: crate::cluster::net::PeerStream) {
-        let crate::cluster::net::PeerStream {
+    async fn handle_rpc(self: Arc<Self>, stream: crate::net::PeerStream) {
+        let crate::net::PeerStream {
             from_peer,
             mut send,
             mut recv,
@@ -1038,7 +1039,7 @@ impl SyncEngine {
         Ok(())
     }
 
-    pub async fn broadcast_peers(&self) {
+    pub(crate) async fn broadcast_peers(&self) {
         let peers = self.net.online_peer_ids();
         stream::iter(peers)
             .for_each_concurrent(4, |peer| async move {
@@ -1047,7 +1048,7 @@ impl SyncEngine {
             .await;
     }
 
-    pub async fn broadcast_dirty(
+    pub(crate) async fn broadcast_dirty(
         &self,
         gov: bool,
         catalog: bool,
@@ -1130,7 +1131,11 @@ impl SyncEngine {
         result
     }
 
-    pub async fn pull_gov_from_peer(&self, peer_id: &str, expected_mgen: i64) -> Result<usize> {
+    pub(crate) async fn pull_gov_from_peer(
+        &self,
+        peer_id: &str,
+        expected_mgen: i64,
+    ) -> Result<usize> {
         let lock = self
             .gov_locks
             .get_or_insert_with(peer_id, || AsyncMutex::new(()));
@@ -1405,10 +1410,10 @@ impl SyncEngine {
     }
 }
 
-impl crate::cluster::net::SyncHandler for SyncEngine {
+impl crate::net::SyncHandler for SyncEngine {
     fn handle(
         self: Arc<Self>,
-        stream: crate::cluster::net::PeerStream,
+        stream: crate::net::PeerStream,
     ) -> futures_util::future::BoxFuture<'static, ()> {
         Box::pin(self.handle_rpc(stream))
     }
