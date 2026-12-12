@@ -5,7 +5,7 @@ use super::auth::{
 use super::report::{conn_direct_remote_addr, conn_global_remote_addr, conn_selected_rtt_ms};
 use super::{
     ADMISSION_MAX_BYTES, CLUSTER_WIRE_VERSION, ClusterNet, DIAL_TIMEOUT, HANDSHAKE_MAX_BYTES,
-    HANDSHAKE_TIMEOUT, JOIN_ALPN, control,
+    HANDSHAKE_TIMEOUT, Handshake, JOIN_ALPN, control, state::BootstrapPath,
 };
 use crate::{
     Error, Result,
@@ -32,6 +32,25 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+fn encode_admission(
+    gov_events: Vec<SignedGovEvent>,
+    occupied: OccupiedNames,
+    bootstrap_peers: Vec<PeerInfo>,
+) -> Result<Vec<u8>> {
+    let reply = AuthMsg::JoinAdmission {
+        ok: true,
+        reason: None,
+        gov_events,
+        occupied: Some(occupied),
+        bootstrap_peers,
+    };
+    let frame = encode_auth(&reply)?;
+    if frame.len() - 4 > ADMISSION_MAX_BYTES {
+        return Err(Error::conflict("admission reply exceeds frame budget"));
+    }
+    Ok(frame)
+}
 
 impl ClusterNet {
     fn compact_addrs_for_ticket(
@@ -106,7 +125,8 @@ impl ClusterNet {
         let current_gen = self.membership_gen();
         let known_witnesses: HashSet<String> =
             self.known_public_witness_peers.lock().unwrap().clone();
-        let online_snapshot: HashMap<String, (Option<SocketAddr>, Option<SocketAddr>, f64)> = {
+        let local_only = self.config.local_only;
+        let online_snapshot: HashMap<String, BootstrapPath> = {
             let peers = self.peers.lock().unwrap();
             peers
                 .iter()
@@ -118,11 +138,14 @@ impl ClusterNet {
                 .map(|(nid, e)| {
                     (
                         nid.clone(),
-                        (
-                            conn_global_remote_addr(&e.conn),
-                            conn_direct_remote_addr(&e.conn),
-                            conn_selected_rtt_ms(&e.conn),
-                        ),
+                        BootstrapPath {
+                            addr: if local_only {
+                                conn_direct_remote_addr(&e.conn)
+                            } else {
+                                conn_global_remote_addr(&e.conn)
+                            },
+                            rtt_ms: conn_selected_rtt_ms(&e.conn),
+                        },
                     )
                 })
                 .collect()
@@ -130,21 +153,12 @@ impl ClusterNet {
         if online_snapshot.is_empty() {
             return Vec::new();
         }
-        let local_only = self.config.local_only;
-        let Ok(rows) = self
-            .db
-            .bootstrap_candidates(online_snapshot.keys().cloned().collect())
-            .await
-        else {
+        let Ok(rows) = self.db.bootstrap_candidates(online_snapshot).await else {
             return Vec::new();
         };
         let mut ranked: Vec<(u8, f64, PeerInfo)> = Vec::new();
-        for (mut p, allow_relay) in rows {
-            let Some(&(live_global, live_direct, rtt_ms)) = online_snapshot.get(&p.node_id) else {
-                continue;
-            };
-            let live_addr = if local_only { live_direct } else { live_global };
-            let compact = Self::compact_addrs_for_ticket(&p.addrs, live_addr, false, local_only);
+        for (mut p, allow_relay, path) in rows {
+            let compact = Self::compact_addrs_for_ticket(&p.addrs, path.addr, false, local_only);
             let has_direct_reach = !p.domain.is_empty() || !compact.is_empty();
             if !has_direct_reach {
                 continue;
@@ -163,7 +177,7 @@ impl ClusterNet {
                 (true, false) => 2,
                 (false, false) => 3,
             };
-            ranked.push((tier, rtt_ms, p));
+            ranked.push((tier, path.rtt_ms, p));
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         ranked.into_iter().take(limit).map(|(_, _, p)| p).collect()
@@ -472,7 +486,7 @@ impl ClusterNet {
         }
         issuer_peer.iroh_endpoint_id = issuer_ep_str.to_owned();
         let srv_transcript = auth_transcript(
-            b"mygo-join-srv",
+            Handshake::JOIN.server.bytes(),
             CLUSTER_WIRE_VERSION,
             JOIN_ALPN,
             cluster_id,
@@ -483,11 +497,17 @@ impl ClusterNet {
             &client_nonce,
             &server_nonce,
         );
-        Self::verify_transcript(server_pq_pk, b"mygo-join-srv", srv_transcript, server_sig).await?;
+        Self::verify_transcript(
+            server_pq_pk,
+            Handshake::JOIN.server,
+            srv_transcript,
+            server_sig,
+        )
+        .await?;
         self.record_observed_addr(observed_self.as_deref()).await;
 
         let cli_transcript = auth_transcript(
-            b"mygo-join-cli",
+            Handshake::JOIN.client.bytes(),
             CLUSTER_WIRE_VERSION,
             JOIN_ALPN,
             cluster_id,
@@ -499,7 +519,7 @@ impl ClusterNet {
             &client_nonce,
         );
         let client_sig = self
-            .sign_node_transcript(b"mygo-join-cli", cli_transcript)
+            .sign_node_transcript(Handshake::JOIN.client, cli_transcript)
             .await?;
         let mac = ticket_mac(&ticket.ticket_secret, &ticket.ticket_id, &cli_transcript);
         write_auth(
@@ -851,7 +871,7 @@ impl ClusterNet {
             return reject(send, "entropy unavailable").await;
         };
         let srv_transcript = auth_transcript(
-            b"mygo-join-srv",
+            Handshake::JOIN.server.bytes(),
             CLUSTER_WIRE_VERSION,
             JOIN_ALPN,
             &cluster_id,
@@ -863,7 +883,7 @@ impl ClusterNet {
             &server_nonce,
         );
         let Ok(server_sig) = self
-            .sign_node_transcript(b"mygo-join-srv", srv_transcript)
+            .sign_node_transcript(Handshake::JOIN.server, srv_transcript)
             .await
         else {
             return reject(send, "signing failed").await;
@@ -895,7 +915,7 @@ impl ClusterNet {
                 _ => return reject(send, "missing join proof").await,
             };
         let cli_transcript = auth_transcript(
-            b"mygo-join-cli",
+            Handshake::JOIN.client.bytes(),
             CLUSTER_WIRE_VERSION,
             JOIN_ALPN,
             &cluster_id,
@@ -916,7 +936,7 @@ impl ClusterNet {
         }
         if Self::verify_transcript(
             client_pq_pk.clone(),
-            b"mygo-join-cli",
+            Handshake::JOIN.client,
             cli_transcript,
             client_sig,
         )
@@ -937,8 +957,7 @@ impl ClusterNet {
         };
 
         self.record_observed_addr(observed_self.as_deref()).await;
-        let cid_for_db = cluster_id.clone();
-        let acl = ticket.acl.clone();
+        let ticket_scopes = ticket.acl.data.clone();
         let target = client_node_id;
         let cid = cluster_id.clone();
         let admission = async {
@@ -956,7 +975,7 @@ impl ClusterNet {
                         node_pq_pubkey: client_pq_pk,
                         iroh_endpoint_id: remote_ep,
                         preset: ticket.preset,
-                        acl: ticket.acl.clone(),
+                        acl: ticket.acl,
                         expires_at: ticket.node_expires_at,
                         ticket_id: Some(ticket.ticket_id),
                     },
@@ -974,27 +993,14 @@ impl ClusterNet {
                 .admit_ticket(
                     gov::TicketAdmission {
                         generation: mgen,
-                        cluster_id: cid_for_db,
-                        event_id,
+                        cluster_id,
                         verified,
+                        event_id,
+                        scopes: ticket_scopes,
                         peer: remote_peer,
                         live_direct,
-                        scopes: acl.data,
                     },
-                    move |gov_events, occupied| {
-                        let reply = AuthMsg::JoinAdmission {
-                            ok: true,
-                            reason: None,
-                            gov_events,
-                            occupied: Some(occupied),
-                            bootstrap_peers,
-                        };
-                        let frame = encode_auth(&reply)?;
-                        if frame.len() - 4 > ADMISSION_MAX_BYTES {
-                            return Err(Error::conflict("admission reply exceeds frame budget"));
-                        }
-                        Ok(frame)
-                    },
+                    move |events, names| encode_admission(events, names, bootstrap_peers),
                 )
                 .await
         }

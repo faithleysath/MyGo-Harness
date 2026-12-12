@@ -151,14 +151,8 @@ impl ClusterNet {
         drop(header);
         drop(permits);
         // An authenticated connection may survive a revocation or expiry until its close arrives.
-        let peer_id = stream.from_peer.clone();
-        let generation = stream.conn_gen;
         self.db
-            .call(move |store| {
-                crate::cluster::identity::assert_membership_gen(&store.conn, generation)?;
-                crate::cluster::gov::active_peer(&store.conn, &peer_id)?;
-                Ok(())
-            })
+            .check_control_peer(stream.conn_gen, stream.from_peer.clone())
             .await?;
         let peer = &stream.from_peer;
         let reply = match req {

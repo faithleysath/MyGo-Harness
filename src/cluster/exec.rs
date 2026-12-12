@@ -15,6 +15,7 @@ use crate::{
 mod plane;
 mod presence;
 mod server;
+mod state;
 
 pub use plane::{DeleteGateGuard, ExecPlane, WriterTarget};
 pub use presence::{

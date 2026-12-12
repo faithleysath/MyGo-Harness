@@ -1,7 +1,7 @@
 use super::{CAP_ALPN, CLUSTER_ALPN, ClusterNet, EXEC_ALPN, JOIN_ALPN, RPC_BYTE_UNIT};
 use crate::{
     Error, Result,
-    cluster::{DEFAULT_P2P_PORT, DEFAULT_P2P_PORT_ATTEMPTS, identity::load_local_node},
+    cluster::{DEFAULT_P2P_PORT, DEFAULT_P2P_PORT_ATTEMPTS},
 };
 use axum::body::Bytes;
 use iroh::{
@@ -269,12 +269,7 @@ impl ClusterNet {
                     .map_err(|e| Error::internal(format!("invalid QUIC idle timeout: {e}")))?,
             ))
             .build();
-        let saved_public = self
-            .db
-            .call(|s| load_local_node(&s.conn))
-            .await
-            .map(|l| l.last_public_addrs)
-            .unwrap_or_default();
+        let saved_public = self.db.saved_public_addrs().await.unwrap_or_default();
 
         if let Some(addr) = self.config.bind_addr {
             let matching: Vec<SocketAddr> = saved_public

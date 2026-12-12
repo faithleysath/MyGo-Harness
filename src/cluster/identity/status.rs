@@ -2,7 +2,10 @@ use super::{LocalNode, PeerInfo, list_peers, load_local_node, update_self_meta};
 use crate::{
     Error, Result,
     cluster::{
-        gov::{self, AclPreset, GovAdminRecord, GovNodeRecord, LocalCapCeiling, NodeAcl},
+        gov::{
+            self, AclPreset, GovAdminRecord, GovNodeRecord, LocalCapCeiling, NodeAcl,
+            NodeIdentityExport,
+        },
         records,
     },
     store::Db,
@@ -98,6 +101,16 @@ impl Db {
         self.call(|s| load_local_node(&s.conn)).await
     }
 
+    pub(crate) async fn public_node_identity(&self) -> Result<NodeIdentityExport> {
+        let local = self.local_node().await?;
+        Ok(NodeIdentityExport {
+            node_id: local.node_id,
+            node_pq_pubkey: local.node_pq_pubkey,
+            iroh_endpoint_id: local.iroh_endpoint_id,
+            name: local.name,
+        })
+    }
+
     pub(crate) async fn cluster_snapshot(&self) -> Result<ClusterSnapshot> {
         self.call(move |s| {
             let local = load_local_node(&s.conn)?;
@@ -134,6 +147,14 @@ impl Db {
         eager_seed: Option<bool>,
     ) -> Result<(LocalNode, i64, SelfGovernanceSummary)> {
         let public_meta = name.is_some() || description.is_some() || domain.is_some();
+        if !public_meta && eager_seed.is_none() {
+            return Err(Error::bad(
+                "expected name, description, domain, or eager_seed",
+            ));
+        }
+        if eager_seed.is_some() {
+            crate::delegation::current()?.require_local_admin()?;
+        }
         self.write(
             move |tx| {
                 if let Some(enabled) = eager_seed {

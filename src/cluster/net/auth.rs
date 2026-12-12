@@ -1,8 +1,5 @@
 use super::report::conn_global_remote_addr;
-use super::{
-    CLUSTER_WIRE_VERSION, ClusterNet, HANDSHAKE_MAX_BYTES, INCOMPATIBLE_WIRE,
-    MAX_ADMISSION_PROOF_EVENTS,
-};
+use super::{CLUSTER_WIRE_VERSION, ClusterNet, HANDSHAKE_MAX_BYTES, Handshake, INCOMPATIBLE_WIRE};
 use crate::{
     Error, Result,
     cluster::{
@@ -13,9 +10,12 @@ use crate::{
         gov::{self, SignedGovEvent},
         identity::{OccupiedNames, PeerInfo, self_peer_info},
     },
+    store::HandshakeLabel,
 };
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
+
+const MAX_ADMISSION_PROOF_EVENTS: usize = 32;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum AuthMsg {
@@ -190,26 +190,24 @@ impl ClusterNet {
 
     pub(super) async fn sign_node_transcript(
         &self,
-        label: &'static [u8],
+        label: HandshakeLabel,
         transcript: [u8; 32],
     ) -> Result<TaggedSig> {
-        let db = self.db.clone();
-        crate::cluster::run_crypto(move || db.sign_node_transcript(label, &transcript)).await
+        crate::cluster::run_crypto(self.db.handshake_signing_job(label, transcript)).await
     }
 
     pub(super) async fn verify_transcript(
         key: TaggedPubKey,
-        label: &'static [u8],
+        label: HandshakeLabel,
         transcript: [u8; 32],
         sig: TaggedSig,
     ) -> Result<()> {
-        crate::cluster::run_crypto(move || Ok(verify_tagged(&key, label, &transcript, &sig)?)).await
+        crate::cluster::run_crypto(move || {
+            Ok(verify_tagged(&key, label.bytes(), &transcript, &sig)?)
+        })
+        .await
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "outbound authentication binds connection, ALPN, peer expectations, and timeouts explicitly"
-    )]
     pub(super) async fn authenticate_outbound(
         &self,
         conn: &Connection,
@@ -217,8 +215,7 @@ impl ClusterNet {
         cluster_id: &str,
         root_pk: &TaggedPubKey,
         expected_node_id: Option<&str>,
-        srv_label: &'static [u8],
-        cli_label: &'static [u8],
+        handshake: Handshake,
     ) -> Result<(PeerInfo, Option<String>)> {
         let (local, proof) = self.db.load_local_with_proof(false).await?;
         let self_info = self_peer_info(&local, &self.endpoint_addr());
@@ -266,7 +263,7 @@ impl ClusterNet {
             .resolve_verified_peer_gov(cluster_id, root_pk, &server_node_id, &remote_ep, srv_proof)
             .await?;
         let srv_transcript = auth_transcript(
-            srv_label,
+            handshake.server.bytes(),
             CLUSTER_WIRE_VERSION,
             alpn,
             cluster_id,
@@ -279,14 +276,14 @@ impl ClusterNet {
         );
         Self::verify_transcript(
             remote_gov.node_pq_pubkey,
-            srv_label,
+            handshake.server,
             srv_transcript,
             server_sig,
         )
         .await?;
 
         let cli_transcript = auth_transcript(
-            cli_label,
+            handshake.client.bytes(),
             CLUSTER_WIRE_VERSION,
             alpn,
             cluster_id,
@@ -297,7 +294,9 @@ impl ClusterNet {
             &server_nonce,
             &client_nonce,
         );
-        let client_sig = self.sign_node_transcript(cli_label, cli_transcript).await?;
+        let client_sig = self
+            .sign_node_transcript(handshake.client, cli_transcript)
+            .await?;
         write_auth(&mut send, &AuthMsg::Finish { client_sig }).await?;
         let _ = send.finish();
         match read_auth(&mut recv).await? {
@@ -312,8 +311,7 @@ impl ClusterNet {
         alpn: &[u8],
         cluster_id: &str,
         root_pk: &TaggedPubKey,
-        srv_label: &'static [u8],
-        cli_label: &'static [u8],
+        handshake: Handshake,
     ) -> Result<(PeerInfo, Option<String>)> {
         let (local, self_proof) = self.db.load_local_with_proof(true).await?;
         let remote_ep = conn.remote_id().to_string();
@@ -346,7 +344,7 @@ impl ClusterNet {
 
         let server_nonce = *generate_random_32()?;
         let srv_transcript = auth_transcript(
-            srv_label,
+            handshake.server.bytes(),
             CLUSTER_WIRE_VERSION,
             alpn,
             cluster_id,
@@ -357,7 +355,9 @@ impl ClusterNet {
             &client_nonce,
             &server_nonce,
         );
-        let server_sig = self.sign_node_transcript(srv_label, srv_transcript).await?;
+        let server_sig = self
+            .sign_node_transcript(handshake.server, srv_transcript)
+            .await?;
         let self_info = self_peer_info(&local, &self.endpoint_addr());
         let observed_remote = conn_global_remote_addr(conn).map(|a| a.to_string());
         write_auth(
@@ -377,7 +377,7 @@ impl ClusterNet {
             return Err(Error::bad("expected auth finish"));
         };
         let cli_transcript = auth_transcript(
-            cli_label,
+            handshake.client.bytes(),
             CLUSTER_WIRE_VERSION,
             alpn,
             cluster_id,
@@ -390,7 +390,7 @@ impl ClusterNet {
         );
         Self::verify_transcript(
             remote_gov.node_pq_pubkey,
-            cli_label,
+            handshake.client,
             cli_transcript,
             client_sig,
         )

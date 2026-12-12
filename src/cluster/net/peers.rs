@@ -10,11 +10,7 @@ use crate::{
     cluster::{
         DEFAULT_P2P_PORT,
         crypto::TaggedPubKey,
-        gov::{self},
-        identity::{
-            PeerInfo, decode_endpoint_addr, extract_known_ports, list_peers, load_local_node,
-            upsert_peer_if_gen_with_live,
-        },
+        identity::{PeerInfo, decode_endpoint_addr, extract_known_ports},
     },
 };
 use iroh::{
@@ -330,7 +326,7 @@ impl ClusterNet {
                 }
                 continue;
             }
-            let peers = match self.db.call(|s| list_peers(&s.conn)).await {
+            let peers = match self.db.reconnect_peers().await {
                 Ok(p) => p,
                 Err(_) => break,
             };
@@ -422,8 +418,7 @@ impl ClusterNet {
                     &cluster_id,
                     &root_pk,
                     Some(&peer.node_id),
-                    b"mygo-auth-srv",
-                    b"mygo-auth-cli",
+                    super::Handshake::CLUSTER,
                 ),
             ) => r,
         };
@@ -631,7 +626,7 @@ impl ClusterNet {
             conn.close(1u32.into(), b"endpoint id mismatch");
             return Err("peer transport identity mismatch".into());
         }
-        let (srv_label, cli_label) = kind.auth_labels();
+
         let auth = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -650,8 +645,7 @@ impl ClusterNet {
                     &cluster_id,
                     &root_pk,
                     Some(&peer.node_id),
-                    srv_label,
-                    cli_label,
+                    kind.handshake(),
                 ),
             ) => r,
         };
@@ -782,35 +776,10 @@ impl ClusterNet {
         }
         let remote_id = remote_peer.node_id.clone();
         let remote_ep = conn.remote_id();
-        let self_id = self.local.node_id.clone();
         let live_direct = conn_direct_remote_addr(&conn);
         let registered = self
             .db
-            .call(move |s| {
-                s.transaction(|tx| {
-                    let local = load_local_node(tx.conn)?;
-                    if local.membership_gen != mgen {
-                        return Err(Error::conflict("membership changed during register"));
-                    }
-                    if !crate::cluster::identity::is_peer_active_in_gov(
-                        tx.conn,
-                        &remote_peer.node_id,
-                    )? {
-                        return Err(Error::bad("peer revoked"));
-                    }
-                    let now = crate::utc::now_ms();
-                    upsert_peer_if_gen_with_live(
-                        tx,
-                        &self_id,
-                        &remote_peer,
-                        now,
-                        true,
-                        live_direct,
-                        mgen,
-                    )?;
-                    Ok(())
-                })
-            })
+            .register_connected_peer(mgen, remote_peer, live_direct)
             .await;
         if let Err(err) = registered {
             if err.1 == "peer revoked" {
@@ -906,14 +875,7 @@ impl ClusterNet {
                                 let rc = relay_cancel.clone();
                                 let n = net.clone();
                                 net.tasks.spawn(async move {
-                                    let ceiling = n.local.ceiling.clone();
-                                    let allow_relay = n
-                                        .db
-                                        .call(move |s| {
-                                            Ok(gov::self_effective_acl(&s.conn, &ceiling)?.allow_relay)
-                                        })
-                                        .await
-                                        .unwrap_or(false);
+                                    let allow_relay = n.db.local_relay_allowed().await.unwrap_or(false);
                                     if !allow_relay {
                                         return;
                                     }

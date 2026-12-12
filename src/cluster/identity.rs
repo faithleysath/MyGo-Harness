@@ -174,24 +174,6 @@ impl crate::store::Db {
         .await
     }
 
-    pub(crate) async fn bootstrap_candidates(
-        &self,
-        online: HashSet<String>,
-    ) -> Result<Vec<(PeerInfo, bool)>> {
-        self.call(move |s| {
-            let mut candidates = Vec::new();
-            for peer in list_peers(&s.conn)? {
-                if online.contains(&peer.node_id) {
-                    let allow_relay = crate::cluster::gov::load_gov_node(&s.conn, &peer.node_id)?
-                        .is_some_and(|g| g.is_active() && g.acl.allow_relay);
-                    candidates.push((peer, allow_relay));
-                }
-            }
-            Ok(candidates)
-        })
-        .await
-    }
-
     pub(crate) async fn local_relay_allowed(&self) -> Result<bool> {
         self.call(|s| Ok(crate::cluster::gov::self_effective_acl(&s.conn, &s.ceiling)?.allow_relay))
             .await

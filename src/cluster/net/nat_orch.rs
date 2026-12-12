@@ -1,7 +1,7 @@
 use super::auth::close_auth_failure;
 use super::report::{conn_direct_rtt_ms, conn_ip_remote_addr, conn_selected_rtt_ms};
 use super::{CLUSTER_ALPN, ClusterNet, HANDSHAKE_TIMEOUT};
-use crate::{Error, Result, cluster::identity::list_peers};
+use crate::{Error, Result};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use mygo_netpath::{
     is_global_ip,
@@ -421,8 +421,7 @@ impl ClusterNet {
                     &cluster_id,
                     &root_pk,
                     Some(peer_node_id),
-                    b"mygo-auth-srv",
-                    b"mygo-auth-cli",
+                    super::Handshake::CLUSTER,
                 ),
             ) => r,
         };
@@ -659,19 +658,8 @@ impl ClusterNet {
         let ip_verified = if live_ip == Some(target_ip) {
             true
         } else {
-            let pid = from_peer.to_owned();
             self.db
-                .call(move |s| {
-                    let peers = list_peers(&s.conn)?;
-                    Ok(peers.into_iter().any(|p| {
-                        p.node_id == pid
-                            && p.addrs.iter().any(|a| {
-                                a.strip_prefix("ip:")
-                                    .and_then(|raw| raw.parse::<SocketAddr>().ok())
-                                    .is_some_and(|sa| sa.ip() == IpAddr::V4(target_ip))
-                            })
-                    }))
-                })
+                .peer_advertises_ip(from_peer.to_owned(), target_ip)
                 .await
                 .unwrap_or(false)
         };

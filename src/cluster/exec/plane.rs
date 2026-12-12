@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use super::state::GatePurpose;
 use super::{
     EXEC_OP_TIMEOUT, EXEC_PROBE_TIMEOUT, EXEC_RESP_BODY_MAX, EXEC_RESP_HEADER_MAX,
     EXEC_SHORT_TIMEOUT, ExecReq, ExecResp, MAX_EXEC_BYTE_PERMITS, MAX_REMOTE_SSE_SUBS,
@@ -20,14 +21,13 @@ use crate::{
     App, Error, Result,
     cluster::{
         WeakMap,
-        identity::{ResolvedNode, get_peer, resolve_node_target},
-        ledger::branch_complete,
+        identity::ResolvedNode,
         net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
         sync::SyncEngine,
     },
     events::Hub,
     id::{BranchId, EntryId, InboxId, McpServerId, MessageId},
-    store::{Branch, BranchStatus, Db, branch},
+    store::{Branch, Db},
 };
 
 #[derive(Clone, Debug)]
@@ -56,12 +56,6 @@ async fn broadcast_release_claim(
         }
     }))
     .await;
-}
-
-#[derive(Clone, Copy)]
-enum GatePurpose {
-    Run { require_model_caps: bool },
-    Delete,
 }
 
 struct ConnectedGate {
@@ -169,26 +163,7 @@ impl ExecPlane {
         if online.is_empty() {
             return online;
         }
-        let ceiling = self.sync.local.ceiling.clone();
-        self.db
-            .call(move |s| {
-                let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
-                if !self_acl.exec.run && !self_acl.exec.control {
-                    return Ok(Vec::new());
-                }
-                let mut out = Vec::new();
-                for pid in online {
-                    if let Some(g) = crate::cluster::gov::load_gov_node(&s.conn, &pid)?
-                        && g.is_active()
-                        && g.acl.exec.run
-                    {
-                        out.push(pid);
-                    }
-                }
-                Ok(out)
-            })
-            .await
-            .unwrap_or_default()
+        self.db.exec_run_peers(online).await.unwrap_or_default()
     }
 
     async fn push_presence_round(
@@ -201,20 +176,9 @@ impl ExecPlane {
         let mut minimal_snapshot = full_snapshot.clone();
         minimal_snapshot.branches.clear();
         let target_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
-        let can_see_branches: HashSet<String> = self
+        let can_see_branches = self
             .db
-            .call(move |s| {
-                let mut set = HashSet::new();
-                for pid in target_ids {
-                    if let Some(g) = crate::cluster::gov::load_gov_node(&s.conn, &pid)?
-                        && g.is_active()
-                        && (g.acl.data.sessions_read || g.acl.exec.control)
-                    {
-                        set.insert(pid);
-                    }
-                }
-                Ok(set)
-            })
+            .presence_readers(target_ids)
             .await
             .unwrap_or_default();
         let mut full_frames = [None, None];
@@ -262,13 +226,9 @@ impl ExecPlane {
                     let cur = acked.entry(peer_id.to_owned()).or_insert(0);
                     *cur = (*cur).max(sent_seq);
                 }
-                let pid_check = peer_id.to_owned();
                 let peer_can_run = self
                     .db
-                    .call(move |s| {
-                        Ok(crate::cluster::gov::load_gov_node(&s.conn, &pid_check)?
-                            .is_some_and(|g| g.is_active() && g.acl.exec.run))
-                    })
+                    .peer_can_run(peer_id.to_owned())
                     .await
                     .unwrap_or(false);
                 if !peer_can_run {
@@ -296,22 +256,7 @@ impl ExecPlane {
         }
         let db = self.db.clone();
         self.workers.spawn(async move {
-            let _ = db
-                .call(move |s| {
-                    for bid in changed {
-                        if let Ok(info) = branch(&s.conn, bid) {
-                            let view = s.branch_view(info);
-                            s.notify_status(
-                                bid,
-                                view.status.as_str(),
-                                &view.last_error,
-                                view.updated_at,
-                            );
-                        }
-                    }
-                    Ok(())
-                })
-                .await;
+            let _ = db.publish_presence_changes(changed).await;
         });
     }
 
@@ -440,20 +385,12 @@ impl ExecPlane {
         }
     }
 
-    async fn peer_info(&self, peer_id: &str) -> Result<crate::cluster::identity::PeerInfo> {
-        let target = peer_id.to_owned();
-        self.db
-            .call(move |s| get_peer(&s.conn, &target))
-            .await?
-            .ok_or_else(|| Error::conflict(format!("unknown cluster node {peer_id}")))
-    }
-
     async fn open_exec_stream(
         &self,
         peer_id: &str,
         cancel: &CancellationToken,
     ) -> Result<(Connection, SendStream, RecvStream)> {
-        let peer = self.peer_info(peer_id).await?;
+        let peer = self.db.exec_peer(peer_id.to_owned()).await?;
         if !self.net.is_peer_online(&peer.node_id) {
             return Err(Error::new(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -531,29 +468,6 @@ impl ExecPlane {
                 ))
             }
         }
-    }
-
-    async fn unseen_heads(&self, bid: BranchId, heads: Vec<MessageId>) -> Result<bool> {
-        if heads.is_empty() {
-            return Ok(false);
-        }
-        if heads.len() > 256 {
-            return Err(Error::bad("too many heads in occupancy response"));
-        }
-        self.db
-            .call(move |s| {
-                let mut stmt = s.conn.prepare_cached(
-                    "SELECT 1 FROM branch_context WHERE branch_id=?1 AND message_id=?2
-                UNION ALL SELECT 1 FROM branch_heads WHERE branch_id=?1 AND message_id=?2 LIMIT 1",
-                )?;
-                for id in heads {
-                    if !stmt.exists((bid, id))? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })
-            .await
     }
 
     async fn probe_online_occupancy(&self, bid: BranchId) -> Result<Option<String>> {
@@ -646,16 +560,7 @@ impl ExecPlane {
             if trimmed.is_empty() {
                 return Err(Error::bad("node must be a nonempty node id or name"));
             }
-            let target = trimmed.to_owned();
-            let resolved = self
-                .db
-                .call(move |s| Ok(resolve_node_target(&s.conn, &target)))
-                .await?
-                .map_err(|(code, msg)| match code {
-                    "ENODENOTFOUND" => Error::new(axum::http::StatusCode::NOT_FOUND, msg),
-                    "ENODEAMBIGUOUS" => Error::conflict(msg),
-                    _ => Error::internal(msg),
-                })?;
+            let resolved = self.db.resolve_exec_target(trimmed.to_owned()).await?;
             match resolved {
                 ResolvedNode::Local { .. } => self.start_run_local(app, bid).await,
                 ResolvedNode::Remote(peer) => {
@@ -714,14 +619,15 @@ impl ExecPlane {
 
         // Fast local path when this node already occupies the branch (e.g., background tasks).
         if self.presence.local_owner(bid).is_some() {
-            self.validate_pre_probe_preconditions(
-                bid,
-                GatePurpose::Run {
-                    require_model_caps: true,
-                },
-                true,
-            )
-            .await?;
+            self.db
+                .validate_pre_probe_preconditions(
+                    bid,
+                    GatePurpose::Run {
+                        require_model_caps: true,
+                    },
+                    true,
+                )
+                .await?;
             self.sync.ensure_branch_blobs(bid).await?;
             let started = app.start_local_checked(bid, false).await?;
             let peers = self.net.online_peer_ids();
@@ -825,74 +731,6 @@ impl ExecPlane {
         Ok(branch_out)
     }
 
-    async fn validate_pre_probe_preconditions(
-        &self,
-        bid: BranchId,
-        purpose: GatePurpose,
-        require_branch_complete: bool,
-    ) -> Result<String> {
-        let presence = self.presence.clone();
-        self.db
-            .call(move |s| {
-                let current = branch(&s.conn, bid)?;
-                match purpose {
-                    GatePurpose::Delete => {
-                        if s.is_local_busy(bid)
-                            || matches!(
-                                current.status,
-                                BranchStatus::Running | BranchStatus::Pausing
-                            )
-                            || presence.local_owner(bid).is_some()
-                            || presence.remote_owner(bid).is_some()
-                        {
-                            return Err(Error::conflict(
-                                "pause the branch and stop active tasks before deleting",
-                            ));
-                        }
-                    }
-                    GatePurpose::Run { require_model_caps } => {
-                        if require_model_caps {
-                            crate::catalog::available_capabilities(&s.conn, current.model_id)?;
-                            if current.status == BranchStatus::Pausing {
-                                return Err(Error::conflict("branch is pausing"));
-                            }
-                        }
-                        if require_branch_complete && !branch_complete(&s.conn, bid)? {
-                            return Err(Error::conflict(
-                                "branch needs a single fully materialized message head",
-                            ));
-                        }
-                    }
-                }
-                Ok(s.local_node_id.clone())
-            })
-            .await
-    }
-
-    async fn validate_post_probe_run_ready(&self, bid: BranchId) -> Result<bool> {
-        self.db
-            .call(move |s| {
-                let current = branch(&s.conn, bid)?;
-                if current.status == BranchStatus::Pausing {
-                    return Err(Error::conflict("branch is pausing"));
-                }
-                if !branch_complete(&s.conn, bid)? {
-                    return Err(Error::conflict(
-                        "branch needs a single fully materialized message head",
-                    ));
-                }
-                Ok(s.conn
-                    .prepare_cached(
-                        "SELECT 1 FROM branch_context c JOIN blob_refs r
-                    ON r.owner_kind='message_part' AND r.owner_id=c.message_id
-                    WHERE c.branch_id=?1 AND NOT EXISTS(SELECT 1 FROM blobs b
-                        WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len) LIMIT 1",
-                    )?
-                    .exists([bid])?)
-            })
-            .await
-    }
-
     async fn acquire_connected_gate(
         &self,
         bid: BranchId,
@@ -912,7 +750,8 @@ impl ExecPlane {
             let online = self.online_exec_run_peers().await;
 
             if online.is_empty() {
-                self.validate_pre_probe_preconditions(bid, purpose, true)
+                self.db
+                    .validate_pre_probe_preconditions(bid, purpose, true)
                     .await?;
                 if known_pre > 0 && require_model_caps {
                     self.sync.ensure_branch_blobs(bid).await?;
@@ -956,6 +795,7 @@ impl ExecPlane {
             );
 
             let local_id = match self
+                .db
                 .validate_pre_probe_preconditions(bid, purpose, false)
                 .await
             {
@@ -1024,7 +864,7 @@ impl ExecPlane {
                             deleted_peers.push(peer_id);
                             continue;
                         }
-                        if self.unseen_heads(bid, heads).await? {
+                        if self.db.unseen_heads(bid, heads).await? {
                             ahead_peers.push(peer_id.clone());
                         }
                         if occupied {
@@ -1095,7 +935,7 @@ impl ExecPlane {
             }
 
             if matches!(purpose, GatePurpose::Run { .. }) {
-                let missing_blobs = match self.validate_post_probe_run_ready(bid).await {
+                let missing_blobs = match self.db.validate_post_probe_run_ready(bid).await {
                     Ok(v) => v,
                     Err(err) => {
                         claim_guard.release_now().await;

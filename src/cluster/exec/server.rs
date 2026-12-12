@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use iroh::endpoint::{RecvStream, SendStream};
-use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -13,12 +12,10 @@ use super::{
 };
 use crate::{
     App, Error, Result,
-    cluster::{
-        InboundLimit, ledger::probe_heads, net::FrameReadErr as ReadExecErr, peer_media_principal,
-    },
+    cluster::{InboundLimit, net::FrameReadErr as ReadExecErr, peer_media_principal},
     events::NextBranchNotice,
     id::{BranchId, InboxId},
-    store::{Branch, branch},
+    store::Branch,
 };
 
 pub struct ExecServer {
@@ -118,21 +115,7 @@ impl ExecServer {
             Ok(Err(ReadExecErr::Transport(_))) | Err(_) => return,
         };
 
-        let caller_id = from_peer.clone();
-        let ceiling = self.app.cluster.local.ceiling.clone();
-        let auth_info = self
-            .app
-            .db
-            .call(move |s| {
-                let peer_gov = crate::cluster::gov::load_gov_node(&s.conn, &caller_id)?
-                    .filter(crate::cluster::gov::GovNodeRecord::is_active)
-                    .ok_or_else(|| Error::forbidden("peer is not active in governance"))?;
-                let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
-                let ctx =
-                    crate::delegation::remote(&s.conn, &caller_id, &s.local_node_id, &ceiling)?;
-                Ok((peer_gov.acl, self_acl, ctx))
-            })
-            .await;
+        let auth_info = self.app.db.authorize_exec_peer(from_peer.clone()).await;
         let (peer_acl, self_acl, ctx) = match auth_info {
             Ok(pair) => pair,
             Err(err) => {
@@ -409,95 +392,23 @@ impl ExecServer {
         claim: Option<RunClaim>,
         share_heads: bool,
     ) -> ExecResp {
-        if let Some(ref c) = claim
-            && c.node_id != from_peer
-        {
-            return ExecResp::Error {
-                status: 400,
-                message: "invalid claim node_id".into(),
-            };
-        }
-        let presence = self.app.exec.presence().clone();
-        let claim_owner = claim
-            .as_ref()
-            .map(|c| c.node_id.clone())
-            .unwrap_or_else(|| from_peer.to_owned());
-
-        let res = self
+        match self
             .app
             .db
-            .call(move |s| {
-                let branch_deleted = s
-                    .conn
-                    .prepare_cached("SELECT deleted FROM branches WHERE id=?1")?
-                    .query_row([bid], |r| r.get::<_, bool>(0))
-                    .optional()?
-                    .unwrap_or(false);
-                if branch_deleted {
-                    return Ok(ExecResp::Occupancy {
-                        occupied: false,
-                        runner_node_id: None,
-                        status: None,
-                        active_tasks: 0,
-                        occupied_by_claim: false,
-                        branch_deleted: true,
-                        heads: Vec::new(),
-                    });
-                }
-                let heads = if share_heads {
-                    probe_heads(&s.conn, bid)?
-                } else {
-                    Vec::new()
-                };
-                let local_occ = presence.local_owner(bid);
-                let local_active_tasks = s.task_count(bid);
-                let (occupied, runner_node_id, status, active_tasks, occupied_by_claim) =
-                    if s.is_local_busy(bid) || local_occ.is_some() {
-                        let status = local_occ
-                            .map(|o| o.status)
-                            .or_else(|| branch(&s.conn, bid).ok().map(|r| r.status));
-                        (
-                            true,
-                            Some(s.local_node_id.clone()),
-                            status,
-                            local_active_tasks,
-                            false,
-                        )
-                    } else if let Some((owner_id, remote_occ)) = presence.remote_owner(bid)
-                        && owner_id != claim_owner
-                    {
-                        (
-                            true,
-                            Some(owner_id),
-                            Some(remote_occ.status),
-                            remote_occ.active_tasks,
-                            false,
-                        )
-                    } else if let Some(ref c) = claim {
-                        match presence.check_or_register_remote_claim(bid, c) {
-                            Err((holder, by_claim)) => (true, Some(holder), None, 0, by_claim),
-                            Ok(()) => (false, None, None, 0, false),
-                        }
-                    } else if let Some((holder, by_claim)) =
-                        presence.active_claim_holder_excluding(bid, &claim_owner)
-                    {
-                        (true, Some(holder), None, 0, by_claim)
-                    } else {
-                        (false, None, None, 0, false)
-                    };
-                Ok(ExecResp::Occupancy {
-                    occupied,
-                    runner_node_id,
-                    status,
-                    active_tasks,
-                    occupied_by_claim,
-                    branch_deleted: false,
-                    heads,
-                })
-            })
-            .await;
-
-        res.unwrap_or_else(Self::to_wire_err)
+            .check_occupancy(from_peer, bid, claim, share_heads)
+            .await
+        {
+            Ok(probe) => ExecResp::Occupancy {
+                occupied: probe.runner_node_id.is_some(),
+                runner_node_id: probe.runner_node_id,
+                status: probe.status,
+                active_tasks: probe.active_tasks,
+                occupied_by_claim: probe.occupied_by_claim,
+                branch_deleted: probe.branch_deleted,
+                heads: probe.heads,
+            },
+            Err(err) => Self::to_wire_err(err),
+        }
     }
 
     fn prepare_local_write(&self, bid: BranchId) -> Result<()> {

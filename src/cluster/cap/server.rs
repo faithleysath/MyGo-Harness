@@ -139,34 +139,19 @@ impl CapServer {
             .await;
             return;
         };
-        let caller_id = from_peer.clone();
-        let ceiling = self.app.cluster.local.ceiling.clone();
         let auth = self
             .app
             .db
-            .call(move |s| {
-                let local = crate::cluster::identity::load_local_node(&s.conn)?;
-                if envelope.target != local.node_id
-                    || envelope.delegation.target_node_id != caller_id
-                    || envelope.delegation.is_remote()
-                {
-                    return Err(crate::Error::forbidden(
-                        "invalid capability delegation target",
-                    ));
-                }
-                let mut restrictions = envelope.delegation;
-                restrictions.target_node_id = local.node_id.clone();
-                let authenticated =
-                    crate::delegation::remote(&s.conn, &caller_id, &local.node_id, &ceiling)?;
-                restrictions.intersect(&authenticated)?;
-                restrictions.require_target(&local.node_id)?;
-                crate::delegation::refresh(&mut restrictions, &s.conn, &ceiling)?;
-                Ok(restrictions)
-            })
+            .authorize_capability(
+                from_peer.clone(),
+                envelope.target,
+                envelope.delegation,
+                prim,
+            )
             .await;
         let delegation = match auth {
-            Ok(ctx) if ctx.effective_caps.allows(prim) => ctx,
-            Ok(_) => {
+            Ok(Some(ctx)) => ctx,
+            Ok(None) => {
                 Self::send_err(
                     &mut send,
                     HostError::coded(

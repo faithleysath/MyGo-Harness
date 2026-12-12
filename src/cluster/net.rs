@@ -12,6 +12,7 @@ mod auth;
 mod join;
 mod peers;
 mod report;
+mod state;
 use report::endpoint_udp_ports;
 mod nat_orch;
 
@@ -47,7 +48,7 @@ use crate::{
         gov::{AclPreset, NodeAcl},
         identity::LocalNode,
     },
-    store::Db,
+    store::{Db, Handshake},
 };
 
 pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
@@ -63,7 +64,6 @@ const MAX_EXEC_CONNS_PER_PEER: usize = 2;
 const HANDSHAKE_MAX_BYTES: usize = 512 * 1024;
 const ADMISSION_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACTIVE_TICKETS: usize = 64;
-const MAX_ADMISSION_PROOF_EVENTS: usize = 32;
 pub const RPC_REQ_HEADER_MAX: usize = 2 * 1024 * 1024;
 pub const RPC_RESP_HEADER_MAX: usize = 12 * 1024 * 1024;
 pub const RPC_BODY_MAX: usize = 2 * 1024 * 1024;
@@ -138,10 +138,10 @@ impl AuxKind {
         }
     }
 
-    fn auth_labels(self) -> (&'static [u8], &'static [u8]) {
+    fn handshake(self) -> Handshake {
         match self {
-            Self::Cap => (b"mygo-cap-srv", b"mygo-cap-cli"),
-            Self::Exec => (b"mygo-exec-srv", b"mygo-exec-cli"),
+            Self::Cap => Handshake::CAP,
+            Self::Exec => Handshake::EXEC,
         }
     }
 

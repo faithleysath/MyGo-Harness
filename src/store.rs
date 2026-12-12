@@ -1,4 +1,6 @@
+mod handshake;
 mod start;
+pub(crate) use handshake::{Handshake, HandshakeLabel};
 pub(crate) use start::{RunAnchor, RunInput, StartRun, StartedRun};
 mod signals;
 use signals::CommitSignals;
@@ -273,20 +275,6 @@ pub struct Db {
 }
 
 impl Db {
-    pub(crate) fn sign_node_transcript(
-        &self,
-        label: &'static [u8],
-        transcript: &[u8; 32],
-    ) -> Result<mygo_trust::crypto::TaggedSig> {
-        match label {
-            b"mygo-auth-srv" | b"mygo-auth-cli" | b"mygo-cap-srv" | b"mygo-cap-cli"
-            | b"mygo-exec-srv" | b"mygo-exec-cli" | b"mygo-join-srv" | b"mygo-join-cli" => {
-                Ok(self.node_key.sign_transcript(label, transcript)?)
-            }
-            _ => Err(Error::bad("invalid handshake signature domain")),
-        }
-    }
-
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }

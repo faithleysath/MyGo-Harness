@@ -1,6 +1,6 @@
 use super::ClusterNet;
 use super::report::{endpoint_udp_ports, summarize_net_report};
-use crate::cluster::identity::{encode_endpoint_addrs, sanitize_addrs, save_local_public_addrs};
+use crate::cluster::identity::{encode_endpoint_addrs, sanitize_addrs};
 use iroh::{Endpoint, EndpointAddr, unstable_net_report::NetReport};
 use mygo_netpath::{
     is_global_ip,
@@ -36,10 +36,7 @@ impl ClusterNet {
             st.persisted.push(sa);
             st.persisted.clone()
         };
-        let _ = self
-            .db
-            .call(move |s| save_local_public_addrs(&s.conn, &next_list))
-            .await;
+        let _ = self.db.save_public_addrs(next_list).await;
     }
 
     async fn clear_stun_addr(&self, endpoint: &Endpoint, is_v4: bool) {

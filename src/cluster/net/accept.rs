@@ -10,18 +10,12 @@ impl ClusterNet {
             self.admit_joining_peer(conn).await;
             return;
         }
-        let (srv_label, cli_label, aux) = if alpn == CLUSTER_ALPN {
-            (
-                b"mygo-auth-srv".as_slice(),
-                b"mygo-auth-cli".as_slice(),
-                None,
-            )
+        let (handshake, aux) = if alpn == CLUSTER_ALPN {
+            (super::Handshake::CLUSTER, None)
         } else if alpn == CAP_ALPN {
-            let (s, c) = AuxKind::Cap.auth_labels();
-            (s, c, Some(AuxKind::Cap))
+            (AuxKind::Cap.handshake(), Some(AuxKind::Cap))
         } else if alpn == EXEC_ALPN {
-            let (s, c) = AuxKind::Exec.auth_labels();
-            (s, c, Some(AuxKind::Exec))
+            (AuxKind::Exec.handshake(), Some(AuxKind::Exec))
         } else {
             conn.close(1u32.into(), b"unsupported alpn");
             return;
@@ -38,7 +32,7 @@ impl ClusterNet {
             }
             r = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
-                self.authenticate_inbound(&conn, &alpn, &cluster_id, &root_pk, srv_label, cli_label),
+                self.authenticate_inbound(&conn, &alpn, &cluster_id, &root_pk, handshake),
             ) => r,
         };
         let (remote_peer, observed) = match res {

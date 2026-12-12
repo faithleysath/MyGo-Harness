@@ -16,8 +16,8 @@ use crate::{
     cluster::{
         exec::PeerWorkload,
         gov::{
-            self, AclPreset, GovNodeRecord, LocalCapCeiling, NodeAcl, NodeIdentityExport,
-            RootNodeOverride, encode_identity_export,
+            self, AclPreset, GovNodeRecord, LocalCapCeiling, NodeAcl, RootNodeOverride,
+            encode_identity_export,
         },
         identity::{
             ClusterSnapshot, LocalNode, SelfGovernanceSummary, current_arch, current_os,
@@ -291,16 +291,7 @@ struct PatchSelf {
 }
 
 async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Result<Json<Value>> {
-    let public_meta = body.name.is_some() || body.description.is_some() || body.domain.is_some();
     let eager_seed = body.eager_seed;
-    if !public_meta && eager_seed.is_none() {
-        return Err(Error::bad(
-            "expected name, description, domain, or eager_seed",
-        ));
-    }
-    if eager_seed.is_some() {
-        crate::delegation::current()?.require_local_admin()?;
-    }
     let (local, hlc_drift_ms, gov_summary) = app
         .db
         .patch_local_node(body.name, body.description, body.domain, eager_seed)
@@ -317,14 +308,8 @@ async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Resu
 }
 
 async fn get_identity(State(app): State<App>) -> Result<Json<Value>> {
-    let local = app.db.local_node().await?;
-    let export = NodeIdentityExport {
-        node_id: local.node_id.clone(),
-        node_pq_pubkey: local.node_pq_pubkey,
-        iroh_endpoint_id: local.iroh_endpoint_id.clone(),
-        name: local.name.clone(),
-    };
-    let identity = encode_identity_export(&export)?;
+    let local = app.db.public_node_identity().await?;
+    let identity = encode_identity_export(&local)?;
     Ok(Json(json!({
         "node_id": local.node_id,
         "iroh_endpoint_id": local.iroh_endpoint_id,
