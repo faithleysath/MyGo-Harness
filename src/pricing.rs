@@ -460,12 +460,12 @@ fn match_tier(snapshot: &mut Value, input: i64) -> Option<Rates> {
 }
 
 pub fn settle(
-    protocol: crate::model::Protocol,
+    protocol: mygo_types::Protocol,
     cache_ttl: Option<&str>,
     snapshot: Option<Value>,
     usage: Option<&Value>,
 ) -> Settlement {
-    use crate::model::Protocol;
+    use mygo_types::Protocol;
     let mut result = Settlement {
         snapshot,
         ..Default::default()

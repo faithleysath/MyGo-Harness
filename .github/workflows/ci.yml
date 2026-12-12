@@ -81,9 +81,9 @@ jobs:
 
       - name: Cargo fmt check
         if: runner.os == 'Linux'
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Cargo clippy
         env:
           MYGO_WEBUI_PREBUILT: "1"
-        run: cargo clippy --locked --target ${{ matrix.target }} -- -D warnings
+        run: cargo clippy --workspace --locked --target ${{ matrix.target }} -- -D warnings

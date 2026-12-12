@@ -7,8 +7,8 @@ use crate::{
     cluster::gov::LocalCapCeiling,
     graph::Observation,
     id::{BranchId, InboxId, MessageId, ModelId, PlanId, ProviderId, RunId},
+    model,
     model::wire::{self, MediaInputs, Wire},
-    model::{self, Protocol},
     store::DbTx,
 };
 use axum::{
@@ -19,6 +19,7 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
+use mygo_types::Protocol;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use serde_json::{Value, json};
 
 use super::{INSTRUCTIONS, Protocol};
-use crate::{Error, Result, model::input::Settings, tools};
+use crate::{Error, Result, model::input::Settings};
 
 fn tools_prefix(protocol: Protocol) -> &'static [u8] {
     static CHAT_TOOLS: OnceLock<Vec<u8>> = OnceLock::new();
@@ -14,7 +14,7 @@ fn tools_prefix(protocol: Protocol) -> &'static [u8] {
         Protocol::OpenaiResponses => unreachable!(),
     };
     cache.get_or_init(|| {
-        let definitions = tools::definitions();
+        let definitions = mygo_tools::definitions();
         let tools: Vec<Value> = definitions
             .as_array()
             .unwrap()
@@ -113,16 +113,6 @@ fn adaptive_thinking(model: &str) -> bool {
     }
 }
 
-pub(super) fn thinking_budget(effort: &str) -> Option<u32> {
-    match effort {
-        "none" => Some(0),
-        "low" => Some(1024),
-        "medium" => Some(4096),
-        "high" => Some(8192),
-        _ => None,
-    }
-}
-
 pub(super) fn prefix(input: &Settings) -> Result<Vec<u8>> {
     let protocol = input.protocol;
     let mut fields = json!({"model":input.model});
@@ -137,7 +127,7 @@ pub(super) fn prefix(input: &Settings) -> Result<Vec<u8>> {
             let max_tokens = input.max_output_tokens.unwrap_or(32000);
             fields["max_tokens"] = json!(max_tokens);
             if let Some(effort) = effort {
-                let budget = thinking_budget(effort).ok_or_else(|| {
+                let budget = Protocol::thinking_budget(effort).ok_or_else(|| {
                     Error::bad(
                         "anthropic-messages reasoning_effort must be none, low, medium or high",
                     )

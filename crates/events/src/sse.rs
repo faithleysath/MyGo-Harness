@@ -1,4 +1,3 @@
-use std::time::Duration;
 use tokio_util::{
     bytes::{Bytes, BytesMut},
     codec::{Decoder, LinesCodecError},
@@ -6,12 +5,12 @@ use tokio_util::{
 
 // Both consumers stop at the first error. Keep the undecoded suffix in FramedRead
 // across cancellation, and hand completed lines out as views of its read buffer.
-pub(crate) struct SseLines {
+pub struct SseLines {
     limit: usize,
     scanned: usize,
 }
 impl SseLines {
-    pub(crate) fn new(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self { limit, scanned: 0 }
     }
 }
@@ -57,5 +56,3 @@ impl Decoder for SseLines {
         Ok(Some(last))
     }
 }
-
-pub(super) const IDLE: Duration = Duration::from_secs(60);

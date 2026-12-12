@@ -1,15 +1,19 @@
-[package]
-name = "mygo-harness"
+[workspace]
+members = ["crates/base", "crates/types", "crates/tools", "crates/events"]
+default-members = ["."]
+resolver = "3"
+
+[workspace.package]
 version = "0.2.1"
 edition = "2024"
 license = "MIT"
 publish = false
 
-[[bin]]
-name = "mygo"
-path = "src/main.rs"
-
-[dependencies]
+[workspace.dependencies]
+mygo-base = { path = "crates/base" }
+mygo-types = { path = "crates/types" }
+mygo-tools = { path = "crates/tools" }
+mygo-events = { path = "crates/events" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
@@ -27,31 +31,20 @@ noq-udp = { version = "1.5.0", default-features = false }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rquickjs = { version = "0.14.0", features = ["futures", "disable-assertions"] }
-rusqlite = { version = "0.43", features = ["serde_json", "blob"] }
+rusqlite = { version = "0.43", default-features = false }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value", "float_roundtrip"] }
 subtle = "2.6"
 tempfile = { version = "3.27.0", default-features = false }
-tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "net", "time", "fs", "process", "io-util"] }
-tokio-util = { version = "0.7", features = ["io", "codec", "rt"] }
+tokio = "1"
+tokio-util = "0.7"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = { version = "0.1", features = ["release_max_level_info"] }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
-
-[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 semver = "1.0.28"
-
-[build-dependencies]
-semver = "1.0.28"
-
-[target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "net", "process", "termios"] }
-
-[target.'cfg(windows)'.build-dependencies]
 find-msvc-tools = "0.1.16"
-
-[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock",
@@ -61,8 +54,69 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading",
     "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
-# Generate SQLite bindings and leave the choice of Windows import library to build.rs.
 libsqlite3-sys = { version = "0.40", features = ["in_gecko"] }
+
+[package]
+name = "mygo-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mygo"
+path = "src/main.rs"
+
+[dependencies]
+mygo-base.workspace = true
+mygo-types = { workspace = true, features = ["sqlite"] }
+mygo-tools.workspace = true
+mygo-events.workspace = true
+argon2.workspace = true
+aws-lc-rs.workspace = true
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+fips205.workspace = true
+form_urlencoded.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+iroh.workspace = true
+iroh-base.workspace = true
+mime.workspace = true
+n0-watcher.workspace = true
+noq-udp.workspace = true
+postcard.workspace = true
+reqwest.workspace = true
+rquickjs.workspace = true
+rusqlite = { workspace = true, features = ["default", "serde_json", "blob"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "net", "time", "fs", "process", "io-util"] }
+tokio-util = { workspace = true, features = ["io", "codec", "rt"] }
+tower.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
+semver.workspace = true
+
+[build-dependencies]
+semver.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+find-msvc-tools.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+# Generate SQLite bindings and leave the choice of Windows import library to build.rs.
+libsqlite3-sys.workspace = true
 
 [profile.dev.package.argon2]
 opt-level = 3
@@ -107,7 +161,10 @@ opt-level = 3
 [profile.release.package.sha2]
 opt-level = 3
 
-[lints.clippy]
+[lints]
+workspace = true
+
+[workspace.lints.clippy]
 await_holding_lock = "deny"
 large_futures = "warn"
 undocumented_unsafe_blocks = "warn"

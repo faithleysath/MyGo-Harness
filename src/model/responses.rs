@@ -2,7 +2,8 @@ use super::{
     Failure, INSTRUCTIONS, Turn, fatal, has_answer, is_transient_upstream_error, transient,
     upstream_error,
 };
-use crate::{Error, Result, calls::Report, id::BranchId, model::input::Settings, tools};
+use crate::{Error, Result, calls::Report, id::BranchId, model::input::Settings};
+use mygo_tools::strict_definitions;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -13,7 +14,7 @@ pub(super) fn prefix(bid: BranchId, input: &Settings) -> Result<Vec<u8>> {
     let use_default_sys = input.system_prompt == INSTRUCTIONS;
     let tools_and_dev: std::borrow::Cow<'_, [u8]> = if use_default_sys {
         std::borrow::Cow::Borrowed(STATIC_TOOLS_AND_DEV.get_or_init(|| {
-            let tools = serde_json::to_string(&tools::strict_definitions())
+            let tools = serde_json::to_string(&strict_definitions())
                 .expect("serialize strict tool definitions");
             let dev = json!({"role":"developer","content":[{"type":"input_text","text":INSTRUCTIONS}]})
                 .to_string();
@@ -24,7 +25,7 @@ pub(super) fn prefix(bid: BranchId, input: &Settings) -> Result<Vec<u8>> {
         }))
     } else {
         let base = STATIC_TOOLS_PREFIX.get_or_init(|| {
-            let tools = serde_json::to_string(&tools::strict_definitions())
+            let tools = serde_json::to_string(&strict_definitions())
                 .expect("serialize strict tool definitions");
             format!(
                 r#","tools":{tools},"stream":true,"store":false,"include":["reasoning.encrypted_content"],"input":["#

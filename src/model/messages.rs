@@ -1,4 +1,5 @@
 use crate::media::at_part;
+use mygo_types::Protocol;
 use serde_json::{Value, value::RawValue};
 use std::borrow::Cow;
 
@@ -10,7 +11,6 @@ use super::{
 use crate::{
     Error, Result,
     id::{ProviderId, RunId},
-    model::Protocol,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

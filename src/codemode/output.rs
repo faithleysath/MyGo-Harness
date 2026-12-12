@@ -6,9 +6,10 @@ use crate::{
 };
 use axum::body::Bytes;
 
+use mygo_tools::limits::TASK_BYTES;
+pub(super) use mygo_tools::limits::TOOL_RESULT_TEXT_BYTES as MAX_TEXT_BYTES;
+
 const MIB: usize = 1024 * 1024;
-pub(crate) const TASK_BYTES: usize = 52 * MIB;
-pub(crate) const MAX_TEXT_BYTES: usize = crate::graph::TOOL_RESULT_TEXT_BYTES;
 const MAX_RAW_TEXT_BYTES: usize = 8 * MIB;
 const BG_HEAD_BYTES: usize = 64 * 1024;
 const BG_TAIL_RESERVE_BYTES: usize = 192 * 1024 - 128;

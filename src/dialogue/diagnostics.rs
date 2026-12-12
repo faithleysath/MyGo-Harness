@@ -1,10 +1,10 @@
 use crate::{
     App, Json, Result,
     id::{BranchId, InboxId, MessageId, PlanId, ProviderId, RunId},
-    model::Protocol,
     store::{self, branch},
 };
 use axum::extract::{Path as AxumPath, State};
+use mygo_types::Protocol;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -63,7 +63,7 @@ fn preview_item(kind: &str, payload: &Value) -> String {
             .unwrap_or_else(|| join_text_parts(&payload["content"], true)),
     };
     let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::calls::truncate_utf8(&clean, 140)
+    mygo_base::truncate_utf8(&clean, 140)
 }
 
 // Diagnostics examine a bounded recent window of this branch. Frozen run plans provide exact historical inputs.

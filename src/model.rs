@@ -4,9 +4,6 @@ use retry::{
     upstream_error, upstream_error_with_retry,
 };
 pub(crate) use retry::{is_transient_upstream_error, transient};
-mod sse;
-use sse::IDLE;
-pub(crate) use sse::SseLines;
 mod telemetry;
 use telemetry::{CallTelemetry, StreamTiming, extract_upstream_headers, http_version_str};
 mod output;
@@ -29,7 +26,8 @@ use crate::{
     tools,
 };
 use futures_util::{StreamExt, TryStreamExt};
-use serde::Deserialize;
+use mygo_events::SseLines;
+use mygo_types::Protocol;
 use serde_json::{Value, json};
 use std::{
     io,
@@ -45,57 +43,7 @@ use tokio::{
 };
 use tokio_util::{bytes::Bytes, codec::FramedRead, io::StreamReader, sync::CancellationToken};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Protocol {
-    #[default]
-    OpenaiResponses,
-    OpenaiChat,
-    AnthropicMessages,
-}
-
-impl Protocol {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OpenaiResponses => "openai-responses",
-            Self::OpenaiChat => "openai-chat",
-            Self::AnthropicMessages => "anthropic-messages",
-        }
-    }
-
-    pub fn supports_effort(self, effort: &str) -> bool {
-        self != Self::AnthropicMessages || request::thinking_budget(effort).is_some()
-    }
-
-    pub fn supports_cache_ttl(self, ttl: &str) -> bool {
-        self == Self::AnthropicMessages && matches!(ttl, "5m" | "1h")
-    }
-
-    pub(crate) fn url(self, base: &str) -> String {
-        let base = base.trim_end_matches('/');
-        let path = match self {
-            Self::OpenaiResponses => "/responses",
-            Self::OpenaiChat => "/chat/completions",
-            Self::AnthropicMessages if base.ends_with("/v1") => "/messages",
-            Self::AnthropicMessages => "/v1/messages",
-        };
-        format!("{base}{path}")
-    }
-}
-
-impl rusqlite::types::FromSql for Protocol {
-    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        use serde::de::value::{Error, StrDeserializer};
-        Self::deserialize(StrDeserializer::<Error>::new(value.as_str()?))
-            .map_err(|err| rusqlite::types::FromSqlError::Other(Box::new(err)))
-    }
-}
-
-impl rusqlite::ToSql for Protocol {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(self.as_str().into())
-    }
-}
+const IDLE: Duration = Duration::from_secs(60);
 
 pub(crate) fn request_prefix(
     bid: BranchId,
@@ -148,7 +96,7 @@ fn fatal(msg: impl Into<String>) -> Failure {
     Failure::Fatal(Error::internal(msg))
 }
 pub(super) fn truncated_tool_args(partial: &str) -> String {
-    let preview = crate::calls::truncate_utf8(partial, 512);
+    let preview = mygo_base::truncate_utf8(partial, 512);
     json!({
         "_truncated": true,
         "partial_bytes": partial.len(),

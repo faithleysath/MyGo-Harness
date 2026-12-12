@@ -23,7 +23,6 @@ pub(crate) const MAX_BRANCH_SUBSCRIPTIONS: usize = 256;
 const MAX_PREFIX: usize = 32_768;
 const MAX_OBSERVATIONS: usize = 1024;
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const TOOL_RESULT_TEXT_BYTES: usize = 256 * 1024;
 const MAX_OBSERVATION_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

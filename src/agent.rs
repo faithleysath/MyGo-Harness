@@ -178,7 +178,7 @@ impl App {
                             && branch(&s.conn, bid)?.status == BranchStatus::Idle
                             && store::has_pending(&s.conn, bid, &s.ceiling)?
                         {
-                            let msg = crate::calls::truncate_utf8(
+                            let msg = mygo_base::truncate_utf8(
                                 &e.to_string(),
                                 crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
                             );

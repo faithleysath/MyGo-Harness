@@ -1,9 +1,10 @@
 use super::{Host, HostError, Reply};
-use crate::native_ops::{CapPrimitive, CapabilityContext, live::McpGuard};
+use crate::native_ops::{CapabilityContext, live::McpGuard};
 use crate::{
     cluster::identity::ResolvedNode,
     native_ops::{self, string},
 };
+use mygo_tools::CapPrimitive;
 use serde_json::Value;
 use std::time::Duration;
 pub async fn execute(
@@ -18,10 +19,9 @@ pub async fn execute(
     if host.trigger {
         let allowed = match op {
             "http.request" | "mygo.request" => native_ops::is_read_method(op, &args)?,
-            "vfs.read" | "vfs.stat" | "vfs.list" | "vfs.glob" | "vfs.render" | "vfs.snapshots"
-            | "fs.read" | "fs.stat" | "fs.realpath" | "fs.readDir" | "task.list"
-            | "task.status" | "mcp.servers" | "cluster.nodes" | "stream.next" | "sleep" => true,
-            _ => false,
+            "fs.read" | "fs.stat" | "fs.realpath" | "fs.readDir" | "task.list" | "task.status"
+            | "mcp.servers" | "cluster.nodes" | "stream.next" | "sleep" => true,
+            _ => mygo_tools::is_vfs_read(op),
         };
         if !allowed {
             return Err(HostError::coded(
@@ -55,7 +55,7 @@ pub async fn execute(
         _ => {}
     }
 
-    let Some(cap) = native_ops::CapPrimitive::from_method(op) else {
+    let Some(cap) = CapPrimitive::from_method(op) else {
         return Err(format!("unknown host operation {op}").into());
     };
     if host.cap.cancel.is_cancelled() {

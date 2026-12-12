@@ -1705,6 +1705,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mygo-base"
+version = "0.2.1"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
+name = "mygo-events"
+version = "0.2.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "mygo-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "mygo-harness"
 version = "0.2.1"
 dependencies = [
@@ -1722,6 +1741,10 @@ dependencies = [
  "iroh-base",
  "libsqlite3-sys",
  "mime",
+ "mygo-base",
+ "mygo-events",
+ "mygo-tools",
+ "mygo-types",
  "n0-watcher",
  "noq-udp",
  "postcard",
@@ -1741,6 +1764,25 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mygo-tools"
+version = "0.2.1"
+dependencies = [
+ "mygo-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mygo-types"
+version = "0.2.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "mygo-base",
+ "rusqlite",
+ "serde",
 ]
 
 [[package]]

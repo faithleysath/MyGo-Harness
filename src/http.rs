@@ -66,6 +66,11 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl From<getrandom::Error> for Error {
+    fn from(_: getrandom::Error) -> Self {
+        Self::internal("entropy unavailable")
+    }
+}
 impl From<rusqlite::Error> for Error {
     fn from(err: rusqlite::Error) -> Self {
         if matches!(err, rusqlite::Error::QueryReturnedNoRows) {

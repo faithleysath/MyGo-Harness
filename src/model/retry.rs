@@ -69,7 +69,7 @@ fn redact_detail(detail: &str, key: Option<&str>) -> String {
         Some(key) => detail.replace(key, "[redacted]"),
         None => detail.to_owned(),
     };
-    crate::calls::truncate_utf8(&redacted, limit)
+    mygo_base::truncate_utf8(&redacted, limit)
 }
 
 pub(super) fn upstream_error(

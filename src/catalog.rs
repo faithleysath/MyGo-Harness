@@ -1,7 +1,6 @@
 use crate::{
     App, Error, Json, Query, Result,
     id::{Id, ModelId, Prefix, ProviderId},
-    model::Protocol,
     pricing,
     store::DbTx,
 };
@@ -11,6 +10,7 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
+use mygo_types::Protocol;
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};

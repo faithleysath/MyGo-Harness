@@ -1,4 +1,4 @@
-use super::{Error, Notice, Result, RunId};
+use super::{Notice, RelayError, RunId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -265,7 +265,7 @@ impl RelayUpdate {
         })
     }
 
-    pub(super) fn apply(self, state: &mut DraftState) -> Result<()> {
+    pub(super) fn apply(self, state: &mut DraftState) -> Result<(), RelayError> {
         match self {
             Self::Snapshot { call, items } => {
                 *state = DraftState::default();
@@ -275,7 +275,7 @@ impl RelayUpdate {
                         .iter()
                         .any(|s| s.len() > MAX_DRAFT_FIELD_BYTES)
                     {
-                        return Err(Error::bad("remote draft field exceeds limit"));
+                        return Err(RelayError("remote draft field exceeds limit"));
                     }
                     state.insert(call, item);
                 }
@@ -306,7 +306,7 @@ impl RelayUpdate {
             d.items.len() > MAX_RELAY_DRAFT_ITEMS
                 || d.bytes + d.metadata_bytes > MAX_RELAY_DRAFT_BYTES
         }) {
-            return Err(Error::bad("remote draft exceeds snapshot limit"));
+            return Err(RelayError("remote draft exceeds snapshot limit"));
         }
         Ok(())
     }

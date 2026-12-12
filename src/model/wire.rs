@@ -7,12 +7,12 @@ use crate::{
     Error, Result,
     blobs::{self, ResolvedBlobRef},
     id::{PlanId, ProviderId},
-    model::Protocol,
     model::input::{Settings, SourceRow},
     store::Db,
 };
 use axum::body::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
+use mygo_types::Protocol;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

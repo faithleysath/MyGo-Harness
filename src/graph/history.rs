@@ -1,3 +1,4 @@
+use mygo_tools::ToolPairs;
 use std::collections::HashSet;
 
 use axum::{
@@ -89,44 +90,9 @@ fn origins_of(conn: &Connection, ids: &[MessageId]) -> Result<HashSet<MessageId>
     Ok(set)
 }
 
-#[derive(Default)]
-struct ToolPairs(HashSet<String>);
-
-impl ToolPairs {
-    fn visit(&mut self, kind: &str, call: Option<&str>) -> Result<()> {
-        match kind {
-            "tool_call" => {
-                let call = call
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| Error::conflict("tool call has no ID"))?;
-                if self.0.len() == 1024 {
-                    return Err(Error::conflict(
-                        "parallel tool interaction exceeds 1024 calls",
-                    ));
-                }
-                if !self.0.insert(call.to_owned()) {
-                    return Err(Error::conflict("duplicate open tool call"));
-                }
-            }
-            "tool_result" => {
-                if !call.is_some_and(|id| self.0.remove(id)) {
-                    return Err(Error::conflict("tool result is missing its call"));
-                }
-            }
-            "assistant" | "reasoning" => (),
-            _ if !self.0.is_empty() => {
-                return Err(Error::conflict("unfinished parallel tool interaction"));
-            }
-            _ => (),
-        }
-        Ok(())
-    }
-    fn finish(&self) -> Result<()> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::conflict("tool calls are missing results"))
-        }
+impl From<mygo_tools::PairError> for Error {
+    fn from(error: mygo_tools::PairError) -> Self {
+        Self::conflict(error.to_string())
     }
 }
 
@@ -142,7 +108,7 @@ pub(super) fn check_tool_pairs(conn: &Connection, ids: &[MessageId]) -> Result<(
             pairs.visit(&kind, call.as_deref())?;
         }
     }
-    pairs.finish()
+    pairs.finish().map_err(Into::into)
 }
 
 // Only a tail of tool interactions can be open. A regular user/event append normally
@@ -194,7 +160,9 @@ pub(crate) fn validate_transition(
     for (previous, call) in tail.iter().rev() {
         pairs.visit(previous, call.as_deref())?;
     }
-    pairs.visit(kind, payload["call_id"].as_str())
+    pairs
+        .visit(kind, payload["call_id"].as_str())
+        .map_err(Into::into)
 }
 
 /// Freeze one flat source record. Repeated imports retain the same original IDs and never nest.

@@ -613,7 +613,7 @@ async fn exec_async(
     let byte_stream = sse_res.bytes_stream().map_err(io::Error::other);
     let mut lines = FramedRead::new(
         StreamReader::new(byte_stream),
-        crate::model::SseLines::new(SSE_LINE_LIMIT),
+        mygo_events::SseLines::new(SSE_LINE_LIMIT),
     );
     let mut printer = HumanPrinter::new();
     let deadline = options.timeout.map(|d| tokio::time::Instant::now() + d);

@@ -129,7 +129,7 @@ fn redact_proxy_url(raw: &str) -> String {
         Some((_, hp)) => hp,
         None => authority,
     };
-    let safe_hp = crate::calls::truncate_utf8(host_port, 128);
+    let safe_hp = mygo_base::truncate_utf8(host_port, 128);
     match scheme {
         Some(s) => format!("{s}://{safe_hp}"),
         None => safe_hp,
@@ -153,7 +153,7 @@ fn read_no_proxy_env() -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(crate::calls::truncate_utf8(trimmed, 256))
+    Some(mygo_base::truncate_utf8(trimmed, 256))
 }
 
 fn file_size_or_zero(path: &Path) -> u64 {

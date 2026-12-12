@@ -16,7 +16,7 @@ use crate::{
 };
 
 use crate::principal::LOCAL_PRINCIPAL;
-pub(crate) const MAX_ATTACHMENT_BYTES: usize = blobs::MAX_BLOB_BYTES;
+pub(crate) use mygo_tools::limits::MAX_ATTACHMENT_BYTES;
 const MAX_PARTS: usize = 1024;
 pub(crate) const UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const SIGNATURE_BYTES: usize = 4096;

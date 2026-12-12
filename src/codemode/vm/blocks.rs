@@ -40,7 +40,7 @@ pub(super) fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) ->
     if let Some(array) = value.as_array() {
         // Array::len assumes a small integer; QuickJS also permits huge sparse arrays.
         let len: f64 = array.as_object().get("length")?;
-        if len > (crate::codemode::output::TASK_BYTES / 2) as f64 {
+        if len > (mygo_tools::limits::TASK_BYTES / 2) as f64 {
             return Err(Exception::throw_range(
                 ctx,
                 "array exceeds task output budget",

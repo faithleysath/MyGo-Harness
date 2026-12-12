@@ -51,7 +51,7 @@ impl Drop for BranchEventStream {
 }
 
 impl BranchEventStream {
-    pub(crate) fn listen(
+    pub fn listen(
         hub: &Hub,
         bid: BranchId,
         initial_payload: String,
@@ -76,13 +76,10 @@ impl BranchEventStream {
         }
     }
 
-    pub(crate) fn has_relay(&self) -> bool {
+    pub fn has_relay(&self) -> bool {
         self.relay.is_some()
     }
-    pub(crate) fn enable_relay(
-        &mut self,
-        launch: impl FnOnce() -> (CancellationToken, Option<String>),
-    ) {
+    pub fn enable_relay(&mut self, launch: impl FnOnce() -> (CancellationToken, Option<String>)) {
         self.hub.with_branch(self.bid, true, |s| {
             self.relay = Some(s.join_relay(launch));
             self.min_remote_seq = s.next_seq;
@@ -114,7 +111,7 @@ impl BranchEventStream {
         self.next_inner(stopping, None).await
     }
 
-    pub(crate) async fn next_or_cluster(
+    pub async fn next_or_cluster(
         &mut self,
         stopping: &CancellationToken,
         cluster_rx: &mut tokio::sync::watch::Receiver<bool>,

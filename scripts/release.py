@@ -75,7 +75,7 @@ def build(target, build_std=None):
     if flags:
         append_rustflags(env, target, flags)
     command = [
-        "cargo", "build", "--locked", "--release", "--bin", "mygo",
+        "cargo", "build", "--locked", "--release", "--package", "mygo-harness", "--bin", "mygo",
         "--target", target, "--message-format=json-render-diagnostics",
     ]
     if use_build_std:

@@ -10,8 +10,8 @@ use crate::{
     App, Error, Result,
     id::{BranchId, MessageId},
     store::{BranchStatus, Store, branch},
-    tools::Script,
 };
+use mygo_tools::Script;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};

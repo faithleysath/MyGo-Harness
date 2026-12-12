@@ -12,25 +12,15 @@ use crate::{
     store::DbTx,
 };
 
-pub const MAX_BLOB_BYTES: usize = 50 * 1024 * 1024;
+pub(crate) use mygo_base::hex_encode;
+pub(crate) use mygo_types::MAX_BLOB_BYTES;
 const BLOCK_BYTES: usize = 64 * 1024;
 const MAX_PREPARED_BYTES: usize = 3 * MAX_BLOB_BYTES;
 static PREPARED_BYTES: Semaphore = Semaphore::const_new(MAX_PREPARED_BYTES);
 static HASH_WORKERS: Semaphore = Semaphore::const_new(4);
 
-pub fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 pub fn hex_decode_32(hex: &str) -> Result<[u8; 32]> {
-    blake3::Hash::from_hex(hex)
-        .map(|h| *h.as_bytes())
+    mygo_base::hex_decode_32(hex)
         .map_err(|_| Error::bad("expected a 64-character BLAKE3 hex digest"))
 }
 

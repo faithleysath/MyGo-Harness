@@ -123,7 +123,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::streams::Resource;
 
-pub(crate) const BODY_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) use mygo_tools::limits::BODY_LIMIT;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 
@@ -247,42 +247,6 @@ pub(crate) fn timeout(args: &Value) -> Result<Option<Duration>, String> {
                 .ok_or_else(|| "timeoutMs must be a positive safe integer".to_owned())
         })
         .transpose()
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CapPrimitive {
-    Fs,
-    Http,
-    Proc,
-    Mcp,
-    MygoApi,
-}
-
-impl CapPrimitive {
-    pub fn from_method(method: &str) -> Option<Self> {
-        if method.starts_with("fs.") {
-            Some(Self::Fs)
-        } else if method == "http.request" {
-            Some(Self::Http)
-        } else if method == "proc.exec" {
-            Some(Self::Proc)
-        } else if method.starts_with("mcp.") {
-            Some(Self::Mcp)
-        } else if method == "mygo.request" {
-            Some(Self::MygoApi)
-        } else {
-            None
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fs => "fs",
-            Self::Http => "http",
-            Self::Proc => "proc",
-            Self::Mcp => "mcp",
-            Self::MygoApi => "mygo_api",
-        }
-    }
 }
 
 pub(crate) struct Environment {

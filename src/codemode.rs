@@ -25,7 +25,8 @@ use crate::native_ops::{
     HostError, Reply,
     live::{self, LiveState, ProgressFingerprint},
 };
-pub(crate) use output::{Blocks, TASK_BYTES};
+use mygo_tools::limits::FRONT_WAIT;
+pub(crate) use output::Blocks;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -41,7 +42,6 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
 use vfs_ops::Observations;
 
-pub(crate) const FRONT_WAIT: Duration = Duration::from_secs(90);
 const WAIT_LIMIT: Duration = Duration::from_secs(3600);
 const LEASE: Duration = Duration::from_secs(7200);
 const WARNINGS: [Duration; 2] = [Duration::from_secs(3600), Duration::from_secs(900)];

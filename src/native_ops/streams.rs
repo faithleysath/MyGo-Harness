@@ -1,5 +1,6 @@
 use super::{HostError, Reply};
 use futures_util::StreamExt;
+use mygo_tools::limits::STREAMS_PER_TASK;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -21,7 +22,6 @@ use tokio_util::{
 };
 
 pub(crate) const CHUNK: usize = 64 * 1024;
-pub(crate) const PER_TASK: usize = 16;
 static HANDLES: Semaphore = Semaphore::const_new(128);
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -156,7 +156,7 @@ impl Default for Streams {
     fn default() -> Self {
         Self {
             table: Arc::default(),
-            slots: Arc::new(Semaphore::new(PER_TASK)),
+            slots: Arc::new(Semaphore::new(STREAMS_PER_TASK)),
         }
     }
 }

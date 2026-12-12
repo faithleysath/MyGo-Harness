@@ -4,16 +4,14 @@ use std::{
     marker::PhantomData,
     str::FromStr,
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(feature = "sqlite")]
 use rusqlite::{
-    Connection, ToSql,
+    ToSql,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-
-use crate::{Error, Result};
 
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
@@ -34,7 +32,12 @@ struct ClockState {
 
 static CLOCK: Mutex<ClockState> = Mutex::new(ClockState { last_ms: 0, seq: 0 });
 
-pub trait Prefix: 'static {
+// Id::as_str relies on every prefix being ASCII.
+mod sealed {
+    pub trait Sealed {}
+}
+
+pub trait Prefix: sealed::Sealed + 'static {
     const PREFIX: &'static [u8; 3];
     const LABEL: &'static str;
 }
@@ -42,6 +45,7 @@ pub trait Prefix: 'static {
 macro_rules! define_ids {
     ($(($kind:ident, $alias:ident, $prefix:literal)),+ $(,)?) => {$(
         pub enum $kind {}
+        impl sealed::Sealed for $kind {}
         impl Prefix for $kind {
             const PREFIX: &'static [u8; 3] = $prefix.as_bytes().first_chunk().unwrap();
             const LABEL: &'static str = $prefix;
@@ -100,6 +104,7 @@ impl FromStr for HistoryId {
         }
     }
 }
+#[cfg(feature = "sqlite")]
 impl FromSql for HistoryId {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         value
@@ -148,11 +153,8 @@ impl<K: Prefix> Hash for Id<K> {
     }
 }
 
-fn next_uuidv7() -> Result<[u8; 16]> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+fn next_uuidv7() -> Result<[u8; 16], getrandom::Error> {
+    let now_ms = mygo_base::utc::now_ms() as u64;
     let (ts_ms, seq) = {
         let mut state = CLOCK.lock().unwrap();
         if now_ms > state.last_ms {
@@ -167,7 +169,7 @@ fn next_uuidv7() -> Result<[u8; 16]> {
         (state.last_ms, state.seq)
     };
     let mut rand = [0u8; 8];
-    getrandom::fill(&mut rand).map_err(|_| Error::internal("entropy unavailable"))?;
+    getrandom::fill(&mut rand)?;
 
     let mut raw = [0u8; 16];
     let ts_bytes = ts_ms.to_be_bytes();
@@ -203,13 +205,23 @@ fn decode_base32(suffix: &[u8]) -> Option<[u8; 16]> {
     Some(v.to_be_bytes())
 }
 
-pub(crate) fn observe_id_str(id: &str) -> Result<()> {
+#[derive(Debug)]
+pub struct InvalidTypeId;
+
+impl fmt::Display for InvalidTypeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid TypeID")
+    }
+}
+impl std::error::Error for InvalidTypeId {}
+
+pub fn observe_id_str(id: &str) -> Result<(), InvalidTypeId> {
     let b = id.as_bytes();
     let Some(raw) = (b.len() == 30 && b[3] == b'_')
         .then(|| decode_base32(&b[4..]))
         .flatten()
     else {
-        return Err(Error::internal(format!("invalid TypeID in database: {id}")));
+        return Err(InvalidTypeId);
     };
     let mut ts_bytes = [0u8; 8];
     ts_bytes[2..8].copy_from_slice(&raw[0..6]);
@@ -227,40 +239,12 @@ pub(crate) fn observe_id_str(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn observe_id<K: Prefix>(id: Id<K>) {
+pub fn observe_id<K: Prefix>(id: Id<K>) {
     let _ = observe_id_str(id.as_str());
 }
 
-/// Advances the monotonic UUIDv7 generator past all TypeIDs and cursors already committed in SQLite.
-pub fn seed_from_db(conn: &Connection) -> Result<()> {
-    const QUERIES: &[&str] = &[
-        "SELECT max(id) FROM llm_providers",
-        "SELECT max(id) FROM llm_models",
-        "SELECT max(id) FROM mcp_servers",
-        "SELECT max(id) FROM branches",
-        "SELECT max(id) FROM runs",
-        "SELECT max(id) FROM input_plans",
-        "SELECT max(id) FROM inbox",
-        "SELECT max(id) FROM messages",
-        "SELECT max(id) FROM entries",
-        "SELECT max(id) FROM entry_revisions",
-        "SELECT max(id) FROM snapshots",
-        "SELECT max(id) FROM placements",
-        "SELECT max(id) FROM canvas_links",
-        "SELECT max(id) FROM comments",
-        "SELECT max(owner_id) FROM blob_refs WHERE owner_kind='temp_upload'",
-    ];
-    for sql in QUERIES {
-        let max_id: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;
-        if let Some(id) = max_id {
-            observe_id_str(&id)?;
-        }
-    }
-    Ok(())
-}
-
 impl<K: Prefix> Id<K> {
-    pub fn new() -> Result<Self> {
+    pub fn new() -> Result<Self, getrandom::Error> {
         let raw = next_uuidv7()?;
         let mut bytes = [0u8; 30];
         bytes[..3].copy_from_slice(K::PREFIX);
@@ -357,12 +341,14 @@ impl<'de, K: Prefix> Deserialize<'de> for Id<K> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl<K: Prefix> ToSql for Id<K> {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::Borrowed(ValueRef::Text(&self.bytes)))
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl<K: Prefix> FromSql for Id<K> {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         value

@@ -62,7 +62,7 @@ pub async fn subscribe_global(State(app): State<App>) -> Result<Response> {
                 msg = rx.recv() => msg,
             };
             let frame = match received {
-                Ok(msg) => msg.frame,
+                Ok(msg) => msg.into_frame(),
                 Err(RecvError::Lagged(_)) => {
                     app.streams.record_lagged();
                     let (fresh, cursor) = app
@@ -177,12 +177,12 @@ pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Res
                     BranchSsePhase::Solo(mut crx) => {
                         if let Some(snap) = st.local.take_initial_snapshot() {
                             st.phase = BranchSsePhase::Solo(crx);
-                            return Some((snap.frame, st));
+                            return Some((snap.into_frame(), st));
                         }
                         match st.local.next_or_cluster(&st.app.stopping, &mut crx).await {
                             NextBranchNotice::Event(notice) => {
                                 st.phase = BranchSsePhase::Solo(crx);
-                                return Some((notice.frame, st));
+                                return Some((notice.into_frame(), st));
                             }
                             NextBranchNotice::Closed => return None,
                             NextBranchNotice::ClusterActive => {
@@ -198,7 +198,7 @@ pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Res
                         let snap = st.local.take_initial_snapshot();
                         st.phase = BranchSsePhase::Cluster(SeenSavedMessages::new());
                         if let Some(snap) = snap {
-                            return Some((snap.frame, st));
+                            return Some((snap.into_frame(), st));
                         }
                     }
                     BranchSsePhase::Cluster(mut seen) => {
@@ -207,8 +207,8 @@ pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Res
                         {
                             if seen.accept(&notice) {
                                 st.phase = BranchSsePhase::Cluster(seen);
-                                return Some((notice.frame, st));
-                            } else if notice.remote {
+                                return Some((notice.into_frame(), st));
+                            } else if notice.is_remote() {
                                 st.app.streams.record_relayed_dedup();
                             }
                         }

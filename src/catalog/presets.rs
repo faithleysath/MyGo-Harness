@@ -1,6 +1,7 @@
 use super::supports_modality;
-use crate::{Error, Result, model::Protocol};
+use crate::{Error, Result};
 use axum::body::Bytes;
+use mygo_types::Protocol;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};

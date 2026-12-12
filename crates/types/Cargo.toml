@@ -1,0 +1,18 @@
+[package]
+name = "mygo-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+getrandom.workspace = true
+mygo-base.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde.workspace = true
+
+[lints]
+workspace = true

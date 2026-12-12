@@ -1,10 +1,10 @@
 use serde_json::Value;
 
-use super::TOOL_RESULT_TEXT_BYTES;
 use crate::{
     Error, Result,
     id::{MessageId, ProviderId},
 };
+use mygo_tools::limits::TOOL_RESULT_TEXT_BYTES;
 
 pub fn replay_message<'a>(kind: &'a str, payload: &'a Value) -> Result<(&'a str, &'a Value)> {
     if kind != "merge_import" {

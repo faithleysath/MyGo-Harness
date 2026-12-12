@@ -43,7 +43,7 @@ impl Selection {
         serde_json::from_value(data).map_err(|e| Error::bad(e.to_string()))
     }
 
-    fn validate(&self, conn: &Connection) -> Result<(Value, crate::model::Protocol)> {
+    fn validate(&self, conn: &Connection) -> Result<(Value, mygo_types::Protocol)> {
         let Some(id) = self.model_id else {
             return Err(Error::bad("model_id is required"));
         };

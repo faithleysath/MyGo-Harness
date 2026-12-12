@@ -9,6 +9,7 @@ use axum::{
     extract::{Path, State},
     routing::get,
 };
+use mygo_base::truncate_utf8;
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,10 +18,6 @@ pub const MAX_STORED_RAW_USAGE_BYTES: usize = 64 * 1024;
 pub const MAX_STORED_ERROR_SUMMARY_BYTES: usize = 8 * 1024;
 pub const MAX_STORED_RESPONSE_ID_BYTES: usize = 1024;
 pub const MAX_STORED_METRICS_BYTES: usize = 4 * 1024;
-
-pub(crate) fn truncate_utf8(s: &str, max: usize) -> String {
-    s[..s.floor_char_boundary(max)].to_owned()
-}
 
 fn bounded_json(value: &Value, limit: usize) -> Option<String> {
     struct Buffer {
@@ -59,7 +56,7 @@ pub struct RetryRecord {
 
 #[derive(Clone, Default)]
 pub struct Report {
-    pub protocol: crate::model::Protocol,
+    pub protocol: mygo_types::Protocol,
     pub cache_ttl: Option<String>,
     pub response_id: Option<String>,
     pub http_status: Option<u16>,

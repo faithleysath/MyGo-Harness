@@ -6,6 +6,7 @@ mod bindings;
 use bindings::{install, settle};
 
 use super::{Blocks, Host, HostError, Job, Outcome, Reply};
+use mygo_tools::limits::{GLOBAL_IO_SLOTS, HOST_CALLS, MEMORY_BYTES, STACK_BYTES};
 use rquickjs::{
     AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Persistent, Promise,
     Result as JsResult, Value, context::EvalOptions,
@@ -34,13 +35,9 @@ use tokio_util::sync::CancellationToken;
 const MIB: usize = 1024 * 1024;
 const IO_BYTES: usize = 8 * MIB;
 const METADATA_BYTES: usize = 256 * 1024;
-pub(crate) const HOST_CALLS: usize = 16;
 const JOBS_PER_TURN: usize = 64;
 const SYNC_CPU_LIMIT_MS: u64 = 30_000;
 const MAX_UNHANDLED_REJECTIONS: usize = 16;
-pub(crate) const GLOBAL_IO_SLOTS: usize = 32;
-pub(crate) const MEMORY_BYTES: usize = 96 * MIB;
-pub(crate) const STACK_BYTES: usize = 256 * 1024;
 static IO_SLOTS: Semaphore = Semaphore::const_new(GLOBAL_IO_SLOTS);
 
 fn exempt_from_io_slots(op: &str) -> bool {

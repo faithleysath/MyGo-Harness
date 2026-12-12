@@ -1,14 +1,13 @@
 mod draft;
 mod frame;
+mod sse;
 mod stream;
-use crate::{
-    Error, Result,
-    id::{BranchId, MessageId, RunId},
-};
 use draft::{ActiveDraft, DraftItem, DraftState, RelayUpdate};
-pub(crate) use frame::{Notice, text_frame};
+pub use frame::{Notice, text_frame};
+use mygo_types::id::{BranchId, MessageId, RunId};
 use serde::Serialize;
 use serde_json::{Value, json};
+pub use sse::SseLines;
 use std::{
     collections::HashMap,
     sync::{
@@ -16,11 +15,21 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-pub(crate) use stream::{BranchEventStream, NextBranchNotice};
+pub use stream::{BranchEventStream, NextBranchNotice};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 const GLOBAL_CHANNEL_CAPACITY: usize = 256;
 const BRANCH_CHANNEL_CAPACITY: usize = 256;
+
+#[derive(Debug)]
+pub struct RelayError(&'static str);
+
+impl std::fmt::Display for RelayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for RelayError {}
 
 struct BranchRelay {
     browsers: usize,
@@ -144,9 +153,9 @@ struct HubInner {
 pub struct Hub(Arc<HubInner>);
 
 impl Hub {
-    pub fn new() -> Result<Self> {
+    pub fn new() -> Result<Self, getrandom::Error> {
         let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).map_err(|_| Error::internal("entropy unavailable"))?;
+        getrandom::fill(&mut raw)?;
         let instance_id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let (global, _) = broadcast::channel(GLOBAL_CHANNEL_CAPACITY);
         Ok(Self(Arc::new(HubInner {
@@ -228,11 +237,11 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    pub(crate) fn record_lagged(&self) {
+    pub fn record_lagged(&self) {
         self.0.lagged_resyncs.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_relayed_dedup(&self) {
+    pub fn record_relayed_dedup(&self) {
         self.0.relayed_dedups.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -346,19 +355,19 @@ impl Hub {
         .unwrap()
     }
 
-    pub(crate) fn relay_event(
+    pub fn relay_event(
         &self,
         bid: BranchId,
         cancel: &CancellationToken,
         name: &str,
         data: &str,
         message_id: Option<MessageId>,
-    ) -> Result<()> {
+    ) -> Result<(), RelayError> {
         if name.is_empty() || name.contains(['\r', '\n']) {
-            return Err(Error::bad("invalid remote SSE event name"));
+            return Err(RelayError("invalid remote SSE event name"));
         }
         let update =
-            RelayUpdate::parse(name, data).map_err(|_| Error::bad("invalid remote draft event"))?;
+            RelayUpdate::parse(name, data).map_err(|_| RelayError("invalid remote draft event"))?;
         let notice =
             (!matches!(name, "draft.finished" | "draft.cleared" | "resync")).then(|| Notice {
                 seq: 0,
@@ -388,12 +397,7 @@ impl Hub {
         .unwrap_or(Ok(()))
     }
 
-    pub(crate) fn reset_relay(
-        &self,
-        bid: BranchId,
-        cancel: &CancellationToken,
-        peer: Option<String>,
-    ) {
+    pub fn reset_relay(&self, bid: BranchId, cancel: &CancellationToken, peer: Option<String>) {
         self.with_branch(bid, false, |s| {
             let Some(relay) = &mut s.relay else {
                 return;

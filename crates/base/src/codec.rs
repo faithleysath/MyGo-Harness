@@ -1,4 +1,4 @@
-pub(crate) fn decompress_asset(src: &[u8]) -> Vec<u8> {
+pub fn decompress_asset(src: &[u8]) -> Vec<u8> {
     let raw_len = u32::from_le_bytes(src[..4].try_into().unwrap()) as usize;
     let mut out = Vec::with_capacity(raw_len);
     let mut i = 4usize;
@@ -44,6 +44,6 @@ pub(crate) fn decompress_asset(src: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn decompress_asset_str(src: &[u8]) -> String {
+pub fn decompress_asset_str(src: &[u8]) -> String {
     String::from_utf8(decompress_asset(src)).expect("embedded asset must be valid UTF-8")
 }

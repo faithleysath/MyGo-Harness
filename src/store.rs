@@ -27,7 +27,8 @@ use std::{
     time::Instant,
 };
 
-use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
+pub(crate) use mygo_types::{Branch, BranchStatus};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -41,7 +42,7 @@ use crate::{
         ledger::HlcClock,
     },
     events::Hub,
-    id::{BranchId, HistoryId, MessageId, ModelId},
+    id::{BranchId, HistoryId, MessageId},
 };
 
 // Explicit write context passed to every mutation on the dedicated SQLite thread.
@@ -362,7 +363,7 @@ impl Db {
             )));
             tx.execute_batch(&schema)?;
         } else {
-            crate::id::seed_from_db(&tx)?;
+            seed_id_clock(&tx)?;
         }
         crate::cluster::identity::ensure_local_node(&tx)?;
         let mut hlc = HlcClock::default();
@@ -952,7 +953,7 @@ impl Store {
 
     pub fn status(&mut self, bid: BranchId, state: &str, reason: &str) -> Result<()> {
         let reason_bounded =
-            crate::calls::truncate_utf8(reason, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES);
+            mygo_base::truncate_utf8(reason, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES);
         let reason = reason_bounded.as_str();
         let now = crate::utc::now_ms();
         self.transaction(|tx| {
@@ -1193,58 +1194,6 @@ impl Store {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct Branch {
-    pub id: BranchId,
-    #[serde(default)]
-    pub directory_id: String,
-    pub title: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub status: BranchStatus,
-    pub reasoning_effort: Option<String>,
-    #[serde(default)]
-    pub cache_ttl: Option<String>,
-    pub last_error: String,
-    pub model_id: ModelId,
-    #[serde(default)]
-    pub head_message_id: Option<MessageId>,
-    #[serde(default)]
-    pub heads: Vec<MessageId>,
-    #[serde(default)]
-    pub runner_node_id: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BranchStatus {
-    Idle,
-    Running,
-    Pausing,
-    Paused,
-}
-
-impl BranchStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Running => "running",
-            Self::Pausing => "pausing",
-            Self::Paused => "paused",
-        }
-    }
-}
-
-impl rusqlite::types::FromSql for BranchStatus {
-    fn column_result(value: ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        use serde::{Deserialize, de::value::StrDeserializer};
-        Self::deserialize(StrDeserializer::<serde::de::value::Error>::new(
-            value.as_str()?,
-        ))
-        .map_err(|err| rusqlite::types::FromSqlError::Other(Box::new(err)))
-    }
-}
-
 pub fn branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Branch> {
     let heads: Vec<MessageId> = serde_json::from_str(row.get_ref(9)?.as_str()?).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
@@ -1301,6 +1250,35 @@ pub fn mark_settled(tx: &mut DbTx<'_>, bid: BranchId, head: MessageId) -> Result
     )?
     .execute([head])?;
     tx.stage_graph();
+    Ok(())
+}
+
+/// Advances the monotonic UUIDv7 generator past all TypeIDs and cursors already committed in SQLite.
+fn seed_id_clock(conn: &Connection) -> Result<()> {
+    const QUERIES: &[&str] = &[
+        "SELECT max(id) FROM llm_providers",
+        "SELECT max(id) FROM llm_models",
+        "SELECT max(id) FROM mcp_servers",
+        "SELECT max(id) FROM branches",
+        "SELECT max(id) FROM runs",
+        "SELECT max(id) FROM input_plans",
+        "SELECT max(id) FROM inbox",
+        "SELECT max(id) FROM messages",
+        "SELECT max(id) FROM entries",
+        "SELECT max(id) FROM entry_revisions",
+        "SELECT max(id) FROM snapshots",
+        "SELECT max(id) FROM placements",
+        "SELECT max(id) FROM canvas_links",
+        "SELECT max(id) FROM comments",
+        "SELECT max(owner_id) FROM blob_refs WHERE owner_kind='temp_upload'",
+    ];
+    for sql in QUERIES {
+        let max_id: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;
+        if let Some(id) = max_id {
+            crate::id::observe_id_str(&id)
+                .map_err(|_| Error::internal(format!("invalid TypeID in database: {id}")))?;
+        }
+    }
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 use super::MAX_SELECTOR_NODES;
-use crate::native_ops::CapPrimitive;
 use crate::{Error, Result, cluster::crypto::is_valid_node_id};
+use mygo_tools::CapPrimitive;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

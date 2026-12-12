@@ -2,7 +2,7 @@ use super::{
     Provider,
     presets::{Directory, PresetModel},
 };
-use crate::{App, Error, Query, Result, id::ProviderId, model::Protocol};
+use crate::{App, Error, Query, Result, id::ProviderId};
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -11,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use mygo_types::Protocol;
 use reqwest::{Client, RequestBuilder, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;

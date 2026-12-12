@@ -1,4 +1,4 @@
-use crate::native_ops::BODY_LIMIT;
+use mygo_tools::limits::BODY_LIMIT;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -208,10 +208,7 @@ async fn dispatch(
 ) -> Result<Reply, HostError> {
     let app = &host.cap.app;
     let ctx = crate::delegation::current().map_err(api_error)?;
-    let read = matches!(
-        op,
-        "vfs.read" | "vfs.stat" | "vfs.list" | "vfs.glob" | "vfs.render" | "vfs.snapshots"
-    );
+    let read = mygo_tools::is_vfs_read(op);
     if (read && !ctx.data_scopes.sessions_read) || (!read && !ctx.data_scopes.sessions_write) {
         return Err(HostError::coded(
             "EACCES",

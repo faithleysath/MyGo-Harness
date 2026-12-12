@@ -440,7 +440,7 @@ pub(crate) async fn check(
                         body: release
                             .body
                             .as_deref()
-                            .map(|b| crate::calls::truncate_utf8(b.trim(), MAX_BODY_BYTES))
+                            .map(|b| mygo_base::truncate_utf8(b.trim(), MAX_BODY_BYTES))
                             .unwrap_or_default(),
                         has_asset,
                     });

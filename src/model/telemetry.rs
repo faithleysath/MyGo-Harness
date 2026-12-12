@@ -88,7 +88,7 @@ fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| crate::calls::truncate_utf8(s, 128))
+        .map(|s| mygo_base::truncate_utf8(s, 128))
 }
 
 pub(super) fn header_i64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<i64> {

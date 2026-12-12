@@ -1,13 +1,13 @@
-use crate::id::MessageId;
-use axum::body::Bytes;
+use mygo_types::id::MessageId;
 use serde::Serialize;
+use tokio_util::bytes::Bytes;
 #[derive(Clone)]
 pub struct Notice {
     pub(super) seq: u64,
     pub(super) name_len: usize,
-    pub(crate) remote: bool,
+    pub(super) remote: bool,
     pub(super) message_id: Option<MessageId>,
-    pub(crate) frame: Bytes,
+    pub(super) frame: Bytes,
 }
 
 impl Notice {
@@ -32,6 +32,14 @@ impl Notice {
         })
     }
 
+    pub fn into_frame(self) -> Bytes {
+        self.frame
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote
+    }
+
     pub fn name(&self) -> &str {
         let start = b"event: ".len();
         std::str::from_utf8(&self.frame[start..start + self.name_len]).expect("SSE event name")
@@ -48,7 +56,7 @@ impl Notice {
     }
 }
 
-pub(crate) fn text_frame(event: &str, data: &str) -> Bytes {
+pub fn text_frame(event: &str, data: &str) -> Bytes {
     assert!(!event.contains(['\r', '\n']));
     let mut out = Vec::with_capacity(event.len() + data.len() + 16);
     out.extend_from_slice(b"event: ");

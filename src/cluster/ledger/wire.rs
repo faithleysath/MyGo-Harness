@@ -1,9 +1,7 @@
+use mygo_types::Protocol;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    id::{McpServerId, ModelId, ProviderId},
-    model::Protocol,
-};
+use crate::id::{McpServerId, ModelId, ProviderId};
 
 #[derive(Clone, Copy, Debug)]
 pub struct McpChange {

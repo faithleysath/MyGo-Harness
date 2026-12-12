@@ -225,14 +225,14 @@ impl App {
                 Err(Failure::Cancelled) => ("cancelled", Some("request cancelled locally".into())),
                 Err(Failure::Transient { message, .. }) => (
                     "error",
-                    Some(calls::truncate_utf8(
+                    Some(mygo_base::truncate_utf8(
                         message,
                         calls::MAX_STORED_ERROR_SUMMARY_BYTES,
                     )),
                 ),
                 Err(Failure::Fatal(err)) => (
                     "error",
-                    Some(calls::truncate_utf8(
+                    Some(mygo_base::truncate_utf8(
                         &err.1,
                         calls::MAX_STORED_ERROR_SUMMARY_BYTES,
                     )),
@@ -486,7 +486,7 @@ impl RetryState {
                 };
                 self.history.push(calls::RetryRecord {
                     attempt: self.retries,
-                    reason: calls::truncate_utf8(&reason, 256),
+                    reason: mygo_base::truncate_utf8(&reason, 256),
                     http_status: step.http_status,
                     elapsed_ms: step.elapsed_ms,
                     backoff_ms,

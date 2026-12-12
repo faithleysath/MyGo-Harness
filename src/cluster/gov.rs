@@ -1,4 +1,4 @@
-pub use crate::native_ops::CapPrimitive;
+pub(crate) use mygo_tools::CapPrimitive;
 mod acl;
 pub use acl::{
     AclPreset, CapPrimitives, DataScopes, ExecScopes, LocalCapCeiling, NodeAcl, NodeSelector,
