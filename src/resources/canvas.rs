@@ -1,37 +1,180 @@
-use axum::{
-    Router,
-    extract::{Path, State},
-    http::StatusCode,
-    routing::{get, patch, post},
-};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{directory_key, ensure_directory, entry_heads, next_cursor, page_limit};
 use crate::{
-    App, Error, Json, Query, Result, blobs,
+    Error, Result, blobs,
     id::{BranchId, EntryId, LinkId, MessageId, PlacementId},
-    principal::MediaPrincipal,
-    store::DbTx,
+    store::{Db, DbTx},
     vfs,
 };
 
-pub(super) fn routes() -> Router<App> {
-    Router::new()
-        .route("/canvas", get(get_canvas))
-        .route("/placements", post(post_placement))
-        .route(
-            "/placements/{id}",
-            patch(patch_placement).delete(delete_placement),
+impl Db {
+    pub(super) async fn canvas_page(&self, query: CanvasQuery, principal: String) -> Result<Value> {
+        self.call(move |s| {
+            blobs::require_workspace_read(&s.conn, &principal)?;
+            canvas_page(&s.conn, query)
+        })
+        .await
+    }
+
+    pub(super) async fn create_placement(
+        &self,
+        input: PlacementInput,
+        principal: String,
+    ) -> Result<PlacementView> {
+        self.write(
+            move |tx| {
+                blobs::require_workspace_write(tx.conn, &principal)?;
+                create_placement(tx, &input)
+            },
+            publish_placement,
         )
-        .route("/canvas/links", post(post_link))
-        .route("/canvas/links/{id}", patch(patch_link).delete(delete_link))
+        .await
+    }
+
+    pub(super) async fn update_placement(
+        &self,
+        id: PlacementId,
+        input: PlacementPatch,
+        principal: String,
+    ) -> Result<PlacementView> {
+        self.write(
+            move |tx| {
+                blobs::require_workspace_write(tx.conn, &principal)?;
+                let mut p = placement(tx.conn, id)?;
+                p.x = input.x.unwrap_or(p.x);
+                p.y = input.y.unwrap_or(p.y);
+                p.w = input.w.unwrap_or(p.w);
+                p.h = input.h.unwrap_or(p.h);
+                p.collapsed = input.collapsed.unwrap_or(p.collapsed);
+                if let Some(color) = input.color {
+                    p.color = color;
+                }
+                validate_layout(p.x, p.y, p.w, p.h, &p.color)?;
+                p.hlc_ts = tx.tick_hlc()?;
+                tx.prepare_cached(
+                    "UPDATE placements SET x=?2,y=?3,w=?4,h=?5,collapsed=?6,color=?7,hlc_ts=?8
+                 WHERE id=?1 AND deleted=0",
+                )?
+                .execute(params![
+                    id,
+                    p.x,
+                    p.y,
+                    p.w,
+                    p.h,
+                    p.collapsed,
+                    p.color,
+                    p.hlc_ts
+                ])?;
+                tx.stage_graph();
+                Ok(p)
+            },
+            publish_placement,
+        )
+        .await
+    }
+
+    pub(super) async fn delete_placement(&self, id: PlacementId, principal: String) -> Result<()> {
+        self.write(
+            move |tx| {
+                blobs::require_workspace_write(tx.conn, &principal)?;
+                let p = placement(tx.conn, id)?;
+                let ts = tx.tick_hlc()?;
+                tx.prepare_cached(
+                    "UPDATE placements SET deleted=1,hlc_ts=?2 WHERE id=?1 AND deleted=0",
+                )?
+                .execute(params![id, ts])?;
+                tx.stage_graph();
+                Ok(p)
+            },
+            publish_placement,
+        )
+        .await
+        .map(drop)
+    }
+
+    pub(super) async fn create_link(
+        &self,
+        input: LinkInput,
+        principal: String,
+    ) -> Result<CanvasLink> {
+        validate_label(&input.label)?;
+        self.write(
+            move |tx| {
+                blobs::require_workspace_write(tx.conn, &principal)?;
+                ensure_directory(tx.conn, input.directory_id)?;
+                let dir = directory_key(&input.directory_id);
+                validate_endpoints(tx.conn, dir, input.from_placement_id, input.to_placement_id)?;
+                let id = LinkId::new()?;
+                let ts = tx.tick_hlc()?;
+                tx.prepare_cached(
+                    "INSERT INTO canvas_links(id,directory_id,from_placement_id,to_placement_id,label,hlc_ts)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                )?.execute(params![id, dir, input.from_placement_id, input.to_placement_id, input.label, ts])?;
+                tx.stage_graph();
+                link(tx.conn, id)
+            },
+            publish_link,
+        )
+        .await
+    }
+
+    pub(super) async fn update_link(
+        &self,
+        id: LinkId,
+        input: LinkPatch,
+        principal: String,
+    ) -> Result<CanvasLink> {
+        validate_label(&input.label)?;
+        self.write(
+            move |tx| {
+                blobs::require_workspace_write(tx.conn, &principal)?;
+                let mut edge = link(tx.conn, id)?;
+                validate_endpoints(
+                    tx.conn,
+                    &edge.directory_id,
+                    edge.from_placement_id,
+                    edge.to_placement_id,
+                )?;
+                edge.hlc_ts = tx.tick_hlc()?;
+                edge.label = input.label;
+                tx.prepare_cached(
+                    "UPDATE canvas_links SET label=?2,hlc_ts=?3 WHERE id=?1 AND deleted=0",
+                )?
+                .execute(params![id, edge.label, edge.hlc_ts])?;
+                tx.stage_graph();
+                Ok(edge)
+            },
+            publish_link,
+        )
+        .await
+    }
+
+    pub(super) async fn delete_link(&self, id: LinkId, principal: String) -> Result<()> {
+        self.write(
+            move |tx| {
+                blobs::require_workspace_write(tx.conn, &principal)?;
+                let edge = link(tx.conn, id)?;
+                let ts = tx.tick_hlc()?;
+                tx.prepare_cached(
+                    "UPDATE canvas_links SET deleted=1,hlc_ts=?2 WHERE id=?1 AND deleted=0",
+                )?
+                .execute(params![id, ts])?;
+                tx.stage_graph();
+                Ok(edge)
+            },
+            publish_link,
+        )
+        .await
+        .map(drop)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CanvasQuery {
+pub(super) struct CanvasQuery {
     directory_id: Option<EntryId>,
     after_entry: Option<EntryId>,
     after_branch: Option<BranchId>,
@@ -82,7 +225,7 @@ fn placement(conn: &Connection, id: PlacementId) -> Result<PlacementView> {
 }
 
 #[derive(Serialize)]
-struct CanvasLink {
+pub(super) struct CanvasLink {
     id: LinkId,
     directory_id: String,
     from_placement_id: PlacementId,
@@ -171,21 +314,6 @@ fn canvas_page(conn: &Connection, q: CanvasQuery) -> Result<Value> {
     )
 }
 
-async fn get_canvas(
-    State(app): State<App>,
-    MediaPrincipal(principal): MediaPrincipal,
-    Query(query): Query<CanvasQuery>,
-) -> Result<Json<Value>> {
-    Ok(Json(
-        app.db
-            .call(move |s| {
-                blobs::require_workspace_read(&s.conn, &principal)?;
-                canvas_page(&s.conn, query)
-            })
-            .await?,
-    ))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementInput {
@@ -214,7 +342,7 @@ fn validate_layout(x: f64, y: f64, w: f64, h: f64, color: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn create_placement(tx: &mut DbTx<'_>, input: &PlacementInput) -> Result<PlacementView> {
+pub(crate) fn create_placement(tx: &mut DbTx<'_>, input: &PlacementInput) -> Result<PlacementView> {
     validate_layout(input.x, input.y, input.w, input.h, &input.color)?;
     ensure_directory(tx.conn, input.directory_id)?;
     let lookup = match input.target_kind.as_str() {
@@ -249,27 +377,9 @@ fn publish_placement(s: &mut crate::store::Store, p: PlacementView) -> Result<Pl
     Ok(p)
 }
 
-async fn post_placement(
-    State(app): State<App>,
-    MediaPrincipal(principal): MediaPrincipal,
-    Json(input): Json<PlacementInput>,
-) -> Result<(StatusCode, Json<PlacementView>)> {
-    let p = app
-        .db
-        .write(
-            move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
-                create_placement(tx, &input)
-            },
-            publish_placement,
-        )
-        .await?;
-    Ok((StatusCode::CREATED, Json(p)))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlacementPatch {
+pub(super) struct PlacementPatch {
     x: Option<f64>,
     y: Option<f64>,
     w: Option<f64>,
@@ -278,78 +388,9 @@ struct PlacementPatch {
     color: Option<String>,
 }
 
-async fn patch_placement(
-    State(app): State<App>,
-    Path(id): Path<PlacementId>,
-    MediaPrincipal(principal): MediaPrincipal,
-    Json(input): Json<PlacementPatch>,
-) -> Result<Json<PlacementView>> {
-    let p = app
-        .db
-        .write(
-            move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
-                let mut p = placement(tx.conn, id)?;
-                p.x = input.x.unwrap_or(p.x);
-                p.y = input.y.unwrap_or(p.y);
-                p.w = input.w.unwrap_or(p.w);
-                p.h = input.h.unwrap_or(p.h);
-                p.collapsed = input.collapsed.unwrap_or(p.collapsed);
-                if let Some(color) = input.color {
-                    p.color = color;
-                }
-                validate_layout(p.x, p.y, p.w, p.h, &p.color)?;
-                p.hlc_ts = tx.tick_hlc()?;
-                tx.prepare_cached(
-                    "UPDATE placements SET x=?2,y=?3,w=?4,h=?5,collapsed=?6,color=?7,hlc_ts=?8
-                 WHERE id=?1 AND deleted=0",
-                )?
-                .execute(params![
-                    id,
-                    p.x,
-                    p.y,
-                    p.w,
-                    p.h,
-                    p.collapsed,
-                    p.color,
-                    p.hlc_ts
-                ])?;
-                tx.stage_graph();
-                Ok(p)
-            },
-            publish_placement,
-        )
-        .await?;
-    Ok(Json(p))
-}
-
-async fn delete_placement(
-    State(app): State<App>,
-    Path(id): Path<PlacementId>,
-    MediaPrincipal(principal): MediaPrincipal,
-) -> Result<StatusCode> {
-    app.db
-        .write(
-            move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
-                let p = placement(tx.conn, id)?;
-                let ts = tx.tick_hlc()?;
-                tx.prepare_cached(
-                    "UPDATE placements SET deleted=1,hlc_ts=?2 WHERE id=?1 AND deleted=0",
-                )?
-                .execute(params![id, ts])?;
-                tx.stage_graph();
-                Ok(p)
-            },
-            publish_placement,
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LinkInput {
+pub(super) struct LinkInput {
     directory_id: Option<EntryId>,
     from_placement_id: PlacementId,
     to_placement_id: PlacementId,
@@ -394,92 +435,8 @@ fn publish_link(s: &mut crate::store::Store, link: CanvasLink) -> Result<CanvasL
     Ok(link)
 }
 
-async fn post_link(
-    State(app): State<App>,
-    MediaPrincipal(principal): MediaPrincipal,
-    Json(input): Json<LinkInput>,
-) -> Result<(StatusCode, Json<CanvasLink>)> {
-    validate_label(&input.label)?;
-    let edge = app.db.write(
-        move |tx| {
-            blobs::require_workspace_write(tx.conn, &principal)?;
-            ensure_directory(tx.conn, input.directory_id)?;
-            let dir = directory_key(&input.directory_id);
-            validate_endpoints(tx.conn, dir, input.from_placement_id, input.to_placement_id)?;
-            let id = LinkId::new()?;
-            let ts = tx.tick_hlc()?;
-            tx.prepare_cached(
-                "INSERT INTO canvas_links(id,directory_id,from_placement_id,to_placement_id,label,hlc_ts)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
-            )?.execute(params![id, dir, input.from_placement_id, input.to_placement_id, input.label, ts])?;
-            tx.stage_graph();
-            link(tx.conn, id)
-        },
-        publish_link,
-    ).await?;
-    Ok((StatusCode::CREATED, Json(edge)))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LinkPatch {
+pub(super) struct LinkPatch {
     label: String,
-}
-
-async fn patch_link(
-    State(app): State<App>,
-    Path(id): Path<LinkId>,
-    MediaPrincipal(principal): MediaPrincipal,
-    Json(input): Json<LinkPatch>,
-) -> Result<Json<CanvasLink>> {
-    validate_label(&input.label)?;
-    let edge = app
-        .db
-        .write(
-            move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
-                let mut edge = link(tx.conn, id)?;
-                validate_endpoints(
-                    tx.conn,
-                    &edge.directory_id,
-                    edge.from_placement_id,
-                    edge.to_placement_id,
-                )?;
-                edge.hlc_ts = tx.tick_hlc()?;
-                edge.label = input.label;
-                tx.prepare_cached(
-                    "UPDATE canvas_links SET label=?2,hlc_ts=?3 WHERE id=?1 AND deleted=0",
-                )?
-                .execute(params![id, edge.label, edge.hlc_ts])?;
-                tx.stage_graph();
-                Ok(edge)
-            },
-            publish_link,
-        )
-        .await?;
-    Ok(Json(edge))
-}
-
-async fn delete_link(
-    State(app): State<App>,
-    Path(id): Path<LinkId>,
-    MediaPrincipal(principal): MediaPrincipal,
-) -> Result<StatusCode> {
-    app.db
-        .write(
-            move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
-                let edge = link(tx.conn, id)?;
-                let ts = tx.tick_hlc()?;
-                tx.prepare_cached(
-                    "UPDATE canvas_links SET deleted=1,hlc_ts=?2 WHERE id=?1 AND deleted=0",
-                )?
-                .execute(params![id, ts])?;
-                tx.stage_graph();
-                Ok(edge)
-            },
-            publish_link,
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
 }

@@ -141,63 +141,43 @@ pub(crate) async fn prepare_blocks(chunks: Vec<Bytes>) -> Result<PreparedBlob> {
     .map_err(|e| Error::internal(format!("blob preparation failed: {e}")))
 }
 
-/// Hold large transfers outside the heap until all scoped chunks arrive. The private
-/// temporary file disappears on cancellation, digest mismatch, or successful sealing.
-pub(crate) async fn prepare_transfer(
-    stream: impl futures_util::Stream<Item = Result<Vec<u8>>>,
-    hash: [u8; 32],
-    len: i64,
-) -> Result<PreparedBlob> {
-    use futures_util::{StreamExt, TryStreamExt};
-    use std::io::{Read, Seek};
-    use tokio::io::AsyncWriteExt;
-    let total = usize::try_from(len)
-        .ok()
-        .filter(|n| *n <= MAX_BLOB_BYTES)
-        .ok_or_else(|| Error::bad("invalid blob transfer size"))?;
-    if total <= 2 * 1024 * 1024 {
-        return prepare_chunks(stream.map_ok(Bytes::from).try_collect().await?, hash, len).await;
+mod transfer;
+pub(crate) use transfer::prepare_transfer;
+
+// Reserve before the file read. Cancellation must not release the staging or CPU
+// budget while the blocking worker still owns the buffer.
+struct TransferBudget {
+    bytes: SemaphorePermit<'static>,
+    _worker: SemaphorePermit<'static>,
+}
+
+impl TransferBudget {
+    async fn reserve(total: usize) -> Result<Self> {
+        let permit = budget(total)?;
+        let worker = HASH_WORKERS
+            .acquire()
+            .await
+            .map_err(|_| Error::internal("hash worker stopped"))?;
+        Ok(Self {
+            bytes: permit,
+            _worker: worker,
+        })
     }
-    let file = tokio::task::spawn_blocking(tempfile::tempfile)
-        .await
-        .map_err(|e| Error::internal(e.to_string()))??;
-    let mut file = tokio::fs::File::from_std(file);
-    let mut count = 0;
-    tokio::pin!(stream);
-    while let Some(piece) = stream.next().await {
-        let piece = piece?;
-        if piece.len() > total - count {
-            return Err(Error::bad("blob exceeds declared length"));
+
+    fn verify(self, bytes: Bytes, hash: [u8; 32]) -> Result<PreparedBlob> {
+        let total = self.bytes.num_permits();
+        if bytes.len() != total {
+            return Err(Error::conflict("blob transfer incomplete"));
         }
-        file.write_all(&piece).await?;
-        count += piece.len();
-    }
-    if count != total {
-        return Err(Error::conflict("blob transfer incomplete"));
-    }
-    file.flush().await?;
-    let mut file = file.into_std().await;
-    let permit = budget(total)?;
-    let worker = HASH_WORKERS
-        .acquire()
-        .await
-        .map_err(|_| Error::internal("hash worker stopped"))?;
-    tokio::task::spawn_blocking(move || {
-        let _worker = worker;
-        file.rewind()?;
-        let mut bytes = vec![0; total];
-        file.read_exact(&mut bytes)?;
-        let blob = seal(vec![Bytes::from(bytes)], total, permit);
+        let blob = seal(vec![bytes], total, self.bytes);
         if blob.hash() != &hash {
             return Err(Error::bad("transferred bytes differ from declared digest"));
         }
         Ok(blob)
-    })
-    .await
-    .map_err(|e| Error::internal(e.to_string()))?
+    }
 }
 
-pub async fn prepare_chunks(
+async fn prepare_chunks(
     chunks: Vec<Bytes>,
     expected_hash: [u8; 32],
     expected_len: i64,
@@ -211,7 +191,7 @@ pub async fn prepare_chunks(
     Ok(blob)
 }
 
-pub fn store_prepared(conn: &Connection, blob: &PreparedBlob) -> Result<[u8; 32]> {
+pub(crate) fn store_prepared(conn: &Connection, blob: &PreparedBlob) -> Result<[u8; 32]> {
     if conn.is_autocommit() {
         return Err(Error::internal(
             "storing a blob requires an owner transaction",
@@ -254,7 +234,7 @@ pub fn store_prepared(conn: &Connection, blob: &PreparedBlob) -> Result<[u8; 32]
     Ok(blob.hash)
 }
 
-pub fn lookup_blob_meta(conn: &Connection, hash: &[u8; 32]) -> Result<Option<(i64, usize)>> {
+pub(crate) fn lookup_blob_meta(conn: &Connection, hash: &[u8; 32]) -> Result<Option<(i64, usize)>> {
     let row = conn
         .prepare_cached("SELECT rowid,byte_len,length(data) FROM blobs WHERE content_hash=?1")?
         .query_row([hash], |r| {
@@ -274,7 +254,11 @@ pub fn lookup_blob_meta(conn: &Connection, hash: &[u8; 32]) -> Result<Option<(i6
     }
 }
 
-pub fn blob_present(conn: &Connection, hash: &[u8; 32], expected_len: Option<i64>) -> Result<bool> {
+pub(crate) fn blob_present(
+    conn: &Connection,
+    hash: &[u8; 32],
+    expected_len: Option<i64>,
+) -> Result<bool> {
     match lookup_blob_meta(conn, hash)? {
         Some((_, len)) if expected_len.is_some_and(|n| n != len as i64) => {
             Err(Error::conflict("blob length differs from its reference"))
@@ -296,13 +280,18 @@ fn read_at(conn: &Connection, rowid: i64, len: usize, offset: usize, n: usize) -
     Ok(bytes.into())
 }
 
-pub fn read_slice(conn: &Connection, hash: &[u8; 32], offset: usize, n: usize) -> Result<Bytes> {
+pub(crate) fn read_slice(
+    conn: &Connection,
+    hash: &[u8; 32],
+    offset: usize,
+    n: usize,
+) -> Result<Bytes> {
     let (rowid, len) = lookup_blob_meta(conn, hash)?
         .ok_or_else(|| Error::conflict("blob bytes unavailable locally"))?;
     read_at(conn, rowid, len, offset, n)
 }
 
-pub fn read_prefix(
+pub(crate) fn read_prefix(
     conn: &Connection,
     hash: &[u8; 32],
     max_bytes: usize,
@@ -316,7 +305,7 @@ pub fn read_prefix(
     )))
 }
 
-pub fn read_exact_bounded(
+pub(crate) fn read_exact_bounded(
     conn: &Connection,
     hash: &[u8; 32],
     max_bytes: usize,
@@ -389,7 +378,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResolvedBlobRef> {
     })
 }
 
-pub fn lookup_ref(
+pub(crate) fn lookup_ref(
     conn: &Connection,
     kind: BlobOwnerKind,
     owner: &str,
@@ -468,7 +457,7 @@ pub(crate) fn require_active_caller(conn: &Connection, principal: &str) -> Resul
 }
 
 /// Resolve only public owner handles. Private uploads additionally require the initiating principal.
-pub fn resolve_source(
+pub(crate) fn resolve_source(
     conn: &Connection,
     source: &BlobSource,
     principal: &str,
@@ -525,7 +514,7 @@ pub fn resolve_source(
     Err(Error::not_found("media source not available"))
 }
 
-pub fn put_ref(
+pub(crate) fn put_ref(
     tx: &mut DbTx<'_>,
     kind: BlobOwnerKind,
     owner: &str,
@@ -597,7 +586,7 @@ pub(crate) fn insert_ref(
     Ok(())
 }
 
-pub fn has_missing_blobs(conn: &Connection) -> rusqlite::Result<bool> {
+pub(crate) fn has_missing_blobs(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_revision_bytes) OR EXISTS(SELECT 1 FROM missing_blob_refs WHERE expires_at IS NULL) OR EXISTS(SELECT 1 FROM missing_blob_refs WHERE expires_at>?1)")?
         .query_row([crate::utc::now_ms()], |row| row.get(0))
 }

@@ -1,4 +1,5 @@
 use crate::principal::{BlobOwnerKind, BlobScope};
+mod reader;
 mod routes;
 mod stream;
 mod validation;
@@ -7,13 +8,13 @@ pub(crate) use routes::{download_source, routes, source_id, upload_pool_stats};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-pub(super) use stream::MediaBlob;
+use tokio::sync::SemaphorePermit;
 
 use crate::{
     Error, Result,
     blobs::{self, BlobSource, PreparedBlob, ResolvedBlobRef},
     id::{EntryId, InboxId, MessageId, RevisionId, UploadId},
-    store::DbTx,
+    store::{Db, DbTx},
 };
 
 use crate::principal::LOCAL_PRINCIPAL;
@@ -30,6 +31,60 @@ pub fn attachment_mime(raw: &str) -> Result<mime::Mime> {
         return Err(Error::bad("expected an image, audio or video MIME type"));
     }
     Ok(mime)
+}
+
+impl Db {
+    pub(super) async fn record_upload(
+        &self,
+        blob: PreparedBlob,
+        mime: String,
+        filename: String,
+        principal: String,
+        permits: (SemaphorePermit<'static>, SemaphorePermit<'static>),
+    ) -> Result<Value> {
+        self.write(
+            move |tx| {
+                let _permits = permits;
+                let (id, r, expires_at) = new_upload(tx, &blob, &mime, &filename, &principal)?;
+                Ok(json!({
+                    "upload_id":id, "mime_type":r.mime_type, "filename":r.filename,
+                    "byte_len":r.byte_len, "expires_at":expires_at,
+                }))
+            },
+            |_, v| Ok(v),
+        )
+        .await
+    }
+
+    pub(super) async fn save_media_file(
+        &self,
+        source: BlobSource,
+        path: String,
+        base_revision: Option<RevisionId>,
+        principal: String,
+    ) -> Result<crate::vfs::VfsEntryInfo> {
+        self.write(
+            move |tx| {
+                blobs::require_workspace_write(tx, &principal)?;
+                let r = blobs::resolve_source(tx, &source, &principal)?;
+                crate::vfs::write_file_from_source(tx, &path, &r, base_revision.as_slice())
+            },
+            |s, entry| {
+                s.publish_global(
+                    "vfs.updated",
+                    json!({
+                        "path":entry.path, "entry_id":entry.entry_id,
+                        "revision_id":entry.revision_id, "op":"write",
+                    }),
+                );
+                if crate::vfs::is_skill_descendant(&entry.path) {
+                    s.publish_global("skills.updated", json!({"path":entry.path}));
+                }
+                Ok(entry)
+            },
+        )
+        .await
+    }
 }
 
 fn new_upload(
@@ -68,7 +123,7 @@ fn new_upload(
     Ok((id, reference, expires))
 }
 
-pub fn save_prepared_upload(
+pub(crate) fn save_prepared_upload(
     tx: &mut DbTx<'_>,
     blob: &PreparedBlob,
     mime: &str,
@@ -233,7 +288,11 @@ fn input_source(conn: &Connection, part: &Value, principal: &str) -> Result<Blob
     source_for_part(conn, part)
 }
 
-pub fn resolve_part(conn: &Connection, part: &Value, principal: &str) -> Result<ResolvedBlobRef> {
+pub(crate) fn resolve_part(
+    conn: &Connection,
+    part: &Value,
+    principal: &str,
+) -> Result<ResolvedBlobRef> {
     let source = input_source(conn, part, principal)?;
     let reference = blobs::resolve_source(conn, &source, principal)?;
     check_part_reference(conn, part, &reference)?;
@@ -324,7 +383,7 @@ fn bind_parts(tx: &mut DbTx<'_>, owner: Owner, content: &mut Value, principal: &
     Ok(())
 }
 
-pub fn bind_message_parts(
+pub(crate) fn bind_message_parts(
     tx: &mut DbTx<'_>,
     id: MessageId,
     content: &mut Value,
@@ -333,7 +392,7 @@ pub fn bind_message_parts(
     bind_parts(tx, Owner::Message(id), content, principal)
 }
 
-pub fn bind_inbox_parts(
+pub(crate) fn bind_inbox_parts(
     tx: &mut DbTx<'_>,
     id: InboxId,
     content: &mut Value,
@@ -342,7 +401,7 @@ pub fn bind_inbox_parts(
     bind_parts(tx, Owner::Inbox(id), content, principal)
 }
 
-pub fn consume_inbox_parts(
+pub(crate) fn consume_inbox_parts(
     tx: &mut DbTx<'_>,
     inbox: InboxId,
     message: MessageId,
@@ -382,7 +441,7 @@ pub fn consume_inbox_parts(
     release_inbox_parts(tx, inbox)
 }
 
-pub fn release_inbox_parts(tx: &mut DbTx<'_>, inbox: InboxId) -> Result<()> {
+pub(crate) fn release_inbox_parts(tx: &mut DbTx<'_>, inbox: InboxId) -> Result<()> {
     tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='inbox_part' AND owner_id=?1")?
         .execute([inbox])?;
     Ok(())

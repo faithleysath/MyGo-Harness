@@ -45,64 +45,9 @@ pub async fn read_host_node_file(app: &App, target: &str, path: &str) -> Result<
         return Err(Error::bad("target and path are required"));
     }
     let ceiling = app.cluster.local.ceiling.clone();
-    let target_owned = target.to_owned();
     let resolved_peer = app
         .db
-        .call(move |s| {
-            let local = crate::cluster::identity::load_local_node(&s.conn)?;
-            if target_owned.eq_ignore_ascii_case("local")
-                || target_owned.eq_ignore_ascii_case("self")
-                || target_owned == local.node_id
-            {
-                if !ceiling.allowed_provide.fs {
-                    return Err(Error::forbidden(
-                        "local filesystem read disabled by node capability ceiling",
-                    ));
-                }
-                return Ok(None);
-            }
-            use crate::cluster::identity::{ResolvedNode, resolve_node_target};
-            if ctx.is_remote() && !target_owned.eq_ignore_ascii_case(&local.name) {
-                return Err(Error::forbidden(
-                    "multi-hop node filesystem access is not allowed",
-                ));
-            }
-            let peer = match resolve_node_target(&s.conn, &target_owned) {
-                Ok(ResolvedNode::Local { .. }) => return Ok(None),
-                Ok(ResolvedNode::Remote(_)) if ctx.is_remote() => {
-                    return Err(Error::forbidden(
-                        "multi-hop node filesystem access is not allowed",
-                    ));
-                }
-                Ok(ResolvedNode::Remote(p)) => p,
-                Err(("ENODEAMBIGUOUS", msg)) => return Err(Error::conflict(msg)),
-                Err(("ENODENOTFOUND", msg)) => return Err(Error::not_found(msg)),
-                Err((_, msg)) => return Err(Error::internal(msg)),
-            };
-            let Some(target_gov) = crate::cluster::gov::load_gov_node(&s.conn, &peer.node_id)?
-            else {
-                return Err(Error::forbidden(
-                    "target node is not admitted in governance",
-                ));
-            };
-            if !target_gov.is_active() {
-                return Err(Error::forbidden("target node is revoked or expired"));
-            }
-            let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
-            let eff = crate::cluster::gov::effective_remote_capabilities(
-                &self_acl,
-                &target_gov.acl,
-                &local.node_id,
-                &peer.node_id,
-                &crate::cluster::gov::LocalCapCeiling::default(),
-            );
-            if !eff.fs {
-                return Err(Error::forbidden(
-                    "remote filesystem read denied by cluster ACL",
-                ));
-            }
-            Ok(Some(peer))
-        })
+        .resolve_host_file_peer(target.to_owned(), ctx, ceiling)
         .await?;
 
     let capacity;

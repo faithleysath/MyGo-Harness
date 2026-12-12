@@ -53,7 +53,7 @@ impl Db {
         if report.written > 0 || report.deleted > 0 || report.conflicts > 0 {
             self.call(move |s| {
                 s.publish_global("vfs.updated", json!({"path": &vfs_path, "op":"sync_back"}));
-                if vfs_path == "/skills" || vfs_path.starts_with("/skills/") {
+                if is_skills_path(&vfs_path) {
                     s.publish_global("skills.updated", json!({"path":vfs_path}));
                 }
                 Ok(())

@@ -5,19 +5,13 @@ mod comments;
 mod references;
 mod render;
 
-use axum::{Router, extract::DefaultBodyLimit};
+mod routes;
+pub(crate) use routes::routes;
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{App, Error, Result, id::EntryId, vfs::entry_heads};
+use crate::{Error, Result, id::EntryId, vfs::entry_heads};
 
-pub use render::*;
-
-pub fn routes() -> Router<App> {
-    Router::new()
-        .merge(canvas::routes())
-        .merge(comments::routes())
-        .layer(DefaultBodyLimit::max(96 * 1024))
-}
+pub(crate) use render::*;
 
 fn entry_kind(conn: &Connection, id: EntryId) -> Result<String> {
     conn.prepare_cached("SELECT kind FROM entries WHERE id=?1 AND deleted=0")?

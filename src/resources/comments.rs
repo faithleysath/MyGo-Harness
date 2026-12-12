@@ -1,35 +1,108 @@
-use axum::{
-    Router,
-    extract::{Path, State},
-    http::StatusCode,
-    routing::{get, patch},
-};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{entry_kind, next_cursor, page_limit};
 use crate::{
-    App, Error, Json, Query, Result, blobs,
+    Error, Result, blobs,
     id::{CommentId, EntryId, MessageId, RevisionId},
-    principal::MediaPrincipal,
-    store::{DbTx, Store},
+    store::{Db, DbTx, Store},
     utc::now_ms,
 };
 
 const BODY_LIMIT: usize = 8 * 1024;
 pub(super) const RENDER_LIMIT: usize = 12;
 
-pub(super) fn routes() -> Router<App> {
-    Router::new()
-        .route(
-            "/entries/{id}/comments",
-            get(get_comments).post(post_comment),
+impl Db {
+    pub(super) async fn list_comments(
+        &self,
+        id: EntryId,
+        q: ListQuery,
+        principal: String,
+    ) -> Result<Value> {
+        let limit = page_limit(q.limit)?;
+        if let Some(status) = &q.status {
+            validate_status(status)?;
+        }
+        self.call(move |s| {
+            blobs::require_workspace_read(&s.conn, &principal)?;
+            entry_kind(&s.conn, id)?;
+            let mut comments = s.conn.prepare_cached(
+                "SELECT id,entry_id,revision_id,anchor_json,author,body,status,reply,resolved_by_message_id,created_at,updated_at,hlc_ts
+                 FROM comments WHERE entry_id=?1 AND deleted=0 AND id>coalesce(?2,'') AND (?3 IS NULL OR status=?3)
+                 AND (?4 IS NULL OR revision_id=?4) ORDER BY id LIMIT ?5",
+            )?
+            .query_map(params![id, q.after, q.status, q.revision_id, limit as i64 + 1], comment_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+            let next = next_cursor(&mut comments, limit, |c| c.id);
+            Ok(json!({"comments":comments,"next":next,"commit_cursor":crate::store::commit_cursor(&s.conn)?}))
+        })
+        .await
+    }
+
+    pub(super) async fn create_comment(
+        &self,
+        entry: EntryId,
+        input: NewComment,
+        principal: String,
+    ) -> Result<Comment> {
+        validate_body(&input.body)?;
+        let author = input.author.unwrap_or_else(|| principal.clone());
+        if author.trim().is_empty() || author.len() > 256 || author.chars().any(char::is_control) {
+            return Err(Error::bad("invalid comment author"));
+        }
+        self.write(move |tx| {
+            blobs::require_workspace_write(tx.conn, &principal)?;
+            entry_kind(tx.conn, entry)?;
+            let anchor = input.anchor.unwrap_or_else(|| Anchor::Whole(WholeRevision::default()));
+            validate_anchor(tx.conn, entry, input.revision_id, &anchor, &principal)?;
+            let anchor = serde_json::to_string(&anchor).map_err(|e| Error::internal(e.to_string()))?;
+            let id = CommentId::new()?;
+            let ts = tx.tick_hlc()?;
+            let now = now_ms();
+            tx.prepare_cached(
+                "INSERT INTO comments(id,entry_id,revision_id,anchor_json,author,body,created_at,updated_at,hlc_ts)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8)",
+            )?.execute(params![id, entry, input.revision_id, anchor, author, input.body, now, ts])?;
+            tx.stage_graph();
+            comment(tx.conn, id)
+        }, publish_comment)
+        .await
+    }
+
+    pub(super) async fn update_comment(
+        &self,
+        id: CommentId,
+        patch: CommentPatch,
+        principal: String,
+    ) -> Result<Comment> {
+        self.write(
+            move |tx| {
+                blobs::require_workspace_write(tx.conn, &principal)?;
+                update_comment(tx, id, patch)
+            },
+            publish_comment,
         )
-        .route(
-            "/comments/{id}",
-            patch(patch_comment).delete(delete_comment),
+        .await
+    }
+
+    pub(super) async fn delete_comment(&self, id: CommentId, principal: String) -> Result<()> {
+        self.write(
+            move |tx| {
+                blobs::require_workspace_write(tx.conn, &principal)?;
+                let c = comment(tx.conn, id)?;
+                let ts = tx.tick_hlc()?;
+                tx.prepare_cached(
+                    "UPDATE comments SET deleted=1,hlc_ts=?2,updated_at=?3 WHERE id=?1 AND deleted=0",
+                )?.execute(params![id, ts, now_ms()])?;
+                tx.stage_graph();
+                Ok(c)
+            },
+            publish_comment,
         )
+        .await
+        .map(drop)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -158,37 +231,11 @@ fn comment(conn: &Connection, id: CommentId) -> Result<Comment> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListQuery {
+pub(super) struct ListQuery {
     status: Option<String>,
     revision_id: Option<RevisionId>,
     after: Option<CommentId>,
     limit: Option<usize>,
-}
-
-async fn get_comments(
-    State(app): State<App>,
-    Path(id): Path<EntryId>,
-    MediaPrincipal(principal): MediaPrincipal,
-    Query(q): Query<ListQuery>,
-) -> Result<Json<Value>> {
-    let limit = page_limit(q.limit)?;
-    if let Some(status) = &q.status {
-        validate_status(status)?;
-    }
-    let page = app.db.call(move |s| {
-        blobs::require_workspace_read(&s.conn, &principal)?;
-        entry_kind(&s.conn, id)?;
-        let mut comments = s.conn.prepare_cached(
-            "SELECT id,entry_id,revision_id,anchor_json,author,body,status,reply,resolved_by_message_id,created_at,updated_at,hlc_ts
-             FROM comments WHERE entry_id=?1 AND deleted=0 AND id>coalesce(?2,'') AND (?3 IS NULL OR status=?3)
-             AND (?4 IS NULL OR revision_id=?4) ORDER BY id LIMIT ?5",
-        )?
-        .query_map(params![id, q.after, q.status, q.revision_id, limit as i64 + 1], comment_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-        let next = next_cursor(&mut comments, limit, |c| c.id);
-        Ok(json!({"comments":comments,"next":next,"commit_cursor":crate::store::commit_cursor(&s.conn)?}))
-    }).await?;
-    Ok(Json(page))
 }
 
 pub(super) fn open_for_render(conn: &Connection, entry: EntryId) -> Result<Vec<Comment>> {
@@ -254,46 +301,16 @@ fn publish_comment(s: &mut Store, comment: Comment) -> Result<Comment> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewComment {
+pub(super) struct NewComment {
     revision_id: RevisionId,
     anchor: Option<Anchor>,
     author: Option<String>,
     body: String,
 }
 
-async fn post_comment(
-    State(app): State<App>,
-    Path(entry): Path<EntryId>,
-    MediaPrincipal(principal): MediaPrincipal,
-    Json(input): Json<NewComment>,
-) -> Result<(StatusCode, Json<Comment>)> {
-    validate_body(&input.body)?;
-    let author = input.author.unwrap_or_else(|| principal.clone());
-    if author.trim().is_empty() || author.len() > 256 || author.chars().any(char::is_control) {
-        return Err(Error::bad("invalid comment author"));
-    }
-    let c = app.db.write(move |tx| {
-        blobs::require_workspace_write(tx.conn, &principal)?;
-        entry_kind(tx.conn, entry)?;
-        let anchor = input.anchor.unwrap_or_else(|| Anchor::Whole(WholeRevision::default()));
-        validate_anchor(tx.conn, entry, input.revision_id, &anchor, &principal)?;
-        let anchor = serde_json::to_string(&anchor).map_err(|e| Error::internal(e.to_string()))?;
-        let id = CommentId::new()?;
-        let ts = tx.tick_hlc()?;
-        let now = now_ms();
-        tx.prepare_cached(
-            "INSERT INTO comments(id,entry_id,revision_id,anchor_json,author,body,created_at,updated_at,hlc_ts)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8)",
-        )?.execute(params![id, entry, input.revision_id, anchor, author, input.body, now, ts])?;
-        tx.stage_graph();
-        comment(tx.conn, id)
-    }, publish_comment).await?;
-    Ok((StatusCode::CREATED, Json(c)))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CommentPatch {
+pub(super) struct CommentPatch {
     body: Option<String>,
     status: Option<String>,
     reply: Option<String>,
@@ -338,46 +355,4 @@ fn update_comment(tx: &mut DbTx<'_>, id: CommentId, patch: CommentPatch) -> Resu
         .execute(params![id,c.body,c.status,c.reply,c.resolved_by_message_id,c.updated_at,c.hlc_ts])?;
     tx.stage_graph();
     Ok(c)
-}
-
-async fn patch_comment(
-    State(app): State<App>,
-    Path(id): Path<CommentId>,
-    MediaPrincipal(principal): MediaPrincipal,
-    Json(patch): Json<CommentPatch>,
-) -> Result<Json<Comment>> {
-    Ok(Json(
-        app.db
-            .write(
-                move |tx| {
-                    blobs::require_workspace_write(tx.conn, &principal)?;
-                    update_comment(tx, id, patch)
-                },
-                publish_comment,
-            )
-            .await?,
-    ))
-}
-
-async fn delete_comment(
-    State(app): State<App>,
-    Path(id): Path<CommentId>,
-    MediaPrincipal(principal): MediaPrincipal,
-) -> Result<StatusCode> {
-    app.db
-        .write(
-            move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
-                let c = comment(tx.conn, id)?;
-                let ts = tx.tick_hlc()?;
-                tx.prepare_cached(
-            "UPDATE comments SET deleted=1,hlc_ts=?2,updated_at=?3 WHERE id=?1 AND deleted=0",
-        )?.execute(params![id, ts, now_ms()])?;
-                tx.stage_graph();
-                Ok(c)
-            },
-            publish_comment,
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
 }

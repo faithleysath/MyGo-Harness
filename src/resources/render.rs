@@ -104,7 +104,7 @@ impl ReferenceBatch {
         Ok(())
     }
 
-    pub fn scan(&mut self, conn: &Connection, text: &str) -> Result<()> {
+    pub(crate) fn scan(&mut self, conn: &Connection, text: &str) -> Result<()> {
         if text.contains("entry://") || text.contains("vfs://") {
             for id in references::extract_references(conn, text)? {
                 self.add(id)?;
@@ -117,7 +117,7 @@ impl ReferenceBatch {
         std::mem::take(&mut self.ids)
     }
 
-    pub fn render(
+    pub(crate) fn render(
         &mut self,
         conn: &Connection,
         id: EntryId,
@@ -253,7 +253,7 @@ fn byte_source(
     Ok((reference, dependency))
 }
 
-pub fn dependencies_changed(
+pub(crate) fn dependencies_changed(
     conn: &Connection,
     dependencies: &[ResourceDependency],
 ) -> Result<bool> {
@@ -551,7 +551,7 @@ fn render_comments(conn: &Connection, out: &mut RenderedResource) -> Result<()> 
     Ok(())
 }
 
-pub fn render_resource(
+pub(crate) fn render_resource(
     conn: &Connection,
     id: EntryId,
     revision: Option<RevisionId>,

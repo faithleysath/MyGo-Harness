@@ -1,7 +1,7 @@
-use crate::{Error, Result, blobs, id::PlanId, principal::BlobOwnerKind, store::Db};
+use crate::{Error, Result, id::PlanId, store::Db};
 use axum::body::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
-use mygo_model::wire::{MediaRef, Wire};
+use mygo_model::wire::Wire;
 use std::{
     sync::{
         Arc,
@@ -85,21 +85,7 @@ pub(crate) fn replay(
                         }),
                     )),
                     Frame::Media(idx) => {
-                        let blob = db
-                            .call(move |s| {
-                                let r = blobs::lookup_ref(
-                                    &s.conn,
-                                    BlobOwnerKind::Plan,
-                                    pid.as_str(),
-                                    &format!("media:{idx}"),
-                                )?
-                                .ok_or_else(|| Error::conflict("frozen plan media root missing"))?;
-                                if MediaRef::from(&r) != wire.media[idx] {
-                                    return Err(Error::conflict("frozen plan media root changed"));
-                                }
-                                crate::media::MediaBlob::from_resolved(&s.conn, r)
-                            })
-                            .await?;
+                        let blob = db.open_plan_media(pid, idx, wire).await?;
                         Ok(futures_util::future::Either::Right(
                             blob.encoded_chunks(db).inspect_ok(move |b| {
                                 stats

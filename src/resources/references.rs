@@ -102,7 +102,7 @@ pub(super) fn scan(text: &str) -> (Vec<Reference>, bool) {
     (refs, false)
 }
 
-pub fn extract_references(conn: &Connection, text: &str) -> Result<Vec<EntryId>> {
+pub(crate) fn extract_references(conn: &Connection, text: &str) -> Result<Vec<EntryId>> {
     if text.len() > 1024 * 1024 {
         return Err(Error::bad("resource reference input exceeds 1 MiB"));
     }

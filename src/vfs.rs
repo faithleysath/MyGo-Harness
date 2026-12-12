@@ -7,32 +7,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    App, Error, Result, blobs,
+    Error, Result, blobs,
     id::{EntryId, RevisionId},
     store::DbTx,
 };
 use blobs::{PreparedBlob, ResolvedBlobRef};
 use projection::{Location, Node, child, children, is_dir, locate};
 
+mod access;
+mod changes;
 mod command;
+mod io;
 mod merge;
+mod merge_state;
 mod mount;
 mod mount_state;
 mod projection;
 mod routes;
 mod skills;
+mod skills_routes;
 mod snapshot;
 
 pub(crate) use command::reap_receipts;
+pub(crate) use io::{create_snapshot, ensure_and_read_file, fork_snapshot, restore_snapshot};
 pub use mount::{export_mount, sync_back_mount};
 pub use mount_state::MountBaseline;
 pub(crate) use projection::directory_member_page;
-pub use projection::resolve_entry_id;
+pub(crate) use projection::resolve_entry_id;
 pub use routes::routes;
-pub(crate) use skills::{SkillCache, SkillCatalog, ensure_skills_md_blobs};
-pub use snapshot::{
-    VfsSnapshotView, create_snapshot, fork_snapshot, get_snapshot, list_snapshots, restore_snapshot,
-};
+pub(crate) use skills::{SkillCache, SkillCatalog};
+pub(crate) use skills_routes::ensure_skills_md_blobs;
+pub(crate) use snapshot::{VfsSnapshotView, list_snapshots};
+
+pub(crate) fn is_skill_descendant(path: &str) -> bool {
+    path.starts_with("/skills/")
+}
+
+pub(crate) fn is_skills_path(path: &str) -> bool {
+    path == "/skills" || is_skill_descendant(path)
+}
 
 pub const MAX_VFS_FILE_BYTES: usize = blobs::MAX_BLOB_BYTES;
 const MAX_PATH: usize = 4096;
@@ -196,14 +209,14 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
     Ok(out)
 }
 
-pub fn stat(conn: &Connection, raw: &str) -> Result<Option<VfsEntryInfo>> {
+pub(crate) fn stat(conn: &Connection, raw: &str) -> Result<Option<VfsEntryInfo>> {
     let path = normalize_path(raw)?;
     locate(conn, &path)?
         .map(|loc| info(conn, loc, path))
         .transpose()
 }
 
-pub fn stat_by_id(conn: &Connection, id: EntryId) -> Result<Option<VfsEntryInfo>> {
+pub(crate) fn stat_by_id(conn: &Connection, id: EntryId) -> Result<Option<VfsEntryInfo>> {
     projection::path_for_id(conn, id)?
         .map(|(path, loc)| info(conn, loc, path))
         .transpose()
@@ -344,7 +357,7 @@ fn ensure_dir(tx: &mut DbTx<'_>, path: &str) -> Result<Location> {
     Ok(at)
 }
 
-pub fn mkdir(tx: &mut DbTx<'_>, raw: &str) -> Result<VfsEntryInfo> {
+pub(crate) fn mkdir(tx: &mut DbTx<'_>, raw: &str) -> Result<VfsEntryInfo> {
     let path = normalize_path(raw)?;
     let loc = ensure_dir(tx, &path)?;
     info(tx.conn, loc, path)
@@ -385,7 +398,7 @@ pub(crate) struct RevisionRow<'a> {
 }
 
 impl RevisionRow<'_> {
-    pub fn append(self, tx: &DbTx<'_>) -> Result<()> {
+    pub(crate) fn append(self, tx: &DbTx<'_>) -> Result<()> {
         let mut parents = self.parents.to_vec();
         parents.sort_unstable();
         tx.prepare_cached("INSERT INTO entry_revisions(id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,payload_json,author_principal,created_at) VALUES(?,?,?,?,?,?,?,?,?)")?.execute(params![self.id,self.entry,json!(parents),self.hash,self.byte_len,self.mime,self.payload,self.author,self.created_at])?;
@@ -457,7 +470,7 @@ pub(crate) fn write_prepared_as(
     write_file_from_source_as(tx, path, &source, parents, principal)
 }
 
-pub fn write_file_from_source(
+pub(crate) fn write_file_from_source(
     tx: &mut DbTx<'_>,
     raw: &str,
     source: &ResolvedBlobRef,
@@ -528,72 +541,6 @@ fn write_file_from_source_as(
     })
 }
 
-async fn get_readable_file(
-    app: &App,
-    path: &str,
-    principal: &str,
-) -> Result<(VfsEntryInfo, [u8; 32])> {
-    let path = normalize_path(path)?;
-    let actor = principal.to_owned();
-    let e = app
-        .db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor)?;
-            stat(&s.conn, &path)?.ok_or_else(|| Error::not_found("VFS file not found"))
-        })
-        .await?;
-    if e.entry_type != "file" {
-        return Err(Error::bad("expected a VFS file"));
-    }
-    current_revision(&e)?;
-    let hash = blobs::hex_decode_32(
-        e.content_hash
-            .as_deref()
-            .ok_or_else(|| Error::conflict("file revision has no bytes"))?,
-    )?;
-    Ok((e, hash))
-}
-
-async fn hydrate(app: &App, entry: &VfsEntryInfo, hash: [u8; 32]) -> Result<()> {
-    if !entry.local_present {
-        app.cluster
-            .ensure_blob_ref(
-                BlobOwnerKind::Revision,
-                current_revision(entry)?.as_str(),
-                "",
-                hash,
-            )
-            .await?;
-    }
-    Ok(())
-}
-
-pub async fn ensure_and_read_file(
-    app: &App,
-    path: &str,
-    max_bytes: usize,
-) -> Result<(VfsEntryInfo, Bytes)> {
-    let (mut e, hash) = get_readable_file(app, path, crate::principal::LOCAL_PRINCIPAL).await?;
-    if e.byte_len < 0 || e.byte_len as u64 > max_bytes as u64 {
-        return Err(Error::bad("VFS file exceeds the requested byte budget"));
-    }
-    hydrate(app, &e, hash).await?;
-    let source = blobs::BlobSource::revision(current_revision(&e)?);
-    let bytes = app
-        .db
-        .call(move |s| {
-            let bound = blobs::resolve_source(&s.conn, &source, crate::principal::LOCAL_PRINCIPAL)?;
-            if bound.hash != hash {
-                return Err(Error::conflict("file reference changed"));
-            }
-            blobs::read_exact_bounded(&s.conn, &hash, max_bytes)?
-                .ok_or_else(|| Error::conflict("file bytes unavailable locally"))
-        })
-        .await?;
-    e.local_present = true;
-    Ok((e, bytes))
-}
-
 fn directory_page(
     conn: &Connection,
     after: Option<EntryId>,
@@ -630,7 +577,7 @@ fn directory_page(
     Ok((entries, next))
 }
 
-pub fn list(conn: &Connection, raw: &str, recursive: bool) -> Result<Vec<VfsEntryInfo>> {
+pub(crate) fn list(conn: &Connection, raw: &str, recursive: bool) -> Result<Vec<VfsEntryInfo>> {
     let path = normalize_path(raw)?;
     let Some(loc) = locate(conn, &path)? else {
         return Ok(Vec::new());
@@ -667,7 +614,7 @@ pub fn list(conn: &Connection, raw: &str, recursive: bool) -> Result<Vec<VfsEntr
     Ok(out)
 }
 
-pub fn glob(conn: &Connection, pattern: &str) -> Result<Vec<VfsEntryInfo>> {
+pub(crate) fn glob(conn: &Connection, pattern: &str) -> Result<Vec<VfsEntryInfo>> {
     if pattern.len() > 256 {
         return Err(Error::bad("VFS glob exceeds 256 bytes"));
     }
@@ -719,7 +666,7 @@ pub fn glob(conn: &Connection, pattern: &str) -> Result<Vec<VfsEntryInfo>> {
     Ok(entries)
 }
 
-pub fn remove(tx: &mut DbTx<'_>, raw: &str, recursive: bool) -> Result<usize> {
+pub(crate) fn remove(tx: &mut DbTx<'_>, raw: &str, recursive: bool) -> Result<usize> {
     let path = normalize_path(raw)?;
     let Some(loc) = locate(tx.conn, &path)? else {
         return Ok(0);
@@ -780,7 +727,7 @@ fn destination(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<(EntryId, Loca
     Ok((id, parent, base_name(to)))
 }
 
-pub fn move_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize> {
+pub(crate) fn move_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize> {
     let from = normalize_path(from)?;
     let to = normalize_path(to)?;
     let (id, parent, name) = destination(tx, &from, &to)?;

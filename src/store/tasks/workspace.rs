@@ -131,7 +131,7 @@ impl Observations {
 
 fn changed(store: &Store, path: &str, operation: &str) {
     store.publish_global("vfs.updated", json!({"path":path,"op":operation}));
-    if path == "/skills" || path.starts_with("/skills/") {
+    if vfs::is_skills_path(path) {
         store.publish_global("skills.updated", json!({"path":path}));
     }
 }

@@ -39,13 +39,42 @@ struct UnresolvedHeads {
     heads_truncated: bool,
 }
 
-pub(super) struct FileCommit {
-    pub response: Value,
-    pub event: Option<Value>,
+struct FileCommit {
+    response: Value,
+    event: Option<Value>,
 }
 
 impl FileCommand {
-    pub fn commit(
+    pub(super) async fn execute(
+        self,
+        db: &crate::store::Db,
+        blob: PreparedBlob,
+        actor: String,
+    ) -> Result<Value> {
+        db.write(
+            move |tx| self.commit(tx, &blob, &actor),
+            |s, saved| {
+                if let Some(ack) = saved.event {
+                    let path = saved.response["path"]
+                        .as_str()
+                        .expect("file response has a path");
+                    changes::changed(
+                        s,
+                        path,
+                        "write",
+                        json!({"entry_id":ack["entry_id"],"revision_id":ack["new_revision"]}),
+                    );
+                    if !ack["command_id"].is_null() {
+                        s.publish_global("command.committed", ack);
+                    }
+                }
+                Ok(saved.response)
+            },
+        )
+        .await
+    }
+
+    fn commit(
         self,
         tx: &mut DbTx<'_>,
         bytes: &PreparedBlob,

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use super::{MAX_ATTACHMENT_BYTES, MediaBlob, any_concrete_mime, new_upload};
+use super::{MAX_ATTACHMENT_BYTES, any_concrete_mime};
 use crate::{
     App, Error, Json, Query, Result,
     blobs::{self, BlobSource},
@@ -144,11 +144,10 @@ async fn upload(
         blocks.push(current.into());
     }
     let blob = blobs::prepare_blocks(blocks).await?;
-    let saved = app.db.write(move |tx| {
-        let _permits = (slot,budget);
-        let (id,r,expires_at) = new_upload(tx,&blob,&mime,&filename,&principal.0)?;
-        Ok(json!({"upload_id":id,"mime_type":r.mime_type,"filename":r.filename,"byte_len":r.byte_len,"expires_at":expires_at}))
-    }, |_,v| Ok(v)).await?;
+    let saved = app
+        .db
+        .record_upload(blob, mime, filename, principal.0, (slot, budget))
+        .await?;
     Ok((StatusCode::CREATED, Json(saved)).into_response())
 }
 
@@ -183,33 +182,20 @@ pub async fn download_source(app: &App, source: &BlobSource, principal: &str) ->
             )
             .await?;
     }
-    let (handle, actor) = (source.clone(), principal.to_owned());
     let (r, present) = app
         .db
-        .call(move |s| {
-            let r = blobs::resolve_source(&s.conn, &handle, &actor)?;
-            let present = blobs::blob_present(&s.conn, &r.hash, Some(r.byte_len))?;
-            Ok((r, present))
-        })
+        .download_source_info(source.clone(), principal.to_owned())
         .await?;
     if !present {
         app.cluster
             .ensure_blob_ref(source.owner_kind, &source.owner_id, &source.slot, r.hash)
             .await?;
     }
-    // Recheck ownership after a peer fetch. A live entry or temporary upload can disappear meanwhile.
-    let (handle, actor) = (source.clone(), principal.to_owned());
     let stream = app
         .db
-        .call(move |s| {
-            let current = blobs::resolve_source(&s.conn, &handle, &actor)?;
-            if current != r {
-                return Err(Error::conflict("media source changed during fetch"));
-            }
-            MediaBlob::from_resolved(&s.conn, current)
-        })
+        .open_download(source.clone(), principal.to_owned(), r)
         .await?;
-    let mime = any_concrete_mime(&stream.reference.mime_type)?;
+    let mime = any_concrete_mime(&stream.reference().mime_type)?;
     let mime = mime.essence_str();
     let inline = matches!(
         mime,
@@ -223,7 +209,7 @@ pub async fn download_source(app: &App, source: &BlobSource, principal: &str) ->
             | "video/mp4"
             | "video/webm"
     );
-    let disposition = content_disposition(&stream.reference.filename, inline);
+    let disposition = content_disposition(&stream.reference().filename, inline);
     let headers = [
         (
             header::CONTENT_TYPE,
@@ -231,7 +217,7 @@ pub async fn download_source(app: &App, source: &BlobSource, principal: &str) ->
         ),
         (
             header::CONTENT_LENGTH,
-            HeaderValue::from(stream.reference.byte_len as u64),
+            HeaderValue::from(stream.reference().byte_len as u64),
         ),
         (header::CONTENT_DISPOSITION, disposition),
         (
@@ -251,7 +237,7 @@ pub async fn download_source(app: &App, source: &BlobSource, principal: &str) ->
     ];
     Ok((
         headers,
-        Body::from_stream(stream.raw_chunks(app.db.clone(), source.clone(), principal.to_owned())),
+        Body::from_stream(stream.raw_chunks(app.db.clone())),
     )
         .into_response())
 }
@@ -327,14 +313,9 @@ async fn save(
     principal: MediaPrincipal,
     input: Save,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let entry = app.db.write(move |tx| {
-        blobs::require_workspace_write(tx,&principal.0)?;
-        let r = blobs::resolve_source(tx,&source,&principal.0)?;
-        crate::vfs::write_file_from_source(tx,&input.path,&r,input.base_revision.as_slice())
-    },|s,entry| {
-        s.publish_global("vfs.updated",json!({"path":entry.path,"entry_id":entry.entry_id,"revision_id":entry.revision_id,"op":"write"}));
-        if entry.path.starts_with("/skills/") { s.publish_global("skills.updated",json!({"path":entry.path})); }
-        Ok(entry)
-    }).await?;
+    let entry = app
+        .db
+        .save_media_file(source, input.path, input.base_revision, principal.0)
+        .await?;
     Ok((StatusCode::CREATED, Json(json!({"entry":entry}))))
 }

@@ -2,7 +2,10 @@ use crate::principal::{BlobOwnerKind, BlobScope};
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
-use crate::id::{BranchId, SnapshotId};
+use crate::{
+    id::{BranchId, SnapshotId},
+    store::Db,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SnapshotEntry {
@@ -121,28 +124,12 @@ fn entry_ref(entry: &SnapshotEntry) -> Result<Option<ResolvedBlobRef>> {
         .transpose()
 }
 
-fn slot(rev: RevisionId) -> String {
+pub(super) fn slot(rev: RevisionId) -> String {
     format!("entry:{rev}")
 }
 
-pub async fn create_snapshot(
-    app: &App,
-    raw: &str,
-    branch_id: Option<BranchId>,
-    label: &str,
-) -> Result<VfsSnapshotView> {
-    create_as(
-        app,
-        raw,
-        branch_id,
-        label,
-        crate::principal::LOCAL_PRINCIPAL,
-    )
-    .await
-}
-
 pub(super) async fn create_as(
-    app: &App,
+    db: &Db,
     raw: &str,
     branch_id: Option<BranchId>,
     label: &str,
@@ -154,8 +141,7 @@ pub(super) async fn create_as(
     let root_path = normalize_path(raw)?;
     let read_path = root_path.clone();
     let reader = principal.to_owned();
-    let entries = app
-        .db
+    let entries = db
         .call(move |s| {
             blobs::require_workspace_read(&s.conn, &reader)?;
             blobs::require_workspace_write(&s.conn, &reader)?;
@@ -175,7 +161,7 @@ pub(super) async fn create_as(
     let prepared = prepare_file(bytes).await?;
     let label = label.trim().to_owned();
     let principal = principal.to_owned();
-    app.db.write(move |tx|{
+    db.write(move |tx|{
         blobs::require_workspace_read(tx, &principal)?;
         blobs::require_workspace_write(tx, &principal)?;
         if let Some(bid)=branch_id && !tx.prepare_cached("SELECT 1 FROM branches WHERE id=? AND deleted=0")?.exists([bid])? {
@@ -226,7 +212,7 @@ pub(super) fn list_by_entry(conn: &Connection, id: EntryId) -> Result<Vec<VfsSna
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn list_snapshots(conn: &Connection, raw: &str) -> Result<Vec<VfsSnapshotView>> {
+pub(crate) fn list_snapshots(conn: &Connection, raw: &str) -> Result<Vec<VfsSnapshotView>> {
     if raw.is_empty() || raw == "*" || raw == "/" {
         return Ok(conn
             .prepare_cached(&format!(
@@ -296,11 +282,38 @@ fn validate_manifest(
     Ok(())
 }
 
-pub async fn get_snapshot(app: &App, id: SnapshotId, principal: &str) -> Result<VfsSnapshotView> {
-    let reader = principal.to_owned();
-    let (view, hash, present) = app
-        .db
-        .call(move |s| {
+pub(super) struct SnapshotManifest {
+    view: VfsSnapshotView,
+    pub(super) hash: [u8; 32],
+    pub(super) present: bool,
+}
+
+impl Db {
+    pub(super) async fn snapshot_page(
+        &self,
+        entry_id: Option<EntryId>,
+        path: Option<String>,
+        actor: String,
+    ) -> Result<Value> {
+        self.call(move |s| {
+            blobs::require_workspace_read(&s.conn, &actor)?;
+            let views = match (entry_id, path) {
+                (Some(_), Some(_)) => return Err(Error::bad("supply entry_id or path")),
+                (Some(id), None) => list_by_entry(&s.conn, id)?,
+                (None, path) => list_snapshots(&s.conn, path.as_deref().unwrap_or("/"))?,
+            };
+            Ok(json!({"snapshots":views,"commit_cursor":crate::store::commit_cursor(&s.conn)?}))
+        })
+        .await
+    }
+
+    pub(super) async fn snapshot_manifest(
+        &self,
+        id: SnapshotId,
+        principal: &str,
+    ) -> Result<SnapshotManifest> {
+        let reader = principal.to_owned();
+        self.call(move |s| {
             blobs::require_workspace_read(&s.conn, &reader)?;
             let view = s
                 .conn
@@ -313,43 +326,45 @@ pub async fn get_snapshot(app: &App, id: SnapshotId, principal: &str) -> Result<
             let b = blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), "manifest")?
                 .filter(|b| b.hash == hash && (0..=MAX_METADATA as i64).contains(&b.byte_len))
                 .ok_or_else(|| Error::conflict("missing or invalid snapshot manifest reference"))?;
-            Ok((
+            Ok(SnapshotManifest {
                 view,
                 hash,
-                blobs::blob_present(&s.conn, &hash, Some(b.byte_len))?,
-            ))
+                present: blobs::blob_present(&s.conn, &hash, Some(b.byte_len))?,
+            })
         })
-        .await?;
-    if !present {
-        app.cluster
-            .ensure_blob_ref(BlobOwnerKind::Snapshot, id.as_str(), "manifest", hash)
-            .await?;
+        .await
     }
-    let reader = principal.to_owned();
-    let bytes = app
-        .db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &reader)?;
-            let manifest =
-                blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), "manifest")?;
-            if !manifest.is_some_and(|r| r.hash == hash) {
-                return Err(Error::conflict("snapshot manifest source changed"));
-            }
-            blobs::read_exact_bounded(&s.conn, &hash, MAX_METADATA)?
-                .ok_or_else(|| Error::conflict("snapshot manifest unavailable"))
+}
+
+impl SnapshotManifest {
+    pub(super) async fn load(self, db: &Db, principal: &str) -> Result<VfsSnapshotView> {
+        let Self { view, hash, .. } = self;
+        let id = view.id;
+        let reader = principal.to_owned();
+        let bytes = db
+            .call(move |s| {
+                blobs::require_workspace_read(&s.conn, &reader)?;
+                let manifest =
+                    blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), "manifest")?;
+                if !manifest.is_some_and(|r| r.hash == hash) {
+                    return Err(Error::conflict("snapshot manifest source changed"));
+                }
+                blobs::read_exact_bounded(&s.conn, &hash, MAX_METADATA)?
+                    .ok_or_else(|| Error::conflict("snapshot manifest unavailable"))
+            })
+            .await?;
+        tokio::task::spawn_blocking(move || {
+            let entries = serde_json::from_slice::<Vec<SnapshotEntry>>(&bytes)
+                .map_err(|_| Error::conflict("invalid snapshot manifest"))?;
+            validate_manifest(&view, &entries, bytes.len())?;
+            Ok(VfsSnapshotView {
+                entries: Some(entries),
+                ..view
+            })
         })
-        .await?;
-    tokio::task::spawn_blocking(move || {
-        let entries = serde_json::from_slice::<Vec<SnapshotEntry>>(&bytes)
-            .map_err(|_| Error::conflict("invalid snapshot manifest"))?;
-        validate_manifest(&view, &entries, bytes.len())?;
-        Ok(VfsSnapshotView {
-            entries: Some(entries),
-            ..view
-        })
-    })
-    .await
-    .map_err(|e| Error::internal(e.to_string()))?
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -463,17 +478,18 @@ pub(super) fn apply(
     Ok(entries.len())
 }
 
-async fn materialize(
-    app: &App,
-    id: SnapshotId,
+pub(super) async fn materialize(
+    db: &Db,
+    manifest: SnapshotManifest,
     dest: Option<&str>,
     destination: Destination,
     principal: &str,
 ) -> Result<(VfsSnapshotView, usize)> {
-    let view = get_snapshot(app, id, principal).await?;
+    let view = manifest.load(db, principal).await?;
+    let id = view.id;
     let principal = principal.to_owned();
     let dest = dest.map(normalize_path).transpose()?;
-    app.db
+    db
         .write(
             move |tx| {
                 blobs::require_workspace_read(tx, &principal)?;
@@ -517,34 +533,11 @@ async fn materialize(
                     "vfs.updated",
                     json!({"path":path,"op":if destination == Destination::Replace {"restore"}else{"fork"},"snapshot_id":v.id}),
                 );
-                if path == "/" || path == "/skills" || path.starts_with("/skills/") {
+                if path == "/" || is_skills_path(&path) {
                     s.publish_global("skills.updated", json!({"path":path}));
                 }
                 Ok((v, n))
             },
         )
         .await
-}
-
-pub async fn restore_snapshot(
-    app: &App,
-    dest: Option<&str>,
-    id: SnapshotId,
-    principal: &str,
-) -> Result<VfsSnapshotView> {
-    Ok(materialize(app, id, dest, Destination::Replace, principal)
-        .await?
-        .0)
-}
-pub async fn fork_snapshot(
-    app: &App,
-    id: SnapshotId,
-    dest: &str,
-    principal: &str,
-) -> Result<usize> {
-    Ok(
-        materialize(app, id, Some(dest), Destination::Vacant, principal)
-            .await?
-            .1,
-    )
 }

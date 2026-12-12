@@ -1,12 +1,6 @@
 use super::*;
-use crate::Json;
-use crate::principal::BlobOwnerKind;
-use axum::{
-    Router,
-    extract::{Path, State},
-    http::StatusCode,
-    routing::{get, put},
-};
+use crate::store::Db;
+use axum::http::StatusCode;
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 #[derive(Serialize)]
@@ -27,7 +21,7 @@ pub(crate) struct SkillCatalog {
 pub(crate) struct SkillCache(RefCell<Option<(i64, Arc<SkillCatalog>)>>);
 
 impl SkillCache {
-    pub fn install(conn: &Connection) -> Result<Self> {
+    pub(crate) fn install(conn: &Connection) -> Result<Self> {
         conn.execute_batch("CREATE TEMP TABLE skill_epoch(value INTEGER NOT NULL); INSERT INTO skill_epoch VALUES(0)")?;
         for table in [
             "entries",
@@ -51,7 +45,7 @@ impl SkillCache {
         Ok(Self::default())
     }
 
-    pub fn get(&self, conn: &Connection) -> Result<Arc<SkillCatalog>> {
+    pub(crate) fn get(&self, conn: &Connection) -> Result<Arc<SkillCatalog>> {
         blobs::require_workspace_read(conn, crate::principal::LOCAL_PRINCIPAL)?;
         let epoch = conn
             .prepare_cached("SELECT value FROM temp.skill_epoch")?
@@ -296,97 +290,15 @@ fn skills_catalog_fingerprint(skills: &[SkillSummary], conflicts: &[SkillIssue])
     h.finalize().to_hex().to_string()
 }
 
-pub async fn ensure_skills_md_blobs(app: &App) -> Result<()> {
-    ensure_for(app, crate::principal::LOCAL_PRINCIPAL).await
-}
-
-async fn ensure_for(app: &App, principal: &str) -> Result<()> {
-    let actor = principal.to_owned();
-    let missing = app
-        .db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor)?;
-            Ok(s.skill_cache.get(&s.conn)?.missing.clone())
-        })
-        .await?;
-    for (rev, hash) in missing {
-        if let Err(err) = app
-            .cluster
-            .ensure_blob_ref(BlobOwnerKind::Revision, rev.as_str(), "", hash)
-            .await
-        {
-            tracing::debug!(%rev, error=%err, "skill manifest bytes unavailable");
-        }
-    }
-    Ok(())
-}
-
 fn one(conn: &Connection, root: &str, entries: &[VfsEntryInfo]) -> Result<SkillSummary> {
     let mut budget = PREFIX;
     summarize(conn, root, entries, &mut budget)?
         .ok_or_else(|| Error::not_found("skill has no SKILL.md"))
 }
 
-pub(super) fn routes() -> Router<App> {
-    Router::new()
-        .route("/skills", get(index).post(create))
-        .route("/skills/{name}", get(get_skill).delete(delete))
-        .route("/skills/{name}/files", put(put_files))
-}
-
-async fn index(
-    State(app): State<App>,
-    actor: crate::principal::MediaPrincipal,
-) -> Result<Json<Value>> {
-    ensure_for(&app, &actor.0).await?;
-    let data = app
-        .db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor.0)?;
-            s.skill_cache.get(&s.conn)
-        })
-        .await?;
-    Ok(Json(
-        json!({"skills":data.skills,"conflicts":data.conflicts,"fingerprint":data.fingerprint}),
-    ))
-}
-
-async fn get_skill(
-    State(app): State<App>,
-    actor: crate::principal::MediaPrincipal,
-    Path(name): Path<String>,
-) -> Result<Json<Value>> {
-    validate_skill_name(&name)?;
-    let result=app.db.call(move|s|{
-        blobs::require_workspace_read(&s.conn,&actor.0)?;
-        let root=format!("/skills/{name}");
-        let entries=list(&s.conn,&root,true)?;
-        let skill=one(&s.conn,&root,&entries)?;
-        let mut files=BTreeMap::new();
-        let mut budget=1024*1024;
-        for e in entries.iter().filter(|e|e.entry_type=="file"){
-            let prefix=if let Some(rev)=e.revision_id {
-                let source=blobs::resolve_source(&s.conn,&blobs::BlobSource::revision(rev),&actor.0)?;
-                blobs::read_prefix(&s.conn,&source.hash,PREFIX.min(budget))?
-            } else {None};
-            let (text,truncated) = if let Some((bytes,truncated))=prefix {
-                budget-=bytes.len();
-                (Some(String::from_utf8_lossy(&bytes).into_owned()),truncated)
-            } else {(None,true)};
-            files.insert(&e.path[root.len()+1..],json!({
-                "path": e.path, "entry_id": e.entry_id, "revision_id": e.revision_id, "heads": e.heads,
-                "heads_truncated": e.heads_truncated, "content": text, "truncated": truncated, "content_hash": e.content_hash,
-                "byte_len": e.byte_len, "mime_type": e.mime_type,
-            }));
-        }
-        Ok(json!({"skill":skill,"files":files}))
-    }).await?;
-    Ok(Json(result))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateSkill {
+pub(super) struct CreateSkill {
     name: String,
     #[serde(default)]
     description: String,
@@ -397,7 +309,7 @@ struct CreateSkill {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PutFiles {
+pub(super) struct PutFiles {
     files: BTreeMap<String, String>,
     #[serde(default)]
     base_revisions: BTreeMap<String, RevisionId>,
@@ -420,33 +332,80 @@ async fn prepare_files(files: BTreeMap<String, String>) -> Result<BTreeMap<Strin
     Ok(out)
 }
 
-async fn create(
-    State(app): State<App>,
-    actor: crate::principal::MediaPrincipal,
-    Json(req): Json<CreateSkill>,
-) -> Result<(StatusCode, Json<SkillSummary>)> {
-    validate_skill_name(&req.name)?;
-    let mut files = req.files;
-    files.entry("SKILL.md".into()).or_insert_with(|| {
-        req.content.unwrap_or_else(|| {
-            format!(
-                "---\nname: {}\ndescription: {}\n---\n\n# {}\n",
-                req.name, req.description, req.name
-            )
+impl Db {
+    pub(super) async fn missing_skill_manifests(
+        &self,
+        actor: String,
+    ) -> Result<Vec<(RevisionId, [u8; 32])>> {
+        self.call(move |s| {
+            blobs::require_workspace_read(&s.conn, &actor)?;
+            Ok(s.skill_cache.get(&s.conn)?.missing.clone())
         })
-    });
-    let files = prepare_files(files).await?;
-    let root = format!("/skills/{}", req.name);
-    let data = app
-        .db
-        .write(
+        .await
+    }
+
+    pub(super) async fn skill_catalog(&self, actor: String) -> Result<Arc<SkillCatalog>> {
+        self.call(move |s| {
+            blobs::require_workspace_read(&s.conn, &actor)?;
+            s.skill_cache.get(&s.conn)
+        })
+        .await
+    }
+
+    pub(super) async fn skill_details(&self, name: String, actor: String) -> Result<Value> {
+        validate_skill_name(&name)?;
+        self.call(move |s| {
+            blobs::require_workspace_read(&s.conn, &actor)?;
+            let root = format!("/skills/{name}");
+            let entries = list(&s.conn, &root, true)?;
+            let skill = one(&s.conn, &root, &entries)?;
+            let mut files = BTreeMap::new();
+            let mut budget = 1024 * 1024;
+            for e in entries.iter().filter(|e| e.entry_type == "file") {
+                let prefix = if let Some(rev) = e.revision_id {
+                    let source = blobs::resolve_source(&s.conn, &blobs::BlobSource::revision(rev), &actor)?;
+                    blobs::read_prefix(&s.conn, &source.hash, PREFIX.min(budget))?
+                } else { None };
+                let (text, truncated) = if let Some((bytes, truncated)) = prefix {
+                    budget -= bytes.len();
+                    (Some(String::from_utf8_lossy(&bytes).into_owned()), truncated)
+                } else { (None, true) };
+                files.insert(&e.path[root.len() + 1..], json!({
+                    "path": e.path, "entry_id": e.entry_id, "revision_id": e.revision_id, "heads": e.heads,
+                    "heads_truncated": e.heads_truncated, "content": text, "truncated": truncated, "content_hash": e.content_hash,
+                    "byte_len": e.byte_len, "mime_type": e.mime_type,
+                }));
+            }
+            Ok(json!({"skill":skill,"files":files}))
+        })
+        .await
+    }
+
+    pub(super) async fn create_skill(
+        &self,
+        req: CreateSkill,
+        actor: String,
+    ) -> Result<SkillSummary> {
+        validate_skill_name(&req.name)?;
+        let mut files = req.files;
+        files.entry("SKILL.md".into()).or_insert_with(|| {
+            req.content.unwrap_or_else(|| {
+                format!(
+                    "---\nname: {}\ndescription: {}\n---\n\n# {}\n",
+                    req.name, req.description, req.name
+                )
+            })
+        });
+        let files = prepare_files(files).await?;
+        let root = format!("/skills/{}", req.name);
+        self.write(
             move |tx| {
-                blobs::require_workspace_write(tx, &actor.0)?;
+                blobs::require_workspace_write(tx, &actor)?;
                 if locate(tx.conn, &root)?.is_some() {
                     return Err(Error::conflict("skill directory already exists"));
                 }
                 for (rel, b) in files {
-                    write_prepared_as(tx, &join(&root, &rel), &b, None, &[], &actor.0)?;
+                    write_prepared_as(tx, &join(&root, &rel), &b, None, &[], &actor)?;
                 }
                 one(tx.conn, &root, &list(tx.conn, &root, true)?)
             },
@@ -455,28 +414,25 @@ async fn create(
                 Ok(data)
             },
         )
-        .await?;
-    Ok((StatusCode::CREATED, Json(data)))
-}
-
-async fn put_files(
-    State(app): State<App>,
-    Path(name): Path<String>,
-    actor: crate::principal::MediaPrincipal,
-    Json(req): Json<PutFiles>,
-) -> Result<Json<SkillSummary>> {
-    validate_skill_name(&name)?;
-    if req.files.is_empty() {
-        return Err(Error::bad("files must not be empty"));
+        .await
     }
-    let files = prepare_files(req.files).await?;
-    let root = format!("/skills/{name}");
-    let skill = app
-        .db
-        .write(
+
+    pub(super) async fn update_skill_files(
+        &self,
+        name: String,
+        req: PutFiles,
+        actor: String,
+    ) -> Result<SkillSummary> {
+        validate_skill_name(&name)?;
+        if req.files.is_empty() {
+            return Err(Error::bad("files must not be empty"));
+        }
+        let files = prepare_files(req.files).await?;
+        let root = format!("/skills/{name}");
+        self.write(
             move |tx| {
-                blobs::require_workspace_read(tx, &actor.0)?;
-                blobs::require_workspace_write(tx, &actor.0)?;
+                blobs::require_workspace_read(tx, &actor)?;
+                blobs::require_workspace_write(tx, &actor)?;
                 if !stat(tx.conn, &root)?.is_some_and(|e| e.entry_type == "dir") {
                     return Err(Error::not_found("skill directory missing"));
                 }
@@ -503,7 +459,7 @@ async fn put_files(
                         &b,
                         None,
                         req.base_revisions.get(&rel).copied().as_slice(),
-                        &actor.0,
+                        &actor,
                     )?;
                 }
                 one(tx.conn, &root, &list(tx.conn, &root, true)?)
@@ -513,21 +469,15 @@ async fn put_files(
                 Ok(data)
             },
         )
-        .await?;
-    Ok(Json(skill))
-}
+        .await
+    }
 
-async fn delete(
-    State(app): State<App>,
-    actor: crate::principal::MediaPrincipal,
-    Path(name): Path<String>,
-) -> Result<StatusCode> {
-    validate_skill_name(&name)?;
-    let root = format!("/skills/{name}");
-    app.db
-        .write(
+    pub(super) async fn delete_skill(&self, name: String, actor: String) -> Result<()> {
+        validate_skill_name(&name)?;
+        let root = format!("/skills/{name}");
+        self.write(
             move |tx| {
-                blobs::require_workspace_write(tx, &actor.0)?;
+                blobs::require_workspace_write(tx, &actor)?;
                 remove(tx, &root, true)
             },
             move |s, n| {
@@ -537,6 +487,6 @@ async fn delete(
                 Ok(())
             },
         )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
+        .await
+    }
 }

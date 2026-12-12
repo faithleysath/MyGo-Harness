@@ -1,19 +1,27 @@
-use super::*;
-use crate::principal::BlobOwnerKind;
+use super::{
+    VfsEntryInfo,
+    access::{ListQuery, PreviewSource},
+    command, current_revision, fork_snapshot,
+    io::{get_snapshot, hydrate},
+    join, merge_parents, normalize_path, prepare_file, restore_snapshot, skills_routes, snapshot,
+    validate_name,
+};
 use crate::{
-    Json, Query,
-    id::{BranchId, SnapshotId},
-    principal::MediaPrincipal,
+    App, Error, Json, Query, Result, blobs,
+    id::{BranchId, EntryId, RevisionId, SnapshotId},
+    principal::{BlobOwnerKind, MediaPrincipal},
 };
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 const PREVIEW: usize = 64 * 1024;
@@ -36,52 +44,15 @@ pub fn routes() -> Router<App> {
         .route("/snapshots/{id}/file", get(snapshot_file))
         .route("/snapshots/{id}/restore", post(restore))
         .route("/snapshots/{id}/fork", post(fork))
-        .merge(skills::routes())
+        .merge(skills_routes::routes())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListQuery {
-    path: Option<String>,
-    directory_id: Option<EntryId>,
-    #[serde(default)]
-    recursive: bool,
-    glob: Option<String>,
-    #[serde(default)]
-    directory_index: bool,
-    after: Option<EntryId>,
-}
 async fn index(
     State(app): State<App>,
     actor: MediaPrincipal,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Value>> {
-    app.db.call(move |s| {
-        let conn = &s.conn;
-        blobs::require_workspace_read(conn, &actor.0)?;
-        if q.directory_index {
-            if q.directory_id.is_some() || q.path.is_some() || q.recursive || q.glob.is_some() {
-                return Err(Error::bad("directory_index cannot be combined with a directory, path, recursive listing or glob"));
-            }
-            let (entries, next) = directory_page(conn, q.after)?;
-            return Ok(Json(json!({"entries":entries,"next":next,"directory_id":null,"commit_cursor":crate::store::commit_cursor(conn)?})));
-        }
-        if q.after.is_some() { return Err(Error::bad("after requires directory_index")); }
-        let (entries, directory_id) = if let Some(id) = q.directory_id {
-            if q.path.is_some() || q.glob.is_some() { return Err(Error::bad("supply directory_id, path or glob")); }
-            let (path, _) = projection::path_for_id(conn, id)?.ok_or_else(|| Error::not_found("directory not found"))?;
-            (list(conn, &path, q.recursive)?, Some(id.to_string()))
-        } else if let Some(pat) = q.glob {
-            (glob(conn, &pat)?, None)
-        } else {
-            let path = normalize_path(q.path.as_deref().unwrap_or("/"))?;
-            let directory = locate(conn, &path)?.map(|loc| match loc.node {
-                Node::Root => String::new(), Node::Recovered => "/_recovered".into(), Node::Entry(id) => id.to_string(),
-            });
-            (list(conn, &path, q.recursive)?, directory)
-        };
-        Ok(Json(json!({"entries":entries,"directory_id":directory_id,"commit_cursor":crate::store::commit_cursor(conn)?})))
-    }).await
+    Ok(Json(app.db.vfs_index(q, actor.0).await?))
 }
 
 async fn entry(
@@ -89,16 +60,7 @@ async fn entry(
     actor: MediaPrincipal,
     Path(id): Path<EntryId>,
 ) -> Result<Json<Value>> {
-    app.db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor.0)?;
-            let entry =
-                stat_by_id(&s.conn, id)?.ok_or_else(|| Error::not_found("entry not found"))?;
-            let mut view = json!(entry);
-            view["commit_cursor"] = json!(crate::store::commit_cursor(&s.conn)?);
-            Ok(Json(view))
-        })
-        .await
+    Ok(Json(app.db.vfs_entry(id, actor.0).await?))
 }
 
 #[derive(Deserialize)]
@@ -113,17 +75,7 @@ async fn raw(
     principal: MediaPrincipal,
 ) -> Result<Response> {
     let id: EntryId = crate::media::source_id(&id)?;
-    let reader = principal.0.clone();
-    let rev=app.db.call(move|s|{
-        blobs::require_workspace_read(&s.conn,&reader)?;
-        if let Some(rev)=q.rev {
-            let ok=s.conn.prepare_cached("SELECT 1 FROM entries e JOIN entry_revisions r ON r.entry_id=e.id WHERE e.id=? AND r.id=? AND e.kind='file' AND e.deleted=0")?.exists(params![id,rev])?;
-            if !ok{return Err(Error::not_found("file revision missing"));}Ok(rev)
-        }else{
-            let e=stat_by_id(&s.conn,id)?.filter(|e|e.entry_type=="file").ok_or_else(||Error::not_found("file missing"))?;
-            current_revision(&e)
-        }
-    }).await?;
+    let rev = app.db.file_revision(id, q.rev, principal.0.clone()).await?;
     crate::media::download_source(&app, &blobs::BlobSource::revision(rev), &principal.0).await
 }
 
@@ -142,11 +94,6 @@ fn preview_limit(max: Option<usize>) -> Result<usize> {
     Ok(n)
 }
 
-enum PreviewSource {
-    Revision(RevisionId),
-    Snapshot(SnapshotId, String),
-}
-
 async fn preview(
     app: &App,
     source: PreviewSource,
@@ -155,26 +102,7 @@ async fn preview(
     limit: usize,
     entry: Value,
 ) -> Result<Response> {
-    let (bytes, truncated) = app
-        .db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor.0)?;
-            let reference = match source {
-                PreviewSource::Revision(rev) => {
-                    blobs::resolve_source(&s.conn, &blobs::BlobSource::revision(rev), &actor.0)?
-                }
-                PreviewSource::Snapshot(id, slot) => {
-                    blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), &slot)?
-                        .ok_or_else(|| Error::conflict("snapshot file reference missing"))?
-                }
-            };
-            if reference.hash != hash {
-                return Err(Error::conflict("preview source changed"));
-            }
-            blobs::read_prefix(&s.conn, &hash, limit)?
-                .ok_or_else(|| Error::conflict("file bytes unavailable locally"))
-        })
-        .await?;
+    let (bytes, truncated) = app.db.preview_file(source, actor.0, hash, limit).await?;
     tokio::task::spawn_blocking(move || {
         let text = match std::str::from_utf8(&bytes) {
             Ok(s) => Some(s),
@@ -200,7 +128,7 @@ async fn read(
     Query(q): Query<ReadQuery>,
 ) -> Result<Response> {
     let limit = preview_limit(q.max_bytes)?;
-    let (mut e, hash) = get_readable_file(&app, &q.path, &actor.0).await?;
+    let (mut e, hash) = app.db.get_readable_file(&q.path, &actor.0).await?;
     let source = PreviewSource::Revision(current_revision(&e)?);
     hydrate(&app, &e, hash).await?;
     e.local_present = true;
@@ -324,37 +252,7 @@ async fn write(
         mime,
         parents,
     };
-    app.db
-        .write(
-            move |tx| command.commit(tx, &blob, &actor.0),
-            |s, saved| {
-                if let Some(ack) = saved.event {
-                    let path = saved.response["path"]
-                        .as_str()
-                        .expect("file response has a path");
-                    changed(
-                        s,
-                        path,
-                        "write",
-                        json!({"entry_id":ack["entry_id"],"revision_id":ack["new_revision"]}),
-                    );
-                    if !ack["command_id"].is_null() {
-                        s.publish_global("command.committed", ack);
-                    }
-                }
-                Ok(Json(saved.response))
-            },
-        )
-        .await
-}
-
-fn changed(s: &crate::store::Store, path: &str, op: &str, mut event: Value) {
-    event["path"] = json!(path);
-    event["op"] = json!(op);
-    s.publish_global("vfs.updated", event);
-    if path == "/skills" || path.starts_with("/skills/") {
-        s.publish_global("skills.updated", json!({"path":path}));
-    }
+    Ok(Json(command.execute(&app.db, blob, actor.0).await?))
 }
 
 #[derive(Deserialize)]
@@ -369,23 +267,7 @@ async fn delete(
     actor: MediaPrincipal,
     Query(q): Query<DeleteQuery>,
 ) -> Result<Json<Value>> {
-    let path = normalize_path(&q.path)?;
-    let n = app
-        .db
-        .write(
-            move |tx| {
-                blobs::require_workspace_write(tx, &actor.0)?;
-                let n = remove(tx, &path, q.recursive)?;
-                Ok((n, path))
-            },
-            |s, (n, p)| {
-                if n > 0 {
-                    changed(s, &p, "delete", json!({"removed":n}));
-                }
-                Ok(n)
-            },
-        )
-        .await?;
+    let n = app.db.remove_vfs(q.path, q.recursive, actor.0).await?;
     Ok(Json(json!({"removed":n})))
 }
 
@@ -399,20 +281,7 @@ async fn make_dir(
     actor: MediaPrincipal,
     Json(req): Json<PathReq>,
 ) -> Result<Json<VfsEntryInfo>> {
-    Ok(Json(
-        app.db
-            .write(
-                move |tx| {
-                    blobs::require_workspace_write(tx, &actor.0)?;
-                    mkdir(tx, &req.path)
-                },
-                |s, e| {
-                    changed(s, &e.path, "mkdir", json!({"entry_id":e.entry_id}));
-                    Ok(e)
-                },
-            )
-            .await?,
-    ))
+    Ok(Json(app.db.create_directory(req.path, actor.0).await?))
 }
 
 #[derive(Deserialize)]
@@ -427,36 +296,9 @@ async fn transfer(
     moving: bool,
     actor: MediaPrincipal,
 ) -> Result<Json<Value>> {
-    let from = normalize_path(&req.from)?;
-    let to = normalize_path(&req.to)?;
     let n = app
         .db
-        .write(
-            move |tx| {
-                let n = if moving {
-                    blobs::require_workspace_write(tx, &actor.0)?;
-                    move_tree(tx, &from, &to)?
-                } else {
-                    copy_tree_as(tx, &from, &to, &actor.0)?
-                };
-                Ok((n, from, to))
-            },
-            move |s, (n, from, to)| {
-                changed(
-                    s,
-                    &to,
-                    if moving { "move" } else { "copy" },
-                    json!({"from":from,"count":n}),
-                );
-                if moving
-                    && (from == "/skills" || from.starts_with("/skills/"))
-                    && !(to == "/skills" || to.starts_with("/skills/"))
-                {
-                    s.publish_global("skills.updated", json!({"path":from}));
-                }
-                Ok(n)
-            },
-        )
+        .transfer_vfs(req.from, req.to, moving, actor.0)
         .await?;
     Ok(Json(if moving {
         json!({"moved":n})
@@ -492,10 +334,7 @@ async fn import_nodefs(
     actor: MediaPrincipal,
     Json(req): Json<Import>,
 ) -> Result<(StatusCode, Json<VfsEntryInfo>)> {
-    let writer = actor.0.clone();
-    app.db
-        .call(move |s| blobs::require_workspace_write(&s.conn, &writer))
-        .await?;
+    app.db.require_workspace_write(actor.0.clone()).await?;
     let _slot = WRITERS.try_acquire().map_err(|_| {
         Error::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -515,28 +354,7 @@ async fn import_nodefs(
     let b = prepare_file(file.bytes).await?;
     let e = app
         .db
-        .write(
-            move |tx| {
-                Ok(write_prepared_as(
-                    tx,
-                    &target,
-                    &b,
-                    Some(&mime),
-                    req.base_revision.as_slice(),
-                    &actor.0,
-                )?
-                .entry)
-            },
-            |s, e| {
-                changed(
-                    s,
-                    &e.path,
-                    "import_nodefs",
-                    json!({"entry_id":e.entry_id,"revision_id":e.revision_id}),
-                );
-                Ok(e)
-            },
-        )
+        .import_file(target, b, mime, req.base_revision, actor.0)
         .await?;
     Ok((StatusCode::CREATED, Json(e)))
 }
@@ -557,19 +375,9 @@ async fn snapshots(
     actor: MediaPrincipal,
     Query(q): Query<SnapshotListQuery>,
 ) -> Result<Json<Value>> {
-    app.db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor.0)?;
-            let views = match (q.entry_id, q.path) {
-                (Some(_), Some(_)) => return Err(Error::bad("supply entry_id or path")),
-                (Some(id), None) => snapshot::list_by_entry(&s.conn, id)?,
-                (None, path) => list_snapshots(&s.conn, path.as_deref().unwrap_or("/"))?,
-            };
-            Ok(Json(
-                json!({"snapshots":views,"commit_cursor":crate::store::commit_cursor(&s.conn)?}),
-            ))
-        })
-        .await
+    Ok(Json(
+        app.db.snapshot_page(q.entry_id, q.path, actor.0).await?,
+    ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -586,7 +394,7 @@ async fn snapshot_create(
 ) -> Result<(StatusCode, Json<snapshot::VfsSnapshotView>)> {
     Ok((
         StatusCode::CREATED,
-        Json(snapshot::create_as(&app, &req.path, req.branch_id, &req.label, &actor.0).await?),
+        Json(snapshot::create_as(&app.db, &req.path, req.branch_id, &req.label, &actor.0).await?),
     ))
 }
 async fn snapshot_get(
@@ -614,28 +422,25 @@ async fn snapshot_file(
         .find(|e| e.path == q.path && e.kind == "file")
         .ok_or_else(|| Error::not_found("snapshot file missing"))?;
     let hash = blobs::hex_decode_32(e.content_hash.as_deref().unwrap())?;
-    let slot = format!("entry:{}", e.revision_id.unwrap());
+    let revision = e.revision_id.unwrap();
     let len = e.byte_len;
-    let verify_slot = slot.clone();
-    let reader = actor.0.clone();
     let present = app
         .db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &reader)?;
-            blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), &verify_slot)?
-                .filter(|b| b.hash == hash && b.byte_len == len)
-                .ok_or_else(|| Error::conflict("snapshot file reference missing"))?;
-            blobs::blob_present(&s.conn, &hash, Some(len))
-        })
+        .snapshot_file_present(id, revision, hash, len, actor.0.clone())
         .await?;
     if !present {
         app.cluster
-            .ensure_blob_ref(BlobOwnerKind::Snapshot, id.as_str(), &slot, hash)
+            .ensure_blob_ref(
+                BlobOwnerKind::Snapshot,
+                id.as_str(),
+                &snapshot::slot(revision),
+                hash,
+            )
             .await?;
     }
     preview(
         &app,
-        PreviewSource::Snapshot(id, slot),
+        PreviewSource::Snapshot(id, revision),
         actor,
         hash,
         limit,

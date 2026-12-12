@@ -377,7 +377,7 @@ pub(crate) fn directory_member_page(
     Ok(members)
 }
 
-pub fn resolve_entry_id(conn: &Connection, path: &str) -> Result<Option<EntryId>> {
+pub(crate) fn resolve_entry_id(conn: &Connection, path: &str) -> Result<Option<EntryId>> {
     Ok(locate(conn, &normalize_path(path)?)?.and_then(Location::id))
 }
 
