@@ -126,8 +126,8 @@ use crate::service;
 #[cfg(unix)]
 use crate::socket;
 use crate::{
-    DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, DaemonOptions, api, catalog, cluster, codemode, docs,
-    observability, system, update, webui,
+    DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, DaemonOptions, api, catalog, cluster, docs, observability,
+    system, update, webui,
 };
 use mygo_state::{store, store::Db};
 use std::{fmt, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
@@ -218,12 +218,10 @@ impl tracing::Subscriber for StderrSubscriber {
 
 #[derive(Clone)]
 pub(crate) struct App {
-    pub(crate) internal_router: std::sync::Weak<axum::Router>,
+    pub(crate) engine: Arc<mygo_engine::Engine>,
     pub(crate) db: Db,
     pub(crate) cluster: Arc<cluster::Cluster>,
     pub(crate) exec: Arc<cluster::exec::ExecPlane>,
-    pub(crate) codemode: Arc<codemode::Engine>,
-    pub(crate) native: Arc<mygo_host::Environment>,
     pub(crate) client: reqwest::Client,
     pub(crate) mcp: Arc<mygo_mcp::Mcp>,
     pub(crate) discovery: Arc<catalog::Discovery>,
@@ -295,7 +293,7 @@ async fn bind_tcp(listen: Option<SocketAddr>) -> io::Result<tokio::net::TcpListe
 
 struct StartedDaemon {
     app: App,
-    _internal_router: Arc<axum::Router>,
+    _internal_router: Arc<api::InternalRouter>,
     _cap_server: Arc<cluster::cap::CapServer>,
     _exec_server: Arc<cluster::exec::ExecServer>,
     server: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>>,
@@ -433,7 +431,7 @@ async fn start_daemon_components(
             workers.clone(),
         );
         cluster.net.attach_exec_plane(Arc::downgrade(&exec));
-        let native = Arc::new(mygo_host::Environment::new(make_client()?));
+        let native = mygo_host::Environment::new(make_client()?);
         let mcp = mygo_mcp::Mcp::new(
             db.clone(),
             client.clone(),
@@ -447,11 +445,30 @@ async fn start_daemon_components(
                 version: crate::VERSION,
             },
         );
-        let mut app = App {
-            internal_router: std::sync::Weak::new(),
-            codemode: Arc::new(codemode::Engine::new(threads)?),
+        let mcp = Arc::new(mcp);
+        let internal_router = Arc::new(api::InternalRouter::default());
+        let internal = Arc::downgrade(&internal_router);
+        let capabilities = mygo_engine::Capabilities::new(
+            db.clone(),
+            cluster.local.clone(),
             native,
-            mcp: Arc::new(mcp),
+            mcp.clone(),
+            cluster.clone(),
+            cluster.sync.clone(),
+            internal,
+        );
+        let engine = mygo_engine::Engine::new(
+            capabilities,
+            client.clone(),
+            streams.clone(),
+            workers.clone(),
+            stopping.clone(),
+            threads,
+            exec.clone(),
+        )?;
+        let app = App {
+            engine,
+            mcp,
             discovery: Arc::default(),
             system: Arc::default(),
             db,
@@ -462,13 +479,19 @@ async fn start_daemon_components(
             stopping,
             workers,
         };
-        let (routes, internal_router) = api::bind_routes(&mut app);
+        let routes = api::bind_routes(&app, &internal_router);
         exec.spawn_loops();
-        let cap_server = Arc::new(cluster::cap::CapServer::new(app.clone()));
+        let cap_server = Arc::new(cluster::cap::CapServer::new(
+            app.cluster.clone(),
+            app.engine.capabilities().clone(),
+        ));
         app.cluster
             .net
             .attach_cap_handler(Arc::downgrade(&cap_server));
-        let exec_server = Arc::new(cluster::exec::ExecServer::new(app.clone()));
+        let exec_server = Arc::new(cluster::exec::ExecServer::new(
+            exec.clone(),
+            app.engine.clone(),
+        ));
         app.cluster
             .net
             .attach_exec_handler(Arc::downgrade(&exec_server));

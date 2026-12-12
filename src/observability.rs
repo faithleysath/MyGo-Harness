@@ -188,7 +188,7 @@ async fn runtime_snapshot(State(app): State<App>) -> ApiResult<Json<Value>> {
     let (io_used, io_limit) = mygo_sandbox::io_slots_stats();
     let (up_inflight, up_limit, up_bytes_used, up_bytes_limit) = media::upload_pool_stats();
     let hub: HubStats = app.streams.stats();
-    let js_threads = app.codemode.js_threads();
+    let js_threads = app.engine.js_threads();
     let outbound_used = app.cluster.net.rpc_outbound_used();
     let inbound_cap_used = app.cluster.net.cap_inbound_used();
     let inbound_exec_used = app.cluster.net.exec_inbound_used();

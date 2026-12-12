@@ -1,0 +1,38 @@
+[package]
+name = "mygo-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mygo-base.workspace = true
+mygo-types.workspace = true
+mygo-tools.workspace = true
+mygo-events.workspace = true
+mygo-trust.workspace = true
+mygo-model.workspace = true
+mygo-host.workspace = true
+mygo-sandbox.workspace = true
+mygo-state.workspace = true
+mygo-mcp.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "fs", "io-util"] }
+tokio-util = { workspace = true, features = ["io", "codec", "rt"] }
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true

@@ -6,14 +6,12 @@ mod calls;
 mod catalog;
 mod cluster;
 mod cluster_cli;
-mod codemode;
 mod daemon;
 mod delegation;
 mod docs;
 mod exec_cli;
 
 mod heap;
-mod native_ops;
 
 #[cfg(target_os = "macos")]
 #[global_allocator]
@@ -35,7 +33,6 @@ mod launcher;
 mod macos;
 mod mcp;
 mod media;
-mod model;
 mod observability;
 mod plans;
 mod principal;
@@ -46,7 +43,6 @@ mod service;
 mod socket;
 mod style;
 mod system;
-mod tools;
 mod update;
 mod vfs;
 mod webui;

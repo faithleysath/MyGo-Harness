@@ -196,7 +196,10 @@ async fn create_turn(
         .create_turn(bid, input, key, principal.clone())
         .await?;
     if req.auto_run && receipt.message_id.is_none() {
-        receipt.branch = crate::agent::start_branch_as(&app, bid, req.node, principal).await?;
+        receipt.branch = app
+            .engine
+            .start(bid, req.node, principal, Default::default())
+            .await?;
         receipt.message_id = app.db.consumed_message(receipt.inbox_id).await?;
     }
     Ok((
@@ -243,7 +246,12 @@ async fn external_event(
     };
     let (created, id) = app
         .db
-        .post_external_event(bid, input, principal, wake.then(|| app.wake_dispatch()))
+        .post_external_event(
+            bid,
+            input,
+            principal,
+            wake.then(|| app.engine.wake_dispatch()),
+        )
         .await?;
     Ok(receipt(created, id))
 }

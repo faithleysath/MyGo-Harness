@@ -9,12 +9,13 @@ use super::wire::{
 };
 use super::wire::{sleep_deadline, write_chunked_frames};
 use crate::{
+    cluster::net::ClusterNet,
     cluster::net::{FrameReadErr as ReadFrameErr, PermittedBytes},
-    native_ops::CapabilityContext,
 };
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_engine::CapabilityContext;
 use mygo_host::{
     http::{http_timeout_message, http_validate_error},
     streams::Resource as StreamResource,
@@ -28,6 +29,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn execute_remote_http_stream(
+    net: &Arc<ClusterNet>,
     host: &CapabilityContext,
     peer: &PeerInfo,
     op: &str,
@@ -75,14 +77,8 @@ pub(super) async fn execute_remote_http_stream(
         has_upload,
         stream_response,
     };
-    let (_conn, peer_cancel, send, mut recv) = open_and_send_cap(
-        &host.app.cluster.net,
-        peer,
-        &host.cancel,
-        &req,
-        inline.map(Bytes::from),
-    )
-    .await?;
+    let (_conn, peer_cancel, send, mut recv) =
+        open_and_send_cap(net, peer, &host.cancel, &req, inline.map(Bytes::from)).await?;
 
     let budget = client_byte_budget();
     let max_body = if stream_response {

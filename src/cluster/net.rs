@@ -182,7 +182,7 @@ pub struct ClusterNet {
     auth: Mutex<NetAuthState>,
     active_tickets: Mutex<HashMap<String, ActiveTicket>>,
     membership_gen_fast: AtomicI64,
-    local: Arc<crate::cluster::LocalNodePolicy>,
+    pub(super) local: Arc<crate::cluster::LocalNodePolicy>,
     relay_hub: Arc<PeerRelayHub>,
     punch_hub: Arc<Nat4DirectHub>,
     portmap_lease: Mutex<Option<PortMapLease>>,

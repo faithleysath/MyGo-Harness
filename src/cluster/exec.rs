@@ -57,7 +57,7 @@ enum ExecReq {
         branch_id: BranchId,
         target: String,
         anchor: mygo_state::store::RunAnchor,
-        delegation: Box<crate::delegation::DelegationContext>,
+        delegation: Box<mygo_trust::delegation::DelegationContext>,
     },
     PauseRun {
         branch_id: BranchId,
@@ -75,7 +75,7 @@ enum ExecReq {
         inbox_id: InboxId,
     },
     PatchBranch {
-        delegation: Box<crate::delegation::DelegationContext>,
+        delegation: Box<mygo_trust::delegation::DelegationContext>,
         branch_id: BranchId,
         fields: Map<String, Value>,
     },

@@ -1,21 +1,21 @@
 mod client;
+mod client_http;
 mod connection;
+mod proxy;
 mod server;
 mod streams;
 mod wire;
-pub(crate) use client::{execute_remote, read_remote_fs_bytes};
-mod client_http;
-mod proxy;
 pub(crate) use proxy::proxy_remote_http;
 
 use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
-use crate::{App, cluster::InboundLimit};
+use crate::cluster::{Cluster, InboundLimit};
 
 pub struct CapServer {
-    app: App,
+    cluster: Arc<Cluster>,
+    services: Arc<mygo_engine::Capabilities>,
     inbound: InboundLimit<{ wire::MAX_GLOBAL_INBOUND_CAP }, { wire::MAX_PEER_INBOUND_CAP }>,
     byte_budget: Arc<Semaphore>,
 }

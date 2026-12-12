@@ -3,11 +3,11 @@ pub use wait::wait;
 mod tasks;
 pub use tasks::run;
 pub(crate) use tasks::{kill_from_host, renew_from_host, status_from_host};
-pub(crate) mod io;
+mod io;
 mod sandbox;
-pub(crate) mod vfs_ops;
+mod vfs_ops;
 
-use crate::{App, Result};
+use crate::Engine;
 use mygo_host::live::LiveState;
 use mygo_state::store::{
     WakeDispatch,
@@ -27,21 +27,6 @@ fn outcome_delivery(outcome: Outcome) -> Delivery {
     Delivery::new(outcome.output.into_output(), outcome.error)
 }
 
-pub struct Engine {
-    pool: mygo_sandbox::Pool<Host>,
-}
-impl Engine {
-    pub fn new(threads: usize) -> Result<Self> {
-        Ok(Self {
-            pool: mygo_sandbox::Pool::new(threads)?,
-        })
-    }
-
-    pub fn js_threads(&self) -> usize {
-        self.pool.threads()
-    }
-}
-
 pub(crate) struct VmSlot {
     _permit: TaskPermit,
     _worker: TaskTrackerToken,
@@ -55,7 +40,8 @@ struct HostInput {
     live: Arc<Mutex<LiveState>>,
 }
 pub(crate) struct Host {
-    delegation: Arc<crate::delegation::DelegationContext>,
+    delegation: Arc<mygo_trust::delegation::DelegationContext>,
+    services: Arc<crate::Capabilities>,
     cap: crate::native_ops::CapabilityContext,
     directory_id: String,
     observations: Observations,
@@ -64,7 +50,7 @@ pub(crate) struct Host {
     deadline: watch::Receiver<Instant>,
 }
 impl Host {
-    fn new(app: &App, call: &Call, input: HostInput) -> Self {
+    fn new(engine: &Engine, call: &Call, input: HostInput) -> Self {
         let HostInput {
             directory_id,
             deadline,
@@ -75,9 +61,9 @@ impl Host {
         } = input;
         Self {
             delegation: call.delegation.clone(),
+            services: engine.capabilities().clone(),
             cap: crate::native_ops::CapabilityContext {
                 live,
-                app: app.clone(),
                 bid: call.bid,
                 origin: call.id,
                 cancel,
@@ -109,8 +95,8 @@ impl Host {
         let Some(wake) = &self.wake else {
             return Err("branch.emit is not available in trigger_code; return from trigger_code to finish waiting".into());
         };
-        let app = &self.cap.app;
-        app.db
+        self.services
+            .db
             .emit_task(
                 self.cap.bid,
                 self.cap.origin,
@@ -124,8 +110,8 @@ impl Host {
         let Some(wake) = &self.wake else {
             return Err("task.detach is not available in trigger_code".into());
         };
-        let app = &self.cap.app;
-        app.db
+        self.services
+            .db
             .detach_task(
                 self.cap.bid,
                 self.cap.origin,

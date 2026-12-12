@@ -11,9 +11,14 @@ use super::wire::{
     CapReq, CapServerMsg, client_byte_budget, read_cap_frame, read_next_server_msg,
     write_cap_frame, write_request,
 };
-use crate::{App, cluster::net::FrameReadErr as ReadFrameErr, native_ops::CapabilityContext};
+use crate::cluster::{
+    Cluster,
+    net::{ClusterNet, FrameReadErr as ReadFrameErr},
+};
 use axum::body::Bytes;
+use futures_util::future::BoxFuture;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_engine::{CapabilityContext, Nodes};
 use mygo_host::{
     command_output, files,
     http::{http_timeout_message, http_validate_error},
@@ -28,7 +33,34 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) async fn execute_remote(
+impl Nodes for Cluster {
+    fn list_nodes(&self) -> BoxFuture<'_, crate::Result<Vec<Value>>> {
+        Box::pin(self.list_nodes())
+    }
+    fn execute_remote<'a>(
+        &'a self,
+        call: &'a CapabilityContext,
+        peer: PeerInfo,
+        op: &'a str,
+        args: Value,
+        data: Option<Vec<u8>>,
+    ) -> BoxFuture<'a, Result<Reply, HostError>> {
+        Box::pin(execute_remote(&self.net, call, peer, op, args, data))
+    }
+    fn read_remote_file<'a>(
+        &'a self,
+        peer: &'a PeerInfo,
+        path: &'a str,
+        max_bytes: usize,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<u8>, HostError>> {
+        Box::pin(read_remote_fs_bytes(
+            &self.net, cancel, peer, path, max_bytes,
+        ))
+    }
+}
+async fn execute_remote(
+    net: &Arc<ClusterNet>,
     host: &CapabilityContext,
     peer: PeerInfo,
     op: &str,
@@ -43,7 +75,7 @@ pub(crate) async fn execute_remote(
             let path = files::validate_stream_read(&args, data.is_some())?;
             let slot = host.streams.reserve()?;
             let (send, recv, budget) =
-                open_remote_fs_stream(host, &peer, &CapReq::FsReadStream { path }).await?;
+                open_remote_fs_stream(net, host, &peer, &CapReq::FsReadStream { path }).await?;
             let id = slot.insert(StreamResource::Reader(Box::new(RemoteByteReader::new(
                 send, recv, budget,
             ))));
@@ -53,7 +85,8 @@ pub(crate) async fn execute_remote(
             let (path, append) = files::validate_stream_write(&args, data.is_some())?;
             let slot = host.streams.reserve()?;
             let (send, recv, budget) =
-                open_remote_fs_stream(host, &peer, &CapReq::FsWriteStream { path, append }).await?;
+                open_remote_fs_stream(net, host, &peer, &CapReq::FsWriteStream { path, append })
+                    .await?;
             let id = slot.insert(StreamResource::Writer(Box::new(RemoteByteWriter::new(
                 send.expect("send present"),
                 recv,
@@ -67,7 +100,7 @@ pub(crate) async fn execute_remote(
                 .into_owned();
             let slot = host.streams.reserve()?;
             let (send, recv, budget) =
-                open_remote_fs_stream(host, &peer, &CapReq::FsReadDir { path }).await?;
+                open_remote_fs_stream(net, host, &peer, &CapReq::FsReadDir { path }).await?;
             let id = slot.insert(StreamResource::Directory(Box::new(RemoteDirReader::new(
                 send, recv, budget,
             ))));
@@ -77,23 +110,24 @@ pub(crate) async fn execute_remote(
             if args.get("stream").and_then(Value::as_bool) == Some(true)
                 || args.get("upload").is_some_and(|v| !v.is_null()) =>
         {
-            execute_remote_http_stream(host, &peer, op, &mut args, data).await
+            execute_remote_http_stream(net, host, &peer, op, &mut args, data).await
         }
-        "proc.exec" => execute_remote_proc(host, &peer, args, data).await,
+        "proc.exec" => execute_remote_proc(net, host, &peer, args, data).await,
         op_name if op_name.starts_with("mcp.") => {
-            execute_remote_mcp(host, &peer, op_name, args).await
+            execute_remote_mcp(net, host, &peer, op_name, args).await
         }
-        _ => execute_remote_simple_call(host, &peer, op, args, data).await,
+        _ => execute_remote_simple_call(net, host, &peer, op, args, data).await,
     }
 }
 
 async fn open_remote_fs_stream(
+    net: &Arc<ClusterNet>,
     host: &CapabilityContext,
     peer: &PeerInfo,
     req: &CapReq,
 ) -> std::result::Result<(Option<SendStream>, RecvStream, Arc<Semaphore>), HostError> {
     let (_conn, peer_cancel, send, recv) =
-        open_and_send_cap(&host.app.cluster.net, peer, &host.cancel, req, None).await?;
+        open_and_send_cap(net, peer, &host.cancel, req, None).await?;
     let mut guard = CapStreamGuard::new(Some(send), recv);
     let budget = client_byte_budget();
     read_opened(
@@ -133,6 +167,7 @@ async fn read_opened(
 }
 
 async fn execute_remote_simple_call(
+    net: &Arc<ClusterNet>,
     host: &CapabilityContext,
     peer: &PeerInfo,
     op: &str,
@@ -160,14 +195,8 @@ async fn execute_remote_simple_call(
         bid: None,
         origin: None,
     };
-    let (_conn, peer_cancel, send, recv) = open_and_send_cap(
-        &host.app.cluster.net,
-        peer,
-        &host.cancel,
-        &req,
-        data.map(Bytes::from),
-    )
-    .await?;
+    let (_conn, peer_cancel, send, recv) =
+        open_and_send_cap(net, peer, &host.cancel, &req, data.map(Bytes::from)).await?;
     let mut guard = CapStreamGuard::new(Some(send), recv);
     let budget = client_byte_budget();
     tokio::select! {
@@ -206,14 +235,14 @@ async fn execute_remote_simple_call(
 }
 
 async fn execute_remote_mcp(
+    net: &Arc<ClusterNet>,
     host: &CapabilityContext,
     peer: &PeerInfo,
     op: &str,
     args: Value,
 ) -> std::result::Result<Reply, HostError> {
     let mcp_guard = McpGuard::start(&host.live, &peer.name, op, &args);
-    let (_conn, peer_cancel, mut send, mut recv) =
-        open_cap_bi(&host.app.cluster.net, peer, &host.cancel).await?;
+    let (_conn, peer_cancel, mut send, mut recv) = open_cap_bi(net, peer, &host.cancel).await?;
     let req = CapReq::Call {
         method: op.to_owned(),
         args,
@@ -280,6 +309,7 @@ fn disconnect_mcp_error(op: &str, peer_name: &str, detail: &str) -> HostError {
 }
 
 async fn execute_remote_proc(
+    net: &Arc<ClusterNet>,
     host: &CapabilityContext,
     peer: &PeerInfo,
     args: Value,
@@ -304,14 +334,8 @@ async fn execute_remote_proc(
         bid: None,
         origin: None,
     };
-    let (_conn, peer_cancel, mut send, mut recv) = open_and_send_cap(
-        &host.app.cluster.net,
-        peer,
-        &host.cancel,
-        &req,
-        stdin.map(Bytes::from),
-    )
-    .await?;
+    let (_conn, peer_cancel, mut send, mut recv) =
+        open_and_send_cap(net, peer, &host.cancel, &req, stdin.map(Bytes::from)).await?;
 
     let budget = client_byte_budget();
     let mut cancel_armed = !host.cancel.is_cancelled();
@@ -458,8 +482,9 @@ async fn execute_remote_proc(
 /// Reads bounded raw bytes of a file from a remote cluster peer's host filesystem using
 /// `CapReq::FsReadStream`, enforcing remote `CapPrimitive::Fs` ACL and `LocalCapCeiling`.
 /// Never persists host bytes into SQLite.
-pub(crate) async fn read_remote_fs_bytes(
-    app: &App,
+async fn read_remote_fs_bytes(
+    net: &Arc<ClusterNet>,
+    stopping: &CancellationToken,
     peer: &PeerInfo,
     path: &str,
     max_bytes: usize,
@@ -468,12 +493,12 @@ pub(crate) async fn read_remote_fs_bytes(
         path: path.to_owned(),
     };
     let (_conn, peer_cancel, send, recv) =
-        open_and_send_cap(&app.cluster.net, peer, &app.stopping, &req, None).await?;
+        open_and_send_cap(net, peer, stopping, &req, None).await?;
     let mut guard = CapStreamGuard::new(Some(send), recv);
     let budget = client_byte_budget();
     read_opened(
         guard.recv.as_mut().unwrap(),
-        &app.stopping,
+        stopping,
         &peer_cancel,
         &peer.name,
         &budget,
@@ -484,7 +509,7 @@ pub(crate) async fn read_remote_fs_bytes(
     loop {
         let next = tokio::select! {
             biased;
-            _ = app.stopping.cancelled() => return Err("cancelled".into()),
+            _ = stopping.cancelled() => return Err("cancelled".into()),
             _ = peer_cancel.cancelled() => {
                 return Err(HostError::coded(
                     "ENODEUNREACH",

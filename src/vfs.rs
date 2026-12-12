@@ -1,6 +1,4 @@
-pub(crate) mod io;
 mod merge;
-pub(crate) mod mount;
 pub(crate) mod skills_routes;
 use crate::http::ApiResult;
 use crate::{App, Error, Json, Query, Result, principal::MediaPrincipal};
@@ -13,7 +11,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use io::{fork_snapshot, get_snapshot, hydrate, restore_snapshot};
+use mygo_engine::vfs::{fork_snapshot, get_snapshot, hydrate, restore_snapshot};
 use mygo_state::blobs;
 use mygo_state::vfs::{
     VfsEntryInfo,
@@ -137,7 +135,7 @@ async fn read(
     let limit = preview_limit(q.max_bytes)?;
     let (mut e, hash) = app.db.get_readable_file(&q.path, &actor.0).await?;
     let source = PreviewSource::Revision(current_revision(&e)?);
-    hydrate(&app, &e, hash).await?;
+    hydrate(app.engine.capabilities(), &e, hash).await?;
     e.local_present = true;
     preview(&app, source, actor, hash, limit, json!(e))
         .await
@@ -357,7 +355,10 @@ async fn import_nodefs(
             join("/files", name)
         }
     };
-    let file = crate::host_files::read_host_node_file(&app, &req.node, &req.source_path).await?;
+    let file = app
+        .engine
+        .read_host_node_file(&req.node, &req.source_path)
+        .await?;
     let mime = file.mime;
     let b = prepare_file(file.bytes).await?;
     let e = app
@@ -410,7 +411,7 @@ async fn snapshot_get(
     actor: MediaPrincipal,
     Path(id): Path<SnapshotId>,
 ) -> ApiResult<Response> {
-    let snapshot = get_snapshot(&app, id, &actor.0).await?;
+    let snapshot = get_snapshot(app.engine.capabilities(), id, &actor.0).await?;
     tokio::task::spawn_blocking(move || Json(json!({"snapshot":snapshot})).into_response())
         .await
         .map_err(|e| Error::internal(e.to_string()))
@@ -423,7 +424,7 @@ async fn snapshot_file(
     Query(q): Query<ReadQuery>,
 ) -> ApiResult<Response> {
     let limit = preview_limit(q.max_bytes)?;
-    let view = get_snapshot(&app, id, &actor.0).await?;
+    let view = get_snapshot(app.engine.capabilities(), id, &actor.0).await?;
     let e = view
         .entries
         .unwrap()
@@ -472,7 +473,7 @@ async fn restore(
             .path
     };
     Ok(Json(
-        restore_snapshot(&app, path.as_deref(), id, &actor.0).await?,
+        restore_snapshot(app.engine.capabilities(), path.as_deref(), id, &actor.0).await?,
     ))
 }
 #[derive(Deserialize)]
@@ -487,7 +488,7 @@ async fn fork(
     Json(req): Json<ForkReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let dest = normalize_path(&req.dest_path)?;
-    let count = fork_snapshot(&app, id, &dest, &actor.0).await?;
+    let count = fork_snapshot(app.engine.capabilities(), id, &dest, &actor.0).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"snapshot_id":id,"dest_path":dest,"count":count})),

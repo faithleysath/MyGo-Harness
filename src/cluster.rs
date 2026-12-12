@@ -7,6 +7,7 @@ pub mod sync;
 pub const DEFAULT_P2P_PORT: u16 = 26947;
 pub const DEFAULT_P2P_PORT_ATTEMPTS: u16 = 50;
 
+use mygo_engine::LocalNodePolicy;
 use mygo_events::Hub;
 use mygo_types::{BlobOwnerKind, id::BranchId};
 use std::{
@@ -42,10 +43,6 @@ use mygo_trust::crypto::{
     MlDsaKeyPair, RootKeyPair, create_admin_vault, generate_random_32, generate_ticket_id,
     is_valid_admin_key_id, is_valid_cluster_id, is_valid_node_id, validate_admin_passphrase,
 };
-
-fn peer_media_principal(node_id: &str) -> crate::principal::MediaPrincipal {
-    crate::principal::MediaPrincipal(format!("peer:{node_id}"))
-}
 
 const DEFAULT_TICKET_TTL_SECS: i64 = 600;
 const MIN_TICKET_TTL_SECS: i64 = 30;
@@ -223,11 +220,6 @@ pub struct RootGrantAdminOutcome {
     pub admin_key_id: String,
     pub bound_node_id: String,
     pub node_admitted: bool,
-}
-
-pub struct LocalNodePolicy {
-    pub node_id: String,
-    pub ceiling: LocalCapCeiling,
 }
 
 pub struct Cluster {
@@ -1026,8 +1018,22 @@ impl Cluster {
     ) -> Result<()> {
         self.sync.ensure_blob_ref(kind, owner, slot, hash).await
     }
+}
 
-    pub async fn ensure_branch_blobs(&self, bid: BranchId) -> Result<()> {
-        self.sync.ensure_branch_blobs(bid).await
+impl mygo_engine::Attachments for sync::SyncEngine {
+    fn ensure_blob_ref<'a>(
+        &'a self,
+        kind: BlobOwnerKind,
+        owner: &'a str,
+        slot: &'a str,
+        hash: [u8; 32],
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        Box::pin(self.ensure_blob_ref(kind, owner, slot, hash))
+    }
+    fn ensure_branch_blobs(
+        &self,
+        bid: BranchId,
+    ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        Box::pin(self.ensure_branch_blobs(bid))
     }
 }

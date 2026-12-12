@@ -1,5 +1,5 @@
 use super::{Call, Host, HostInput, Outcome, VmSlot};
-use crate::{App, Result};
+use crate::{Engine, Result};
 use mygo_state::store::tasks::{Observations, WAIT_LIMIT, Wait, WaitPoll};
 use std::sync::Arc;
 use tokio::{
@@ -10,22 +10,22 @@ use tokio_util::sync::CancellationToken;
 
 async fn submit_trigger(
     wait: &Wait,
-    app: &App,
+    engine: &Engine,
     code: String,
     cancel: CancellationToken,
 ) -> std::result::Result<oneshot::Receiver<Outcome>, String> {
     let (_, lease) = watch::channel(wait.start + WAIT_LIMIT);
-    let (directory_id, permit) = app
-        .db
+    let (directory_id, permit) = engine
+        .db()
         .reserve_trigger(wait.call.bid)
         .await
         .map_err(|e| e.to_string())?;
     let slot = VmSlot {
         _permit: permit,
-        _worker: app.workers.token(),
+        _worker: engine.workers.token(),
     };
     let host = Host::new(
-        app,
+        engine,
         &wait.call,
         HostInput {
             directory_id,
@@ -37,12 +37,12 @@ async fn submit_trigger(
         },
     );
     let (done, finish) = oneshot::channel();
-    app.codemode.pool.submit(slot, host, code, cancel, done)?;
+    engine.pool.submit(slot, host, code, cancel, done)?;
     Ok(finish)
 }
 
 pub async fn wait(
-    app: App,
+    engine: Arc<Engine>,
     call: Call,
     mut code: Option<String>,
     hard: CancellationToken,
@@ -61,8 +61,8 @@ pub async fn wait(
     let mut finish = None;
     let mut outcome = None;
     loop {
-        let poll = app
-            .db
+        let poll = engine
+            .db()
             .poll_wait(
                 wait.clone(),
                 had_tasks,
@@ -79,7 +79,7 @@ pub async fn wait(
                     _ = hard.cancelled() => return Ok(()),
                     _ = finish.take().expect("trigger running") => (),
                 }
-                return app.db.finish_wait(wait, reply).await;
+                return engine.db().finish_wait(wait, reply).await;
             }
             WaitPoll::Listen {
                 wake,
@@ -91,7 +91,7 @@ pub async fn wait(
             }
         };
         if let Some(code) = code.take() {
-            match submit_trigger(&wait, &app, code, cancel.clone()).await {
+            match submit_trigger(&wait, &engine, code, cancel.clone()).await {
                 Ok(rx) => finish = Some(rx),
                 Err(error) => {
                     outcome = Some(Outcome::failed(error));

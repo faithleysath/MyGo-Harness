@@ -1,25 +1,13 @@
 use crate::{
-    App, Error, Result,
+    App, Error,
     http::{ApiError, ApiResult},
 };
 use axum::{extract::Request, middleware::Next};
-pub(crate) use mygo_state::store::delegation::{current, inherit, restrict_worker, scope};
-use mygo_tools::CapPrimitive;
-pub(crate) use mygo_trust::delegation::{ActorKind, DelegationContext, OriginPrincipal};
+pub(crate) use mygo_state::store::delegation::{current, scope};
+pub(crate) use mygo_trust::delegation::DelegationContext;
 
 pub fn direct(app: &App) -> DelegationContext {
     DelegationContext::direct(&app.cluster.local.node_id, &app.cluster.local.ceiling)
-}
-
-pub async fn checked_current(app: &App) -> Result<DelegationContext> {
-    checked(current()?.as_ref(), app).await
-}
-
-pub async fn checked(context: &DelegationContext, app: &App) -> Result<DelegationContext> {
-    let local = &app.cluster.local;
-    app.db
-        .check_delegation(context, &local.node_id, &local.ceiling)
-        .await
 }
 
 pub(crate) struct DirectAdmin;
@@ -29,12 +17,6 @@ impl<S: Sync> axum::extract::FromRequestParts<S> for DirectAdmin {
         current()?.require_local_admin()?;
         Ok(Self)
     }
-}
-
-pub async fn require_proc_spawn(app: &App) -> Result<()> {
-    Ok(checked_current(app)
-        .await?
-        .require_cap(CapPrimitive::Proc)?)
 }
 
 #[derive(Clone, Copy)]

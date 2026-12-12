@@ -1,5 +1,5 @@
-use super::{Call, Engine, Host, HostInput, Outcome, TaskPermit, VmSlot};
-use crate::{App, Result};
+use super::{Call, Host, HostInput, Outcome, TaskPermit, VmSlot};
+use crate::{Engine, Result};
 use mygo_host::live::{LiveState, ProgressFingerprint};
 use mygo_state::store::{
     Db, WakeDispatch,
@@ -16,7 +16,7 @@ use tokio::{
     sync::{Notify, oneshot},
     time::Instant,
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 
 struct Progress {
     live: Arc<Mutex<LiveState>>,
@@ -50,8 +50,7 @@ pub(crate) async fn status_from_host(
     host: &Host,
     id: MessageId,
 ) -> std::result::Result<Value, HostError> {
-    host.cap
-        .app
+    host.services
         .db
         .task_status(host.cap.bid, id, host.is_trigger())
         .await
@@ -71,8 +70,7 @@ pub(crate) async fn renew_from_host(
     if !(1..=86400).contains(&seconds) {
         return Err("durationSeconds must be between 1 and 86400".into());
     }
-    host.cap
-        .app
+    host.services
         .db
         .renew_task(host.cap.bid, id, seconds)
         .await
@@ -85,16 +83,20 @@ pub(crate) async fn kill_from_host(
     if host.is_trigger() {
         return Err("task.kill is not available in trigger_code".into());
     }
-    host.cap
-        .app
+    host.services
         .db
         .stop_and_wait(host.cap.bid, id, id == host.cap.origin, &host.cap.cancel)
         .await
         .map_err(|e| HostError::from(e.to_string()))
 }
 
-pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) -> Result<()> {
-    let db = app.db.clone();
+pub async fn run(
+    engine: Arc<Engine>,
+    call: Call,
+    script: Script,
+    hard: CancellationToken,
+) -> Result<()> {
+    let db = engine.db().clone();
     let live = Arc::default();
     let progress = Box::new(Progress {
         live: Arc::clone(&live),
@@ -115,9 +117,9 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
                     changed,
                     slot,
                 } = launch;
-                let dispatch = app.wake_dispatch();
+                let dispatch = engine.wake_dispatch();
                 let host = Host::new(
-                    &app,
+                    &engine,
                     call,
                     HostInput {
                         directory_id,
@@ -129,13 +131,13 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
                     },
                 );
                 TaskSupervisor {
-                    db: app.db.clone(),
+                    db: engine.db().clone(),
                     dispatch,
-                    stopping: app.stopping.clone(),
+                    stopping: engine.stopping.clone(),
                     id: call.id,
                     changed,
                 }
-                .start(&app.codemode, &app.workers, slot, host, script.code);
+                .start(&engine, slot, host, script.code);
             },
         )
         .await?;
@@ -152,14 +154,8 @@ struct TaskSupervisor {
     changed: Arc<Notify>,
 }
 impl TaskSupervisor {
-    fn start(
-        self,
-        engine: &Engine,
-        workers: &TaskTracker,
-        permit: TaskPermit,
-        host: Host,
-        code: String,
-    ) {
+    fn start(self, engine: &Engine, permit: TaskPermit, host: Host, code: String) {
+        let workers = &engine.workers;
         let slot = VmSlot {
             _permit: permit,
             _worker: workers.token(),

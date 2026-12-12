@@ -1,11 +1,11 @@
 use super::{DeltaBatcher, Input, Output, Protocol, has_answer};
-use crate::{App, Error, Result, tools};
+use crate::{Engine, Error, Result, tools};
 use mygo_types::id::{BranchId, MessageId};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Turn<'a> {
-    pub(super) app: &'a App,
+    pub(super) engine: &'a std::sync::Arc<Engine>,
     pub(super) bid: BranchId,
     pub(super) input: &'a Input,
     pub(super) out: &'a mut Output,
@@ -31,7 +31,7 @@ impl Turn<'_> {
             self.out.final_output_index = Some(index);
         } else {
             self.accept(item).await?;
-            self.app
+            self.engine
                 .streams
                 .finish_item(self.bid, self.input.call_id, index);
         }
@@ -40,7 +40,7 @@ impl Turn<'_> {
 
     pub(super) async fn save_truncated_tool(&mut self, index: u32, item: Value) -> Result<()> {
         self.record_tool(item, true).await?;
-        self.app
+        self.engine
             .streams
             .finish_item(self.bid, self.input.call_id, index);
         Ok(())
@@ -48,8 +48,8 @@ impl Turn<'_> {
 
     async fn record_tool(&mut self, item: Value, truncated: bool) -> Result<Option<MessageId>> {
         let created = self
-            .app
-            .db
+            .engine
+            .db()
             .record_tool_call(
                 self.bid,
                 self.run_gen,
@@ -101,11 +101,11 @@ impl Turn<'_> {
             }
             let parent = crate::delegation::current()?;
             let delegated = parent.narrow(
-                crate::delegation::ActorKind::Codemode {
+                mygo_trust::delegation::ActorKind::Codemode {
                     branch_id: Some(bid),
                     run_id: Some(llm_call_id.to_string()),
                 },
-                &self.app.cluster.local.ceiling.allowed_provide,
+                &self.engine.capabilities().local.ceiling.allowed_provide,
                 None,
             )?;
             let call_ctx = mygo_state::store::tasks::Call {
@@ -118,11 +118,11 @@ impl Turn<'_> {
                 self.out.deferred_waits.push((call_ctx, args));
                 return Ok(());
             }
-            let app = self.app.clone();
+            let engine = self.engine.clone();
             let hard = self.hard.clone();
             self.out
                 .tasks
-                .spawn(async move { tools::execute(app, call_ctx, &name, &args, hard).await });
+                .spawn(async move { tools::execute(engine, call_ctx, &name, &args, hard).await });
             return Ok(());
         }
         let kind = if kind == "message" && item["role"] == "assistant" {
@@ -144,8 +144,8 @@ impl Turn<'_> {
         }
         .to_owned();
         self.out.current_head = self
-            .app
-            .db
+            .engine
+            .db()
             .save_run_output(
                 bid,
                 self.run_gen,

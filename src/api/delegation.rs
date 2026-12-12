@@ -14,6 +14,6 @@ pub async fn dispatch(
         .extensions()
         .get::<DelegationContext>()
         .ok_or_else(|| Error::forbidden("missing request delegation"))?;
-    let ctx = crate::delegation::checked(ctx, &app).await?;
+    let ctx = app.engine.capabilities().checked(ctx).await?;
     Ok(scope(Arc::new(ctx), next.run(req)).await)
 }

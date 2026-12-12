@@ -6,16 +6,16 @@ use super::wire::{
 use super::wire::{CAP_REQ_BODY_MAX, CAP_REQ_HEADER_MAX};
 use super::wire::{sleep_deadline, write_chunked_frames};
 use crate::{
-    App,
+    cluster::Cluster,
     cluster::net::{FrameReadErr as ReadFrameErr, PermittedBytes},
-    native_ops as ops,
 };
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_engine::MediaActor;
 use mygo_host::{
     files,
-    http::{BoxUploadStream, collect_http_body, execute_http_prepared},
+    http::{BoxUploadStream, collect_http_body},
     live::{CommandPreview, RemoteCommandProgress},
 };
 use mygo_tools::{HostError, Reply};
@@ -49,9 +49,10 @@ async fn write_end_and_finish(send: &mut SendStream) {
 impl CapServer {
     pub const MAX_INBOUND: usize = MAX_GLOBAL_INBOUND_CAP;
 
-    pub fn new(app: App) -> Self {
+    pub fn new(cluster: Arc<Cluster>, services: Arc<mygo_engine::Capabilities>) -> Self {
         Self {
-            app,
+            cluster,
+            services,
             inbound: Default::default(),
             byte_budget: Arc::new(Semaphore::new(MAX_CAP_BYTE_PERMITS)),
         }
@@ -141,7 +142,7 @@ impl CapServer {
             return;
         };
         let auth = self
-            .app
+            .cluster
             .db
             .authorize_capability(
                 from_peer.clone(),
@@ -173,7 +174,7 @@ impl CapServer {
         };
         let caller_sessions_r = delegation.data_scopes.sessions_read;
         let caller_sessions_w = delegation.data_scopes.sessions_write;
-        crate::delegation::scope(Arc::new(delegation), async {
+        mygo_state::store::delegation::scope(Arc::new(delegation), async {
             match req {
                 CapReq::Call {
                     method,
@@ -217,7 +218,7 @@ impl CapServer {
                     stream_response,
                 } => {
                     self.handle_http_stream(
-                        crate::cluster::peer_media_principal(&from_peer),
+                        &from_peer,
                         method,
                         args,
                         (has_data && !has_upload).then_some(req_body),
@@ -241,7 +242,7 @@ impl CapServer {
         call_cancel: CancellationToken,
     ) {
         let stopped = send.stopped();
-        self.app.workers.spawn(async move {
+        self.cluster.workers.spawn(async move {
             let mut probe = [0u8; 1];
             tokio::select! {
                 biased;
@@ -279,7 +280,7 @@ impl CapServer {
             return;
         }
         if method == "proc.exec" {
-            if let Err(e) = crate::delegation::require_proc_spawn(&self.app).await {
+            if let Err(e) = self.services.require_proc_spawn().await {
                 Self::send_err(&mut send, HostError::coded("EACCES", e.1)).await;
                 return;
             }
@@ -289,7 +290,7 @@ impl CapServer {
                 (
                     caller_sessions_r,
                     caller_sessions_w,
-                    crate::cluster::peer_media_principal(&from_peer),
+                    MediaActor::Peer(&from_peer).principal(),
                 ),
                 send,
                 recv,
@@ -304,7 +305,7 @@ impl CapServer {
             tokio::select! {
                 biased;
                 _ = call_cancel.cancelled() => Err("cancelled".into()),
-                res = files::execute_local(self.app.native.home_dir(), &call_cancel, &method, &args, data_vec) => res,
+                res = files::execute_local(self.services.home_dir(), &call_cancel, &method, &args, data_vec) => res,
             }
         } else if matches!(
             method.as_str(),
@@ -324,11 +325,9 @@ impl CapServer {
                 biased;
                 _ = call_cancel.cancelled() => Err("cancelled".into()),
                 res = async {
-                    let prep = if method == "http.request" {
-                        execute_http_prepared(&self.app.native.client, &args, None, data_vec, false).await?
-                    } else {
-                        ops::execute_mygo_prepared(&self.app, crate::cluster::peer_media_principal(&from_peer), &args, None, data_vec, false).await?
-                    };
+                    let prep = self.services.prepare_http(
+                        &method, MediaActor::Peer(&from_peer), &args, None, data_vec, false,
+                    ).await?;
                     collect_http_body(&method, prep).await
                 } => res,
             }
@@ -343,11 +342,7 @@ impl CapServer {
         &self,
         args: Value,
         stdin: Option<PermittedBytes>,
-        (caller_sessions_r, caller_sessions_w, principal): (
-            bool,
-            bool,
-            crate::principal::MediaPrincipal,
-        ),
+        (caller_sessions_r, caller_sessions_w, principal): (bool, bool, String),
         mut send: SendStream,
         mut recv: RecvStream,
         call_cancel: CancellationToken,
@@ -355,7 +350,7 @@ impl CapServer {
         let (stdin_vec, _stdin_permit) = unzip_permitted(stdin);
         let wants_vfs_mount = args.get("vfsMount").is_some_and(|v| !v.is_null());
         if wants_vfs_mount {
-            if self.app.cluster.local.ceiling.worker_mode {
+            if self.cluster.local.ceiling.worker_mode {
                 Self::send_err(
                     &mut send,
                     HostError::coded("EACCES", "vfsMount is not supported on worker-mode nodes"),
@@ -380,26 +375,28 @@ impl CapServer {
                 .await;
                 return;
             }
-            let Ok(ctx) = crate::delegation::current() else {
+            let Ok(ctx) = mygo_state::store::delegation::current() else {
                 Self::send_err(&mut send, "missing mount delegation").await;
                 return;
             };
-            let crate::delegation::OriginPrincipal::RemoteNode { node_id } = &ctx.origin else {
+            let mygo_trust::delegation::OriginPrincipal::RemoteNode { node_id } = &ctx.origin
+            else {
                 Self::send_err(&mut send, "missing remote mount origin").await;
                 return;
             };
-            if let Err(e) = self.app.cluster.sync.catch_up(node_id).await {
+            if let Err(e) = self.cluster.sync.catch_up(node_id).await {
                 Self::send_err(&mut send, e.to_string()).await;
                 return;
             }
         }
-        let command = match ops::PreparedCommand::prepare(&self.app, args, &call_cancel).await {
-            Ok(m) => m,
-            Err(e) => {
-                Self::send_err(&mut send, e).await;
-                return;
-            }
-        };
+        let command =
+            match mygo_engine::PreparedCommand::prepare(&self.services, args, &call_cancel).await {
+                Ok(m) => m,
+                Err(e) => {
+                    Self::send_err(&mut send, e).await;
+                    return;
+                }
+            };
         let cwd_str = command.cwd().to_string_lossy().into_owned();
         if write_cap_frame(
             &mut send,
@@ -415,7 +412,7 @@ impl CapServer {
         let cancel_tok = call_cancel.clone();
         let stopped = send.stopped();
         let budget = self.byte_budget.clone();
-        self.app.workers.spawn(async move {
+        self.cluster.workers.spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel_tok.cancelled() => {}
@@ -431,14 +428,14 @@ impl CapServer {
         let progress = Arc::new(RemoteCommandProgress::default());
         let cmd_progress = progress.clone();
         let cmd_cancel = call_cancel.clone();
-        let app = self.app.clone();
+        let services = self.services.clone();
         let mut cmd_handle = self
-            .app
+            .cluster
             .workers
-            .spawn(crate::delegation::inherit(async move {
+            .spawn(mygo_state::store::delegation::inherit(async move {
                 let preview = CommandPreview::Remote(&cmd_progress);
                 command
-                    .execute(&app, principal.0, stdin_vec, cmd_cancel, &preview)
+                    .execute(&services, principal, stdin_vec, cmd_cancel, &preview)
                     .await
             }));
 
@@ -554,16 +551,18 @@ impl CapServer {
             .map_err(|_| HostError::from("invalid origin id for mcp operation"))?;
 
         let (phase_tx, mut phase_rx) = mpsc::unbounded_channel::<&'static str>();
-        let fut = mygo_mcp::execute(&self.app.mcp, bid, origin, method, args, |phase| {
+        let report = |phase| {
             let _ = phase_tx.send(phase);
-        });
+        };
+        let fut = self
+            .services
+            .execute_mcp(bid, origin, method, args, call_cancel, &report);
         tokio::pin!(fut);
 
         loop {
             tokio::select! {
                 biased;
-                _ = call_cancel.cancelled() => return Err("cancelled".into()),
-                res = &mut fut => return res.map_err(HostError::from),
+                res = &mut fut => return res,
                 Some(phase) = phase_rx.recv() => {
                     let _ = write_cap_frame(
                         send,
@@ -582,7 +581,7 @@ impl CapServer {
         mut send: SendStream,
         call_cancel: CancellationToken,
     ) {
-        let mut file = match files::reader(self.app.native.home_dir(), &path, &call_cancel).await {
+        let mut file = match files::reader(self.services.home_dir(), &path, &call_cancel).await {
             Ok(f) => f,
             Err(e) => {
                 Self::send_err(&mut send, e).await;
@@ -627,7 +626,7 @@ impl CapServer {
         call_cancel: CancellationToken,
     ) {
         let mut file =
-            match files::writer(self.app.native.home_dir(), &path, append, &call_cancel).await {
+            match files::writer(self.services.home_dir(), &path, append, &call_cancel).await {
                 Ok(f) => f,
                 Err(e) => {
                     Self::send_err(&mut send, e).await;
@@ -681,8 +680,7 @@ impl CapServer {
         mut send: SendStream,
         call_cancel: CancellationToken,
     ) {
-        let mut dir = match files::directory(self.app.native.home_dir(), &path, &call_cancel).await
-        {
+        let mut dir = match files::directory(self.services.home_dir(), &path, &call_cancel).await {
             Ok(d) => d,
             Err(e) => {
                 Self::send_err(&mut send, e).await;
@@ -727,7 +725,7 @@ impl CapServer {
     )]
     async fn handle_http_stream(
         &self,
-        principal: crate::principal::MediaPrincipal,
+        from_peer: &str,
         method: String,
         args: Value,
         data: Option<PermittedBytes>,
@@ -751,7 +749,7 @@ impl CapServer {
             let upload_cancel = call_cancel.clone();
             let stopped = send.stopped();
             let budget = self.byte_budget.clone();
-            self.app.workers.spawn(async move {
+            self.cluster.workers.spawn(async move {
                 let mut drop_rx = false;
                 let mut eof_or_aborted = false;
                 loop {
@@ -829,28 +827,9 @@ impl CapServer {
         let prep = tokio::select! {
             biased;
             _ = call_cancel.cancelled() => Err(HostError::from("cancelled")),
-            res = async {
-                if method == "http.request" {
-                    execute_http_prepared(
-                        &self.app.native.client,
-                        &args,
-                        upload,
-                        data_vec,
-                        stream_response,
-                    )
-                    .await
-                } else {
-                    ops::execute_mygo_prepared(
-                        &self.app,
-                        principal,
-                        &args,
-                        upload,
-                        data_vec,
-                        stream_response,
-                    )
-                    .await
-                }
-            } => res,
+            res = self.services.prepare_http(
+                &method, MediaActor::Peer(from_peer), &args, upload, data_vec, stream_response,
+            ) => res,
         };
         let mut prep = match prep {
             Ok(p) => p,

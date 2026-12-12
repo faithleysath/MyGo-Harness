@@ -1,5 +1,5 @@
 use crate::{
-    App, Error, Result,
+    Engine, Error, Result,
     model::{self, Failure},
 };
 use mygo_state::store::{
@@ -7,10 +7,10 @@ use mygo_state::store::{
 };
 use mygo_types::id::{BranchId, MessageId};
 use serde_json::json;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-impl App {
-    pub(super) async fn run(self, run: StartedRun) {
+impl Engine {
+    pub(super) async fn run(self: Arc<Self>, run: StartedRun) {
         let StartedRun {
             bid,
             control,
@@ -19,7 +19,7 @@ impl App {
         } = run;
         let outcome = self.run_loop(bid, &control, first, &principal).await;
         if let Err(problem) = outcome {
-            let settled = self.db.fail_run(bid, control, problem).await;
+            let settled = self.db().fail_run(bid, control, problem).await;
             if let Err(err) = settled {
                 tracing::error!(%bid, error = %err, "cannot pause branch");
             }
@@ -27,7 +27,7 @@ impl App {
     }
 
     async fn run_loop(
-        &self,
+        self: &Arc<Self>,
         bid: BranchId,
         control: &Control,
         mut first: Option<RunInput>,
@@ -52,7 +52,7 @@ impl App {
                 continue;
             };
             retry = RetryState::default();
-            let outcome = self.db.commit_step(bid, control, commit).await?;
+            let outcome = self.db().commit_step(bid, control, commit).await?;
             if let Some(idx) = final_output_index {
                 self.streams.finish_item(bid, call_id, idx);
             }
@@ -79,23 +79,30 @@ impl App {
             if control.soft.is_cancelled() {
                 return Err(Error::conflict("paused"));
             }
-            mygo_state::plans::retry(&self.db, bid, pid, run_gen).await?
+            mygo_state::plans::retry(self.db(), bid, pid, run_gen).await?
         } else {
-            let needed = self.db.needs_run_input(bid, control).await?;
+            let needed = self.db().needs_run_input(bid, control).await?;
             if !needed {
                 return Ok(None);
             }
-            if self.exec.presence().has_null_attachments() {
-                self.cluster.ensure_branch_blobs(bid).await?;
+            if self.presence.has_null_attachments() {
+                self.capabilities()
+                    .attachments
+                    .ensure_branch_blobs(bid)
+                    .await?;
             }
-            crate::vfs::skills_routes::ensure_skills_md_blobs(self).await?;
+            crate::vfs::ensure_skills(
+                self.capabilities(),
+                mygo_state::store::principal::LOCAL_PRINCIPAL,
+            )
+            .await?;
             let direct = mygo_state::plans::Selection::default();
             let mut round = 0;
             loop {
-                let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=mygo_state::plans::prepare(&self.db,bid,&direct)=>res};
+                let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=mygo_state::plans::prepare(self.db(),bid,&direct)=>res};
                 let started = match frozen {
                     Ok(frozen) => {
-                        self.db
+                        self.db()
                             .begin_run_attempt(bid, control, frozen, principal.to_owned())
                             .await
                     }
@@ -113,7 +120,7 @@ impl App {
         Ok(Some(input))
     }
     async fn stream_step(
-        &self,
+        self: &Arc<Self>,
         bid: BranchId,
         control: &Control,
         input: RunInput,
@@ -123,7 +130,7 @@ impl App {
         let call_id = input.call_id;
         let input_head = input.head;
         let plan_id = input.plan_id;
-        let context = self.db.run_authority(call_id).await?;
+        let context = self.db().run_authority(call_id).await?;
         context.require_exec()?;
         crate::delegation::restrict_worker(context)?;
         let attempt_started = std::time::Instant::now();
@@ -162,7 +169,7 @@ impl App {
                 Err(Failure::Transient { message, .. }) => CallOutcome::Error(message),
                 Err(Failure::Fatal(err)) => CallOutcome::Error(&err.1),
             };
-            self.db
+            self.db()
                 .finish_call(call_id, report, outcome, finished_at)
                 .await?;
             None
@@ -172,7 +179,7 @@ impl App {
             if let Err(err) = result.unwrap_or_else(|e| Err(Error::internal(e.to_string()))) {
                 self.streams.clear_call(bid, call_id, true);
                 output.tasks.shutdown().await;
-                self.db
+                self.db()
                     .finish_fallback_report(final_report, call_id, finished_at)
                     .await;
                 return Err(err);
@@ -185,7 +192,7 @@ impl App {
         let step_head = output.current_head;
         // A call may have reached the store just as the stream was cancelled, before spawn.
         if interrupted || (output.tools && streamed.is_err()) {
-            self.db
+            self.db()
                 .recover_step_tools(bid, run_gen, call_id, step_head, interrupted)
                 .await?;
         }
@@ -229,7 +236,7 @@ struct StreamStep {
 impl RetryState {
     async fn finish_attempt(
         &mut self,
-        app: &App,
+        engine: &Engine,
         bid: BranchId,
         control: &Control,
         attempt: u64,
@@ -260,7 +267,7 @@ impl RetryState {
                     elapsed_ms: step.elapsed_ms,
                     backoff_ms,
                 });
-                app.streams.publish_branch(
+                engine.streams.publish_branch(
                     bid,
                     "attempt.retry",
                     json!({"attempt":attempt,"reason":reason,"backoff_ms":backoff_ms}),

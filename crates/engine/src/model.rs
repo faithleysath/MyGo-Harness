@@ -16,7 +16,7 @@ use output::Turn;
 mod replay;
 mod responses;
 
-use crate::{App, Error, Result, tools};
+use crate::{Engine, Error, Result, tools};
 use futures_util::{StreamExt, TryStreamExt};
 use mygo_events::SseLines;
 use mygo_types::Protocol;
@@ -152,9 +152,9 @@ impl DeltaSink for DeltaBatcher<'_> {
     }
 }
 
-impl App {
-    pub async fn stream(
-        &self,
+impl Engine {
+    pub(crate) async fn stream(
+        self: &Arc<Self>,
         bid: BranchId,
         input: Input,
         out: &mut Output,
@@ -167,7 +167,7 @@ impl App {
         out.report.cache_ttl = input.cache_ttl.clone();
         let call_origin = std::time::Instant::now();
         let body_stats = replay::RequestBodyStats::new();
-        let body = replay::replay(self.db.clone(), &input, body_stats.clone())?;
+        let body = replay::replay(self.db().clone(), &input, body_stats.clone())?;
         let build_ms = i64::try_from(call_origin.elapsed().as_millis()).unwrap_or(i64::MAX);
         let mut telemetry = CallTelemetry {
             protocol,
@@ -317,7 +317,7 @@ impl App {
         let mut completion = CompletionDecoder::new(protocol);
         let mut deadline = Instant::now() + IDLE;
         let mut turn = Turn {
-            app: self,
+            engine: self,
             bid,
             input: &input,
             out,
@@ -471,10 +471,10 @@ impl App {
         // from this model response have been persisted, avoiding false "no active tasks" races.
         if !hard.is_cancelled() {
             for (call, args) in std::mem::take(&mut turn.out.deferred_waits) {
-                let app = self.clone();
+                let engine = self.clone();
                 let hard = hard.clone();
                 turn.out.tasks.spawn(async move {
-                    tools::execute(app, call, "codemode_wait", &args, hard).await
+                    tools::execute(engine, call, "codemode_wait", &args, hard).await
                 });
             }
         }

@@ -5,7 +5,7 @@ use super::wire::{
     CAP_CHUNK_MAX, CAP_RESP_HEADER_MAX, CapClientMsg, CapReq, CapServerMsg, client_byte_budget,
     read_cap_frame, read_next_server_msg, write_cap_frame,
 };
-use crate::{App, cluster::net::FrameReadErr as ReadFrameErr};
+use crate::cluster::net::{ClusterNet, FrameReadErr as ReadFrameErr};
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use iroh::endpoint::SendStream;
@@ -20,12 +20,9 @@ pub(crate) struct ProxiedHttpResponse {
     pub body: axum::body::Body,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal HTTP proxy entry forwarding peer, request parts, and streaming parameters"
-)]
 pub(crate) async fn proxy_remote_http(
-    app: &App,
+    net: &Arc<ClusterNet>,
+    stopping: &tokio_util::sync::CancellationToken,
     peer: &PeerInfo,
     method: &str,
     path: &str,
@@ -68,10 +65,10 @@ pub(crate) async fn proxy_remote_http(
     };
     let inline_bytes = has_data.then(|| Bytes::from(inline_buf.clone()));
     let (_conn, peer_cancel, send, recv) =
-        open_and_send_cap(&app.cluster.net, peer, &app.stopping, &req, inline_bytes).await?;
+        open_and_send_cap(net, peer, stopping, &req, inline_bytes).await?;
 
     let budget = client_byte_budget();
-    let stopping = app.stopping.clone();
+    let stopping = stopping.clone();
 
     let (status, headers, mut guard, _upload_guard) = if !has_upload {
         let mut guard = CapStreamGuard::new(Some(send), recv);

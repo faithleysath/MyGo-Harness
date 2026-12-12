@@ -1,5 +1,5 @@
-use crate::{App, Error, Result};
-use axum::body::Bytes;
+use crate::{Capabilities, Error, Result};
+use bytes::Bytes;
 use mygo_state::blobs;
 use mygo_state::vfs::{
     MAX_ENTRIES, MAX_PATH, MAX_TREE_BYTES, MAX_VFS_FILE_BYTES, MountBaseline, VfsSyncBackReport,
@@ -16,9 +16,9 @@ use tokio::{
 
 static SCANS: Semaphore = Semaphore::const_new(2);
 
-pub async fn export_mount(app: &App, raw: &str, dir: &Path) -> Result<MountBaseline> {
+pub async fn export_mount(services: &Capabilities, raw: &str, dir: &Path) -> Result<MountBaseline> {
     let path = normalize_path(raw)?;
-    let baseline = app.db.mount_baseline(path).await?;
+    let baseline = services.db.mount_baseline(path).await?;
     if !tokio::fs::symlink_metadata(dir).await?.is_dir()
         || tokio::fs::read_dir(dir)
             .await?
@@ -32,7 +32,8 @@ pub async fn export_mount(app: &App, raw: &str, dir: &Path) -> Result<MountBasel
         let dest = dir.join(rel);
         if let Some(hash) = e.hash {
             if !e.present {
-                app.cluster
+                services
+                    .attachments
                     .ensure_blob_ref(
                         BlobOwnerKind::Revision,
                         e.revision.unwrap().as_str(),
@@ -47,7 +48,7 @@ pub async fn export_mount(app: &App, raw: &str, dir: &Path) -> Result<MountBasel
                 .open(&dest)
                 .await?;
             for offset in (0..e.len).step_by(SLICE) {
-                let bytes = e.read_chunk(&app.db, offset).await?;
+                let bytes = e.read_chunk(&services.db, offset).await?;
                 file.write_all(&bytes).await?;
             }
             file.flush().await?;
@@ -236,7 +237,7 @@ fn scan(root: &Path, vfs_root: &str, sender: mpsc::Sender<(String, Bytes)>) -> R
 }
 
 pub async fn sync_back_mount(
-    app: &App,
+    services: &Capabilities,
     raw: &str,
     dir: &Path,
     baseline: MountBaseline,
@@ -257,9 +258,9 @@ pub async fn sync_back_mount(
     let mut writeback = MountWriteback::new(baseline)?;
     while let Some((rel, bytes)) = recv.recv().await {
         writeback
-            .stage_file(&app.db, rel, blobs::prepare(bytes).await?)
+            .stage_file(&services.db, rel, blobs::prepare(bytes).await?)
             .await?;
     }
     let scan = worker.await.map_err(|e| Error::internal(e.to_string()))??;
-    writeback.commit(&app.db, path, scan, author).await
+    writeback.commit(&services.db, path, scan, author).await
 }

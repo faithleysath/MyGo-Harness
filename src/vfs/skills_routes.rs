@@ -1,5 +1,5 @@
 use crate::http::ApiResult;
-use crate::{App, Json, Result, principal::MediaPrincipal};
+use crate::{App, Json, principal::MediaPrincipal};
 use axum::{
     Router,
     extract::{Path, State},
@@ -7,26 +7,7 @@ use axum::{
     routing::{get, put},
 };
 use mygo_state::vfs::skills::{CreateSkill, PutFiles, SkillSummary};
-use mygo_types::BlobOwnerKind;
 use serde_json::{Value, json};
-
-pub async fn ensure_skills_md_blobs(app: &App) -> Result<()> {
-    ensure_for(app, mygo_state::store::principal::LOCAL_PRINCIPAL).await
-}
-
-async fn ensure_for(app: &App, principal: &str) -> Result<()> {
-    let missing = app.db.missing_skill_manifests(principal.to_owned()).await?;
-    for (rev, hash) in missing {
-        if let Err(err) = app
-            .cluster
-            .ensure_blob_ref(BlobOwnerKind::Revision, rev.as_str(), "", hash)
-            .await
-        {
-            tracing::debug!(%rev, error=%err, "skill manifest bytes unavailable");
-        }
-    }
-    Ok(())
-}
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
@@ -36,7 +17,7 @@ pub(super) fn routes() -> Router<App> {
 }
 
 async fn index(State(app): State<App>, actor: MediaPrincipal) -> ApiResult<Json<Value>> {
-    ensure_for(&app, &actor.0).await?;
+    mygo_engine::vfs::ensure_skills(app.engine.capabilities(), &actor.0).await?;
     let data = app.db.skill_catalog(actor.0).await?;
     Ok(Json(
         json!({"skills":data.skills,"conflicts":data.conflicts,"fingerprint":data.fingerprint}),

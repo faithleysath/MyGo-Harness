@@ -731,7 +731,8 @@ async fn proxy_node_api(
     }
 
     let proxied = crate::cluster::cap::proxy_remote_http(
-        &app,
+        &app.cluster.net,
+        &app.stopping,
         &peer,
         parts.method.as_str(),
         &target_path,

@@ -19,7 +19,9 @@ impl mygo_sandbox::Host for Host {
     }
 
     async fn call(&self, request: Request<PreparedBlob>) -> Result<Reply, HostError> {
-        let ctx = delegation::checked(&self.delegation, &self.cap.app)
+        let ctx = self
+            .services
+            .checked(&self.delegation)
             .await
             .map_err(|e| HostError::coded("EACCES", e.1))?;
         delegation::scope(Arc::new(ctx), self.dispatch(request)).await

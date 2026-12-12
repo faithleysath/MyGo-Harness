@@ -24,7 +24,7 @@ struct VfsMountGuard {
 /// Optional `vfsMount`: checks out a distributed VFS subtree to a temp directory, sets `MYGO_VFS_MOUNT`,
 /// and defaults `cwd` to that directory when omitted. Shared by both local and remote `proc.exec`.
 async fn prepare_vfs_mount(
-    app: &crate::App,
+    services: &crate::Capabilities,
     command: &mut Command,
     cancel: &CancellationToken,
 ) -> Result<Option<VfsMountGuard>, String> {
@@ -72,7 +72,7 @@ async fn prepare_vfs_mount(
     let baseline = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err("vfsMount cancelled".into()),
-        result = crate::vfs::mount::export_mount(app, &norm, &tmp_dir) => result.map_err(|e| e.to_string())?,
+        result = crate::vfs::mount::export_mount(services, &norm, &tmp_dir) => result.map_err(|e| e.to_string())?,
     };
     command.set_mount(&tmp_dir);
     Ok(Some(VfsMountGuard {
@@ -84,7 +84,7 @@ async fn prepare_vfs_mount(
 }
 
 async fn finalize_vfs_mount(
-    app: &crate::App,
+    services: &crate::Capabilities,
     author: String,
     mount_ctx: Option<VfsMountGuard>,
     out: &mut Value,
@@ -112,7 +112,8 @@ async fn finalize_vfs_mount(
             );
         }
     } else if sync_back {
-        let ctx = crate::delegation::checked_current(app)
+        let ctx = services
+            .checked_current()
             .await
             .map_err(|e| e.to_string())?;
         if !ctx.data_scopes.sessions_write {
@@ -122,9 +123,10 @@ async fn finalize_vfs_mount(
         let report = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("vfsMount sync-back cancelled".into()),
-            report = crate::vfs::mount::sync_back_mount(app, &vfs_path, dir, baseline, author) => report.map_err(|e| e.to_string())?,
+            report = crate::vfs::mount::sync_back_mount(services, &vfs_path, dir, baseline, author) => report.map_err(|e| e.to_string())?,
         };
-        app.db
+        services
+            .db
             .publish_mount_sync(vfs_path, &report)
             .await
             .map_err(|e| e.to_string())?;
@@ -139,46 +141,48 @@ async fn finalize_vfs_mount(
     Ok(())
 }
 
-pub(crate) struct PreparedCommand {
+pub struct PreparedCommand {
     command: Command,
     mount: Option<VfsMountGuard>,
 }
 impl PreparedCommand {
-    pub(crate) fn cwd(&self) -> &Path {
+    pub fn cwd(&self) -> &Path {
         self.command.cwd()
     }
-    pub(crate) async fn prepare(
-        app: &crate::App,
+    pub async fn prepare(
+        services: &crate::Capabilities,
         args: Value,
         cancel: &CancellationToken,
     ) -> Result<Self, String> {
-        let mut command = Command::validate(app.native.home_dir(), args)?;
-        let mount = prepare_vfs_mount(app, &mut command, cancel).await?;
+        let mut command = Command::validate(services.home_dir(), args)?;
+        let mount = prepare_vfs_mount(services, &mut command, cancel).await?;
         Ok(Self { command, mount })
     }
-    pub(crate) async fn execute(
+    pub async fn execute(
         self,
-        app: &crate::App,
+        services: &crate::Capabilities,
         author: String,
         stdin: Option<Vec<u8>>,
         cancel: CancellationToken,
         preview: &CommandPreview<'_>,
     ) -> Result<Value, String> {
-        crate::delegation::require_proc_spawn(app)
+        services
+            .require_proc_spawn()
             .await
             .map_err(|e| e.to_string())?;
         let mut output = self.command.execute(stdin, cancel.clone(), preview).await?;
-        finalize_vfs_mount(app, author, self.mount, &mut output, &cancel).await?;
+        finalize_vfs_mount(services, author, self.mount, &mut output, &cancel).await?;
         Ok(output)
     }
 }
 pub(super) async fn command_local(
+    services: &crate::Capabilities,
     host: &CapabilityContext,
     node_name: &str,
     args: Value,
     stdin: Option<Vec<u8>>,
 ) -> Result<Value, String> {
-    let prepared = PreparedCommand::prepare(&host.app, args, &host.cancel).await?;
+    let prepared = PreparedCommand::prepare(services, args, &host.cancel).await?;
     let guard = CommandGuard::start(
         &host.live,
         node_name,
@@ -187,8 +191,8 @@ pub(super) async fn command_local(
     );
     prepared
         .execute(
-            &host.app,
-            mygo_state::store::principal::task_media(host.origin),
+            services,
+            crate::MediaActor::Task(host.origin).principal(),
             stdin,
             host.cancel.clone(),
             &CommandPreview::Local(&guard),

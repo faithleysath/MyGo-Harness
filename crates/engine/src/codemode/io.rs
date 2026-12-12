@@ -34,9 +34,8 @@ pub async fn execute(
                 return Err("cancelled".into());
             }
             let nodes = host
-                .cap
-                .app
-                .cluster
+                .services
+                .nodes
                 .list_nodes()
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
@@ -76,8 +75,7 @@ pub async fn execute(
     };
 
     let resolved = host
-        .cap
-        .app
+        .services
         .db
         .resolve_node(target)
         .await
@@ -86,7 +84,7 @@ pub async fn execute(
 
     match resolved {
         ResolvedNode::Local { name, .. } => {
-            dispatch_local(&host.cap, &name, cap, op, args, data).await
+            dispatch_local(&host.services, &host.cap, &name, cap, op, args, data).await
         }
         ResolvedNode::Remote(peer) => {
             let ctx = crate::delegation::current().map_err(|e| HostError::coded("EACCES", e.1))?;
@@ -96,7 +94,10 @@ pub async fn execute(
                     "multi-hop capability access denied",
                 ));
             }
-            crate::cluster::cap::execute_remote(&host.cap, peer, op, args, data).await
+            host.services
+                .nodes
+                .execute_remote(&host.cap, peer, op, args, data)
+                .await
         }
     }
 }
@@ -127,8 +128,7 @@ async fn execute_orchestration(
                         Some(id) => super::status_from_host(host, id).await.map(Reply::value),
                         None => {
                             let bid = host.cap.bid;
-                            host.cap.app
-                                .db
+                            host.services.db
                                 .list_live_tasks(bid)
                                 .await
                                 .map(Reply::value)
@@ -168,27 +168,8 @@ async fn execute_orchestration(
     }
 }
 
-pub(crate) async fn execute_local_mcp_cancellable(
-    host: &CapabilityContext,
-    node_name: &str,
-    op: &str,
-    args: Value,
-) -> Result<Reply, HostError> {
-    tokio::select! {
-        biased;
-        _ = host.cancel.cancelled() => Err("cancelled".into()),
-        result = async {
-            let call = McpGuard::start(&host.live, node_name, op, &args);
-            mygo_mcp::execute(&host.app.mcp, host.bid, host.origin, op, args, |phase| {
-                call.set_phase(phase);
-            })
-            .await
-            .map_err(Into::into)
-        } => result,
-    }
-}
-
 async fn dispatch_local(
+    services: &crate::Capabilities,
     host: &CapabilityContext,
     node_name: &str,
     cap: CapPrimitive,
@@ -206,16 +187,28 @@ async fn dispatch_local(
     ctx.require_cap(cap)
         .map_err(|e| HostError::coded("EACCES", e.to_string()))?;
     if cap == CapPrimitive::Proc {
-        crate::delegation::require_proc_spawn(&host.app)
+        services
+            .require_proc_spawn()
             .await
             .map_err(|e| HostError::coded("EACCES", e.1))?;
     }
     match cap {
-        CapPrimitive::Proc => native_ops::execute_local_proc(host, node_name, args, data).await,
-        CapPrimitive::Fs => native_ops::execute_local_fs_cancellable(host, op, &args, data).await,
-        CapPrimitive::Mcp => execute_local_mcp_cancellable(host, node_name, op, args).await,
+        CapPrimitive::Proc => {
+            native_ops::execute_local_proc(services, host, node_name, args, data).await
+        }
+        CapPrimitive::Fs => {
+            native_ops::execute_local_fs_cancellable(services, host, op, &args, data).await
+        }
+        CapPrimitive::Mcp => {
+            let call = McpGuard::start(&host.live, node_name, op, &args);
+            services
+                .execute_mcp(host.bid, host.origin, op, args, &host.cancel, &|phase| {
+                    call.set_phase(phase)
+                })
+                .await
+        }
         CapPrimitive::Http | CapPrimitive::MygoApi => {
-            native_ops::execute_local_request_cancellable(host, op, &args, data).await
+            native_ops::execute_local_request_cancellable(services, host, op, &args, data).await
         }
     }
 }

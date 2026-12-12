@@ -78,7 +78,7 @@ async fn dispatch(
     args: Value,
     data: Option<Vec<u8>>,
 ) -> Result<Reply, HostError> {
-    let app = &host.cap.app;
+    let services = &host.services;
     let ctx = crate::delegation::current().map_err(api_error)?;
     let read = mygo_tools::is_vfs_read(op);
     if (read && !ctx.data_scopes.sessions_read) || (!read && !ctx.data_scopes.sessions_write) {
@@ -102,7 +102,7 @@ async fn dispatch(
                     ));
                 }
             };
-            let (info, bytes) = crate::vfs::io::ensure_and_read_file(app, path, BODY_LIMIT)
+            let (info, bytes) = crate::vfs::ensure_and_read_file(services, path, BODY_LIMIT)
                 .await
                 .map_err(api_error)?;
             if bytes.len() > BODY_LIMIT {
@@ -136,7 +136,7 @@ async fn dispatch(
             let blob = vfs::prepare_file(bytes).await.map_err(api_error)?;
             let cancel = host.cap.cancel.clone();
             let observations = host.observations.clone();
-            let info = app
+            let info = services
                 .db
                 .write_task_file(TaskWrite {
                     origin: host.cap.origin,
@@ -156,7 +156,7 @@ async fn dispatch(
             let revision = optional_str(&args, "revisionId")?
                 .map(|s| parse_id(s, "revisionId"))
                 .transpose()?;
-            let resource = app
+            let resource = services
                 .db
                 .render_task_resource(id, revision)
                 .await
@@ -166,7 +166,7 @@ async fn dispatch(
         }
         "vfs.stat" => {
             let path = req_str(&args, "path")?.to_owned();
-            let info = app
+            let info = services
                 .db
                 .stat_task_file(path)
                 .await
@@ -179,7 +179,7 @@ async fn dispatch(
             let glob = op == "vfs.glob";
             let path = req_str(&args, if glob { "pattern" } else { "path" })?.to_owned();
             let recursive = args["recursive"].as_bool().unwrap_or(false);
-            let entries = app
+            let entries = services
                 .db
                 .list_task_files(path, glob, recursive)
                 .await
@@ -190,13 +190,13 @@ async fn dispatch(
         }
         "vfs.mkdir" => {
             let path = req_str(&args, "path")?.to_owned();
-            let info = app.db.make_task_dir(path).await.map_err(api_error)?;
+            let info = services.db.make_task_dir(path).await.map_err(api_error)?;
             json_reply(info)
         }
         "vfs.remove" => {
             let path = vfs::normalize_path(req_str(&args, "path")?).map_err(api_error)?;
             let recursive = args["recursive"].as_bool().unwrap_or(false);
-            let count = app
+            let count = services
                 .db
                 .remove_task_path(path, recursive)
                 .await
@@ -207,7 +207,7 @@ async fn dispatch(
             let from = vfs::normalize_path(req_str(&args, "from")?).map_err(api_error)?;
             let to = vfs::normalize_path(req_str(&args, "to")?).map_err(api_error)?;
             let moving = op == "vfs.move";
-            let count = app
+            let count = services
                 .db
                 .transfer_task_path(from, to, moving)
                 .await
@@ -216,14 +216,14 @@ async fn dispatch(
         }
         "vfs.snapshots" => {
             let path = req_str(&args, "path")?.to_owned();
-            let views = app.db.task_snapshots(path).await.map_err(api_error)?;
+            let views = services.db.task_snapshots(path).await.map_err(api_error)?;
             json_reply(views)
         }
         "vfs.snapshot" => {
             let path = req_str(&args, "path")?;
             let label = optional_str(&args, "label")?.unwrap_or("Snapshot");
             json_reply(
-                crate::vfs::io::create_snapshot(app, path, Some(host.cap.bid), label)
+                crate::vfs::create_snapshot(services, path, Some(host.cap.bid), label)
                     .await
                     .map_err(api_error)?,
             )
@@ -232,8 +232,8 @@ async fn dispatch(
             let id: SnapshotId = parse_id(req_str(&args, "snapshotId")?, "snapshotId")?;
             if op == "vfs.restore" {
                 return json_reply(
-                    crate::vfs::io::restore_snapshot(
-                        app,
+                    crate::vfs::restore_snapshot(
+                        services,
                         None,
                         id,
                         mygo_state::store::principal::LOCAL_PRINCIPAL,
@@ -243,8 +243,8 @@ async fn dispatch(
                 );
             }
             let path = req_str(&args, "destPath")?;
-            let count = crate::vfs::io::fork_snapshot(
-                app,
+            let count = crate::vfs::fork_snapshot(
+                services,
                 id,
                 path,
                 mygo_state::store::principal::LOCAL_PRINCIPAL,

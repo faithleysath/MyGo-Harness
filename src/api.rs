@@ -1,4 +1,6 @@
 mod delegation;
+mod internal;
+pub(crate) use internal::InternalRouter;
 mod tasks;
 use crate::http::ApiResult;
 use crate::{App, Error, ErrorBody, Json, agent, dialogue};
@@ -85,26 +87,23 @@ pub fn routes(app: App) -> Router {
 }
 
 // The service owns this router until shutdown. Handler state only points back weakly.
-pub fn bind_routes(app: &mut App) -> (Router, Arc<Router>) {
-    let mut public = Router::new();
-    let internal = Arc::new_cyclic(|weak| {
-        app.internal_router = weak.clone();
-        public = routes(app.clone()).layer(axum::middleware::from_fn_with_state(
-            app.clone(),
-            delegation::dispatch,
-        ));
+pub fn bind_routes(app: &App, internal: &InternalRouter) -> Router {
+    let public = routes(app.clone()).layer(axum::middleware::from_fn_with_state(
+        app.clone(),
+        delegation::dispatch,
+    ));
+    internal.bind(
         public
             .clone()
             .merge(crate::docs::openapi_route())
-            .merge(crate::webui::asset_routes())
-    });
+            .merge(crate::webui::asset_routes()),
+    );
     // Single-hop node proxy lives ONLY on the outer authenticated router, never on internal_router.
-    let public = public
+    public
         .merge(crate::cluster::api::proxy_routes(app.clone()).layer(
             axum::middleware::from_fn_with_state(app.clone(), delegation::dispatch),
         ))
-        .layer(axum::Extension(crate::delegation::direct(app)));
-    (public, internal)
+        .layer(axum::Extension(crate::delegation::direct(app)))
 }
 
 async fn get_release_settings(

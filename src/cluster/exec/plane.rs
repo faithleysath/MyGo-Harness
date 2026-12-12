@@ -1,3 +1,4 @@
+use mygo_engine::{Coordinator, Start};
 use mygo_events::Hub;
 use mygo_types::id::{BranchId, EntryId, InboxId, McpServerId, MessageId};
 use std::{
@@ -20,7 +21,7 @@ use super::{
     decode_remote_branch, read_exec_frame, wire_error, write_exec_frame,
 };
 use crate::{
-    App, Error, Result,
+    Error, Result,
     cluster::{
         WeakMap,
         net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
@@ -81,11 +82,11 @@ impl DeleteGateGuard {
 }
 
 pub struct ExecPlane {
-    db: Db,
-    net: Arc<ClusterNet>,
+    pub(super) db: Db,
+    pub(super) net: Arc<ClusterNet>,
     presence: Arc<PresenceState>,
-    sync: Arc<SyncEngine>,
-    stopping: CancellationToken,
+    pub(super) sync: Arc<SyncEngine>,
+    pub(super) stopping: CancellationToken,
     workers: TaskTracker,
     byte_budget: Arc<Semaphore>,
     outbound_sse: Semaphore,
@@ -93,6 +94,19 @@ pub struct ExecPlane {
     pending_peer_sync: Mutex<HashSet<String>>,
     acked_seq: Mutex<HashMap<String, u64>>,
     self_weak: OnceLock<Weak<ExecPlane>>,
+}
+
+impl Coordinator for ExecPlane {
+    fn presence(&self) -> &Arc<PresenceState> {
+        &self.presence
+    }
+    fn start<'a>(
+        &'a self,
+        start: &'a Start<'_>,
+        node: Option<String>,
+    ) -> BoxFuture<'a, Result<Branch>> {
+        Box::pin(self.start_run(start, node))
+    }
 }
 
 impl mygo_mcp::oauth::Coordinator for ExecPlane {
@@ -574,12 +588,8 @@ impl ExecPlane {
         Ok(None)
     }
 
-    pub async fn start_run(
-        &self,
-        app: &App,
-        bid: BranchId,
-        node: Option<String>,
-    ) -> Result<Branch> {
+    async fn start_run(&self, start: &Start<'_>, node: Option<String>) -> Result<Branch> {
+        let bid = start.branch();
         if let Some(raw_target) = node {
             let trimmed = raw_target.trim();
             if trimmed.is_empty() {
@@ -587,7 +597,7 @@ impl ExecPlane {
             }
             let resolved = self.db.resolve_exec_target(trimmed.to_owned()).await?;
             match resolved {
-                ResolvedNode::Local { .. } => self.start_run_local(app, bid).await,
+                ResolvedNode::Local { .. } => self.start_run_local(start).await,
                 ResolvedNode::Remote(peer) => {
                     if !self.net.is_peer_online(&peer.node_id) {
                         return Err(Error::new(
@@ -595,11 +605,7 @@ impl ExecPlane {
                             format!("target node '{}' is offline", peer.name),
                         ));
                     }
-                    let ctx = crate::delegation::checked_current(app).await?;
-                    if ctx.is_remote() {
-                        return Err(Error::forbidden("multi-hop execution is forbidden"));
-                    }
-                    ctx.require_exec()?;
+                    let ctx = start.outbound().await?;
                     let anchor = self.db.run_anchor(bid).await?;
                     let req = ExecReq::StartRun {
                         branch_id: bid,
@@ -614,13 +620,14 @@ impl ExecPlane {
                 }
             }
         } else {
-            self.start_run_local(app, bid).await
+            self.start_run_local(start).await
         }
     }
 
-    pub async fn start_run_local(&self, app: &App, bid: BranchId) -> Result<Branch> {
+    async fn start_run_local(&self, start: &Start<'_>) -> Result<Branch> {
+        let bid = start.branch();
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_local_checked(bid, true).await {
+            match start.local(true).await {
                 Err(err) if err.is_membership_changed() => {}
                 other => return other,
             }
@@ -630,20 +637,24 @@ impl ExecPlane {
         let _guard = lock.lock().await;
 
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_local_checked(bid, true).await {
+            match start.local(true).await {
                 Err(err) if err.is_membership_changed() => {}
                 other => return other,
             }
         }
 
         // Fast idempotent path if this node already owns an active branch worker.
-        let fast_local = self.db.active_run(bid).await?;
-        if let Some(view) = fast_local {
+        if !start.is_wake()
+            && let Some(view) = self.db.active_run(bid).await?
+        {
             return Ok(view);
         }
 
         // Fast local path when this node already occupies the branch (e.g., background tasks).
         if self.presence.local_owner(bid).is_some() {
+            if start.is_wake() {
+                return start.local(false).await;
+            }
             self.db
                 .validate_pre_probe_preconditions(
                     bid,
@@ -654,7 +665,7 @@ impl ExecPlane {
                 )
                 .await?;
             self.sync.ensure_branch_blobs(bid).await?;
-            let started = app.start_local_checked(bid, false).await?;
+            let started = start.local(false).await?;
             let peers = self.net.online_peer_ids();
             if !peers.is_empty()
                 && let Some(plane) = self.self_weak.get().and_then(Weak::upgrade)
@@ -674,45 +685,7 @@ impl ExecPlane {
                 },
             )
             .await?;
-        let started = app.start_local_checked(bid, false).await;
-        self.finish_connected_start(bid, gate, started).await
-    }
-
-    pub async fn start_wake_run(
-        &self,
-        app: &App,
-        bid: BranchId,
-        ticket: mygo_types::id::HistoryId,
-    ) -> Result<Branch> {
-        if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_wake_checked(bid, ticket, true).await {
-                Err(err) if err.is_membership_changed() => {}
-                other => return other,
-            }
-        }
-
-        let lock = self.start_lock(bid);
-        let _guard = lock.lock().await;
-
-        if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_wake_checked(bid, ticket, true).await {
-                Err(err) if err.is_membership_changed() => {}
-                other => return other,
-            }
-        }
-        if self.presence.local_owner(bid).is_some() {
-            return app.start_wake_checked(bid, ticket, false).await;
-        }
-
-        let gate = self
-            .acquire_connected_gate(
-                bid,
-                GatePurpose::Run {
-                    require_model_caps: true,
-                },
-            )
-            .await?;
-        let started = app.start_wake_checked(bid, ticket, false).await;
+        let started = start.local(false).await;
         self.finish_connected_start(bid, gate, started).await
     }
 
@@ -1005,12 +978,12 @@ impl ExecPlane {
         }))
     }
 
-    pub async fn pause_run(&self, app: &App, bid: BranchId, hard: bool) -> Result<Branch> {
+    pub async fn pause_run(&self, bid: BranchId, hard: bool) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 {
-            return app.db.pause_local(bid, hard).await;
+            return self.db.pause_local(bid, hard).await;
         }
         if self.presence.local_owner(bid).is_some() {
-            return app.db.pause_local(bid, hard).await;
+            return self.db.pause_local(bid, hard).await;
         }
         let target = match self.presence.remote_owner(bid) {
             Some((peer_id, _)) => Some(peer_id),
@@ -1037,7 +1010,7 @@ impl ExecPlane {
                 .await?;
             return decode_remote_branch(resp, "PauseRun");
         }
-        app.db.pause_local(bid, hard).await
+        self.db.pause_local(bid, hard).await
     }
 
     fn remote_writer_or_unreach(&self, peer_id: String) -> Result<WriterTarget> {
@@ -1149,7 +1122,7 @@ impl ExecPlane {
             .exec_rpc(
                 peer_id,
                 &ExecReq::PatchBranch {
-                    delegation: Box::new((*crate::delegation::current()?).clone()),
+                    delegation: Box::new((*mygo_state::store::delegation::current()?).clone()),
                     branch_id: bid,
                     fields,
                 },
