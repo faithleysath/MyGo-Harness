@@ -1,4 +1,3 @@
-use super::super::{Blocks, Reply};
 use super::blocks::blocks;
 use super::web_api::{encode_into, input_bytes, install_web_apis, own_property, wtf8_to_utf8};
 use super::{
@@ -6,11 +5,13 @@ use super::{
     exempt_from_io_slots, load_factory,
 };
 use crate::js_runtime::string_bytes;
+use crate::{Blocks, Host, Request};
+use mygo_tools::Reply;
 use rquickjs::{
     Ctx, Error, Exception, Function, Object, Result as JsResult, String as JsString, TypedArray,
     Value, qjs,
 };
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 
 pub(super) fn settle<'js>(ctx: &Ctx<'js>, resolvers: &Resolvers, done: Completed) -> JsResult<()> {
     let (id, (reply, _permit)) = match done {
@@ -103,9 +104,9 @@ fn reply_value<'js>(
     }
 }
 
-pub(super) fn install<'js>(
+pub(super) fn install<'js, H: Host>(
     ctx: &Ctx<'js>,
-    scope: &Rc<Scope>,
+    scope: &Rc<Scope<H>>,
     resolvers: &Rc<Resolvers>,
 ) -> JsResult<()> {
     let io = {
@@ -137,44 +138,18 @@ pub(super) fn install<'js>(
                 let args = serde_json::from_slice(string_bytes(&meta))
                     .map_err(|e| Exception::throw_type(&ctx, &e.to_string()))?;
                 let data = input_bytes(&ctx, data)?;
-                let in_bytes = data.as_ref().map_or(0u64, |b| b.len() as u64);
-                let host = scope.host.clone();
-                scope.dispatch(&ctx, &resolvers, permit, text_delivery, async move {
-                    struct IoSlotGuard {
-                        live: Arc<std::sync::Mutex<crate::codemode::live::LiveState>>,
-                        counted: bool,
-                    }
-                    impl Drop for IoSlotGuard {
-                        fn drop(&mut self) {
-                            if self.counted {
-                                let mut live = self.live.lock().unwrap();
-                                live.io_slots_used = live.io_slots_used.saturating_sub(1);
-                            }
-                        }
-                    }
-                    {
-                        let mut live = host.cap.live.lock().unwrap();
-                        if counts_io_slot {
-                            live.io_slots_used = live.io_slots_used.saturating_add(1);
-                        }
-                        live.record_host_call(&op, in_bytes);
-                    }
-                    let _guard = IoSlotGuard {
-                        live: host.cap.live.clone(),
+                scope.dispatch(
+                    &ctx,
+                    &resolvers,
+                    permit,
+                    text_delivery,
+                    Request::Io {
+                        op,
+                        args,
+                        data,
                         counted: counts_io_slot,
-                    };
-                    let res = host.io(op, args, data).await;
-                    if let Ok(ref reply) = res
-                        && let Some(ref out_bytes) = reply.data
-                    {
-                        let mut live = host.cap.live.lock().unwrap();
-                        live.host_calls.io_bytes = live
-                            .host_calls
-                            .io_bytes
-                            .saturating_add(out_bytes.len() as u64);
-                    }
-                    res
-                })
+                    },
+                )
             },
         )?
     };
@@ -187,14 +162,7 @@ pub(super) fn install<'js>(
             blocks
                 .prepare_text_on_worker()
                 .map_err(|e| Exception::throw_message(&ctx, &e))?;
-            let host = scope.host.clone();
-            scope.dispatch(&ctx, &resolvers, None, None, async move {
-                let id = host.emit(blocks).await?;
-                Ok(Reply {
-                    value: serde_json::json!({"event_id":id}),
-                    data: None,
-                })
-            })
+            scope.dispatch(&ctx, &resolvers, None, None, Request::Emit(blocks))
         })?
     };
     let detach = {
@@ -210,11 +178,7 @@ pub(super) fn install<'js>(
             blocks
                 .prepare_text_on_worker()
                 .map_err(|e| Exception::throw_message(&ctx, &e))?;
-            let host = scope.host.clone();
-            scope.dispatch(&ctx, &resolvers, None, None, async move {
-                let value = host.detach(blocks).await?;
-                Ok(Reply { value, data: None })
-            })
+            scope.dispatch(&ctx, &resolvers, None, None, Request::Detach(blocks))
         })?
     };
     let log = {
@@ -226,21 +190,15 @@ pub(super) fn install<'js>(
             match line {
                 Some(line) => {
                     if let Ok(raw) = line.to_cstring() {
-                        scope
-                            .host
-                            .cap
-                            .live
-                            .lock()
-                            .unwrap()
-                            .log(Some(string_bytes(&raw)));
+                        scope.host.log(Some(string_bytes(&raw)));
                     }
                 }
-                None => scope.host.cap.live.lock().unwrap().log(None),
+                None => scope.host.log(None),
             }
         })?
     };
-    let streams = scope.host.cap.streams.clone();
-    let close = Function::new(ctx.clone(), move |id: u32| streams.close(id))?;
+    let host = scope.host.clone();
+    let close = Function::new(ctx.clone(), move |id: u32| host.close(id))?;
     let decode = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, data: TypedArray<'js, u8>, fatal: bool| {
@@ -278,7 +236,7 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), encode_into)?,
     ))?;
     install_web_apis(ctx, &scope.scripts.webapi)?;
-    let task_id = (!scope.host.trigger).then(|| scope.host.cap.origin.task_id());
+    let identity = scope.host.identity();
     let init = load_factory(ctx, &scope.scripts.bootstrap)?;
     let bridge = Object::new(ctx.clone())?;
     bridge.set("io", io)?;
@@ -287,8 +245,8 @@ pub(super) fn install<'js>(
     bridge.set("close", close)?;
     bridge.set("decode", decode)?;
     bridge.set("log", log)?;
-    bridge.set("branchId", scope.host.cap.bid.as_str())?;
-    bridge.set("directoryId", scope.host.directory_id.as_str())?;
-    bridge.set("taskId", task_id)?;
+    bridge.set("branchId", identity.branch.as_str())?;
+    bridge.set("directoryId", identity.directory)?;
+    bridge.set("taskId", identity.task)?;
     init.call((bridge,))
 }

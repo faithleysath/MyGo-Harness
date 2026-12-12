@@ -1,7 +1,8 @@
 [workspace]
 members = [
     "crates/base", "crates/types", "crates/tools", "crates/events",
-    "crates/netpath", "crates/trust", "crates/model", "crates/host", "crates/build-tools",
+    "crates/netpath", "crates/trust", "crates/model", "crates/host",
+    "crates/sandbox", "crates/build-tools",
 ]
 default-members = ["."]
 resolver = "3"
@@ -22,6 +23,7 @@ mygo-tools = { path = "crates/tools" }
 mygo-events = { path = "crates/events" }
 mygo-model = { path = "crates/model" }
 mygo-host = { path = "crates/host" }
+mygo-sandbox = { path = "crates/sandbox" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
@@ -50,6 +52,7 @@ tokio = "1"
 tokio-util = "0.7"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = { version = "0.1", features = ["release_max_level_info"] }
+url = "2.5.8"
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 semver = "1.0.28"
 rustix = "1"
@@ -77,6 +80,7 @@ mygo-events.workspace = true
 mygo-trust.workspace = true
 mygo-model.workspace = true
 mygo-host.workspace = true
+mygo-sandbox.workspace = true
 aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -88,7 +92,6 @@ iroh = { workspace = true, features = ["unstable-net-report", "metrics"] }
 mime.workspace = true
 postcard.workspace = true
 reqwest.workspace = true
-rquickjs.workspace = true
 rusqlite = { workspace = true, features = ["default", "serde_json", "blob"] }
 rustls.workspace = true
 serde.workspace = true

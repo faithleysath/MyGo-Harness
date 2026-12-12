@@ -1,7 +1,7 @@
 use super::tasks::count_branch_tasks;
 use super::tasks::pack_output;
 use super::vfs_ops::Observations;
-use super::{Call, Host, Job, Outcome, VmSlot, WAIT_LIMIT, ledger, notice, output};
+use super::{Call, Host, Outcome, TOOL_RESULT_TEXT_BYTES, VmSlot, WAIT_LIMIT, ledger, notice};
 use crate::{
     App, Result,
     store::{Store, pending_reason},
@@ -101,7 +101,7 @@ impl Wait {
         let waited_ms = self.start.elapsed().as_millis();
         let id = self.observations.deliver(s, |tx, reads| {
             let too_large =
-                outcome.error.is_none() && outcome.output.text_bytes() > output::MAX_TEXT_BYTES;
+                outcome.error.is_none() && outcome.output.text_bytes() > TOOL_RESULT_TEXT_BYTES;
             let parts_in = if too_large {
                 outcome.output.with_preview_text()
             } else {
@@ -153,13 +153,7 @@ impl Wait {
             self.observations.clone(),
         );
         let (done, finish) = oneshot::channel();
-        app.codemode.pool.submit(Job {
-            _slot: slot,
-            code,
-            host,
-            cancel,
-            done,
-        })?;
+        app.codemode.pool.submit(slot, host, code, cancel, done)?;
         Ok(finish)
     }
 }

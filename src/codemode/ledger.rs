@@ -4,10 +4,9 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{
-    Call, media_principal,
-    output::{Part, Parts},
-};
+use super::{Call, media_principal};
+use mygo_sandbox::Part;
+type Parts<'a> = mygo_sandbox::Parts<'a, crate::blobs::PreparedBlob>;
 use crate::{
     Error, Result,
     graph::{self, Observation},
@@ -411,12 +410,17 @@ pub(super) fn materialize(
                 }
                 Part::BlobRef {
                     kind,
-                    source,
+                    owner_kind,
+                    owner_id,
+                    slot,
                     blob_hash,
                     mime,
                     filename,
                 } => {
-                    let mut p = json!({"type":kind,"source":source});
+                    let mut p = json!({
+                        "type": kind,
+                        "source": {"owner_kind": owner_kind, "owner_id": owner_id, "slot": slot},
+                    });
                     if let Some(h) = blob_hash {
                         p["blob_hash"] = json!(h);
                     }
@@ -426,8 +430,8 @@ pub(super) fn materialize(
                     if let Some(f) = filename {
                         p["filename"] = json!(f);
                     }
-                    if source.owner_kind == BlobOwnerKind::Revision {
-                        let rev: RevisionId = source.owner_id.parse().map_err(Error::bad)?;
+                    if *owner_kind == BlobOwnerKind::Revision {
+                        let rev: RevisionId = owner_id.parse().map_err(Error::bad)?;
                         let entry: EntryId = tx
                             .prepare_cached("SELECT entry_id FROM entry_revisions WHERE id=?")?
                             .query_row([rev], |r| r.get(0))

@@ -15,7 +15,6 @@ mod exec_cli;
 
 mod graph;
 mod heap;
-mod js_runtime;
 mod native_ops;
 
 #[cfg(target_os = "macos")]

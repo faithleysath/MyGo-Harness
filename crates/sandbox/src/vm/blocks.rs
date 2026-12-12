@@ -1,7 +1,7 @@
-use super::super::Blocks;
 use super::web_api::raw_binary;
-use crate::id::{EntryId, MessageId, RevisionId, UploadId};
-use crate::principal::BlobOwnerKind;
+use crate::{Blocks, OutputBlob};
+use mygo_types::BlobOwnerKind;
+use mygo_types::id::{EntryId, MessageId, RevisionId, UploadId};
 use rquickjs::{
     Ctx, Exception, Function, Object, Result as JsResult, String as JsString, TypedArray, Value,
 };
@@ -15,7 +15,11 @@ enum BlockMatch {
     NotBlock,
 }
 
-pub(super) fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) -> JsResult<Blocks> {
+pub(super) fn blocks<'js, B: OutputBlob>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    returning: bool,
+) -> JsResult<Blocks<B>> {
     let text_block = |text: String| {
         let mut blocks = Blocks::default();
         if !returning || !text.trim().is_empty() {
@@ -96,10 +100,10 @@ pub(super) fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) ->
     text_block(json.to_string()?)
 }
 
-fn try_parse_block<'js>(
+fn try_parse_block<'js, B: OutputBlob>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
-    blocks: &mut Blocks,
+    blocks: &mut Blocks<B>,
     strict: bool,
     skip_empty_text: bool,
 ) -> JsResult<BlockMatch> {
@@ -214,11 +218,9 @@ fn try_parse_block<'js>(
                 if (part.contains_key("blob_hash")?
                     && !hash
                         .as_deref()
-                        .is_some_and(|s| crate::blobs::hex_decode_32(s).is_ok()))
+                        .is_some_and(|s| mygo_base::hex_decode_32(s).is_ok()))
                     || (part.contains_key("mime_type")?
-                        && !mime
-                            .as_deref()
-                            .is_some_and(|s| crate::codemode::output::valid_mime(&kind, s)))
+                        && !mime.as_deref().is_some_and(|s| B::valid_mime(&kind, s)))
                     || (part.contains_key("filename")? && filename.is_none())
                 {
                     // This shape names an actual byte source. Invalid metadata must fail
@@ -228,11 +230,7 @@ fn try_parse_block<'js>(
                         "invalid blob reference metadata",
                     ));
                 }
-                let source = crate::blobs::BlobSource {
-                    owner_kind,
-                    owner_id,
-                    slot,
-                };
+                let source = (owner_kind, owner_id, slot);
                 blocks.push_blob_ref(kind, source, hash, mime, filename)
             } else {
                 if !has_exact_keys(part, &["type", "mime_type", "data"])? {

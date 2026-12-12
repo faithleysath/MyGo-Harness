@@ -1,13 +1,16 @@
-use tokio::sync::{Semaphore, SemaphorePermit};
-
-use crate::{
-    blobs,
+use bytes::Bytes;
+use mygo_tools::limits::{TASK_BYTES, TOOL_RESULT_TEXT_BYTES as MAX_TEXT_BYTES};
+use mygo_types::{
+    BlobOwnerKind,
     id::{EntryId, RevisionId, UploadId},
 };
-use axum::body::Bytes;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
-use mygo_tools::limits::TASK_BYTES;
-pub(super) use mygo_tools::limits::TOOL_RESULT_TEXT_BYTES as MAX_TEXT_BYTES;
+/// Seals immutable attachment bytes on the JS worker against the host's shared budget.
+pub trait OutputBlob: Sized + Send + 'static {
+    fn prepare(bytes: Bytes) -> Result<Self, String>;
+    fn valid_mime(kind: &str, mime: &str) -> bool;
+}
 
 const MIB: usize = 1024 * 1024;
 const MAX_RAW_TEXT_BYTES: usize = 8 * MIB;
@@ -23,7 +26,7 @@ const TEXT_FILE_METADATA: usize =
 const GLOBAL_BYTES: usize = 192 * MIB;
 static OUTPUT_BUDGET: Semaphore = Semaphore::const_new(GLOBAL_BYTES);
 
-pub enum Part {
+pub enum Part<B> {
     Text(String),
     Upload {
         kind: String,
@@ -40,7 +43,9 @@ pub enum Part {
     },
     BlobRef {
         kind: String,
-        source: blobs::BlobSource,
+        owner_kind: BlobOwnerKind,
+        owner_id: String,
+        slot: String,
         blob_hash: Option<String>,
         mime: Option<String>,
         filename: Option<String>,
@@ -49,17 +54,17 @@ pub enum Part {
         kind: String,
         mime: String,
         filename: &'static str,
-        blob: blobs::PreparedBlob,
+        blob: B,
     },
 }
 
-pub struct Parts<'a> {
-    blocks: &'a Blocks,
-    preview: Option<&'a Part>,
+pub struct Parts<'a, B> {
+    blocks: &'a Blocks<B>,
+    preview: Option<&'a Part<B>>,
 }
 
-impl Parts<'_> {
-    pub fn iter(&self) -> impl Iterator<Item = &Part> {
+impl<B> Parts<'_, B> {
+    pub fn iter(&self) -> impl Iterator<Item = &Part<B>> {
         self.blocks.parts.iter().map(|part| match part {
             Part::Text(_) => self.preview.unwrap_or(part),
             other => other,
@@ -71,24 +76,35 @@ impl Parts<'_> {
     }
 }
 
-#[derive(Default)]
-pub struct Blocks {
-    parts: Vec<Part>,
+pub struct Blocks<B> {
+    parts: Vec<Part<B>>,
     reserved: usize,
     text_bytes: usize,
     metadata_bytes: usize,
     // An oversized result has one inline text part and one prepared file. The
     // foreground view substitutes this shorter preview at the same position.
-    short_preview: Option<Part>,
+    short_preview: Option<Part<B>>,
 }
 
-impl Drop for Blocks {
+impl<B> Default for Blocks<B> {
+    fn default() -> Self {
+        Self {
+            parts: Vec::new(),
+            reserved: 0,
+            text_bytes: 0,
+            metadata_bytes: 0,
+            short_preview: None,
+        }
+    }
+}
+
+impl<B> Drop for Blocks<B> {
     fn drop(&mut self) {
         OUTPUT_BUDGET.add_permits(self.reserved);
     }
 }
 
-impl Blocks {
+impl<B: OutputBlob> Blocks<B> {
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }
@@ -107,7 +123,7 @@ impl Blocks {
     }
 
     fn reserve(&mut self, bytes: usize) -> Result<(), String> {
-        let bytes = bytes.saturating_add(2 * std::mem::size_of::<Part>());
+        let bytes = bytes.saturating_add(2 * std::mem::size_of::<Part<B>>());
         self.acquire(bytes)?.forget();
         self.reserved += bytes;
         Ok(())
@@ -121,7 +137,7 @@ impl Blocks {
         self.text_bytes += len;
         Ok(())
     }
-    pub fn push_text(&mut self, text: String) -> Result<(), String> {
+    pub(crate) fn push_text(&mut self, text: String) -> Result<(), String> {
         if text.trim().is_empty() {
             return Err("expected nonempty text".into());
         }
@@ -129,7 +145,7 @@ impl Blocks {
         self.parts.push(Part::Text(text));
         Ok(())
     }
-    pub fn append_console(&mut self, logs: String) -> Result<(), String> {
+    pub(crate) fn append_console(&mut self, logs: String) -> Result<(), String> {
         let prefix = if self.parts.is_empty() {
             ""
         } else {
@@ -145,14 +161,14 @@ impl Blocks {
         self.parts.push(Part::Text(text));
         Ok(())
     }
-    pub fn view(&self) -> Parts<'_> {
+    pub fn view(&self) -> Parts<'_, B> {
         Parts {
             blocks: self,
             preview: None,
         }
     }
 
-    pub fn with_preview_text(&self) -> Parts<'_> {
+    pub fn with_preview_text(&self) -> Parts<'_, B> {
         Parts {
             blocks: self,
             preview: self.short_preview.as_ref(),
@@ -161,7 +177,7 @@ impl Blocks {
 
     /// Seal after all text (including console output) has been collected, on the JS worker.
     /// The immutable file can be reused if SQLite retries delivery of this outcome.
-    pub fn prepare_text_on_worker(&mut self) -> Result<(), String> {
+    pub(crate) fn prepare_text_on_worker(&mut self) -> Result<(), String> {
         if self.text_bytes() <= MAX_TEXT_BYTES || self.short_preview.is_some() {
             return Ok(());
         }
@@ -215,7 +231,7 @@ impl Blocks {
             BG_TAIL_RESERVE_BYTES,
             "text output truncated",
         );
-        let blob = blobs::prepare_on_worker(Bytes::from(text)).map_err(|e| e.to_string())?;
+        let blob = B::prepare(Bytes::from(text))?;
         self.parts.insert(first, Part::Text(background));
         self.parts.push(Part::Bytes {
             kind: "file".into(),
@@ -254,19 +270,19 @@ impl Blocks {
         Ok(())
     }
 
-    pub fn push_upload(&mut self, kind: String, id: UploadId) -> Result<(), String> {
+    pub(crate) fn push_upload(&mut self, kind: String, id: UploadId) -> Result<(), String> {
         self.reserve_metadata(&[&kind, id.as_str()], 0)?;
         self.parts.push(Part::Upload { kind, id });
         Ok(())
     }
 
-    pub fn push_vfs_ref(&mut self, kind: String, vfs_path: String) -> Result<(), String> {
+    pub(crate) fn push_vfs_ref(&mut self, kind: String, vfs_path: String) -> Result<(), String> {
         self.reserve_metadata(&[&kind, &vfs_path], 0)?;
         self.parts.push(Part::VfsRef { kind, vfs_path });
         Ok(())
     }
 
-    pub fn push_entry_ref(
+    pub(crate) fn push_entry_ref(
         &mut self,
         kind: String,
         entry_id: EntryId,
@@ -288,10 +304,10 @@ impl Blocks {
         Ok(())
     }
 
-    pub fn push_blob_ref(
+    pub(crate) fn push_blob_ref(
         &mut self,
         kind: String,
-        source: blobs::BlobSource,
+        (owner_kind, owner_id, slot): (BlobOwnerKind, String, String),
         blob_hash: Option<String>,
         mime: Option<String>,
         mut filename: Option<String>,
@@ -302,9 +318,9 @@ impl Blocks {
                 blob_hash.as_deref().unwrap_or(""),
                 mime.as_deref().unwrap_or(""),
                 filename.as_deref().unwrap_or(""),
-                source.owner_kind.as_str(),
-                &source.owner_id,
-                &source.slot,
+                owner_kind.as_str(),
+                &owner_id,
+                &slot,
             ],
             0,
         )?;
@@ -313,28 +329,34 @@ impl Blocks {
         }
         self.parts.push(Part::BlobRef {
             kind,
-            source,
+            owner_kind,
+            owner_id,
+            slot,
             blob_hash,
             mime,
             filename,
         });
         Ok(())
     }
-    pub fn push_bytes(&mut self, kind: String, mime: String, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn push_bytes(
+        &mut self,
+        kind: String,
+        mime: String,
+        bytes: &[u8],
+    ) -> Result<(), String> {
         if bytes.is_empty()
-            || bytes.len() > crate::media::MAX_ATTACHMENT_BYTES
+            || bytes.len() > mygo_tools::limits::MAX_ATTACHMENT_BYTES
             || !matches!(kind.as_str(), "image" | "audio" | "video" | "file")
         {
             return Err(
                 "invalid media bytes, MIME type or attachment size (maximum 50 MiB)".into(),
             );
         }
-        if !valid_mime(&kind, &mime) {
+        if !B::valid_mime(&kind, &mime) {
             return Err("invalid MIME type for output kind".into());
         }
         self.reserve_metadata(&[&kind, &mime], bytes.len())?;
-        let blob =
-            blobs::prepare_on_worker(Bytes::copy_from_slice(bytes)).map_err(|e| e.to_string())?;
+        let blob = B::prepare(Bytes::copy_from_slice(bytes))?;
         self.parts.push(Part::Bytes {
             kind,
             mime,
@@ -365,9 +387,4 @@ fn clipped_text(text: &str, available: usize, head: usize, tail: usize, label: &
     .unwrap();
     preview.push_str(&text[start..]);
     preview
-}
-
-pub(super) fn valid_mime(kind: &str, mime: &str) -> bool {
-    crate::mime_types::any_concrete_mime(mime)
-        .is_ok_and(|m| kind == "file" || m.type_().as_str() == kind)
 }

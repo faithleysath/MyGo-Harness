@@ -1,8 +1,8 @@
 use super::vfs_ops::Observations;
 use super::{
-    Call, FRONT_WAIT, Host, Job, KILL_WAIT, KillWait, LEASE, MAX_BRANCH_TASKS, MAX_TASKS, Outcome,
-    Task, VmSlot, WARNINGS, background_task_counts, event_saved, ledger, notice, notify_if_idle,
-    output,
+    Call, FRONT_WAIT, Host, KILL_WAIT, KillWait, LEASE, MAX_BRANCH_TASKS, MAX_TASKS, Outcome,
+    TOOL_RESULT_TEXT_BYTES, Task, VmSlot, WARNINGS, background_task_counts, event_saved, ledger,
+    notice, notify_if_idle,
 };
 use crate::native_ops::HostError;
 use crate::utc;
@@ -317,13 +317,10 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         }
         s.refresh_local_presence(bid);
         s.wake_waiters(bid);
-        let submitted = app.codemode.pool.submit(Job {
-            _slot: slot,
-            code: script.code,
-            cancel,
-            host,
-            done,
-        });
+        let submitted = app
+            .codemode
+            .pool
+            .submit(slot, host, script.code, cancel, done);
         let tracker = app.workers.clone();
         tracker.spawn(crate::delegation::inherit(supervise(
             app, id, changed, finish, submitted,
@@ -547,7 +544,7 @@ fn complete(s: &mut Store, app: &App, id: MessageId, result: &Outcome) -> Result
         });
         let duration_ms = task.created.elapsed().as_millis();
         let mut output_notice = None;
-        let parts = if result.output.text_bytes() > output::MAX_TEXT_BYTES {
+        let parts = if result.output.text_bytes() > TOOL_RESULT_TEXT_BYTES {
             if err_msg.is_some() {
                 result.output.with_preview_text()
             } else if background {

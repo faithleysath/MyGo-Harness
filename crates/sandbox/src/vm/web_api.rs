@@ -6,6 +6,7 @@ use rquickjs::{
     TypedArray, Value, object::Property, qjs,
 };
 use std::borrow::Cow;
+use url::{Url, form_urlencoded};
 
 pub(super) fn own_property<'js>(
     obj: &Object<'js>,
@@ -94,7 +95,7 @@ pub(super) fn encode_into<'js>(
     Ok(result.into_value())
 }
 
-fn url_state_value<'js>(ctx: &Ctx<'js>, u: &reqwest::Url) -> JsResult<Value<'js>> {
+fn url_state_value<'js>(ctx: &Ctx<'js>, u: &Url) -> JsResult<Value<'js>> {
     let hostname = u.host_str().unwrap_or("");
     let port = u.port().map(|p| p.to_string()).unwrap_or_default();
     let host = if port.is_empty() {
@@ -144,19 +145,22 @@ fn split_host_port(value: &str) -> (&str, Option<&str>) {
     (value, None)
 }
 
-pub(super) fn install_web_apis<'js>(ctx: &Ctx<'js>, bytecode: &'static [u8]) -> JsResult<()> {
+pub(super) fn install_web_apis<'js>(
+    ctx: &Ctx<'js>,
+    bytecode: &crate::js_runtime::Factory,
+) -> JsResult<()> {
     let parse_url = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, input: String, base: Option<String>| {
             let url = match base {
                 Some(b) => {
-                    let base = reqwest::Url::parse(&b).map_err(|e| {
+                    let base = Url::parse(&b).map_err(|e| {
                         Exception::throw_type(&ctx, &format!("Invalid base URL: {e}"))
                     })?;
                     base.join(&input)
                         .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?
                 }
-                None => reqwest::Url::parse(&input)
+                None => Url::parse(&input)
                     .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?,
             };
             url_state_value(&ctx, &url)
@@ -166,10 +170,10 @@ pub(super) fn install_web_apis<'js>(ctx: &Ctx<'js>, bytecode: &'static [u8]) -> 
         ctx.clone(),
         |ctx: Ctx<'js>, href: String, field: String, value: String| {
             let url = if field == "href" {
-                reqwest::Url::parse(&value)
+                Url::parse(&value)
                     .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?
             } else {
-                let mut url = reqwest::Url::parse(&href)
+                let mut url = Url::parse(&href)
                     .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?;
                 match field.as_str() {
                     "protocol" => {
@@ -314,10 +318,8 @@ pub(super) fn install_web_apis<'js>(ctx: &Ctx<'js>, bytecode: &'static [u8]) -> 
     let can_parse = Function::new(
         ctx.clone(),
         |input: String, base: Option<String>| match base {
-            Some(base) => reqwest::Url::parse(&base)
-                .and_then(|base| base.join(&input))
-                .is_ok(),
-            None => reqwest::Url::parse(&input).is_ok(),
+            Some(base) => Url::parse(&base).and_then(|base| base.join(&input)).is_ok(),
+            None => Url::parse(&input).is_ok(),
         },
     )?;
     load_factory(ctx, bytecode)?.call((

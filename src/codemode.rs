@@ -10,9 +10,8 @@ use tasks::{pack_output, task_list, task_superseded};
 
 pub(crate) mod io;
 pub mod ledger;
-mod output;
+mod sandbox;
 pub(crate) mod vfs_ops;
-pub(crate) mod vm;
 
 use crate::utc;
 use crate::{
@@ -23,10 +22,9 @@ use crate::{
 
 use crate::native_ops::{
     HostError, Reply,
-    live::{self, LiveState, ProgressFingerprint},
+    live::{LiveState, ProgressFingerprint},
 };
-use mygo_tools::limits::FRONT_WAIT;
-pub(crate) use output::Blocks;
+use mygo_tools::limits::{FRONT_WAIT, TOOL_RESULT_TEXT_BYTES};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -35,12 +33,14 @@ use std::{
 };
 
 use tokio::{
-    runtime::Handle,
     sync::{Notify, oneshot, watch},
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
 use vfs_ops::Observations;
+
+type Blocks = mygo_sandbox::Blocks<crate::blobs::PreparedBlob>;
+type Outcome = mygo_sandbox::Outcome<crate::blobs::PreparedBlob>;
 
 const WAIT_LIMIT: Duration = Duration::from_secs(3600);
 const LEASE: Duration = Duration::from_secs(7200);
@@ -54,13 +54,13 @@ const FOREGROUND_RESERVE_GLOBAL: usize = 16;
 pub(crate) use crate::principal::task_media as media_principal;
 
 pub struct Engine {
-    pool: vm::Pool,
+    pool: mygo_sandbox::Pool<Host>,
     vm_counts: Mutex<HashMap<BranchId, usize>>,
 }
 impl Engine {
     pub fn new(threads: usize) -> Result<Self> {
         Ok(Self {
-            pool: vm::Pool::new(threads)?,
+            pool: mygo_sandbox::Pool::new(threads)?,
             vm_counts: Mutex::default(),
         })
     }
@@ -77,25 +77,11 @@ pub(crate) fn task_pool_stats(s: &Store) -> (usize, usize, usize, usize) {
     (active, foreground, background, MAX_TASKS)
 }
 
-pub(crate) fn io_slots_stats() -> (usize, usize) {
-    vm::io_slots_stats()
-}
+pub(crate) use mygo_sandbox::io_slots_stats;
 
-pub struct Outcome {
-    pub error: Option<String>,
-    pub output: Blocks,
-}
-impl Outcome {
-    fn failed(error: String) -> Self {
-        Self {
-            error: Some(error),
-            output: Blocks::default(),
-        }
-    }
-}
 // A trigger has no Task entry. Count the VM until the worker finishes cleaning up,
 // even if a hard pause has already released the step that submitted it.
-struct VmSlot {
+pub(crate) struct VmSlot {
     engine: Arc<Engine>,
     bid: BranchId,
     _worker: TaskTrackerToken,
@@ -129,24 +115,14 @@ impl Drop for VmSlot {
     }
 }
 
-pub struct Job {
-    _slot: VmSlot,
-    pub code: String,
-    pub cancel: CancellationToken,
-    pub host: Host,
-    pub done: oneshot::Sender<Outcome>,
-}
-
-#[derive(Clone)]
-pub struct Host {
+pub(crate) struct Host {
     delegation: Arc<crate::delegation::DelegationContext>,
     cap: crate::native_ops::CapabilityContext,
     directory_id: String,
     observations: Observations,
     trigger: bool,
-    last_task_query: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    last_task_query: tokio::sync::Mutex<Option<Instant>>,
     deadline: watch::Receiver<Instant>,
-    executor: Handle,
 }
 impl Host {
     fn new(
@@ -171,12 +147,11 @@ impl Host {
             directory_id,
             observations,
             trigger,
-            last_task_query: Arc::default(),
+            last_task_query: tokio::sync::Mutex::default(),
             deadline,
-            executor: Handle::current(),
         }
     }
-    pub async fn io(
+    async fn io(
         &self,
         op: String,
         args: Value,
@@ -187,7 +162,7 @@ impl Host {
         }
         io::execute(self, &op, args, data).await
     }
-    pub async fn emit(&self, blocks: Blocks) -> std::result::Result<HistoryId, String> {
+    async fn emit(&self, blocks: Blocks) -> std::result::Result<HistoryId, String> {
         if self.trigger {
             return Err("branch.emit is not available in trigger_code; return from trigger_code to finish waiting".into());
         }
@@ -217,7 +192,7 @@ impl Host {
             .await
             .map_err(|e| e.to_string())
     }
-    pub async fn detach(&self, blocks: Blocks) -> std::result::Result<Value, String> {
+    async fn detach(&self, blocks: Blocks) -> std::result::Result<Value, String> {
         if self.trigger {
             return Err("task.detach is not available in trigger_code".into());
         }

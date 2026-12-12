@@ -1751,12 +1751,12 @@ dependencies = [
  "mygo-host",
  "mygo-model",
  "mygo-netpath",
+ "mygo-sandbox",
  "mygo-tools",
  "mygo-trust",
  "mygo-types",
  "postcard",
  "reqwest",
- "rquickjs",
  "rusqlite",
  "rustix",
  "rustls",
@@ -1819,6 +1819,23 @@ dependencies = [
  "tokio-util",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mygo-sandbox"
+version = "0.2.1"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "mygo-base",
+ "mygo-build-tools",
+ "mygo-tools",
+ "mygo-types",
+ "rquickjs",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]

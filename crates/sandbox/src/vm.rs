@@ -1,12 +1,16 @@
+mod bindings;
 mod blocks;
 mod web_api;
-use crate::js_runtime::{compile_factory, describe, describe_value, load_factory};
-use blocks::blocks;
-mod bindings;
-use bindings::{install, settle};
 
-use super::{Blocks, Host, HostError, Job, Outcome, Reply};
-use mygo_tools::limits::{GLOBAL_IO_SLOTS, HOST_CALLS, MEMORY_BYTES, STACK_BYTES};
+use crate::js_runtime::{Factory, compile_factory, describe, describe_value, load_factory};
+use bindings::{install, settle};
+use blocks::blocks;
+
+use super::{Blocks, Host, Outcome, Request};
+use mygo_tools::limits::{
+    BODY_LIMIT as IO_BYTES, GLOBAL_IO_SLOTS, HOST_CALLS, MEMORY_BYTES, STACK_BYTES,
+};
+use mygo_tools::{HostError, JsMemorySnapshot, Reply};
 use rquickjs::{
     AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Persistent, Promise,
     Result as JsResult, Value, context::EvalOptions,
@@ -14,7 +18,7 @@ use rquickjs::{
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    future::{Future, poll_fn},
+    future::poll_fn,
     io,
     rc::{Rc, Weak},
     sync::{
@@ -26,14 +30,13 @@ use std::{
     time::Instant,
 };
 use tokio::{
-    runtime::Builder,
-    sync::{Semaphore, SemaphorePermit, mpsc},
+    runtime::{Builder, Handle},
+    sync::{Semaphore, SemaphorePermit, mpsc, oneshot},
     task::{Id, JoinError, JoinSet, LocalSet},
 };
 use tokio_util::sync::CancellationToken;
 
 const MIB: usize = 1024 * 1024;
-const IO_BYTES: usize = 8 * MIB;
 const METADATA_BYTES: usize = 256 * 1024;
 const JOBS_PER_TURN: usize = 64;
 const SYNC_CPU_LIMIT_MS: u64 = 30_000;
@@ -63,7 +66,7 @@ impl Drop for SyncTurnGuard<'_> {
     }
 }
 
-pub(crate) fn io_slots_stats() -> (usize, usize) {
+pub fn io_slots_stats() -> (usize, usize) {
     (
         GLOBAL_IO_SLOTS.saturating_sub(IO_SLOTS.available_permits()),
         GLOBAL_IO_SLOTS,
@@ -71,9 +74,9 @@ pub(crate) fn io_slots_stats() -> (usize, usize) {
 }
 
 struct Scripts {
-    decoder: Box<[u8]>,
-    webapi: Box<[u8]>,
-    bootstrap: Box<[u8]>,
+    decoder: Factory,
+    webapi: Factory,
+    bootstrap: Factory,
 }
 
 impl Scripts {
@@ -85,7 +88,7 @@ impl Scripts {
                 let context = rquickjs::Context::full(&rt).map_err(|e| e.to_string())?;
                 context.with(|ctx| {
                     let compile = |lz4: &[u8]| {
-                        let source = crate::decompress_asset_str(lz4);
+                        let source = mygo_base::decompress_asset_str(lz4);
                         compile_factory(&ctx, &source).map_err(|e| describe(&ctx, e))
                     };
                     Ok(Self {
@@ -109,18 +112,27 @@ impl Scripts {
     }
 }
 
-struct Worker {
-    sender: mpsc::UnboundedSender<Job>,
+struct Job<H: Host> {
+    _permit: H::Permit,
+    code: String,
+    cancel: CancellationToken,
+    host: H,
+    executor: Handle,
+    done: oneshot::Sender<Outcome<H::Blob>>,
+}
+
+struct Worker<H: Host> {
+    sender: mpsc::UnboundedSender<Job<H>>,
     active: Arc<AtomicUsize>,
 }
 
-pub struct Pool {
-    workers: Vec<Worker>,
+pub struct Pool<H: Host> {
+    workers: Vec<Worker<H>>,
     next: AtomicUsize,
     stop: CancellationToken,
 }
 
-impl Pool {
+impl<H: Host> Pool<H> {
     pub fn new(threads: usize) -> io::Result<Self> {
         if threads == 0 {
             return Err(io::Error::new(
@@ -160,7 +172,22 @@ impl Pool {
         Ok(pool)
     }
 
-    pub fn submit(&self, job: Job) -> Result<(), String> {
+    pub fn submit(
+        &self,
+        permit: H::Permit,
+        host: H,
+        code: String,
+        cancel: CancellationToken,
+        done: oneshot::Sender<Outcome<H::Blob>>,
+    ) -> Result<(), String> {
+        let job = Job {
+            _permit: permit,
+            code,
+            cancel,
+            host,
+            executor: Handle::current(),
+            done,
+        };
         let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         let worker = self.workers[start..]
             .iter()
@@ -180,7 +207,7 @@ impl Pool {
     }
 }
 
-impl Drop for Pool {
+impl<H: Host> Drop for Pool<H> {
     fn drop(&mut self) {
         self.stop.cancel();
     }
@@ -193,17 +220,18 @@ type Callback = Persistent<Function<'static>>;
 type Resolvers = RefCell<HashMap<Id, (Callback, Callback, Option<Callback>)>>;
 type UnhandledRejections = Rc<RefCell<Vec<(Persistent<Value<'static>>, String)>>>;
 
-struct Scope {
+struct Scope<H: Host> {
     scripts: &'static Scripts,
-    host: Host,
+    host: Arc<H>,
+    executor: Handle,
     cancel: CancellationToken,
     stop: CancellationToken,
     accepting: Cell<bool>,
     jobs: RefCell<JoinSet<HostResult>>,
-    output: RefCell<Blocks>,
+    output: RefCell<Blocks<H::Blob>>,
 }
 
-impl Scope {
+impl<H: Host> Scope<H> {
     fn stopped(&self) -> bool {
         self.cancel.is_cancelled() || self.stop.is_cancelled()
     }
@@ -227,7 +255,7 @@ impl Scope {
         resolvers: &Weak<Resolvers>,
         permit: Option<SemaphorePermit<'static>>,
         text_delivery: Option<Function<'js>>,
-        future: impl Future<Output = Result<Reply, HostError>> + Send + 'static,
+        request: Request<H::Blob>,
     ) -> JsResult<Promise<'js>> {
         // Reading JavaScript arguments may have reentered another host binding.
         self.admit(ctx)?;
@@ -235,17 +263,10 @@ impl Scope {
             .upgrade()
             .ok_or_else(|| Exception::throw_message(ctx, "codemode task closed"))?;
         let (promise, yes, no) = Promise::new(ctx)?;
-        let delegation = self.host.delegation.clone();
-        let app = self.host.cap.app.clone();
+        let host = self.host.clone();
         let task = self.jobs.borrow_mut().spawn_on(
-            async move {
-                let result = match crate::delegation::checked(&delegation, &app).await {
-                    Ok(ctx) => crate::delegation::scope(std::sync::Arc::new(ctx), future).await,
-                    Err(e) => Err(HostError::coded("EACCES", e.1)),
-                };
-                (result, permit)
-            },
-            &self.host.executor,
+            async move { (host.call(request).await, permit) },
+            &self.executor,
         );
         resolvers.borrow_mut().insert(
             task.id(),
@@ -259,20 +280,18 @@ impl Scope {
     }
 }
 
-async fn run(job: Job, stop: CancellationToken) {
+async fn run<H: Host>(job: Job<H>, stop: CancellationToken) {
     let scripts = match Scripts::get() {
         Ok(scripts) => scripts,
         Err(err) => {
-            let _ = job.done.send(Outcome {
-                error: Some(err.to_string()),
-                output: Blocks::default(),
-            });
+            let _ = job.done.send(Outcome::failed(err.to_string()));
             return;
         }
     };
     let scope = Rc::new(Scope {
         scripts,
-        host: job.host,
+        host: Arc::new(job.host),
+        executor: job.executor,
         cancel: job.cancel,
         stop,
         accepting: Cell::new(true),
@@ -285,13 +304,7 @@ async fn run(job: Job, stop: CancellationToken) {
     let mut jobs = scope.jobs.take();
     while jobs.join_next().await.is_some() {}
     let mut output = scope.output.take();
-    let console = scope
-        .host
-        .cap
-        .live
-        .lock()
-        .unwrap()
-        .console_output(error.is_some());
+    let console = scope.host.console_output(error.is_some());
     if let Some(logs) = console {
         if let Some(err) = &mut error {
             err.push_str("\n\nConsole output:\n");
@@ -316,7 +329,7 @@ async fn run(job: Job, stop: CancellationToken) {
     let _ = job.done.send(Outcome { error, output });
 }
 
-async fn drive(scope: &Rc<Scope>, code: &str) -> Result<(), String> {
+async fn drive<H: Host>(scope: &Rc<Scope<H>>, code: &str) -> Result<(), String> {
     if scope.stopped() {
         return Err("codemode task cancelled".into());
     }
@@ -386,8 +399,8 @@ async fn drive(scope: &Rc<Scope>, code: &str) -> Result<(), String> {
     outcome
 }
 
-async fn drive_in_context(
-    scope: &Rc<Scope>,
+async fn drive_in_context<H: Host>(
+    scope: &Rc<Scope<H>>,
     code: &str,
     rt: &AsyncRuntime,
     context: &AsyncContext,
@@ -446,8 +459,7 @@ async fn drive_in_context(
     loop {
         if last_mem_sample.elapsed() >= std::time::Duration::from_millis(250) {
             let usage = rt.memory_usage().await;
-            let mut live = scope.host.cap.live.lock().unwrap();
-            live.js_memory = Some(super::live::JsMemorySnapshot {
+            scope.host.memory_usage(JsMemorySnapshot {
                 malloc_size: usage.malloc_size,
                 malloc_limit: usage.malloc_limit,
                 memory_used_size: usage.memory_used_size,
@@ -529,8 +541,8 @@ async fn drive_in_context(
     }
 }
 
-async fn flush_unhandled_rejections(
-    scope: &Rc<Scope>,
+async fn flush_unhandled_rejections<H: Host>(
+    scope: &Rc<Scope<H>>,
     context: &AsyncContext,
     root: &Persistent<Promise<'static>>,
     unhandled: &UnhandledRejections,
@@ -557,10 +569,9 @@ async fn flush_unhandled_rejections(
         })
         .await;
     if !messages.is_empty() {
-        let mut live = scope.host.cap.live.lock().unwrap();
         for msg in messages {
             let line = format!("warn: Unhandled promise rejection: {msg}");
-            live.log(Some(line.as_bytes()));
+            scope.host.log(Some(line.as_bytes()));
         }
     }
 }
