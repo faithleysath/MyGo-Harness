@@ -1735,7 +1735,6 @@ dependencies = [
 name = "mygo-harness"
 version = "0.2.1"
 dependencies = [
- "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "blake3",
@@ -1748,6 +1747,7 @@ dependencies = [
  "mygo-build-tools",
  "mygo-events",
  "mygo-host",
+ "mygo-mcp",
  "mygo-model",
  "mygo-netpath",
  "mygo-sandbox",
@@ -1788,6 +1788,30 @@ dependencies = [
  "tokio-util",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mygo-mcp"
+version = "0.2.1"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "blake3",
+ "form_urlencoded",
+ "futures-util",
+ "getrandom 0.4.3",
+ "mygo-base",
+ "mygo-host",
+ "mygo-state",
+ "mygo-tools",
+ "mygo-trust",
+ "mygo-types",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

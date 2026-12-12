@@ -3,21 +3,13 @@ use super::{
     client::{KNOWN_VERSIONS, McpError},
     connect,
 };
-use crate::http::ApiResult;
-use crate::{App, Json, id::McpServerId};
-use axum::{
-    Router,
-    extract::{Path, State},
-    routing::post,
-};
+use crate::Mcp;
+use mygo_state::store::{Error, Result, delegation};
+use mygo_types::id::McpServerId;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
-
-pub(crate) fn routes() -> Router<App> {
-    Router::new().route("/mcp/servers/{id}/test", post(test_server))
-}
 
 #[derive(Serialize)]
 struct ListSummary {
@@ -27,7 +19,7 @@ struct ListSummary {
 }
 
 #[derive(Serialize)]
-struct Probe {
+pub struct Probe {
     id: McpServerId,
     revision: i64,
     ok: bool,
@@ -95,18 +87,15 @@ fn list_error(error: McpError) -> String {
     "MCP catalog request failed; check the connection and server capabilities".into()
 }
 
-async fn test_server(
-    State(app): State<App>,
-    Path(id): Path<McpServerId>,
-) -> ApiResult<Json<Probe>> {
-    crate::delegation::current()?.require_cap(mygo_tools::CapPrimitive::Mcp)?;
-    let endpoint = app.db.mcp_probe_endpoint(id).await?;
-    super::require_endpoint(&app, &endpoint).await?;
-    app.db.clear_mcp_failure(id).await?;
+pub async fn probe(mcp: &Mcp, id: McpServerId) -> Result<Probe> {
+    delegation::current()?.require_cap(mygo_tools::CapPrimitive::Mcp)?;
+    let endpoint = mcp.db.mcp_probe_endpoint(id).await?;
+    super::require_access(mcp, Some(&endpoint.transport)).await?;
+    mcp.db.clear_mcp_failure(id).await?;
     let endpoint_revision = endpoint.revision;
-    let _permit = app.mcp_probes.try_acquire().map_err(|_| {
-        crate::Error::new(
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
+    let _permit = mcp.probes.try_acquire().map_err(|_| {
+        Error::new(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
             "MCP probe concurrency limit reached".into(),
         )
     })?;
@@ -125,9 +114,9 @@ async fn test_server(
     let mut client = None;
     let result = tokio::select! {
         biased;
-        _ = app.stopping.cancelled() => Err("MCP probe interrupted by shutdown".into()),
+        _ = mcp.stopping.cancelled() => Err("MCP probe interrupted by shutdown".into()),
         result = timeout(duration, async {
-            let client = client.insert(connect(&app, endpoint).await?);
+            let client = client.insert(connect(mcp, endpoint).await?);
             probe.list(client).await
         }) => result.unwrap_or_else(|_| Err("MCP probe timed out".into())),
     };
@@ -140,7 +129,7 @@ async fn test_server(
         Err(error) => {
             if probe.stage == "handshake" {
                 let reason = error.clone();
-                let _ = app
+                let _ = mcp
                     .db
                     .record_mcp_failure(id, endpoint_revision, reason)
                     .await;
@@ -151,5 +140,5 @@ async fn test_server(
     if let Some(client) = client {
         client.close(Duration::from_secs(1)).await;
     }
-    Ok(Json(probe))
+    Ok(probe)
 }

@@ -619,6 +619,7 @@ impl HttpTransport {
 
 impl Client {
     pub(super) async fn connect_http(
+        version: &str,
         http: oauth::HttpClient,
         url: String,
         headers: HashMap<HeaderName, HeaderValue>,
@@ -637,18 +638,20 @@ impl Client {
             }),
             runtime: Handle::current(),
         });
-        Self::handshake(transport, cache_epoch).await
+        Self::handshake(version, transport, cache_epoch).await
     }
 
     pub(super) async fn connect_stdio(
+        version: &str,
         spawned: super::stdio::SpawnedChild,
     ) -> Result<Self, McpError> {
         let cache_epoch = Arc::new(AtomicU64::new(0));
         let transport = Transport::Stdio(StdioTransport::start(spawned, cache_epoch.clone()));
-        Self::handshake(transport, cache_epoch).await
+        Self::handshake(version, transport, cache_epoch).await
     }
 
     async fn handshake(
+        version: &str,
         transport: Transport,
         cache_epoch: Arc<AtomicU64>,
     ) -> Result<Self, McpError> {
@@ -671,7 +674,7 @@ impl Client {
             "capabilities": {},
             "clientInfo": {
                 "name": "mygo-harness",
-                "version": crate::VERSION,
+                "version": version,
             }
         });
         let result = client.request("initialize", init_params).await?;

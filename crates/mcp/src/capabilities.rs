@@ -1,5 +1,5 @@
 use super::{Client, client::McpError, content};
-use crate::native_ops::Reply;
+use mygo_tools::Reply;
 use serde_json::{Map, Value, json};
 
 #[derive(Debug)]

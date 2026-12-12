@@ -551,7 +551,7 @@ impl CapServer {
             .map_err(|_| HostError::from("invalid origin id for mcp operation"))?;
 
         let (phase_tx, mut phase_rx) = mpsc::unbounded_channel::<&'static str>();
-        let fut = crate::mcp::execute(&self.app, bid, origin, method, args, |phase| {
+        let fut = mygo_mcp::execute(&self.app.mcp, bid, origin, method, args, |phase| {
             let _ = phase_tx.send(phase);
         });
         tokio::pin!(fut);

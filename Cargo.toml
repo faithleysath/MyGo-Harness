@@ -2,7 +2,7 @@
 members = [
     "crates/base", "crates/types", "crates/tools", "crates/events",
     "crates/netpath", "crates/trust", "crates/model", "crates/host",
-    "crates/sandbox", "crates/state", "crates/build-tools",
+    "crates/sandbox", "crates/state", "crates/mcp", "crates/build-tools",
 ]
 default-members = ["."]
 resolver = "3"
@@ -24,6 +24,7 @@ mygo-events = { path = "crates/events" }
 mygo-model = { path = "crates/model" }
 mygo-host = { path = "crates/host" }
 mygo-state = { path = "crates/state" }
+mygo-mcp = { path = "crates/mcp" }
 mygo-sandbox = { path = "crates/sandbox" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
@@ -84,7 +85,7 @@ mygo-trust.workspace = true
 mygo-model.workspace = true
 mygo-host.workspace = true
 mygo-sandbox.workspace = true
-aws-lc-rs.workspace = true
+mygo-mcp.workspace = true
 axum.workspace = true
 base64.workspace = true
 blake3.workspace = true

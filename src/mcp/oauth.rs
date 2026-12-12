@@ -1,29 +1,14 @@
-mod client;
-pub(crate) mod coord;
-mod flow;
-mod revoke;
-mod token;
-mod transport;
-pub(in crate::mcp) use client::header_has_bearer_challenge;
-pub(super) use transport::HttpClient;
-
-use crate::http::ApiResult;
-use crate::{App, Error, Json, Result, id::McpServerId};
+use crate::{App, Error, Json, Result, http::ApiResult, id::McpServerId};
 use axum::{
     Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, Uri, header},
     routing::{get, post},
 };
-use mygo_state::store::Db;
-use reqwest::Url;
-
-use mygo_state::store::mcp::oauth::{
-    Account, Binding, Config, LOGIN_TTL, Precheck, Status, decode, parse, validate_endpoint,
-};
-use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
-use tokio_util::sync::CancellationToken;
+use mygo_mcp::oauth::{self, CallbackListener, Login};
+use mygo_state::store::mcp::oauth::{LOGIN_TTL, Status};
+use serde::Deserialize;
+use std::time::Duration;
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
@@ -32,12 +17,6 @@ pub(super) fn routes() -> Router<App> {
         .route("/mcp/servers/{id}/oauth/callback", post(callback))
 }
 
-#[derive(Serialize)]
-struct Login {
-    authorization_url: String,
-    redirect_uri: String,
-    expires_at: u64,
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Callback {
@@ -48,11 +27,11 @@ async fn status(State(app): State<App>, Path(id): Path<McpServerId>) -> ApiResul
     Ok(Json(app.db.mcp_oauth_status(id).await?))
 }
 async fn login(State(app): State<App>, Path(id): Path<McpServerId>) -> ApiResult<Json<Login>> {
-    Ok(Json(flow::start(&app, id).await?))
-}
-
-pub(crate) async fn complete_local(db: &Db, id: McpServerId, url: &str) -> Result<()> {
-    flow::complete(db, id, url, None).await
+    let (login, listener) = oauth::start(&app.mcp, id).await?;
+    if let Some(listener) = listener {
+        serve_callback(&app, id, listener)?;
+    }
+    Ok(Json(login))
 }
 
 async fn callback(
@@ -60,90 +39,60 @@ async fn callback(
     Path(id): Path<McpServerId>,
     Json(body): Json<Callback>,
 ) -> ApiResult<StatusCode> {
-    if let Some(initiator_node_id) = flow::callback_initiator_node(&body.url)? {
-        let local_node_id = app.exec.presence().local_node_id();
-        if initiator_node_id != local_node_id {
-            let is_peer = app.db.mcp_callback_peer(initiator_node_id.clone()).await?;
-            if is_peer {
-                app.exec
-                    .forward_oauth_callback(&initiator_node_id, id, body.url)
-                    .await?;
-                return Ok(StatusCode::NO_CONTENT);
-            }
-        }
-    }
-    flow::complete(&app.db, id, &body.url, None).await?;
+    oauth::callback(&app.mcp, id, body.url).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn logout(State(app): State<App>, Path(id): Path<McpServerId>) -> ApiResult<StatusCode> {
-    // An accepted logout must finish revocation even if the HTTP caller disconnects.
-    app.workers
-        .clone()
-        .spawn(async move { revoke::logout(&app, id).await })
-        .await
-        .map_err(|_| {
-            Error::internal("OAuth logout interrupted; check the local login and remote grant")
-        })??;
+    oauth::logout(&app.mcp, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) struct CoordinatorRefreshOutcome {
-    pub status: crate::cluster::sync::OAuthRefreshStatus,
-    pub server: Option<mygo_state::cluster::ledger::McpServerWire>,
-    pub error: Option<String>,
-}
-
-pub(crate) async fn refresh_shared_as_coordinator(
-    db: &Db,
-    id: McpServerId,
-    generation: &str,
-    rejected_token_hash: Option<[u8; 32]>,
-) -> Result<CoordinatorRefreshOutcome> {
-    use crate::cluster::sync::OAuthRefreshStatus;
-    let gate = db.mcp_refresh_gate(generation).await?;
-    let _guard = gate.lock_owned().await;
-    let pre = db
-        .mcp_refresh_precheck(id, generation, rejected_token_hash)
-        .await?;
-    let status = match pre {
-        Precheck::Early { server, error } => {
-            return Ok(CoordinatorRefreshOutcome {
-                status: OAuthRefreshStatus::ReauthRequired,
-                server,
-                error: Some(error.into()),
-            });
-        }
-        Precheck::Proceed {
-            account,
-            binding,
-            endpoint,
-            reject_token,
-            needs_refresh,
-        } => {
-            if !needs_refresh {
-                OAuthRefreshStatus::UpToDate
-            } else {
-                if let Some(tok) = reject_token {
-                    account.reject(tok).await;
+fn serve_callback(app: &App, id: McpServerId, callback: CallbackListener) -> Result<()> {
+    let CallbackListener {
+        listener,
+        stop,
+        generation,
+    } = callback;
+    let host = listener.local_addr()?.to_string();
+    let db = app.db.clone();
+    let pending_generation = generation.clone();
+    let routes = Router::new().route(
+        "/callback",
+        get(move |headers: HeaderMap, uri: Uri| {
+            let (db, host, generation) = (db.clone(), host.clone(), pending_generation.clone());
+            async move {
+                // Accept only origin-form requests for this socket's exact loopback authority.
+                if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some(host.as_str())
+                    || uri.authority().is_some()
+                {
+                    return Err(Error::bad("invalid OAuth callback host").into());
                 }
-                let base = flow::discovery_base(&endpoint)?;
-                let oauth_http = client::OAuthHttp::new(&base).map_err(Error::internal)?;
-                match token::acquire_valid_token(&oauth_http, &binding, &account).await {
-                    Ok(_) => OAuthRefreshStatus::Refreshed,
-                    Err(token::TokenError::ReauthRequired) => OAuthRefreshStatus::ReauthRequired,
-                    Err(token::TokenError::Transient) => {
-                        return Err(Error::internal("MCP OAuth token refresh failed"));
-                    }
-                }
+                oauth::complete_local(&db, id, &format!("http://{host}{uri}"), Some(generation))
+                    .await?;
+                Ok::<_, crate::http::ApiError>((
+                    [
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::REFERRER_POLICY, "no-referrer"),
+                    ],
+                    "Authorization complete. You can close this window.",
+                ))
             }
-        }
-    };
-
-    let server = db.mcp_refresh_wire(id, None).await?;
-    Ok(CoordinatorRefreshOutcome {
-        status,
-        server,
-        error: None,
-    })
+        }),
+    );
+    let shutdown = app.stopping.clone();
+    let db = app.db.clone();
+    app.workers.spawn(async move {
+        let _ = axum::serve(listener, routes)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = shutdown.cancelled() => (),
+                    _ = stop.cancelled() => (),
+                    _ = tokio::time::sleep(Duration::from_secs(LOGIN_TTL.into())) => (),
+                }
+            })
+            .await;
+        let _ = db.finish_mcp_listener(id, generation).await;
+    });
+    Ok(())
 }

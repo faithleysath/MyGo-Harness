@@ -21,6 +21,7 @@ use crate::{
     events::Hub,
     id::{BranchId, McpServerId},
 };
+use mygo_mcp::oauth::{OAuthRefreshOutcome, OAuthRefreshStatus};
 use mygo_state::{
     cluster::ClusterSignal, cluster::gov::GovDelta, cluster::identity::MAX_PEX_PEERS,
     cluster::ledger::McpServerWire, store::Db,
@@ -28,6 +29,7 @@ use mygo_state::{
 use mygo_trust::identity::PeerInfo;
 
 mod blob;
+pub(super) mod oauth;
 mod reconcile;
 use mygo_state::cluster::sync::{
     MAX_CHUNK_BYTES,
@@ -104,13 +106,6 @@ enum RpcReq {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OAuthRefreshStatus {
-    Refreshed,
-    UpToDate,
-    ReauthRequired,
-}
-
 #[derive(Serialize, Deserialize)]
 enum RpcResp {
     GovDelta(GovDelta),
@@ -167,12 +162,6 @@ pub struct SyncSummary {
     pub graph_updated: bool,
 }
 
-pub(crate) struct OAuthRefreshOutcome {
-    pub status: OAuthRefreshStatus,
-    pub server: Option<McpServerWire>,
-    pub error: Option<String>,
-}
-
 enum InboundWork {
     Gov { mgen: i64, peer_id: String },
     Records { mgen: i64, peer_id: String },
@@ -223,7 +212,7 @@ pub struct PeerSyncStats {
 }
 
 pub struct SyncEngine {
-    pub(crate) local: Arc<crate::cluster::LocalNodePolicy>,
+    local: Arc<crate::cluster::LocalNodePolicy>,
     db: Db,
     streams: Hub,
     net: Arc<ClusterNet>,
@@ -308,19 +297,7 @@ impl SyncEngine {
         );
     }
 
-    pub(crate) fn db(&self) -> &Db {
-        &self.db
-    }
-
-    pub(crate) fn net(&self) -> &Arc<ClusterNet> {
-        &self.net
-    }
-
-    pub(crate) fn signal(&self) -> &Arc<ClusterSignal> {
-        &self.signal
-    }
-
-    pub(crate) fn mcp_lock(&self, server_id: McpServerId) -> Arc<AsyncMutex<()>> {
+    fn mcp_lock(&self, server_id: McpServerId) -> Arc<AsyncMutex<()>> {
         self.mcp_locks
             .get_or_insert_with(&server_id, || AsyncMutex::new(()))
     }
@@ -958,7 +935,7 @@ impl SyncEngine {
                         "peer lacks secrets permission for OAuth refresh",
                     ));
                 }
-                match crate::mcp::oauth::coord::handle_refresh_rpc(
+                match oauth::handle_refresh_rpc(
                     self,
                     (from_peer, conn_gen),
                     server_id,
@@ -1340,7 +1317,7 @@ impl SyncEngine {
         Ok(summary)
     }
 
-    pub(crate) async fn query_mcp_participants(&self, server_id: McpServerId) -> Vec<String> {
+    async fn query_mcp_participants(&self, server_id: McpServerId) -> Vec<String> {
         let online = self.net.online_peer_ids();
         let mgen = self.net.membership_gen();
         stream::iter(online).map(|peer| async move {
@@ -1350,16 +1327,11 @@ impl SyncEngine {
         }).buffer_unordered(4).filter_map(std::future::ready).collect().await
     }
 
-    pub(crate) async fn check_oauth_peer(
-        &self,
-        peer: &str,
-        mgen: i64,
-        id: McpServerId,
-    ) -> Result<()> {
+    async fn check_oauth_peer(&self, peer: &str, mgen: i64, id: McpServerId) -> Result<()> {
         self.db.check_oauth_peer(peer, mgen, id).await
     }
 
-    pub(crate) async fn send_oauth_refresh_rpc(
+    async fn send_oauth_refresh_rpc(
         &self,
         destination: (&str, i64),
         server_id: McpServerId,
@@ -1401,7 +1373,7 @@ impl SyncEngine {
         }
     }
 
-    pub(crate) async fn merge_mcp_wire(
+    async fn merge_mcp_wire(
         &self,
         peer: &str,
         server_id: McpServerId,
@@ -1416,7 +1388,7 @@ impl SyncEngine {
         Ok(changed)
     }
 
-    pub(crate) async fn sync_catalog_for_oauth(&self, mgen: i64, priority_peer: Option<&str>) {
+    async fn sync_catalog_for_oauth(&self, mgen: i64, priority_peer: Option<&str>) {
         if let Some(peer) = priority_peer
             && self.net.is_peer_online(peer)
         {

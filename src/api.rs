@@ -74,7 +74,7 @@ pub fn routes(app: App) -> Router {
         .merge(crate::cluster::api::routes())
         .merge(Domain::Catalog.protect(crate::catalog::routes()))
         .merge(Domain::Catalog.protect(crate::mcp::routes()))
-        .merge(crate::mcp::diagnostics::routes())
+        .route("/mcp/servers/{id}/test", post(crate::mcp::test_server))
         .merge(crate::observability::routes())
         .route(
             "/branches/{bid}/diagnostics",

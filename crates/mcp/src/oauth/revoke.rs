@@ -3,9 +3,10 @@ use super::{
     client::{ClientAuth, OAuthHttp},
     decode, flow, validate_endpoint,
 };
-use crate::{App, Error, Result, id::McpServerId};
-use axum::http::StatusCode;
 use mygo_state::store::mcp::oauth::{Grant, StoredCredentials};
+use mygo_state::store::{Db, Error, Result};
+use mygo_types::id::McpServerId;
+use reqwest::StatusCode;
 use reqwest::Url;
 use std::time::Duration;
 
@@ -64,8 +65,8 @@ async fn send_revocation(
     Ok(())
 }
 
-pub(super) async fn logout(app: &App, id: McpServerId) -> Result<()> {
-    let (generation, gate, timeout) = app.db.mcp_logout_gate(id).await?;
+pub(super) async fn logout(db: &Db, id: McpServerId) -> Result<()> {
+    let (generation, gate, timeout) = db.mcp_logout_gate(id).await?;
     // A refresh that already sent its request may rotate both tokens. Wait outside
     // SQLite for its save. On timeout the generation-guarded DELETE still wins.
     let guard = match gate {
@@ -73,7 +74,7 @@ pub(super) async fn logout(app: &App, id: McpServerId) -> Result<()> {
         None => None,
     };
     let refresh_in_flight = generation.is_some() && guard.is_none();
-    let grant = app.db.take_mcp_grant(id, generation, timeout).await?;
+    let grant = db.take_mcp_grant(id, generation, timeout).await?;
     drop(guard);
     remote(grant, refresh_in_flight).await
 }

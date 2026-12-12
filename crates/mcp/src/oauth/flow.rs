@@ -1,11 +1,7 @@
 use super::*;
-use axum::{
-    Router,
-    http::{HeaderMap, Uri, header},
-    routing::get,
-};
 use client::{OAuthHttp, build_authorization_url, find_bearer_challenge};
 use mygo_state::store::mcp::oauth::{LoginStart, PendingLogin, StoredCredentials, now_epoch_secs};
+use reqwest::header;
 use std::collections::BTreeMap;
 use tokio::net::TcpListener;
 
@@ -36,11 +32,11 @@ pub(super) fn callback_initiator_node(url: &str) -> Result<Option<String>> {
     Ok(state
         .split_once('.')
         .map(|(prefix, _)| prefix)
-        .filter(|prefix| !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .filter(|prefix| mygo_trust::crypto::is_valid_node_id(prefix))
         .map(str::to_owned))
 }
 
-pub(super) async fn start(app: &App, id: McpServerId) -> Result<Login> {
+pub async fn start(mcp: &Mcp, id: McpServerId) -> Result<(Login, Option<CallbackListener>)> {
     let mut nonce = [0_u8; 24];
     getrandom::fill(&mut nonce).map_err(|_| Error::internal("OAuth nonce unavailable"))?;
     let generation: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
@@ -49,11 +45,11 @@ pub(super) async fn start(app: &App, id: McpServerId) -> Result<Login> {
         server,
         timeout,
         local_node_id,
-    } = app.db.begin_mcp_login(id, generation).await?;
+    } = mcp.db.begin_mcp_login(id, generation).await?;
     tokio::time::timeout(
         timeout,
         prepare(
-            app,
+            &mcp.client,
             &account,
             &local_node_id,
             server.url,
@@ -66,19 +62,18 @@ pub(super) async fn start(app: &App, id: McpServerId) -> Result<Login> {
 }
 
 async fn prepare(
-    app: &App,
+    client: &reqwest::Client,
     account: &Account,
     local_node_id: &str,
     endpoint: String,
     config: Config,
     headers: BTreeMap<String, String>,
-) -> Result<Login> {
+) -> Result<(Login, Option<CallbackListener>)> {
     let base = discovery_base(&endpoint)?;
     let oauth_http = OAuthHttp::new(&base).map_err(Error::internal)?;
     let challenge = if !headers.is_empty() || parse(&endpoint)?.query().is_some() {
         // Forward configured headers only to the explicitly configured MCP endpoint.
-        let mut req = app
-            .client
+        let mut req = client
             .get(&endpoint)
             .header(header::ACCEPT, "application/json, text/event-stream");
         for (name, value) in &headers {
@@ -131,67 +126,22 @@ async fn prepare(
     account
         .save_pending_and_binding(&binding, &pending, listener_stop)
         .await?;
-    if let Some(listener) = listener {
-        serve_callback(app, account, listener, stop)?;
-    }
-    Ok(Login {
-        authorization_url,
-        redirect_uri,
-        expires_at,
-    })
-}
-
-fn serve_callback(
-    app: &App,
-    account: &Account,
-    listener: TcpListener,
-    stop: CancellationToken,
-) -> Result<()> {
-    let host = listener.local_addr()?.to_string();
-    let db = app.db.clone();
-    let id = account.id;
-    let generation = account.generation.clone();
-    let routes = Router::new().route(
-        "/callback",
-        get(move |headers: HeaderMap, uri: Uri| {
-            let (db, host, generation) = (db.clone(), host.clone(), generation.clone());
-            async move {
-                // Accept only origin-form requests for this socket's exact loopback authority.
-                if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some(host.as_str())
-                    || uri.authority().is_some()
-                {
-                    return Err(Error::bad("invalid OAuth callback host").into());
-                }
-                complete(&db, id, &format!("http://{host}{uri}"), Some(generation)).await?;
-                Ok::<_, crate::http::ApiError>((
-                    [
-                        (header::CACHE_CONTROL, "no-store"),
-                        (header::REFERRER_POLICY, "no-referrer"),
-                    ],
-                    "Authorization complete. You can close this window.",
-                ))
-            }
-        }),
-    );
-    let shutdown = app.stopping.clone();
-    let db = app.db.clone();
-    let generation = account.generation.clone();
-    app.workers.spawn(async move {
-        let _ = axum::serve(listener, routes)
-            .with_graceful_shutdown(async move {
-                tokio::select! {
-                    _ = shutdown.cancelled() => (),
-                    _ = stop.cancelled() => (),
-                    _ = tokio::time::sleep(Duration::from_secs(LOGIN_TTL.into())) => (),
-                }
-            })
-            .await;
-        let _ = db.finish_mcp_listener(id, generation).await;
+    let listener = listener.map(|listener| CallbackListener {
+        listener,
+        generation: account.generation.clone(),
+        stop,
     });
-    Ok(())
+    Ok((
+        Login {
+            authorization_url,
+            redirect_uri,
+            expires_at,
+        },
+        listener,
+    ))
 }
 
-pub(super) async fn complete(
+pub async fn complete_local(
     db: &Db,
     id: McpServerId,
     url: &str,

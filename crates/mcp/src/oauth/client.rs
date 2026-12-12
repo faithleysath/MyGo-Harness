@@ -1,8 +1,8 @@
 use super::{Binding, Error, Result, validate_endpoint};
-use crate::outbound::{AddressClass, is_disallowed_hostname};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use form_urlencoded::{Serializer, byte_serialize};
 use mygo_base::url_host::{is_loopback_host, literal_ip, normalize_host};
+use mygo_host::outbound::{AddressClass, is_disallowed_hostname};
 use mygo_state::store::mcp::oauth::{
     AuthorizationMetadata, PendingState, TokenResponse, now_epoch_secs,
 };
@@ -126,7 +126,7 @@ impl Resolve for MetadataResolver {
     }
 }
 
-pub(in crate::mcp) struct OAuthHttp {
+pub(super) struct OAuthHttp {
     http: Client,
     resolver: Arc<MetadataResolver>,
 }
@@ -1120,7 +1120,7 @@ pub(super) fn find_bearer_challenge(headers: &reqwest::header::HeaderMap) -> Opt
         .map(str::to_owned)
 }
 
-pub(in crate::mcp) fn header_has_bearer_challenge(headers: &reqwest::header::HeaderMap) -> bool {
+pub(crate) fn header_has_bearer_challenge(headers: &reqwest::header::HeaderMap) -> bool {
     find_bearer_challenge(headers).is_some()
 }
 

@@ -125,7 +125,7 @@ use crate::service;
 use crate::socket;
 use crate::{
     DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, DaemonOptions, api, catalog, cluster, codemode, docs,
-    events, mcp, observability, system, update, utc, webui,
+    events, observability, system, update, utc, webui,
 };
 use mygo_state::{store, store::Db};
 use std::{fmt, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
@@ -223,8 +223,7 @@ pub(crate) struct App {
     pub(crate) codemode: Arc<codemode::Engine>,
     pub(crate) native: Arc<crate::native_ops::Environment>,
     pub(crate) client: reqwest::Client,
-    pub(crate) mcp_clients: Arc<mcp::ClientCells>,
-    pub(crate) mcp_probes: Arc<tokio::sync::Semaphore>,
+    pub(crate) mcp: Arc<mygo_mcp::Mcp>,
     pub(crate) discovery: Arc<catalog::Discovery>,
     pub(crate) system: Arc<system::SystemState>,
     pub(crate) streams: events::Hub,
@@ -250,7 +249,7 @@ impl App {
                 tracing::warn!("shutdown deadline reached with unfinished work");
             }
         }
-        stopped.and(crate::mcp::close(self).await)
+        stopped.and(mygo_mcp::close(&self.mcp).await)
     }
 }
 fn run(
@@ -432,12 +431,25 @@ async fn start_daemon_components(
             workers.clone(),
         );
         cluster.net.attach_exec_plane(Arc::downgrade(&exec));
+        let native = Arc::new(crate::native_ops::Environment::new(make_client()?));
+        let mcp = mygo_mcp::Mcp::new(
+            db.clone(),
+            client.clone(),
+            exec.clone(),
+            workers.clone(),
+            stopping.clone(),
+            mygo_mcp::Settings {
+                node_id: cluster.local.node_id.clone(),
+                ceiling: cluster.local.ceiling.clone(),
+                home_dir: native.home_dir().map(Path::to_path_buf),
+                version: crate::VERSION,
+            },
+        );
         let mut app = App {
             internal_router: std::sync::Weak::new(),
             codemode: Arc::new(codemode::Engine::new(threads)?),
-            native: Arc::new(crate::native_ops::Environment::new(make_client()?)),
-            mcp_clients: Arc::default(),
-            mcp_probes: Arc::new(tokio::sync::Semaphore::new(4)),
+            native,
+            mcp: Arc::new(mcp),
             discovery: Arc::default(),
             system: Arc::default(),
             db,
@@ -462,7 +474,7 @@ async fn start_daemon_components(
     };
     let (app, routes, _internal_router, _cap_server, _exec_server) = app;
     app.workers
-        .spawn(mcp::reap_idle(app.db.clone(), app.stopping.clone()));
+        .spawn(mygo_mcp::reap_idle(app.db.clone(), app.stopping.clone()));
     app.workers.spawn(maintenance::reap_orphan_blobs(
         app.db.clone(),
         app.stopping.clone(),

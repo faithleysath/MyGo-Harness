@@ -1,8 +1,7 @@
 use super::client::OAuthHttp;
 use super::token::TokenError;
 use super::*;
-use crate::cluster::Cluster;
-use crate::mcp::client::McpError;
+use crate::client::McpError;
 use mygo_state::store::mcp::oauth::{self, needs_refresh};
 use tokio_util::task::TaskTracker;
 
@@ -12,26 +11,19 @@ struct Authorization {
     binding: Binding,
     account: Account,
     gate: Arc<tokio::sync::Mutex<()>>,
-    cluster: Arc<Cluster>,
+    coordinator: Arc<dyn Coordinator>,
     workers: TaskTracker,
 }
 
 #[derive(Clone)]
-pub(in crate::mcp) struct HttpClient {
-    pub(in crate::mcp) http: reqwest::Client,
+pub(crate) struct HttpClient {
+    pub(crate) http: reqwest::Client,
     authorization: Option<Arc<Authorization>>,
 }
 
 impl HttpClient {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "OAuth HTTP client constructor takes client, DB, cluster, server identity, and transport config explicitly"
-    )]
-    pub(in crate::mcp) async fn new(
-        http: reqwest::Client,
-        db: Db,
-        cluster: Arc<Cluster>,
-        workers: TaskTracker,
+    pub(crate) async fn new(
+        mcp: &Mcp,
         id: McpServerId,
         revision: i64,
         oauth_enabled: bool,
@@ -43,7 +35,8 @@ impl HttpClient {
                 binding,
                 endpoint,
                 gate,
-            } = db
+            } = mcp
+                .db
                 .mcp_authorization(id, revision, allow_disabled)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -55,19 +48,19 @@ impl HttpClient {
                 binding,
                 account,
                 gate,
-                cluster,
-                workers,
+                coordinator: mcp.coordinator.clone(),
+                workers: mcp.workers.clone(),
             }))
         } else {
             None
         };
         Ok(Self {
-            http,
+            http: mcp.client.clone(),
             authorization,
         })
     }
 
-    pub(in crate::mcp) async fn acquire_token(
+    pub(crate) async fn acquire_token(
         &self,
         uri: &str,
     ) -> std::result::Result<Option<String>, McpError> {
@@ -84,21 +77,18 @@ impl HttpClient {
                 .then_some(creds.token_response.as_ref())
                 .flatten()
                 .map(|tr| *blake3::hash(tr.access_token.as_bytes()).as_bytes());
-            match super::coord::coordinate_refresh(
-                &auth.cluster.sync,
-                auth.account.id,
-                &auth.account.generation,
-                rejected_hash,
-            )
-            .await
+            match auth
+                .coordinator
+                .coordinate_refresh(auth.account.id, &auth.account.generation, rejected_hash)
+                .await
             {
-                Ok(super::coord::RefreshCoordination::Delegated {
+                Ok(RefreshCoordination::Delegated {
                     reauth_required: true,
                 })
                 | Err(_) => return Err(McpError::AuthRequired),
                 Ok(
-                    super::coord::RefreshCoordination::PendingConfirmation
-                    | super::coord::RefreshCoordination::Delegated {
+                    RefreshCoordination::PendingConfirmation
+                    | RefreshCoordination::Delegated {
                         reauth_required: false,
                     },
                 ) => {
@@ -112,7 +102,7 @@ impl HttpClient {
                     // explicitly returned control via RefreshCoordination::Local (P1 #5).
                     return Err(McpError::TransportClosed);
                 }
-                Ok(super::coord::RefreshCoordination::Local) => {}
+                Ok(RefreshCoordination::Local) => {}
             }
         }
         // Queued requests recheck expiry after the previous refresh commits. Once token
@@ -140,14 +130,14 @@ impl HttpClient {
         Ok(Some(token))
     }
 
-    pub(in crate::mcp) fn attach_bearer(
+    pub(crate) fn attach_bearer(
         headers: &mut reqwest::header::HeaderMap,
         token: &str,
     ) -> std::result::Result<(), McpError> {
         client::attach_bearer(headers, token).map_err(|()| McpError::InvalidResponse)
     }
 
-    pub(in crate::mcp) async fn on_unauthorized(&self, token: Option<String>) {
+    pub(crate) async fn on_unauthorized(&self, token: Option<String>) {
         if let (Some(auth), Some(token)) = (&self.authorization, token) {
             auth.account.reject(token).await;
         }

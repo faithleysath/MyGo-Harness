@@ -374,12 +374,18 @@ impl ExecServer {
                         .await;
                 }
                 ExecReq::OAuthCallback { server_id, url } => {
-                    if !peer_acl.data.secrets_write || !self_acl.data.secrets_write {
-                        Self::send_err(&mut send, 403, "peer lacks secrets_write permission").await;
-                        return;
+                    let res = async {
+                        self.app
+                            .db
+                            .check_oauth_peer(
+                                &from_peer,
+                                self.app.cluster.net.membership_gen(),
+                                server_id,
+                            )
+                            .await?;
+                        mygo_mcp::oauth::complete_local(&self.app.db, server_id, &url, None).await
                     }
-                    let res =
-                        crate::mcp::oauth::complete_local(&self.app.db, server_id, &url).await;
+                    .await;
                     Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
                 }
             }

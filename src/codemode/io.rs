@@ -179,7 +179,7 @@ pub(crate) async fn execute_local_mcp_cancellable(
         _ = host.cancel.cancelled() => Err("cancelled".into()),
         result = async {
             let call = McpGuard::start(&host.live, node_name, op, &args);
-            crate::mcp::execute(&host.app, host.bid, host.origin, op, args, |phase| {
+            mygo_mcp::execute(&host.app.mcp, host.bid, host.origin, op, args, |phase| {
                 call.set_phase(phase);
             })
             .await
