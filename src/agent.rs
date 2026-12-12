@@ -3,7 +3,7 @@ mod execution;
 use crate::{
     App, Error, Json, Query, Result,
     id::{BranchId, HistoryId},
-    store::{Branch, BranchStatus, RunAnchor, StartRun, Store, branch},
+    store::{Branch, RunAnchor, StartRun, WakeDispatch},
 };
 use axum::{
     body::Bytes,
@@ -103,7 +103,12 @@ pub async fn start(
 }
 
 impl App {
-    pub fn wake(&self, bid: BranchId, ticket: HistoryId) {
+    pub(crate) fn wake_dispatch(&self) -> WakeDispatch {
+        let app = self.clone();
+        Arc::new(move |bid, ticket| app.wake(bid, ticket))
+    }
+
+    fn wake(&self, bid: BranchId, ticket: HistoryId) {
         let app = self.clone();
         self.workers.spawn(crate::delegation::inherit(async move {
             loop {
@@ -215,41 +220,4 @@ pub async fn pause(
         .pause_run(&app, bid, matches!(q.mode, PauseMode::Hard))
         .await
         .map(Json)
-}
-
-impl App {
-    pub async fn pause_local(&self, bid: BranchId, hard: bool) -> Result<Branch> {
-        self.db
-            .call(move |s| {
-                let current = branch(&s.conn, bid)?;
-                if current.status != BranchStatus::Paused {
-                    request_pause(s, bid, hard, "paused by user")?;
-                } else if hard {
-                    crate::codemode::stop_branch(s, bid);
-                    s.refresh_local_presence(bid);
-                }
-                Ok(s.branch_view(branch(&s.conn, bid)?))
-            })
-            .await
-    }
-}
-pub(crate) fn request_pause(s: &mut Store, bid: BranchId, hard: bool, reason: &str) -> Result<()> {
-    s.runtime.clear_wake(bid, None);
-    if let Some(control) = s.runtime.run(bid).cloned() {
-        if !control.soft.is_cancelled() {
-            s.status(bid, "pausing", reason)?;
-            control.soft.cancel();
-        }
-        if hard {
-            control.hard.cancel();
-            crate::codemode::stop_branch(s, bid);
-        }
-    } else {
-        s.status(bid, "paused", reason)?;
-        if hard {
-            crate::codemode::stop_branch(s, bid);
-        }
-    }
-    s.wake_waiters(bid);
-    Ok(())
 }

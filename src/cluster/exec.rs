@@ -8,9 +8,8 @@ use tokio::sync::Semaphore;
 use crate::{
     Error, Result,
     cluster::net::{FrameReadErr as ReadExecErr, read_json_frame, write_json_frame},
-    codemode,
     id::{BranchId, EntryId, InboxId, McpServerId, MessageId},
-    store::{Branch, BranchStatus, Db, branch},
+    store::{Branch, BranchStatus},
 };
 
 mod plane;
@@ -208,40 +207,4 @@ fn decode_remote_branch(resp: ExecResp, op: &str) -> Result<Branch> {
             .map_err(|e| Error::internal(format!("invalid remote {op} reply: {e}"))),
         _ => Err(Error::internal(format!("unexpected remote {op} response"))),
     }
-}
-
-async fn db_list_tasks(db: &Db, bid: BranchId, include_output: bool) -> Result<Value> {
-    db.call(move |s| {
-        branch(&s.conn, bid)?;
-        Ok(codemode::branch_tasks_snapshot(s, bid, include_output))
-    })
-    .await
-}
-
-async fn db_get_task(db: &Db, bid: BranchId, tid: &str) -> Result<Value> {
-    let id = MessageId::from_task_id(tid).map_err(Error::bad)?;
-    db.call(move |s| {
-        branch(&s.conn, bid)?;
-        codemode::get_task_status(s, bid, id)?.ok_or_else(|| {
-            Error::new(
-                axum::http::StatusCode::NOT_FOUND,
-                "unknown codemode task in this branch".into(),
-            )
-        })
-    })
-    .await
-}
-
-async fn db_kill_task(db: &Db, bid: BranchId, tid: &str) -> Result<Value> {
-    let id = MessageId::from_task_id(tid).map_err(Error::bad)?;
-    db.call(move |s| {
-        branch(&s.conn, bid)?;
-        codemode::stop_task(s, bid, id).ok_or_else(|| {
-            Error::new(
-                axum::http::StatusCode::NOT_FOUND,
-                "task is not active".into(),
-            )
-        })
-    })
-    .await
 }

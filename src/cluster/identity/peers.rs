@@ -310,10 +310,10 @@ pub fn resolve_node_target(
 
 pub fn list_cluster_nodes(
     conn: &Connection,
-    cluster: &crate::cluster::Cluster,
+    ceiling: &LocalCapCeiling,
+    online: &[String],
 ) -> Result<Vec<serde_json::Value>> {
     let local = load_local_node(conn)?;
-    let ceiling = &cluster.local.ceiling;
     let self_acl = gov::self_effective_acl(conn, ceiling)?;
     let self_preset =
         gov::load_gov_node(conn, &local.node_id)?.map_or(AclPreset::Admin, |n| n.preset);
@@ -352,7 +352,7 @@ pub fn list_cluster_nodes(
         if !g.is_active() {
             continue;
         }
-        let online = cluster.net.is_peer_online(&peer.node_id);
+        let online = online.binary_search(&peer.node_id).is_ok();
         let caps = gov::effective_remote_capabilities(
             &self_acl,
             &g.acl,

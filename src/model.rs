@@ -49,7 +49,7 @@ pub struct Output {
     pub final_output_index: Option<u32>,
     pub tools: bool,
     pub tasks: JoinSet<Result<()>>,
-    pub deferred_waits: Vec<(crate::codemode::Call, String)>,
+    pub deferred_waits: Vec<(crate::store::tasks::Call, String)>,
     pub current_head: Option<MessageId>,
 }
 
@@ -92,8 +92,6 @@ impl From<StreamError> for Failure {
         }
     }
 }
-
-const TRUNCATED_TOOL_ERROR: &str = "Tool call arguments were truncated by max_output_tokens before completion and were NOT executed. Split the script or reduce output size and retry.";
 
 struct DeltaBatcher<'a> {
     streams: &'a crate::events::Hub,

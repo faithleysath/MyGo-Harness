@@ -2,7 +2,8 @@ mod js_runtime;
 mod output;
 mod vm;
 
-pub use output::{Blocks, OutputBlob, Part, Parts};
+use mygo_tools::output::OutputBlob;
+pub use output::Blocks;
 pub use vm::{Pool, io_slots_stats};
 
 use mygo_tools::{HostError, JsMemorySnapshot, Reply};

@@ -8,6 +8,7 @@ pub(crate) use execution::{CallOutcome, CommitStep, DeferredReport, StepOutcome}
 mod history;
 mod inbox;
 mod sentinel;
+pub(crate) mod tasks;
 mod tools;
 pub(crate) use counts::logical_counts;
 mod workspace;
@@ -288,12 +289,14 @@ impl Db {
     }
 }
 
-pub(crate) enum WakeSource {
+pub(crate) type WakeDispatch = Arc<dyn Fn(BranchId, HistoryId) + Send + Sync>;
+
+enum WakeSource {
     Inbox,
     Task,
 }
 
-pub struct PendingWake {
+struct PendingWake {
     pub ticket: HistoryId,
     pub again: bool,
 }
@@ -437,7 +440,7 @@ impl Db {
                  WHERE local_status='paused'",
                 [],
             )?;
-            crate::codemode::ledger::recover(&mut db_tx)?;
+            tasks::recover(&mut db_tx)?;
         }
         advance_commit_seq(&tx, before)?;
         let (mark_epoch, startup_mark) = sentinel::advance_mark_in_tx(&tx, mark_floor)?;
@@ -693,12 +696,12 @@ impl Store {
     pub fn is_local_busy(&self, bid: BranchId) -> bool {
         self.runtime.active.contains_key(&bid)
             || self.runtime.pending_wakes.contains_key(&bid)
-            || crate::codemode::has_branch_tasks(self, bid)
+            || self.task_count(bid) != 0
     }
 
-    pub(crate) fn register_wake(
+    fn register_wake(
         &mut self,
-        app: &crate::App,
+        dispatch: &WakeDispatch,
         bid: BranchId,
         ticket: HistoryId,
         source: WakeSource,
@@ -721,7 +724,7 @@ impl Store {
                 if matches!(source, WakeSource::Task) {
                     self.refresh_local_presence(bid);
                 }
-                app.wake(bid, ticket);
+                dispatch(bid, ticket);
             }
         }
     }
@@ -752,13 +755,13 @@ impl Store {
         }
     }
 
-    pub fn bump_run_gen(&mut self, bid: BranchId) -> u64 {
+    fn bump_run_gen(&mut self, bid: BranchId) -> u64 {
         let next = self.runtime.branch_run_gen.get(&bid).copied().unwrap_or(0) + 1;
         self.runtime.branch_run_gen.insert(bid, next);
         next
     }
 
-    pub fn bump_reset_gen(&mut self, bid: BranchId) -> u64 {
+    fn bump_reset_gen(&mut self, bid: BranchId) -> u64 {
         let next = self
             .runtime
             .branch_reset_gen
@@ -770,7 +773,7 @@ impl Store {
         next
     }
 
-    pub fn reset_gen(&self, bid: BranchId) -> u64 {
+    fn reset_gen(&self, bid: BranchId) -> u64 {
         self.runtime
             .branch_reset_gen
             .get(&bid)
@@ -1060,7 +1063,7 @@ impl Store {
     pub fn force_refresh_local_presence(&self, bid: BranchId) {
         let active =
             self.runtime.active.contains_key(&bid) || self.runtime.pending_wakes.contains_key(&bid);
-        let active_tasks = crate::codemode::count_branch_tasks(self, bid);
+        let active_tasks = self.task_count(bid);
         if !active && active_tasks == 0 {
             self.presence.set_local(bid, None);
             return;
@@ -1092,7 +1095,7 @@ impl Store {
         }
         let active =
             self.runtime.active.contains_key(&bid) || self.runtime.pending_wakes.contains_key(&bid);
-        let active_tasks = crate::codemode::count_branch_tasks(self, bid);
+        let active_tasks = self.task_count(bid);
         if !active && active_tasks == 0 {
             self.presence.set_local(bid, None);
             return;

@@ -1,131 +1,12 @@
-use mygo_tools::limits::BODY_LIMIT;
-use std::sync::{Arc, Mutex};
-
-use serde::Serialize;
-use serde_json::{Value, json};
-
 use super::{Host, HostError, Reply};
 use crate::{
-    graph::Observation,
     id::{EntryId, RevisionId, SnapshotId},
-    resources,
-    store::{DbTx, Store},
+    store::tasks::TaskWrite,
     vfs,
 };
-
-// Only a successfully committed delivery acknowledges these reads. Reads from other
-// concurrent host calls can arrive during the transaction and belong to a later delivery.
-#[derive(Clone)]
-pub(super) struct Observations {
-    state: Arc<Mutex<PendingReads>>,
-    budget: Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for Observations {
-    fn default() -> Self {
-        Self {
-            state: Arc::default(),
-            budget: Arc::new(tokio::sync::Semaphore::new(256 * 1024)),
-        }
-    }
-}
-
-#[derive(Default)]
-struct PendingReads {
-    generation: u64,
-    entries: Vec<(u64, ReservedRead)>,
-}
-
-struct ReservedRead {
-    fact: Observation,
-    _budget: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl Observations {
-    fn reserve(&self, fact: Observation) -> Result<ReservedRead, HostError> {
-        // A minimum charge bounds the number of small observations as well.
-        let bytes = serde_json::to_vec(&fact)
-            .map_err(|e| HostError::coded("EIO", e.to_string()))?
-            .len()
-            .max(1024);
-        let budget = u32::try_from(bytes)
-            .ok()
-            .and_then(|n| self.budget.clone().try_acquire_many_owned(n).ok())
-            .ok_or_else(|| {
-                HostError::coded(
-                    "E2BIG",
-                    "resource observations exceed the task delivery budget",
-                )
-            })?;
-        Ok(ReservedRead {
-            fact,
-            _budget: budget,
-        })
-    }
-
-    fn record(&self, read: ReservedRead) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(i) = state.entries.iter().position(|(_, old)| {
-            old.fact.target_kind == read.fact.target_kind
-                && old.fact.target_id == read.fact.target_id
-        }) {
-            state.entries.swap_remove(i);
-        }
-        state.generation += 1;
-        let generation = state.generation;
-        state.entries.push((generation, read));
-    }
-
-    fn reserve_file(
-        &self,
-        info: &vfs::VfsEntryInfo,
-        revision: Option<RevisionId>,
-    ) -> Result<Option<ReservedRead>, HostError> {
-        info.entry_id
-            .zip(revision)
-            .map(|(id, rev)| {
-                self.reserve(resources::file_read_observation(
-                    id,
-                    rev,
-                    &info.heads,
-                    info.heads_truncated,
-                ))
-            })
-            .transpose()
-    }
-
-    fn file(&self, info: &vfs::VfsEntryInfo) -> Result<(), HostError> {
-        if let Some(read) = self.reserve_file(info, info.revision_id)? {
-            self.record(read);
-        }
-        Ok(())
-    }
-
-    pub(super) fn deliver<T>(
-        &self,
-        store: &mut Store,
-        write: impl FnOnce(&mut DbTx<'_>, &[Observation]) -> crate::Result<T>,
-    ) -> crate::Result<T> {
-        let (through, facts) = {
-            let state = self.state.lock().unwrap();
-            (
-                state.generation,
-                state
-                    .entries
-                    .iter()
-                    .map(|(_, read)| read.fact.clone())
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let result = store.transaction(|tx| write(tx, &facts))?;
-        self.state
-            .lock()
-            .unwrap()
-            .entries
-            .retain(|(generation, _)| *generation > through);
-        Ok(result)
-    }
-}
+use mygo_tools::limits::BODY_LIMIT;
+use serde::Serialize;
+use serde_json::{Value, json};
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, HostError> {
     args[key]
@@ -178,13 +59,6 @@ fn json_reply(value: impl Serialize) -> Result<Reply, HostError> {
     serde_json::to_value(value)
         .map(Reply::value)
         .map_err(|e| HostError::coded("EIO", e.to_string()))
-}
-
-fn changed(store: &Store, path: &str, operation: &str) {
-    store.publish_global("vfs.updated", json!({"path":path,"op":operation}));
-    if path == "/skills" || path.starts_with("/skills/") {
-        store.publish_global("skills.updated", json!({"path":path}));
-    }
 }
 
 pub async fn execute(
@@ -264,37 +138,17 @@ async fn dispatch(
             let blob = vfs::prepare_file(bytes).await.map_err(api_error)?;
             let cancel = host.cap.cancel.clone();
             let observations = host.observations.clone();
-            let principal = super::media_principal(host.cap.origin);
             let info = app
                 .db
-                .write(
-                    move |tx| {
-                        if cancel.is_cancelled() {
-                            return Err(crate::Error::conflict("task cancelled"));
-                        }
-                        let written = vfs::write_prepared_as(
-                            tx,
-                            &path,
-                            &blob,
-                            mime.as_deref(),
-                            &parents,
-                            &principal,
-                        )?;
-                        // Reject quota exhaustion before COMMIT. The postcommit callback can
-                        // acknowledge the written revision even if the caller disconnects.
-                        let read = observations
-                            .reserve_file(&written.entry, Some(written.new_revision))
-                            .map_err(|e| crate::Error::bad(e.message()))?;
-                        Ok((written, read, observations))
-                    },
-                    |s, (written, read, observations)| {
-                        if let Some(read) = read {
-                            observations.record(read);
-                        }
-                        changed(s, &written.entry.path, "write");
-                        Ok(written)
-                    },
-                )
+                .write_task_file(TaskWrite {
+                    origin: host.cap.origin,
+                    path,
+                    blob,
+                    mime,
+                    parents,
+                    observations,
+                    cancel,
+                })
                 .await
                 .map_err(api_error)?;
             json_reply(info)
@@ -306,18 +160,17 @@ async fn dispatch(
                 .transpose()?;
             let resource = app
                 .db
-                .call(move |s| resources::render_resource(&s.conn, id, revision))
+                .render_task_resource(id, revision)
                 .await
                 .map_err(api_error)?;
-            let read = host.observations.reserve(resource.observation())?;
-            host.observations.record(read);
+            host.observations.rendered(&resource)?;
             json_reply(resource)
         }
         "vfs.stat" => {
             let path = req_str(&args, "path")?.to_owned();
             let info = app
                 .db
-                .call(move |s| vfs::stat(&s.conn, &path))
+                .stat_task_file(path)
                 .await
                 .map_err(api_error)?
                 .ok_or_else(|| HostError::coded("ENOENT", "VFS path not found"))?;
@@ -330,13 +183,7 @@ async fn dispatch(
             let recursive = args["recursive"].as_bool().unwrap_or(false);
             let entries = app
                 .db
-                .call(move |s| {
-                    if glob {
-                        vfs::glob(&s.conn, &path)
-                    } else {
-                        vfs::list(&s.conn, &path, recursive)
-                    }
-                })
+                .list_task_files(path, glob, recursive)
                 .await
                 .map_err(api_error)?;
             tokio::task::spawn_blocking(move || json_reply(entries))
@@ -345,17 +192,7 @@ async fn dispatch(
         }
         "vfs.mkdir" => {
             let path = req_str(&args, "path")?.to_owned();
-            let info = app
-                .db
-                .write(
-                    move |tx| vfs::mkdir(tx, &path),
-                    |s, info| {
-                        changed(s, &info.path, "mkdir");
-                        Ok(info)
-                    },
-                )
-                .await
-                .map_err(api_error)?;
+            let info = app.db.make_task_dir(path).await.map_err(api_error)?;
             json_reply(info)
         }
         "vfs.remove" => {
@@ -363,18 +200,7 @@ async fn dispatch(
             let recursive = args["recursive"].as_bool().unwrap_or(false);
             let count = app
                 .db
-                .write(
-                    move |tx| {
-                        let n = vfs::remove(tx, &path, recursive)?;
-                        Ok((n, path))
-                    },
-                    |s, (n, path)| {
-                        if n > 0 {
-                            changed(s, &path, "delete");
-                        }
-                        Ok(n)
-                    },
-                )
+                .remove_task_path(path, recursive)
                 .await
                 .map_err(api_error)?;
             Ok(Reply::value(json!({"removed":count})))
@@ -385,36 +211,14 @@ async fn dispatch(
             let moving = op == "vfs.move";
             let count = app
                 .db
-                .write(
-                    move |tx| {
-                        let n = if moving {
-                            vfs::move_tree(tx, &from, &to)?
-                        } else {
-                            vfs::copy_tree_as(tx, &from, &to, crate::principal::LOCAL_PRINCIPAL)?
-                        };
-                        Ok((n, from, to))
-                    },
-                    move |s, (n, from, to)| {
-                        if n > 0 {
-                            if moving {
-                                changed(s, &from, "move");
-                            }
-                            changed(s, &to, if moving { "move" } else { "copy" });
-                        }
-                        Ok(n)
-                    },
-                )
+                .transfer_task_path(from, to, moving)
                 .await
                 .map_err(api_error)?;
             Ok(Reply::value(json!({"count":count})))
         }
         "vfs.snapshots" => {
             let path = req_str(&args, "path")?.to_owned();
-            let views = app
-                .db
-                .call(move |s| vfs::list_snapshots(&s.conn, &path))
-                .await
-                .map_err(api_error)?;
+            let views = app.db.task_snapshots(path).await.map_err(api_error)?;
             json_reply(views)
         }
         "vfs.snapshot" => {

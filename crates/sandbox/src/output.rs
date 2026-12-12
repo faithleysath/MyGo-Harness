@@ -1,16 +1,13 @@
 use bytes::Bytes;
-use mygo_tools::limits::{TASK_BYTES, TOOL_RESULT_TEXT_BYTES as MAX_TEXT_BYTES};
+use mygo_tools::{
+    limits::{TASK_BYTES, TOOL_RESULT_TEXT_BYTES as MAX_TEXT_BYTES},
+    output::{Output, OutputBlob, Part},
+};
 use mygo_types::{
     BlobOwnerKind,
     id::{EntryId, RevisionId, UploadId},
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
-
-/// Seals immutable attachment bytes on the JS worker against the host's shared budget.
-pub trait OutputBlob: Sized + Send + 'static {
-    fn prepare(bytes: Bytes) -> Result<Self, String>;
-    fn valid_mime(kind: &str, mime: &str) -> bool;
-}
 
 const MIB: usize = 1024 * 1024;
 const MAX_RAW_TEXT_BYTES: usize = 8 * MIB;
@@ -26,59 +23,9 @@ const TEXT_FILE_METADATA: usize =
 const GLOBAL_BYTES: usize = 192 * MIB;
 static OUTPUT_BUDGET: Semaphore = Semaphore::const_new(GLOBAL_BYTES);
 
-pub enum Part<B> {
-    Text(String),
-    Upload {
-        kind: String,
-        id: UploadId,
-    },
-    VfsRef {
-        kind: String,
-        vfs_path: String,
-    },
-    EntryRef {
-        kind: String,
-        entry_id: EntryId,
-        revision_id: Option<RevisionId>,
-    },
-    BlobRef {
-        kind: String,
-        owner_kind: BlobOwnerKind,
-        owner_id: String,
-        slot: String,
-        blob_hash: Option<String>,
-        mime: Option<String>,
-        filename: Option<String>,
-    },
-    Bytes {
-        kind: String,
-        mime: String,
-        filename: &'static str,
-        blob: B,
-    },
-}
-
-pub struct Parts<'a, B> {
-    blocks: &'a Blocks<B>,
-    preview: Option<&'a Part<B>>,
-}
-
-impl<B> Parts<'_, B> {
-    pub fn iter(&self) -> impl Iterator<Item = &Part<B>> {
-        self.blocks.parts.iter().map(|part| match part {
-            Part::Text(_) => self.preview.unwrap_or(part),
-            other => other,
-        })
-    }
-
-    pub fn has_text_file(&self) -> bool {
-        self.blocks.short_preview.is_some()
-    }
-}
-
 pub struct Blocks<B> {
     parts: Vec<Part<B>>,
-    reserved: usize,
+    reserved: Option<SemaphorePermit<'static>>,
     text_bytes: usize,
     metadata_bytes: usize,
     // An oversized result has one inline text part and one prepared file. The
@@ -90,7 +37,7 @@ impl<B> Default for Blocks<B> {
     fn default() -> Self {
         Self {
             parts: Vec::new(),
-            reserved: 0,
+            reserved: None,
             text_bytes: 0,
             metadata_bytes: 0,
             short_preview: None,
@@ -98,23 +45,17 @@ impl<B> Default for Blocks<B> {
     }
 }
 
-impl<B> Drop for Blocks<B> {
-    fn drop(&mut self) {
-        OUTPUT_BUDGET.add_permits(self.reserved);
-    }
-}
-
 impl<B: OutputBlob> Blocks<B> {
-    pub fn is_empty(&self) -> bool {
-        self.parts.is_empty()
-    }
-
-    pub fn text_bytes(&self) -> usize {
+    fn text_bytes(&self) -> usize {
         self.text_bytes + self.metadata_bytes
     }
 
     fn acquire(&self, bytes: usize) -> Result<SemaphorePermit<'static>, String> {
-        if bytes > TASK_BYTES - self.reserved {
+        let used = self
+            .reserved
+            .as_ref()
+            .map_or(0, SemaphorePermit::num_permits);
+        if bytes > TASK_BYTES - used {
             return Err("task output budget exceeded".into());
         }
         OUTPUT_BUDGET
@@ -124,8 +65,12 @@ impl<B: OutputBlob> Blocks<B> {
 
     fn reserve(&mut self, bytes: usize) -> Result<(), String> {
         let bytes = bytes.saturating_add(2 * std::mem::size_of::<Part<B>>());
-        self.acquire(bytes)?.forget();
-        self.reserved += bytes;
+        let permit = self.acquire(bytes)?;
+        if let Some(budget) = &mut self.reserved {
+            budget.merge(permit);
+        } else {
+            self.reserved = Some(permit);
+        }
         Ok(())
     }
     fn reserve_text(&mut self, len: usize) -> Result<(), String> {
@@ -161,18 +106,17 @@ impl<B: OutputBlob> Blocks<B> {
         self.parts.push(Part::Text(text));
         Ok(())
     }
-    pub fn view(&self) -> Parts<'_, B> {
-        Parts {
-            blocks: self,
-            preview: None,
-        }
-    }
-
-    pub fn with_preview_text(&self) -> Parts<'_, B> {
-        Parts {
-            blocks: self,
-            preview: self.short_preview.as_ref(),
-        }
+    /// Transfer the reservation with the data, including across delivery retries.
+    pub fn into_output(self) -> (Output<B>, Option<SemaphorePermit<'static>>) {
+        let text_bytes = self.text_bytes();
+        (
+            Output {
+                parts: self.parts,
+                short_preview: self.short_preview,
+                text_bytes,
+            },
+            self.reserved,
+        )
     }
 
     /// Seal after all text (including console output) has been collected, on the JS worker.

@@ -16,7 +16,7 @@ pub async fn execute(
     if !args.is_object() {
         return Err(format!("{op} expects an options object").into());
     }
-    if host.trigger {
+    if host.is_trigger() {
         let allowed = match op {
             "http.request" | "mygo.request" => native_ops::is_read_method(op, &args)?,
             "fs.read" | "fs.stat" | "fs.realpath" | "fs.readDir" | "task.list" | "task.status"
@@ -35,12 +35,12 @@ pub async fn execute(
             if host.cap.cancel.is_cancelled() {
                 return Err("cancelled".into());
             }
-            let cluster = host.cap.app.cluster.clone();
+            let online = host.cap.app.cluster.net.online_peer_ids();
             let nodes = host
                 .cap
                 .app
                 .db
-                .call(move |s| crate::cluster::identity::list_cluster_nodes(&s.conn, &cluster))
+                .task_nodes(online)
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             return Ok(Reply::value(Value::Array(nodes)));
@@ -82,11 +82,7 @@ pub async fn execute(
         .cap
         .app
         .db
-        .call(move |s| {
-            Ok(crate::cluster::identity::resolve_node_target(
-                &s.conn, &target,
-            ))
-        })
+        .task_target(target)
         .await
         .map_err(|e| HostError::from(e.to_string()))?
         .map_err(|(code, msg)| HostError::coded(code, msg))?;
@@ -136,7 +132,7 @@ async fn execute_orchestration(
                             let bid = host.cap.bid;
                             host.cap.app
                                 .db
-                                .call(move |s| Ok(super::task_list(s, bid)))
+                                .list_live_tasks(bid)
                                 .await
                                 .map(Reply::value)
                                 .map_err(|e| HostError::from(e.to_string()))

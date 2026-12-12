@@ -13,8 +13,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use super::{
     EXEC_OP_TIMEOUT, EXEC_PROBE_TIMEOUT, EXEC_RESP_BODY_MAX, EXEC_RESP_HEADER_MAX,
     EXEC_SHORT_TIMEOUT, ExecReq, ExecResp, MAX_EXEC_BYTE_PERMITS, MAX_REMOTE_SSE_SUBS,
-    NodePresence, PresenceState, RunClaim, db_get_task, db_kill_task, db_list_tasks,
-    decode_remote_branch, read_exec_frame, wire_error, write_exec_frame,
+    NodePresence, PresenceState, RunClaim, decode_remote_branch, read_exec_frame, wire_error,
+    write_exec_frame,
 };
 use crate::{
     App, Error, Result,
@@ -707,19 +707,7 @@ impl ExecPlane {
         }
 
         // Fast idempotent path if this node already owns an active branch worker.
-        let fast_local = self
-            .db
-            .call(move |s| {
-                if s.runtime.run(bid).is_some() {
-                    let current = branch(&s.conn, bid)?;
-                    if current.status == BranchStatus::Pausing {
-                        return Err(Error::conflict("branch is pausing"));
-                    }
-                    return Ok(Some(s.branch_view(current)));
-                }
-                Ok(None)
-            })
-            .await?;
+        let fast_local = self.db.active_run(bid).await?;
         if let Some(view) = fast_local {
             return Ok(view);
         }
@@ -1154,10 +1142,10 @@ impl ExecPlane {
 
     pub async fn pause_run(&self, app: &App, bid: BranchId, hard: bool) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 {
-            return app.pause_local(bid, hard).await;
+            return app.db.pause_local(bid, hard).await;
         }
         if self.presence.local_owner(bid).is_some() {
-            return app.pause_local(bid, hard).await;
+            return app.db.pause_local(bid, hard).await;
         }
         let target = match self.presence.remote_owner(bid) {
             Some((peer_id, _)) => Some(peer_id),
@@ -1184,7 +1172,7 @@ impl ExecPlane {
                 .await?;
             return decode_remote_branch(resp, "PauseRun");
         }
-        app.pause_local(bid, hard).await
+        app.db.pause_local(bid, hard).await
     }
 
     fn remote_writer_or_unreach(&self, peer_id: String) -> Result<WriterTarget> {
@@ -1364,7 +1352,7 @@ impl ExecPlane {
                 _ => Err(Error::internal("unexpected remote ListTasks response")),
             };
         }
-        db_list_tasks(&self.db, bid, include_output).await
+        self.db.list_tasks(bid, include_output).await
     }
 
     pub async fn get_task(&self, bid: BranchId, tid: String) -> Result<Value> {
@@ -1385,7 +1373,7 @@ impl ExecPlane {
                 _ => Err(Error::internal("unexpected remote GetTask response")),
             };
         }
-        db_get_task(&self.db, bid, &tid).await
+        self.db.get_task(bid, &tid).await
     }
 
     pub async fn kill_task(&self, bid: BranchId, tid: String) -> Result<Value> {
@@ -1406,7 +1394,7 @@ impl ExecPlane {
                 _ => Err(Error::internal("unexpected remote KillTask response")),
             };
         }
-        db_kill_task(&self.db, bid, &tid).await
+        self.db.kill_task(bid, &tid).await
     }
 
     pub(crate) async fn run_event_relay(

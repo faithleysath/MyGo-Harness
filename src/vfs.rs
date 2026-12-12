@@ -31,7 +31,7 @@ pub use projection::resolve_entry_id;
 pub use routes::routes;
 pub(crate) use skills::{SkillCache, SkillCatalog, ensure_skills_md_blobs};
 pub use snapshot::{
-    create_snapshot, fork_snapshot, get_snapshot, list_snapshots, restore_snapshot,
+    VfsSnapshotView, create_snapshot, fork_snapshot, get_snapshot, list_snapshots, restore_snapshot,
 };
 
 pub const MAX_VFS_FILE_BYTES: usize = blobs::MAX_BLOB_BYTES;

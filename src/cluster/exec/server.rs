@@ -9,15 +9,14 @@ use tokio_util::sync::CancellationToken;
 use super::{
     EXEC_REQ_BODY_MAX, EXEC_REQ_HEADER_MAX, EXEC_REQ_READ_TIMEOUT, ExecReq, ExecResp,
     LocalBranchSettings, LocalInbox, MAX_EXEC_BYTE_PERMITS, MAX_GLOBAL_INBOUND_EXEC,
-    MAX_PEER_INBOUND_EXEC, MAX_PEER_REMOTE_SSE_SUBS, MAX_REMOTE_SSE_SUBS, RunClaim, db_get_task,
-    db_kill_task, db_list_tasks, read_exec_frame, write_exec_frame,
+    MAX_PEER_INBOUND_EXEC, MAX_PEER_REMOTE_SSE_SUBS, MAX_REMOTE_SSE_SUBS, RunClaim,
+    read_exec_frame, write_exec_frame,
 };
 use crate::{
     App, Error, Result,
     cluster::{
         InboundLimit, ledger::probe_heads, net::FrameReadErr as ReadExecErr, peer_media_principal,
     },
-    codemode,
     events::NextBranchNotice,
     id::{BranchId, InboxId},
     store::{Branch, branch},
@@ -347,7 +346,7 @@ impl ExecServer {
                             .await;
                         return;
                     }
-                    let res = db_list_tasks(&self.app.db, branch_id, include_output).await;
+                    let res = self.app.db.list_tasks(branch_id, include_output).await;
                     Self::send_result(&mut send, res, |tasks| ExecResp::Tasks { tasks }).await;
                 }
                 ExecReq::GetTask { branch_id, task_id } => {
@@ -356,7 +355,7 @@ impl ExecServer {
                             .await;
                         return;
                     }
-                    let res = db_get_task(&self.app.db, branch_id, &task_id).await;
+                    let res = self.app.db.get_task(branch_id, &task_id).await;
                     Self::send_result(&mut send, res, |task| ExecResp::Task { task }).await;
                 }
                 ExecReq::KillTask { branch_id, task_id } => {
@@ -364,7 +363,7 @@ impl ExecServer {
                         Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                         return;
                     }
-                    let res = db_kill_task(&self.app.db, branch_id, &task_id).await;
+                    let res = self.app.db.kill_task(branch_id, &task_id).await;
                     Self::send_result(&mut send, res, |result| ExecResp::TaskKilled { result })
                         .await;
                 }
@@ -451,7 +450,7 @@ impl ExecServer {
                     Vec::new()
                 };
                 let local_occ = presence.local_owner(bid);
-                let local_active_tasks = codemode::count_branch_tasks(s, bid);
+                let local_active_tasks = s.task_count(bid);
                 let (occupied, runner_node_id, status, active_tasks, occupied_by_claim) =
                     if s.is_local_busy(bid) || local_occ.is_some() {
                         let status = local_occ
@@ -512,7 +511,7 @@ impl ExecServer {
 
     async fn handle_pause_local(&self, bid: BranchId, hard: bool) -> Result<Branch> {
         self.prepare_local_write(bid)?;
-        self.app.pause_local(bid, hard).await
+        self.app.db.pause_local(bid, hard).await
     }
 
     async fn handle_withdraw_local(&self, bid: BranchId, mid: InboxId) -> Result<()> {

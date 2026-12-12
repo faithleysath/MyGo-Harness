@@ -580,25 +580,9 @@ async fn external_event(
         content: req.content,
         idempotency_key: key,
     };
-    let worker = app.clone();
     let (created, id) = app
         .db
-        .write(
-            move |tx| store::insert_external_event_as(tx, bid, input, &principal),
-            move |s, saved| {
-                let id = match saved {
-                    Enqueued::Created(id) => id,
-                    Enqueued::Existing(id) => return Ok((false, id)),
-                };
-                let ticket = crate::id::HistoryId::Inbox(id);
-                s.item_saved(bid, ticket)?;
-                if wake {
-                    s.wake_waiters(bid);
-                    s.register_wake(&worker, bid, ticket, store::WakeSource::Inbox);
-                }
-                Ok((true, id))
-            },
-        )
+        .enqueue_event(bid, input, principal, wake, app.wake_dispatch())
         .await?;
     Ok(receipt(created, id))
 }

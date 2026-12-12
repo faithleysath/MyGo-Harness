@@ -2,6 +2,7 @@ mod action;
 mod definitions;
 mod host;
 pub mod limits;
+pub mod output;
 mod pairs;
 
 pub use action::{Action, ActionError, Script};

@@ -1,24 +1,8 @@
 use super::{Host, HostError, Reply, VmSlot};
-use crate::{
-    blobs::{self, PreparedBlob},
-    delegation,
-    native_ops::live::LiveState,
-};
-use axum::body::Bytes;
-use mygo_sandbox::{Identity, OutputBlob, Request};
+use crate::{blobs::PreparedBlob, delegation, native_ops::live::LiveState};
+use mygo_sandbox::{Identity, Request};
 use mygo_tools::JsMemorySnapshot;
 use std::sync::{Arc, Mutex};
-
-impl OutputBlob for PreparedBlob {
-    fn prepare(bytes: Bytes) -> Result<Self, String> {
-        blobs::prepare_on_worker(bytes).map_err(|e| e.to_string())
-    }
-
-    fn valid_mime(kind: &str, mime: &str) -> bool {
-        crate::mime_types::any_concrete_mime(mime)
-            .is_ok_and(|m| kind == "file" || m.type_().as_str() == kind)
-    }
-}
 
 impl mygo_sandbox::Host for Host {
     type Blob = PreparedBlob;
@@ -28,7 +12,7 @@ impl mygo_sandbox::Host for Host {
         Identity {
             branch: self.cap.bid,
             directory: &self.directory_id,
-            task: (!self.trigger).then(|| self.cap.origin.task_id()),
+            task: (!self.is_trigger()).then(|| self.cap.origin.task_id()),
         }
     }
 

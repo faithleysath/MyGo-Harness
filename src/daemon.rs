@@ -232,31 +232,14 @@ pub(crate) struct App {
 
 impl App {
     pub async fn shutdown(&self) -> crate::Result<()> {
-        let mut stopped = self
-            .db
-            .call(|s| {
-                s.runtime.closing = true;
-                crate::codemode::shutdown_tasks(s, false)?;
-                for bid in s.runtime.active_branches().collect::<Vec<_>>() {
-                    crate::agent::request_pause(s, bid, false, "daemon shutting down")?;
-                }
-                Ok(())
-            })
-            .await;
+        let mut stopped = self.db.shutdown_runs().await;
         self.stopping.cancel();
         self.workers.close();
         if tokio::time::timeout(Duration::from_secs(5), self.workers.wait())
             .await
             .is_err()
         {
-            let forced = self
-                .db
-                .call(|s| {
-                    let result = crate::codemode::shutdown_tasks(s, true);
-                    s.runtime.force_stop_runs();
-                    result
-                })
-                .await;
+            let forced = self.db.force_stop_runs().await;
             stopped = stopped.and(forced);
             if tokio::time::timeout(Duration::from_secs(5), self.workers.wait())
                 .await

@@ -1,7 +1,4 @@
-use crate::{
-    App, Result,
-    codemode::{self, Call},
-};
+use crate::{App, Result, codemode, store::tasks::Call};
 use mygo_tools::Action;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -24,12 +21,7 @@ pub async fn execute(
             Err(e) => {
                 let error = e.to_string();
                 app.db
-                    .call(move |s| {
-                        if hard.is_cancelled() {
-                            return Ok(());
-                        }
-                        call.reply(s, json!({"status":"error","error":error}))
-                    })
+                    .reply_tool(call, hard, json!({"status":"error","error":error}))
                     .await
             }
         }

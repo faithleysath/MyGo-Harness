@@ -1,10 +1,9 @@
-use super::{DeltaBatcher, Input, Output, Protocol, TRUNCATED_TOOL_ERROR, has_answer};
+use super::{DeltaBatcher, Input, Output, Protocol, has_answer};
 use crate::{
     App, Error, Result,
     id::{BranchId, RunId},
-    store, tools,
+    tools,
 };
-use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -73,53 +72,9 @@ impl App {
         out: &mut Output,
         run_gen: u64,
     ) -> Result<()> {
-        let call = item["call_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::internal("missing call_id"))?
-            .to_owned();
-        let expected_head = out.current_head;
-        let call_key = call.clone();
-        out.current_head=self.db
-            .write_for_run(
-                bid,
-                run_gen,
-                move |conn| {
-                    if crate::graph::single_head(conn,bid)?!=expected_head {return Err(Error::conflict("branch head changed during execution"));}
-                    let existing: Option<crate::id::MessageId> = conn
-                        .query_row(
-                            "SELECT id FROM messages WHERE run_id=? AND kind='tool_call' AND json_extract(payload_json,'$.call_id')=? LIMIT 1",
-                            (llm_call_id, &call_key),
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    let (call_item_id, created_call) = if let Some(id) = existing {
-                        (id, false)
-                    } else {
-                        let (id,_)=store::add_context_item_at(conn,bid,"tool_call",&item,llm_call_id,Some(expected_head))?;
-                        (id, true)
-                    };
-                    let err_output = Value::String(
-                        json!({"status": "error", "error": TRUNCATED_TOOL_ERROR}).to_string(),
-                    );
-                    let out_id = crate::codemode::ledger::tool(
-                        conn,
-                        bid,
-                        call_item_id,
-                        &call_key,
-                        &err_output,
-                        false,
-                    )?;
-                    Ok((call_item_id,created_call, out_id))
-                },
-                move |s, (id, created, out_id)| {
-                    if created {
-                        s.item_saved(bid, id)?;
-                    }
-                    s.item_saved(bid, out_id)?;
-                    Ok(if created {Some(id)} else {expected_head})
-                },
-            )
+        out.current_head = self
+            .db
+            .settle_truncated_tool(bid, run_gen, llm_call_id, out.current_head, item)
             .await?;
         out.tools = true;
         Ok(())
@@ -161,40 +116,9 @@ impl App {
                 .to_owned();
             let name = item["name"].as_str().unwrap_or_default().to_owned();
             let args = item["arguments"].as_str().unwrap_or_default().to_owned();
-            let expected_head = out.current_head;
-            let call_key = call.clone();
             let id = self
                 .db
-                .write_for_run(
-                    bid,
-                    run_gen,
-                    move |conn| {
-                        if crate::graph::single_head(conn,bid)?!=expected_head {return Err(Error::conflict("branch head changed during execution"));}
-                        let sql =
-                            "SELECT payload_json FROM messages WHERE run_id=? AND kind='tool_call' AND json_extract(payload_json,'$.call_id')=? LIMIT 1";
-                        let existing: Option<Value> = conn
-                            .query_row(sql, (llm_call_id, call_key), |r| r.get(0))
-                            .optional()?;
-                        if let Some(saved) = existing {
-                            if saved["name"] != item["name"]
-                                || saved["arguments"] != item["arguments"]
-                            {
-                                return Err(Error::internal(
-                                    "model reused call_id for a different tool call",
-                                ));
-                            }
-                            return Ok(None);
-                        }
-                        let (id,_)=store::add_context_item_at(conn,bid,"tool_call",&item,llm_call_id,Some(expected_head))?;
-                        Ok(Some(id))
-                    },
-                    move |s, id| {
-                        if let Some(id) = id {
-                            s.item_saved(bid, id)?;
-                        }
-                        Ok(id)
-                    },
-                )
+                .record_tool_call(bid, run_gen, llm_call_id, out.current_head, item)
                 .await?;
             out.tools = true;
             let Some(id) = id else {
@@ -213,7 +137,7 @@ impl App {
                 &self.cluster.local.ceiling.allowed_provide,
                 None,
             )?;
-            let call_ctx = crate::codemode::Call {
+            let call_ctx = crate::store::tasks::Call {
                 bid,
                 id,
                 call,

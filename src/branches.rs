@@ -247,9 +247,7 @@ async fn finish_delete(
             s.transaction(|tx| crate::cluster::ledger::tombstone_branch(tx, bid))?;
             s.runtime.mcp.forget_branch(bid);
             s.streams.remove_branch(bid);
-            s.runtime.wake_sequences.remove(&bid);
-            s.bump_run_gen(bid);
-            s.bump_reset_gen(bid);
+            s.forget_branch_run(bid);
             s.publish_global("branch.deleted", json!({ "id": bid }));
             Ok(())
         })
@@ -354,10 +352,7 @@ impl LocalBranchSettings for App {
             },
             move |s, (updated, switched)| {
                 if switched {
-                    crate::codemode::stop_branch(s, bid);
-                    let view = s.bump_view_rev(bid);
-                    s.bump_reset_gen(bid);
-                    s.streams.publish_branch(bid, "branch.reset", json!({"view": view}));
+                    s.reset_branch_run(bid);
                 }
                 let view = s.publish_branch_updated(bid, updated);
                 Ok(view)

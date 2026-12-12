@@ -210,7 +210,7 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<Value>> {
             let journal_mode: String = pragma_val(&s.conn, "PRAGMA journal_mode")?;
             let counts = store::logical_counts(s)?;
             let active_clients = s.runtime.mcp.active_clients(&s.conn)?;
-            let cm = codemode::task_pool_stats(s);
+            let cm = s.task_pool_stats();
             let storage = json!({
                 "db_bytes": db_bytes,
                 "wal_bytes": wal_bytes,

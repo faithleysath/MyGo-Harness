@@ -5,14 +5,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{Call, media_principal};
-use mygo_sandbox::Part;
-type Parts<'a> = mygo_sandbox::Parts<'a, crate::blobs::PreparedBlob>;
+use mygo_tools::output::Part;
+type Parts<'a> = mygo_tools::output::Parts<'a, crate::blobs::PreparedBlob>;
 use crate::{
     Error, Result,
     graph::{self, Observation},
-    id::{BranchId, EntryId, HistoryId, InboxId, MessageId, RevisionId},
+    id::{BranchId, EntryId, HistoryId, InboxId, MessageId, RevisionId, RunId},
     media, resources,
-    store::{self, DbTx, Enqueued},
+    store::{self, Db, DbTx, Enqueued},
     vfs,
 };
 
@@ -45,7 +45,11 @@ fn receipt(
     )?.query_row((bid, origin), |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
 }
 
-pub fn tool_id(conn: &Connection, bid: BranchId, origin: MessageId) -> Result<Option<HistoryId>> {
+pub(super) fn tool_id(
+    conn: &Connection,
+    bid: BranchId,
+    origin: MessageId,
+) -> Result<Option<HistoryId>> {
     Ok(receipt(conn, bid, origin)?.map(|(id, _)| id))
 }
 
@@ -62,24 +66,6 @@ fn completed_id(conn: &Connection, bid: BranchId, origin: MessageId) -> Result<O
         "SELECT id FROM messages WHERE branch_origin_id=?1 AND kind='external_event'
            AND json_extract(payload_json,'$.task_id')=?2 AND json_extract(payload_json,'$.event')='completed' LIMIT 1",
     )?.query_row((bid, task_id), |row| row.get(0)).optional()?)
-}
-
-// The model also uses this entry point to settle a truncated tool call.
-pub fn tool(
-    tx: &mut DbTx<'_>,
-    bid: BranchId,
-    original: MessageId,
-    call: &str,
-    output: &Value,
-    background: bool,
-) -> Result<HistoryId> {
-    let call = Call {
-        delegation: crate::delegation::current()?,
-        bid,
-        id: original,
-        call: call.to_owned(),
-    };
-    save_tool(tx, &call, output, background, &[])
 }
 
 pub(super) fn save_tool(
@@ -116,7 +102,7 @@ pub(super) fn save_tool(
     })
 }
 
-pub fn invalidate(tx: &mut DbTx<'_>, bid: BranchId, origin: MessageId) -> Result<()> {
+pub(super) fn invalidate(tx: &mut DbTx<'_>, bid: BranchId, origin: MessageId) -> Result<()> {
     // Pending warnings carry only text. Delivered warnings have an immutable message.
     withdraw_warnings(tx, Some((bid, origin)))?;
     Ok(())
@@ -222,7 +208,7 @@ pub(super) fn event(
     })
 }
 
-pub fn starting_sibling(conn: &Connection, bid: BranchId, call: MessageId) -> Result<bool> {
+pub(super) fn starting_sibling(conn: &Connection, bid: BranchId, call: MessageId) -> Result<bool> {
     Ok(conn.prepare_cached(
         "SELECT 1 FROM messages c WHERE c.branch_origin_id=?1 AND c.id!=?2 AND c.kind='tool_call'
            AND c.run_id=(SELECT run_id FROM messages WHERE id=?2) AND json_extract(c.payload_json,'$.name')='codemode'
@@ -233,7 +219,7 @@ pub fn starting_sibling(conn: &Connection, bid: BranchId, call: MessageId) -> Re
     )?.exists((bid, call))?)
 }
 
-pub fn completed_status_view(id: MessageId, summary: &Value, content: &[Value]) -> Value {
+pub(super) fn completed_status_view(id: MessageId, summary: &Value, content: &[Value]) -> Value {
     let mut info = json!({
         "id": id.task_id(),
         "state": "completed",
@@ -279,7 +265,7 @@ pub fn completed_status_view(id: MessageId, summary: &Value, content: &[Value]) 
     info
 }
 
-pub fn task_status(
+pub(super) fn task_status(
     conn: &Connection,
     bid: BranchId,
     origin: MessageId,
@@ -343,7 +329,7 @@ pub fn task_status(
     ))
 }
 
-pub fn pending_messages(conn: &Connection, bid: BranchId) -> Result<i64> {
+pub(super) fn pending_messages(conn: &Connection, bid: BranchId) -> Result<i64> {
     Ok(conn.prepare_cached(
         "SELECT count(*) FROM (SELECT 1 FROM inbox WHERE branch_id=? AND kind='codemode_event'
            AND consumed_by_message_id IS NULL AND json_extract(payload_json,'$.event')='message' LIMIT 128)",
@@ -472,7 +458,7 @@ pub(super) fn materialize(
     })
 }
 
-pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
+pub(in crate::store) fn recover(tx: &mut DbTx<'_>) -> Result<()> {
     withdraw_warnings(tx, None)?;
     // A committed detach receipt always has a durable inbox row, even after it is
     // promoted to a message. Iterate a bounded page while each completion removes
@@ -511,4 +497,118 @@ pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const TRUNCATED_TOOL_ERROR: &str = "Tool call arguments were truncated by max_output_tokens before completion and were NOT executed. Split the script or reduce output size and retry.";
+
+fn call_id(item: &Value) -> Result<&str> {
+    item["call_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::internal("missing call_id"))
+}
+
+impl Db {
+    pub(crate) async fn record_tool_call(
+        &self,
+        bid: BranchId,
+        run_gen: u64,
+        llm_call_id: RunId,
+        expected_head: Option<MessageId>,
+        item: Value,
+    ) -> Result<Option<MessageId>> {
+        self.write_for_run(
+            bid,
+            run_gen,
+            move |conn| {
+                store::check_head_commit(conn, bid, Some(expected_head))?;
+                let sql = "SELECT payload_json FROM messages WHERE run_id=? AND kind='tool_call'
+                           AND json_extract(payload_json,'$.call_id')=? LIMIT 1";
+                let existing: Option<Value> = conn
+                    .query_row(sql, (llm_call_id, call_id(&item)?), |r| r.get(0))
+                    .optional()?;
+                if let Some(saved) = existing {
+                    if saved["name"] != item["name"] || saved["arguments"] != item["arguments"] {
+                        return Err(Error::internal(
+                            "model reused call_id for a different tool call",
+                        ));
+                    }
+                    return Ok(None);
+                }
+                let (id, _) = store::add_context_item_at(
+                    conn,
+                    bid,
+                    "tool_call",
+                    &item,
+                    llm_call_id,
+                    Some(expected_head),
+                )?;
+                Ok(Some(id))
+            },
+            move |s, id| {
+                if let Some(id) = id {
+                    s.item_saved(bid, id)?;
+                }
+                Ok(id)
+            },
+        )
+        .await
+    }
+    pub(crate) async fn settle_truncated_tool(
+        &self,
+        bid: BranchId,
+        run_gen: u64,
+        llm_call_id: RunId,
+        expected_head: Option<MessageId>,
+        item: Value,
+    ) -> Result<Option<MessageId>> {
+        let call = call_id(&item)?.to_owned();
+        self.write_for_run(
+            bid,
+            run_gen,
+            move |conn| {
+                store::check_head_commit(conn, bid, Some(expected_head))?;
+                let existing: Option<MessageId> = conn
+                    .query_row(
+                        "SELECT id FROM messages WHERE run_id=? AND kind='tool_call'
+                             AND json_extract(payload_json,'$.call_id')=? LIMIT 1",
+                        (llm_call_id, &call),
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let (call_item_id, created_call) = if let Some(id) = existing {
+                    (id, false)
+                } else {
+                    let (id, _) = store::add_context_item_at(
+                        conn,
+                        bid,
+                        "tool_call",
+                        &item,
+                        llm_call_id,
+                        Some(expected_head),
+                    )?;
+                    (id, true)
+                };
+                let err_output = Value::String(
+                    json!({"status": "error", "error": TRUNCATED_TOOL_ERROR}).to_string(),
+                );
+                let origin = Call {
+                    delegation: crate::delegation::current()?,
+                    bid,
+                    id: call_item_id,
+                    call,
+                };
+                let out_id = origin.save(conn, &err_output, false, &[])?;
+                Ok((call_item_id, created_call, out_id))
+            },
+            move |s, (id, created, out_id)| {
+                if created {
+                    s.item_saved(bid, id)?;
+                }
+                s.item_saved(bid, out_id)?;
+                Ok(if created { Some(id) } else { expected_head })
+            },
+        )
+        .await
+    }
 }
