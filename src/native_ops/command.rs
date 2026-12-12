@@ -126,18 +126,10 @@ async fn finalize_vfs_mount(
             _ = cancel.cancelled() => return Err("vfsMount sync-back cancelled".into()),
             report = crate::vfs::sync_back_mount(app, &vfs_path, dir, baseline, author) => report.map_err(|e| e.to_string())?,
         };
-        if report.written > 0 || report.deleted > 0 || report.conflicts > 0 {
-            app.db
-                .call(move |s| {
-                    s.publish_global("vfs.updated", json!({"path": &vfs_path, "op":"sync_back"}));
-                    if vfs_path == "/skills" || vfs_path.starts_with("/skills/") {
-                        s.publish_global("skills.updated", json!({"path":vfs_path}));
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+        app.db
+            .publish_mount_sync(vfs_path, &report)
+            .await
+            .map_err(|e| e.to_string())?;
         if let Some(obj) = out.as_object_mut() {
             obj.insert(
                 "vfs_sync".into(),

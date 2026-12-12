@@ -23,7 +23,7 @@ use crate::{
             purge_peer_local_records, sample_peers_for_pex, self_peer_info, upsert_peer_if_gen,
             upsert_peer_if_gen_with_live,
         },
-        ledger::{McpServerWire, merge_mcp_server_wire},
+        ledger::McpServerWire,
         net::{
             ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
             RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
@@ -37,9 +37,11 @@ use crate::{
 mod blob;
 mod config_records;
 mod dialogue;
+mod mcp_state;
 mod metadata;
 mod reconcile;
 use blob::ScopedBlobRef;
+use mcp_state::catalog_scopes;
 use reconcile::{Leaf, PrefixSummary, PullRound, RecordValue, Scope, Walk};
 
 const MAX_CHUNK_CONCURRENCY: usize = 4;
@@ -1472,11 +1474,7 @@ impl SyncEngine {
         mgen: i64,
         id: McpServerId,
     ) -> Result<()> {
-        let peer = peer.to_owned();
-        let ceiling = self.local.ceiling.clone();
-        self.db
-            .call(move |s| authorize_oauth_peer(&s.conn, &peer, mgen, id, &ceiling))
-            .await
+        self.db.check_oauth_peer(peer, mgen, id).await
     }
 
     pub(crate) async fn send_oauth_refresh_rpc(
@@ -1529,27 +1527,7 @@ impl SyncEngine {
         wire: McpServerWire,
         notify_on_change: bool,
     ) -> Result<bool> {
-        if wire.id != server_id {
-            return Err(Error::bad("OAuth server identity mismatch"));
-        }
-        let peer = peer.to_owned();
-        let ceiling = self.local.ceiling.clone();
-        let changed = self
-            .db
-            .call(move |s| {
-                let (changed, ch) = s.transaction_silent(|tx| {
-                    authorize_oauth_peer(tx, &peer, mgen, server_id, &ceiling)?;
-                    merge_mcp_server_wire(tx, &wire)
-                })?;
-                if let Some(ch) = ch {
-                    s.runtime.mcp.apply_sync_change(ch);
-                }
-                if changed {
-                    s.publish_global("mcp.updated", json!({ "id": server_id }));
-                }
-                Ok(changed)
-            })
-            .await?;
+        let changed = self.db.merge_oauth_mcp(peer, mgen, server_id, wire).await?;
         if changed && notify_on_change {
             self.signal.notify_changes(true, false);
         }
@@ -1569,31 +1547,6 @@ impl SyncEngine {
             })
             .await;
     }
-}
-
-fn authorize_oauth_peer(
-    conn: &rusqlite::Connection,
-    peer: &str,
-    mgen: i64,
-    id: McpServerId,
-    ceiling: &gov::LocalCapCeiling,
-) -> Result<()> {
-    assert_membership_gen(conn, mgen)?;
-    let (local, remote) = catalog_scopes(conn, peer, ceiling)?;
-    if !(local.secrets_read && local.secrets_write && remote.secrets_read && remote.secrets_write && conn.prepare_cached("SELECT 1 FROM sync_digests WHERE scope='secrets' AND item_key=json_array('mcp_servers',?1) AND EXISTS(SELECT 1 FROM mcp_servers WHERE id=?1 AND shared=1 AND deleted=0)")?.exists([id])?) {
-        return Err(Error::forbidden("OAuth coordination outside shared secrets scope"));
-    }
-    Ok(())
-}
-
-fn catalog_scopes(
-    conn: &rusqlite::Connection,
-    peer: &str,
-    ceiling: &gov::LocalCapCeiling,
-) -> Result<(gov::DataScopes, gov::DataScopes)> {
-    let local = gov::self_effective_acl(conn, ceiling)?.data;
-    let remote = active_peer(conn, peer)?.acl.data;
-    Ok((local, remote))
 }
 
 fn apply_pex_peers(

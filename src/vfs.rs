@@ -17,13 +17,15 @@ use projection::{Location, Node, child, children, is_dir, locate};
 mod command;
 mod merge;
 mod mount;
+mod mount_state;
 mod projection;
 mod routes;
 mod skills;
 mod snapshot;
 
 pub(crate) use command::reap_receipts;
-pub use mount::{MountBaseline, export_mount, sync_back_mount};
+pub use mount::{export_mount, sync_back_mount};
+pub use mount_state::MountBaseline;
 pub(crate) use projection::directory_member_page;
 pub use projection::resolve_entry_id;
 pub use routes::routes;
