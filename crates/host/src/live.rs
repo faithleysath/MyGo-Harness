@@ -4,7 +4,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use crate::utc;
+use mygo_base::utc;
+pub use mygo_tools::JsMemorySnapshot;
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time::Instant};
 
@@ -140,7 +141,7 @@ pub(super) fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> usize {
 }
 
 #[derive(PartialEq, Eq)]
-pub(crate) struct ProgressFingerprint {
+pub struct ProgressFingerprint {
     stopping: bool,
     background: bool,
     deadline: Instant,
@@ -153,27 +154,17 @@ pub(crate) struct ProgressFingerprint {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct JsMemorySnapshot {
-    pub malloc_size: i64,
-    pub malloc_limit: i64,
-    pub memory_used_size: i64,
-    pub obj_count: i64,
-    pub str_size: i64,
-    pub atom_count: i64,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct HostCallCounts {
-    pub fs: u64,
-    pub http: u64,
-    pub proc: u64,
-    pub mcp: u64,
-    pub mygo: u64,
+pub struct HostCallCounts {
+    fs: u64,
+    http: u64,
+    proc: u64,
+    mcp: u64,
+    mygo: u64,
     pub io_bytes: u64,
 }
 
 #[derive(Default)]
-pub(crate) struct LiveState {
+pub struct LiveState {
     console_epoch: u64,
     console: Arc<ByteRing<{ 256 * 1024 }>>,
     has_line: bool,
@@ -182,9 +173,9 @@ pub(crate) struct LiveState {
     completed_commands: u64,
     mcp_calls: BTreeMap<u64, Arc<McpCall>>,
     next_mcp_call: u64,
-    pub(crate) js_memory: Option<JsMemorySnapshot>,
-    pub(crate) io_slots_used: usize,
-    pub(crate) host_calls: HostCallCounts,
+    pub js_memory: Option<JsMemorySnapshot>,
+    pub io_slots_used: usize,
+    pub host_calls: HostCallCounts,
 }
 
 impl LiveState {
@@ -215,7 +206,7 @@ impl LiveState {
         })
     }
 
-    pub(crate) fn fingerprint(
+    pub fn fingerprint(
         &self,
         stopping: bool,
         background: bool,
@@ -242,7 +233,7 @@ impl LiveState {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> LiveSnapshot {
+    pub fn snapshot(&self) -> LiveSnapshot {
         LiveSnapshot {
             console: self.console.clone(),
             commands: self
@@ -262,7 +253,7 @@ impl LiveState {
         }
     }
 
-    pub(crate) fn record_host_call(&mut self, op: &str, bytes: u64) {
+    pub fn record_host_call(&mut self, op: &str, bytes: u64) {
         if op.starts_with("fs.") {
             self.host_calls.fs = self.host_calls.fs.saturating_add(1);
         } else if op.starts_with("http.") {
@@ -278,7 +269,7 @@ impl LiveState {
     }
 }
 
-pub(crate) struct LiveSnapshot {
+pub struct LiveSnapshot {
     console: Arc<ByteRing<{ 256 * 1024 }>>,
     commands: Vec<(u64, Arc<Command>)>,
     mcp_calls: Vec<(u64, Arc<McpCall>)>,
@@ -289,7 +280,7 @@ pub(crate) struct LiveSnapshot {
 }
 
 impl LiveSnapshot {
-    pub(crate) fn write(&self, info: &mut Value, include_output: bool) {
+    pub fn write(&self, info: &mut Value, include_output: bool) {
         info["console"] = json!({
             "total_bytes": self.console.total(),
             "truncated": self.console.truncated(),
@@ -348,7 +339,7 @@ struct McpCall {
     started: Instant,
 }
 
-pub(crate) struct McpGuard<'a> {
+pub struct McpGuard<'a> {
     live: &'a Mutex<LiveState>,
     id: u64,
 }
@@ -411,12 +402,12 @@ struct Command {
     stderr: Arc<ByteRing<{ 64 * 1024 }>>,
 }
 
-pub(crate) enum Stream {
+pub enum Stream {
     Stdout,
     Stderr,
 }
 
-pub(crate) struct CommandGuard<'a> {
+pub struct CommandGuard<'a> {
     live: &'a Mutex<LiveState>,
     id: u64,
 }
@@ -477,7 +468,7 @@ struct PendingProgress {
 }
 
 #[derive(Default)]
-pub(crate) struct RemoteCommandProgress {
+pub struct RemoteCommandProgress {
     pending: Mutex<PendingProgress>,
     notify: Notify,
 }
@@ -519,7 +510,7 @@ impl RemoteCommandProgress {
     }
 }
 
-pub(crate) enum CommandPreview<'a> {
+pub enum CommandPreview<'a> {
     Local(&'a CommandGuard<'a>),
     Remote(&'a RemoteCommandProgress),
 }

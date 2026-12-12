@@ -1748,6 +1748,7 @@ dependencies = [
  "mygo-base",
  "mygo-build-tools",
  "mygo-events",
+ "mygo-host",
  "mygo-model",
  "mygo-netpath",
  "mygo-tools",
@@ -1770,6 +1771,24 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mygo-host"
+version = "0.2.1"
+dependencies = [
+ "futures-util",
+ "getrandom 0.4.3",
+ "mygo-base",
+ "mygo-tools",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1806,6 +1825,7 @@ dependencies = [
 name = "mygo-tools"
 version = "0.2.1"
 dependencies = [
+ "bytes",
  "mygo-types",
  "serde",
  "serde_json",

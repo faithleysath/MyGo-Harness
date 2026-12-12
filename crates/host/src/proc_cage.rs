@@ -10,10 +10,10 @@ pub(crate) use lifeline::{Watcher, try_watcher};
 pub(crate) use unix::{observe_exit, reap_group};
 #[cfg(windows)]
 pub(crate) use windows::{JobProcess, spawn_stdio_in_job};
-pub(crate) const DAEMON_CHILD_ENV: &str = "MYGO_DAEMON_CHILD";
-pub(crate) const DAEMON_LOG_ENV: &str = "MYGO_DAEMON_LOG";
-pub(crate) const SERVICE_ENV: &str = "MYGO_SERVICE_CHILD";
-pub(crate) const RESTART_ENV: &str = "MYGO_LAUNCHER_RESTART";
+pub const DAEMON_CHILD_ENV: &str = "MYGO_DAEMON_CHILD";
+pub const DAEMON_LOG_ENV: &str = "MYGO_DAEMON_LOG";
+pub const SERVICE_ENV: &str = "MYGO_SERVICE_CHILD";
+pub const RESTART_ENV: &str = "MYGO_LAUNCHER_RESTART";
 pub(crate) const STRIPPED_ENV: &[&str] =
     &[DAEMON_CHILD_ENV, DAEMON_LOG_ENV, SERVICE_ENV, RESTART_ENV];
 /// Non-interactive defaults for `proc.exec` (overridable via explicit `opts.env`).

@@ -27,7 +27,6 @@ mod daemon_client;
 mod daemon_log;
 mod dialogue;
 mod host_files;
-mod host_paths;
 mod http;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[cfg_attr(windows, path = "install/windows.rs")]
@@ -42,12 +41,9 @@ mod media;
 mod mime_types;
 mod model;
 mod observability;
-mod outbound;
 mod plans;
 mod pricing;
 mod principal;
-mod proc_cage;
-mod redact;
 mod resources;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod service;
@@ -67,6 +63,7 @@ use daemon::App;
 use http::{Error, ErrorBody, Json, Query, Result, is_json_content_type};
 use mygo_base::{decompress_asset, decompress_asset_str, utc};
 use mygo_events as events;
+use mygo_host::{outbound, proc_cage, redact};
 use mygo_types::id;
 use std::{io, process::ExitCode};
 use style::Style;

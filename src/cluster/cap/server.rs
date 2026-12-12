@@ -318,7 +318,7 @@ impl CapServer {
             tokio::select! {
                 biased;
                 _ = call_cancel.cancelled() => Err("cancelled".into()),
-                res = files::execute_local(&self.app, &call_cancel, &method, &args, data_vec) => res,
+                res = files::execute_local(self.app.native.home_dir(), &call_cancel, &method, &args, data_vec) => res,
             }
         } else if matches!(
             method.as_str(),
@@ -414,7 +414,7 @@ impl CapServer {
                 return;
             }
         };
-        let cwd_str = command.cwd.to_string_lossy().into_owned();
+        let cwd_str = command.cwd().to_string_lossy().into_owned();
         if write_cap_frame(
             &mut send,
             &CapServerMsg::CommandStarted { cwd: cwd_str },
@@ -596,7 +596,7 @@ impl CapServer {
         mut send: SendStream,
         call_cancel: CancellationToken,
     ) {
-        let mut file = match files::reader(&self.app, &path, &call_cancel).await {
+        let mut file = match files::reader(self.app.native.home_dir(), &path, &call_cancel).await {
             Ok(f) => f,
             Err(e) => {
                 Self::send_err(&mut send, e).await;
@@ -640,14 +640,15 @@ impl CapServer {
         mut recv: RecvStream,
         call_cancel: CancellationToken,
     ) {
-        let mut file = match files::writer(&self.app, &path, append, &call_cancel).await {
-            Ok(f) => f,
-            Err(e) => {
-                Self::send_err(&mut send, e).await;
-                let _ = recv.stop(1u32.into());
-                return;
-            }
-        };
+        let mut file =
+            match files::writer(self.app.native.home_dir(), &path, append, &call_cancel).await {
+                Ok(f) => f,
+                Err(e) => {
+                    Self::send_err(&mut send, e).await;
+                    let _ = recv.stop(1u32.into());
+                    return;
+                }
+            };
         if write_cap_frame(&mut send, &CapServerMsg::Opened, None)
             .await
             .is_err()
@@ -694,7 +695,8 @@ impl CapServer {
         mut send: SendStream,
         call_cancel: CancellationToken,
     ) {
-        let mut dir = match files::directory(&self.app, &path, &call_cancel).await {
+        let mut dir = match files::directory(self.app.native.home_dir(), &path, &call_cancel).await
+        {
             Ok(d) => d,
             Err(e) => {
                 Self::send_err(&mut send, e).await;

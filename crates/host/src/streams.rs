@@ -21,23 +21,23 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
-pub(crate) const CHUNK: usize = 64 * 1024;
+pub const CHUNK: usize = 64 * 1024;
 static HANDLES: Semaphore = Semaphore::const_new(128);
 
-pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-pub(crate) trait ByteReader: Send {
+pub trait ByteReader: Send {
     fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, HostError>>;
 }
 
-pub(crate) trait ByteWriter: Send {
+pub trait ByteWriter: Send {
     fn write_chunk<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), HostError>>;
     fn finish(&mut self) -> BoxFuture<'_, Result<(), HostError>>;
 }
 
-pub(crate) type DirEntryItem = (String, Cow<'static, str>);
+pub type DirEntryItem = (String, Cow<'static, str>);
 
-pub(crate) trait DirReader: Send {
+pub trait DirReader: Send {
     fn next_entry(&mut self) -> BoxFuture<'_, Result<Option<DirEntryItem>, HostError>>;
 }
 
@@ -71,7 +71,7 @@ pub(crate) fn async_reader(reader: impl AsyncRead + Send + 'static) -> Box<dyn B
 }
 
 pub(super) struct HttpReader {
-    pub stream: super::BoxBodyStream,
+    pub stream: super::http::BoxBodyStream,
     pub pending: Bytes,
 }
 
@@ -117,7 +117,7 @@ impl DirReader for ReadDir {
     }
 }
 
-pub(crate) enum Resource {
+pub enum Resource {
     Reader(Box<dyn ByteReader>),
     Writer(Box<dyn ByteWriter>),
     Directory(Box<dyn DirReader>),
@@ -147,7 +147,7 @@ struct Table {
 }
 
 #[derive(Clone)]
-pub(crate) struct Streams {
+pub struct Streams {
     table: Arc<Mutex<Table>>,
     slots: Arc<Semaphore>,
 }
@@ -161,7 +161,7 @@ impl Default for Streams {
     }
 }
 
-pub(crate) struct Reservation<'a> {
+pub struct Reservation<'a> {
     streams: &'a Streams,
     id: u32,
     permits: (OwnedSemaphorePermit, SemaphorePermit<'static>),

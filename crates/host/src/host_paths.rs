@@ -52,7 +52,7 @@ pub(crate) fn resolve_relative<'a>(home: &Path, path: &'a Path) -> io::Result<Co
     Ok(Cow::Owned(home.join(path)))
 }
 
-pub(crate) fn resolve_cwd(home: Option<&Path>, cwd: Option<&str>) -> io::Result<PathBuf> {
+pub fn resolve_cwd(home: Option<&Path>, cwd: Option<&str>) -> io::Result<PathBuf> {
     let missing_home = || {
         io::Error::new(
             io::ErrorKind::NotFound,

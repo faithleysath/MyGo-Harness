@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/base", "crates/types", "crates/tools", "crates/events",
-    "crates/netpath", "crates/trust", "crates/model", "crates/build-tools",
+    "crates/netpath", "crates/trust", "crates/model", "crates/host", "crates/build-tools",
 ]
 default-members = ["."]
 resolver = "3"
@@ -21,11 +21,13 @@ mygo-types = { path = "crates/types" }
 mygo-tools = { path = "crates/tools" }
 mygo-events = { path = "crates/events" }
 mygo-model = { path = "crates/model" }
+mygo-host = { path = "crates/host" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23.1"
 blake3 = "1.8.7"
+bytes = "1.12.2"
 fips205 = { version = "0.5", default-features = false, features = ["slh-dsa-sha2-128s"] }
 form_urlencoded = "1.2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -50,7 +52,7 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = { version = "0.1", features = ["release_max_level_info"] }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 semver = "1.0.28"
-rustix = { version = "1", features = ["fs", "net", "process", "termios"] }
+rustix = "1"
 find-msvc-tools = "0.1.16"
 windows-sys = "0.61.2"
 libsqlite3-sys = { version = "0.40", features = ["in_gecko"] }
@@ -74,6 +76,7 @@ mygo-tools.workspace = true
 mygo-events.workspace = true
 mygo-trust.workspace = true
 mygo-model.workspace = true
+mygo-host.workspace = true
 aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -106,7 +109,7 @@ mygo-build-tools.workspace = true
 semver.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process", "termios"] }
 
 [target.'cfg(windows)'.build-dependencies]
 find-msvc-tools.workspace = true
@@ -117,7 +120,7 @@ windows-sys = { workspace = true, features = [
     "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock",
     "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
     "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes",
+    "Win32_System_LibraryLoader", "Win32_System_Pipes",
     "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading",
     "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }

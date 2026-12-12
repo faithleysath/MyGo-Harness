@@ -71,7 +71,7 @@ fn sanitize_embedded_url(tok: &str) -> Option<String> {
 }
 
 // Strip control characters, redact URL credentials/queries and auth tokens, and bound length.
-pub(crate) fn sanitize_text(raw: &str, max_bytes: usize) -> String {
+pub fn sanitize_text(raw: &str, max_bytes: usize) -> String {
     let mut clean = String::with_capacity(raw.len().min(max_bytes));
     let mut prev_ws = true;
     for ch in raw.chars() {

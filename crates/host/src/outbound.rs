@@ -7,7 +7,7 @@ const CLOUD_METADATA_HOSTS: &[&str] = &[
     "metadata.azure.internal",
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AddressClass {
+pub enum AddressClass {
     Public,
     Loopback,
     Private,
@@ -26,7 +26,7 @@ impl AddressClass {
         }
     }
 
-    pub(crate) fn of(addr: IpAddr) -> Self {
+    pub fn of(addr: IpAddr) -> Self {
         let addr = match addr {
             IpAddr::V6(v6) => Self::embedded_ipv4(v6).map_or(IpAddr::V6(v6), IpAddr::V4),
             v4 => v4,
@@ -76,18 +76,18 @@ impl AddressClass {
     }
 }
 
-pub(crate) fn normalize_host(host: &str) -> String {
+pub fn normalize_host(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
-pub(crate) fn literal_ip(url: &Url) -> Option<IpAddr> {
+pub fn literal_ip(url: &Url) -> Option<IpAddr> {
     url.host_str()?
         .trim_matches(['[', ']'])
         .parse::<IpAddr>()
         .ok()
 }
 
-pub(crate) fn is_loopback_host(url: &Url) -> bool {
+pub fn is_loopback_host(url: &Url) -> bool {
     match literal_ip(url) {
         Some(ip) => ip.is_loopback(),
         None => url.host_str().is_some_and(|h| {
@@ -97,7 +97,7 @@ pub(crate) fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
-pub(crate) fn is_disallowed_hostname(host: &str) -> bool {
+pub fn is_disallowed_hostname(host: &str) -> bool {
     let h = normalize_host(host);
     h == "localhost" || h.ends_with(".localhost") || CLOUD_METADATA_HOSTS.contains(&h.as_str())
 }

@@ -108,13 +108,14 @@ pub async fn read_host_node_file(app: &App, target: &str, path: &str) -> Result<
     let capacity;
     let bytes = match resolved_peer {
         None => {
-            let mut file = crate::native_ops::files::open_stream_read(app, path, &app.stopping)
-                .await
-                .map_err(|e| match e.code() {
-                    Some("ENOENT") => Error::not_found(e.message().to_owned()),
-                    Some("EACCES" | "EPERM") => Error::forbidden(e.message().to_owned()),
-                    _ => Error::bad(e.message().to_owned()),
-                })?;
+            let mut file =
+                mygo_host::files::open_stream_read(app.native.home_dir(), path, &app.stopping)
+                    .await
+                    .map_err(|e| match e.code() {
+                        Some("ENOENT") => Error::not_found(e.message().to_owned()),
+                        Some("EACCES" | "EPERM") => Error::forbidden(e.message().to_owned()),
+                        _ => Error::bad(e.message().to_owned()),
+                    })?;
             let max_bytes = crate::blobs::MAX_BLOB_BYTES;
             let len = file.metadata().await?.len();
             if len > max_bytes as u64 {

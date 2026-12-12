@@ -9,17 +9,50 @@ use std::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{BODY_LIMIT, HostError, Reply, streams::CHUNK};
+use super::{
+    BODY_LIMIT, HostError, Reply,
+    streams::{CHUNK, Resource},
+};
 
-pub(crate) async fn execute_local(
-    app: &crate::App,
+pub async fn execute(
+    home: Option<&Path>,
+    streams: &super::streams::Streams,
+    cancel: &CancellationToken,
+    op: &str,
+    args: &Value,
+    data: Option<Vec<u8>>,
+) -> Result<Reply, HostError> {
+    match op {
+        "fs.read" if flag(args, "stream", false)? => {
+            let path = validate_stream_read(args, data.is_some())?;
+            let slot = streams.reserve()?;
+            let file = reader(home, &path, cancel).await?;
+            Ok(Reply::value(json!(slot.insert(Resource::Reader(file)))))
+        }
+        "fs.write" if flag(args, "stream", false)? => {
+            let (path, append) = validate_stream_write(args, data.is_some())?;
+            let slot = streams.reserve()?;
+            let file = writer(home, &path, append, cancel).await?;
+            Ok(Reply::value(json!(slot.insert(Resource::Writer(file)))))
+        }
+        "fs.readDir" => {
+            let path = path_arg(args, "path")?.to_string_lossy().into_owned();
+            let slot = streams.reserve()?;
+            let dir = directory(home, &path, cancel).await?;
+            Ok(Reply::value(json!(slot.insert(Resource::Directory(dir)))))
+        }
+        _ => execute_local(home, cancel, op, args, data).await,
+    }
+}
+
+pub async fn execute_local(
+    home: Option<&Path>,
     cancel: &CancellationToken,
     op: &str,
     args: &Value,
     data: Option<Vec<u8>>,
 ) -> Result<Reply, HostError> {
     check_cancel(cancel)?;
-    let home = app.native.home_dir();
     if op == "fs.rename" {
         let from = path_arg(args, "from")?;
         let to = path_arg(args, "to")?;
@@ -137,7 +170,7 @@ pub(crate) async fn execute_local(
     Ok(Reply::value(value))
 }
 
-pub(crate) fn validate_stream_read(args: &Value, has_data: bool) -> Result<String, HostError> {
+pub fn validate_stream_read(args: &Value, has_data: bool) -> Result<String, HostError> {
     if args.get("encoding").is_some() {
         return Err("encoding requires a buffered utf8 read".into());
     }
@@ -150,10 +183,7 @@ pub(crate) fn validate_stream_read(args: &Value, has_data: bool) -> Result<Strin
     Ok(path_arg(args, "path")?.to_string_lossy().into_owned())
 }
 
-pub(crate) fn validate_stream_write(
-    args: &Value,
-    has_data: bool,
-) -> Result<(String, bool), HostError> {
+pub fn validate_stream_write(args: &Value, has_data: bool) -> Result<(String, bool), HostError> {
     if has_data {
         return Err("fs.write does not take data in this mode".into());
     }
@@ -169,14 +199,14 @@ fn validate_path_str<'a>(op: &str, path_str: &'a str) -> Result<&'a Path, HostEr
     Ok(Path::new(path_str))
 }
 
-pub(crate) async fn open_stream_read(
-    app: &crate::App,
+pub async fn open_stream_read(
+    home: Option<&Path>,
     path_str: &str,
     cancel: &CancellationToken,
 ) -> Result<tokio::fs::File, HostError> {
     check_cancel(cancel)?;
     let path = validate_path_str("fs.read", path_str)?;
-    let owned = resolve_path(app.native.home_dir(), path)?.into_owned();
+    let owned = resolve_path(home, path)?.into_owned();
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
         let file = open_regular(&owned, Access::Read, &cancel)?;
@@ -187,15 +217,15 @@ pub(crate) async fn open_stream_read(
     .map_err(|e| HostError::from(e).context(format!("fs.read {path_str}")))
 }
 
-pub(crate) async fn open_stream_write(
-    app: &crate::App,
+async fn open_stream_write(
+    home: Option<&Path>,
     path_str: &str,
     append: bool,
     cancel: &CancellationToken,
 ) -> Result<tokio::fs::File, HostError> {
     check_cancel(cancel)?;
     let path = validate_path_str("fs.write", path_str)?;
-    let owned = resolve_path(app.native.home_dir(), path)?.into_owned();
+    let owned = resolve_path(home, path)?.into_owned();
     let access = if append {
         Access::Append
     } else {
@@ -211,14 +241,14 @@ pub(crate) async fn open_stream_write(
     .map_err(|e| HostError::from(e).context(format!("fs.write {path_str}")))
 }
 
-pub(crate) async fn open_read_dir(
-    app: &crate::App,
+async fn open_read_dir(
+    home: Option<&Path>,
     path_str: &str,
     cancel: &CancellationToken,
 ) -> Result<tokio::fs::ReadDir, HostError> {
     check_cancel(cancel)?;
     let path = validate_path_str("fs.readDir", path_str)?;
-    let resolved = resolve_path(app.native.home_dir(), path)?;
+    let resolved = resolve_path(home, path)?;
     let dir = tokio::fs::read_dir(resolved)
         .await
         .map_err(|e| HostError::from(e).context(format!("fs.readDir {path_str}")))?;
@@ -243,7 +273,7 @@ pub(crate) async fn next_dir_entry(
     }
 }
 
-pub(crate) fn path_arg<'a>(args: &'a Value, key: &str) -> Result<&'a Path, HostError> {
+pub fn path_arg<'a>(args: &'a Value, key: &str) -> Result<&'a Path, HostError> {
     let path = args[key]
         .as_str()
         .filter(|s| !s.is_empty() && !s.contains('\0'))
@@ -251,10 +281,7 @@ pub(crate) fn path_arg<'a>(args: &'a Value, key: &str) -> Result<&'a Path, HostE
     Ok(Path::new(path))
 }
 
-pub(crate) fn resolve_path<'a>(
-    home: Option<&Path>,
-    path: &'a Path,
-) -> Result<Cow<'a, Path>, HostError> {
+fn resolve_path<'a>(home: Option<&Path>, path: &'a Path) -> Result<Cow<'a, Path>, HostError> {
     if path.is_absolute() {
         return Ok(Cow::Borrowed(path));
     }
@@ -263,7 +290,7 @@ pub(crate) fn resolve_path<'a>(
     Ok(crate::host_paths::resolve_relative(home, path)?)
 }
 
-pub(crate) fn opt_safe_u64(args: &Value, key: &str) -> Result<Option<u64>, HostError> {
+fn opt_safe_u64(args: &Value, key: &str) -> Result<Option<u64>, HostError> {
     args.get(key)
         .filter(|v| !v.is_null())
         .map(|v| {
@@ -274,7 +301,7 @@ pub(crate) fn opt_safe_u64(args: &Value, key: &str) -> Result<Option<u64>, HostE
         .transpose()
 }
 
-pub(crate) fn flag(args: &Value, key: &str, default: bool) -> Result<bool, HostError> {
+pub fn flag(args: &Value, key: &str, default: bool) -> Result<bool, HostError> {
     match args.get(key) {
         Some(v) => v
             .as_bool()
@@ -490,29 +517,29 @@ fn is_device_path(path: &Path) -> bool {
     }
 }
 
-pub(crate) async fn reader(
-    app: &crate::App,
+pub async fn reader(
+    home: Option<&Path>,
     path: &str,
     cancel: &CancellationToken,
 ) -> Result<Box<dyn super::streams::ByteReader>, HostError> {
     Ok(super::streams::async_reader(
-        open_stream_read(app, path, cancel).await?,
+        open_stream_read(home, path, cancel).await?,
     ))
 }
-pub(crate) async fn writer(
-    app: &crate::App,
+pub async fn writer(
+    home: Option<&Path>,
     path: &str,
     append: bool,
     cancel: &CancellationToken,
 ) -> Result<Box<dyn super::streams::ByteWriter>, HostError> {
     Ok(Box::new(
-        open_stream_write(app, path, append, cancel).await?,
+        open_stream_write(home, path, append, cancel).await?,
     ))
 }
-pub(crate) async fn directory(
-    app: &crate::App,
+pub async fn directory(
+    home: Option<&Path>,
     path: &str,
     cancel: &CancellationToken,
 ) -> Result<Box<dyn super::streams::DirReader>, HostError> {
-    Ok(Box::new(open_read_dir(app, path, cancel).await?))
+    Ok(Box::new(open_read_dir(home, path, cancel).await?))
 }
