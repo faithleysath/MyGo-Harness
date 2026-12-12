@@ -405,7 +405,7 @@ async fn start_daemon_components(
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
         };
-        let streams = events::Hub::new()?;
+        let streams = events::Hub::new().map_err(crate::Error::from)?;
         let signal = Arc::new(cluster::ClusterSignal::new());
         let presence = cluster::exec::PresenceState::new();
         let db = Db::open(
