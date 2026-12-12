@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod cap;
 mod exec;
 mod net;
