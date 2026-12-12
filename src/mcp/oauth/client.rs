@@ -1,6 +1,9 @@
 use super::{Binding, Error, Result, validate_endpoint};
-pub(super) use crate::outbound::is_loopback_host;
+use crate::outbound::is_loopback_host;
 use crate::outbound::{AddressClass, is_disallowed_hostname, literal_ip, normalize_host};
+use crate::store::mcp::oauth::{
+    AuthorizationMetadata, PendingState, TokenResponse, now_epoch_secs,
+};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use form_urlencoded::{Serializer, byte_serialize};
 use reqwest::{
@@ -8,13 +11,13 @@ use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, LOCATION, WWW_AUTHENTICATE},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,62 +31,6 @@ const PROXY_ENV_VARS: &[&str] = &[
     "ALL_PROXY",
     "all_proxy",
 ];
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub(in crate::mcp) struct AuthorizationMetadata {
-    pub authorization_endpoint: String,
-    pub token_endpoint: String,
-    #[serde(default)]
-    pub registration_endpoint: Option<String>,
-    #[serde(default)]
-    pub issuer: Option<String>,
-    #[serde(default)]
-    pub scopes_supported: Option<Vec<String>>,
-    #[serde(default)]
-    pub response_types_supported: Option<Vec<String>>,
-    #[serde(default)]
-    pub code_challenge_methods_supported: Option<Vec<String>>,
-    #[serde(flatten)]
-    pub additional_fields: HashMap<String, Value>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-pub(in crate::mcp) struct TokenResponse {
-    pub access_token: String,
-    pub token_type: String,
-    #[serde(default)]
-    pub expires_in: Option<u64>,
-    #[serde(default)]
-    pub refresh_token: Option<String>,
-    #[serde(default)]
-    pub scope: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-pub(in crate::mcp) struct StoredCredentials {
-    pub client_id: String,
-    #[serde(default)]
-    pub token_response: Option<TokenResponse>,
-    #[serde(default)]
-    pub granted_scopes: Vec<String>,
-    #[serde(default)]
-    pub token_received_at: Option<u64>,
-    #[serde(default)]
-    pub issuer: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-pub(in crate::mcp) struct PendingState {
-    pub pkce_verifier: String,
-    pub csrf_token: String,
-    #[serde(default)]
-    pub expected_issuer: Option<String>,
-    #[serde(default)]
-    pub require_issuer: bool,
-    pub created_at: u64,
-    #[serde(default)]
-    pub requested_scopes: Vec<String>,
-}
 
 pub(super) enum RefreshError {
     Rejected,
@@ -1175,13 +1122,6 @@ pub(super) fn find_bearer_challenge(headers: &reqwest::header::HeaderMap) -> Opt
 
 pub(in crate::mcp) fn header_has_bearer_challenge(headers: &reqwest::header::HeaderMap) -> bool {
     find_bearer_challenge(headers).is_some()
-}
-
-pub(super) fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 fn random_token() -> Result<String> {

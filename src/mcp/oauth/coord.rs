@@ -1,78 +1,25 @@
-use rusqlite::{OptionalExtension, params};
-
-use super::{
-    PendingRefreshState, credentials_fingerprint, credentials_need_refresh,
-    refresh_shared_as_coordinator,
-};
+use super::refresh_shared_as_coordinator;
+pub(super) use crate::store::mcp::oauth::RefreshCoordination;
 use crate::{
     Error, Result,
     cluster::{
-        identity::assert_membership_gen,
-        ledger::{McpServerWire, load_mcp_wire},
+        ledger::McpServerWire,
         sync::{OAuthRefreshOutcome, OAuthRefreshStatus, SyncEngine},
     },
     id::McpServerId,
+    store::mcp::oauth::{PendingRefreshState, ReconciledOAuth, RefreshPlan},
 };
 
-pub enum RefreshCoordination {
-    Local,
-    Delegated { reauth_required: bool },
-    PendingConfirmation,
-}
-
-enum ReconciledOAuth {
-    GoneOrReauth,
-    Rotated,
-    Unchanged,
-}
-
-impl ReconciledOAuth {
-    fn into_coordination(self) -> RefreshCoordination {
-        match self {
-            Self::GoneOrReauth => RefreshCoordination::Delegated {
-                reauth_required: true,
-            },
-            Self::Rotated => RefreshCoordination::Delegated {
-                reauth_required: false,
-            },
-            Self::Unchanged => RefreshCoordination::PendingConfirmation,
-        }
+fn into_coordination(result: ReconciledOAuth) -> RefreshCoordination {
+    match result {
+        ReconciledOAuth::GoneOrReauth => RefreshCoordination::Delegated {
+            reauth_required: true,
+        },
+        ReconciledOAuth::Rotated => RefreshCoordination::Delegated {
+            reauth_required: false,
+        },
+        ReconciledOAuth::Unchanged => RefreshCoordination::PendingConfirmation,
     }
-}
-
-fn evaluate_oauth_after_sync(
-    conn: &rusqlite::Connection,
-    mgen: i64,
-    server_id: McpServerId,
-    generation: &str,
-    pending: &PendingRefreshState,
-    clear_if_same_and_valid: bool,
-) -> Result<ReconciledOAuth> {
-    assert_membership_gen(conn, mgen)?;
-    let row: Option<(Option<String>, bool)> = conn
-        .prepare_cached(
-            "SELECT o.credentials, o.rejected
-             FROM mcp_oauth o JOIN mcp_servers m ON m.id=o.server_id
-             WHERE o.server_id=?1 AND o.generation=?2 AND m.deleted=0",
-        )?
-        .query_row(params![server_id, generation], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?;
-    let Some((raw_creds, rejected)) = row else {
-        return Ok(ReconciledOAuth::GoneOrReauth);
-    };
-    let Some(new_fp) = credentials_fingerprint(raw_creds.as_deref()) else {
-        pending.clear_if_current(conn, server_id, generation)?;
-        return Ok(ReconciledOAuth::GoneOrReauth);
-    };
-    if new_fp != pending.fp
-        || (clear_if_same_and_valid && !credentials_need_refresh(raw_creds.as_deref(), rejected))
-    {
-        pending.clear_if_current(conn, server_id, generation)?;
-        return Ok(ReconciledOAuth::Rotated);
-    }
-    Ok(ReconciledOAuth::Unchanged)
 }
 
 async fn sync_and_evaluate_oauth(
@@ -85,17 +32,15 @@ async fn sync_and_evaluate_oauth(
     clear_if_same_and_valid: bool,
 ) -> Result<ReconciledOAuth> {
     sync.sync_catalog_for_oauth(mgen, priority_peer).await;
+
     sync.db()
-        .call(move |s| {
-            evaluate_oauth_after_sync(
-                &s.conn,
-                mgen,
-                server_id,
-                &generation,
-                &pending,
-                clear_if_same_and_valid,
-            )
-        })
+        .reconcile_mcp_refresh(
+            mgen,
+            server_id,
+            generation,
+            pending,
+            clear_if_same_and_valid,
+        )
         .await
 }
 
@@ -125,10 +70,7 @@ pub(crate) async fn handle_refresh_rpc(
         if let Some(next_coord) = next_coord {
             let local_wire = sync
                 .db()
-                .call(move |s| {
-                    assert_membership_gen(&s.conn, conn_gen)?;
-                    load_mcp_wire(&s.conn, server_id)
-                })
+                .mcp_refresh_wire(server_id, Some(conn_gen))
                 .await?;
             let res = sync
                 .send_oauth_refresh_rpc(
@@ -177,45 +119,23 @@ pub(crate) async fn coordinate_refresh(
 ) -> Result<RefreshCoordination> {
     let mgen = sync.net().membership_gen();
     let gen_owned = generation.to_owned();
-    let (shared_active, raw_creds, pending_raw) = sync
+    let (current_fp, active_pending, pending_raw) = match sync
         .db()
-        .call({
-            let gen_q = gen_owned.clone();
-            move |s| {
-                assert_membership_gen(&s.conn, mgen)?;
-                let shared: Option<(bool, bool)> = s
-                    .conn
-                    .prepare_cached("SELECT shared, deleted FROM mcp_servers WHERE id=?")?
-                    .query_row([server_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()?;
-                let shared_active = matches!(shared, Some((true, false)));
-                let oauth_row: Option<(Option<String>, Option<String>)> = s
-                    .conn
-                    .prepare_cached(
-                        "SELECT credentials, pending_refresh
-                         FROM mcp_oauth WHERE server_id=?1 AND generation=?2",
-                    )?
-                    .query_row(params![server_id, gen_q], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()?;
-                let (raw_creds, pending_raw) = oauth_row.unwrap_or((None, None));
-                Ok((shared_active, raw_creds, pending_raw))
-            }
-        })
-        .await?;
-
-    if !shared_active {
-        return Ok(RefreshCoordination::Local);
-    }
-    let Some(current_fp) = credentials_fingerprint(raw_creds.as_deref()) else {
-        return Ok(RefreshCoordination::Delegated {
-            reauth_required: true,
-        });
+        .mcp_refresh_plan(mgen, server_id, generation)
+        .await?
+    {
+        RefreshPlan::Local => return Ok(RefreshCoordination::Local),
+        RefreshPlan::ReauthRequired => {
+            return Ok(RefreshCoordination::Delegated {
+                reauth_required: true,
+            });
+        }
+        RefreshPlan::Shared {
+            current_fp,
+            active_pending,
+            pending_raw,
+        } => (current_fp, active_pending, pending_raw),
     };
-    let active_pending = pending_raw
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<PendingRefreshState>(raw).ok())
-        .filter(|pr| pr.fp == current_fp);
-
     let mut pending_raw_for_cas = pending_raw;
     let mut reused_delegation: Option<PendingRefreshState> = None;
     if let Some(pr) = active_pending {
@@ -241,23 +161,7 @@ pub(crate) async fn coordinate_refresh(
                 } else {
                     let cleared = sync
                         .db()
-                        .write(
-                            {
-                                let gen_q = gen_owned.clone();
-                                let pr = pr.clone();
-                                move |conn| {
-                                    assert_membership_gen(conn, mgen)?;
-                                    let now_secs = crate::utc::now_secs();
-                                    if pr.is_stale_or_orphaned(conn, now_secs)? {
-                                        pr.clear_if_current(conn, server_id, &gen_q)?;
-                                        Ok(true)
-                                    } else {
-                                        Ok(false)
-                                    }
-                                }
-                            },
-                            |_, cleared| Ok(cleared),
-                        )
+                        .clear_stale_mcp_refresh(mgen, server_id, generation, pr.clone())
                         .await?;
                     if !cleared {
                         return Ok(RefreshCoordination::PendingConfirmation);
@@ -270,7 +174,7 @@ pub(crate) async fn coordinate_refresh(
                     pending_raw_for_cas = None;
                 }
             }
-            other => return Ok(other.into_coordination()),
+            other => return Ok(into_coordination(other)),
         }
     }
 
@@ -290,54 +194,11 @@ pub(crate) async fn coordinate_refresh(
             fp: current_fp,
             created_at: crate::utc::now_secs(),
         };
-        let pending_json =
-            serde_json::to_string(&pending).map_err(|e| Error::internal(e.to_string()))?;
-        let gate = sync
-            .db()
-            .call({
-                let generation = gen_owned.clone();
-                move |s| Ok(s.runtime.mcp.refresh_gate(&generation))
-            })
-            .await?;
+        let gate = sync.db().mcp_refresh_gate(generation).await?;
         let _claim_guard = gate.lock_owned().await;
         let claim = sync
             .db()
-            .write(
-                {
-                    let gen_q = gen_owned.clone();
-                    let fp = pending.fp.clone();
-                    move |conn| {
-                        assert_membership_gen(conn, mgen)?;
-                        let cur: Option<Option<String>> = conn
-                            .prepare_cached(
-                                "SELECT credentials FROM mcp_oauth WHERE server_id=?1 AND generation=?2",
-                            )?
-                            .query_row(params![server_id, gen_q], |r| r.get(0))
-                            .optional()?;
-                        let Some(raw) = cur else {
-                            return Ok(Err(RefreshCoordination::Delegated {
-                                reauth_required: true,
-                            }));
-                        };
-                        let latest_fp = credentials_fingerprint(raw.as_deref());
-                        if latest_fp.as_deref() != Some(fp.as_str()) {
-                            return Ok(Err(RefreshCoordination::Delegated {
-                                reauth_required: latest_fp.is_none(),
-                            }));
-                        }
-                        let changed = conn.execute(
-                            "UPDATE mcp_oauth SET pending_refresh=?1
-                             WHERE server_id=?2 AND generation=?3 AND pending_refresh IS ?4",
-                            params![pending_json, server_id, gen_q, pending_raw_for_cas],
-                        )?;
-                        if changed == 0 {
-                            return Ok(Err(RefreshCoordination::PendingConfirmation));
-                        }
-                        Ok(Ok(()))
-                    }
-                },
-                |_, res| Ok(res),
-            )
+            .claim_mcp_refresh(mgen, server_id, generation, &pending, pending_raw_for_cas)
             .await?;
         if let Err(outcome) = claim {
             return Ok(outcome);
@@ -346,14 +207,7 @@ pub(crate) async fn coordinate_refresh(
     };
 
     let coordinator = delegation.coordinator.clone();
-    let caller_server = sync
-        .db()
-        .call(move |s| {
-            assert_membership_gen(&s.conn, mgen)?;
-            load_mcp_wire(&s.conn, server_id)
-        })
-        .await?;
-
+    let caller_server = sync.db().mcp_refresh_wire(server_id, Some(mgen)).await?;
     let rpc_res = sync
         .send_oauth_refresh_rpc(
             (&coordinator, mgen),
@@ -375,17 +229,7 @@ pub(crate) async fn coordinate_refresh(
             }
             if res.status == OAuthRefreshStatus::ReauthRequired {
                 sync.db()
-                    .write(
-                        {
-                            let gen_q = gen_owned.clone();
-                            move |conn| {
-                                assert_membership_gen(conn, mgen)?;
-                                delegation.clear_if_current(conn, server_id, &gen_q)?;
-                                Ok(())
-                            }
-                        },
-                        |_, ()| Ok(()),
-                    )
+                    .clear_mcp_refresh(mgen, server_id, gen_owned, delegation)
                     .await?;
                 return Ok(RefreshCoordination::Delegated {
                     reauth_required: true,
@@ -393,18 +237,9 @@ pub(crate) async fn coordinate_refresh(
             }
             let post = sync
                 .db()
-                .call(move |s| {
-                    evaluate_oauth_after_sync(
-                        &s.conn,
-                        mgen,
-                        server_id,
-                        &gen_owned,
-                        &delegation,
-                        true,
-                    )
-                })
+                .reconcile_mcp_refresh(mgen, server_id, gen_owned, delegation, true)
                 .await?;
-            Ok(post.into_coordination())
+            Ok(into_coordination(post))
         }
         Err(_) => {
             let post = sync_and_evaluate_oauth(
@@ -417,7 +252,7 @@ pub(crate) async fn coordinate_refresh(
                 false,
             )
             .await?;
-            Ok(post.into_coordination())
+            Ok(into_coordination(post))
         }
     }
 }

@@ -222,6 +222,7 @@ pub(crate) struct App {
     pub(crate) codemode: Arc<codemode::Engine>,
     pub(crate) native: Arc<crate::native_ops::Environment>,
     pub(crate) client: reqwest::Client,
+    pub(crate) mcp_clients: Arc<mcp::ClientCells>,
     pub(crate) mcp_probes: Arc<tokio::sync::Semaphore>,
     pub(crate) discovery: Arc<catalog::Discovery>,
     pub(crate) system: Arc<system::SystemState>,
@@ -248,7 +249,7 @@ impl App {
                 tracing::warn!("shutdown deadline reached with unfinished work");
             }
         }
-        stopped.and(crate::mcp::close(&self.db).await)
+        stopped.and(crate::mcp::close(self).await)
     }
 }
 fn run(
@@ -432,6 +433,7 @@ async fn start_daemon_components(
             internal_router: std::sync::Weak::new(),
             codemode: Arc::new(codemode::Engine::new(threads)?),
             native: Arc::new(crate::native_ops::Environment::new(make_client()?)),
+            mcp_clients: Arc::default(),
             mcp_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             discovery: Arc::default(),
             system: Arc::default(),

@@ -5,15 +5,21 @@ mod content;
 pub(crate) mod diagnostics;
 pub(crate) mod errors;
 pub(crate) mod oauth;
-mod shape;
 mod stdio;
 pub use config::routes;
 
 use crate::{
-    App, Error, Result,
+    App, Result,
     id::{BranchId, McpServerId, MessageId},
     native_ops::Reply,
-    store::Db,
+    store::{
+        Db,
+        mcp::{
+            BYTE_LIMIT, ClientControl, ClientStatus, Slot, SlotKey,
+            config::{Endpoint, Transport},
+            shape,
+        },
+    },
 };
 use capabilities::AttemptError;
 use client::{Client, McpError};
@@ -21,10 +27,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -34,7 +37,6 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 // Media travels separately from the JSON returned to QuickJS. Base64 counts against the wire budget.
-const BYTE_LIMIT: usize = 2 * 1024 * 1024;
 const WIRE_LIMIT: usize = 16 * 1024 * 1024;
 fn json_size(value: &Value, limit: usize) -> Option<usize> {
     struct Count(usize);
@@ -55,293 +57,53 @@ fn json_size(value: &Value, limit: usize) -> Option<usize> {
     Some(limit - left.0)
 }
 
-const MAX_CONNECTIONS: usize = 64;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
-const MAX_TRACKED_FAILURES: usize = 128;
-
-struct ConnectFailure {
-    at: Instant,
-    revision: i64,
-    reason: String,
-}
-
+// Storage only: no server lookup, reuse or eviction policy. A cell exists at most for
+// the lifetime of its state-issued slot. Retired calls can finish on their own cell.
 #[derive(Default)]
-struct Slot {
-    client: OnceCell<Client>,
-    retired: AtomicBool,
-}
-impl Slot {
-    fn available(&self) -> bool {
-        !self.retired.load(Ordering::Acquire) && self.client.get().is_none_or(|c| !c.is_closed())
-    }
-    fn check(&self) -> std::result::Result<(), String> {
-        if self.available() {
-            Ok(())
-        } else {
-            Err("MCP configuration changed or connection closed".into())
-        }
-    }
-    fn retire(&self) {
-        self.retired.store(true, Ordering::Release);
-    }
-}
-
-// Owned by the database worker: admission and committed configuration changes are ordered.
-// An in-flight operation retains its Arc while a replacement can open a fresh connection.
-#[derive(Default)]
-pub struct Connections {
-    slots: HashMap<(BranchId, McpServerId), (Arc<Slot>, Instant)>,
-    configs: std::collections::VecDeque<(McpServerId, Arc<config::Endpoint>, usize)>,
-    failures: HashMap<McpServerId, ConnectFailure>,
-    observed: shape::ObservedCache,
-    oauth: oauth::Runtime,
-}
-impl Connections {
-    fn oauth(&mut self) -> &mut oauth::Runtime {
-        &mut self.oauth
-    }
-    pub(super) fn check_failure(
-        &mut self,
-        id: McpServerId,
-        revision: i64,
-        server_name: &str,
-    ) -> Result<()> {
-        let Some(entry) = self.failures.get(&id) else {
-            return Ok(());
-        };
-        if entry.revision != revision {
-            self.failures.remove(&id);
-            return Ok(());
-        }
-        let elapsed = entry.at.elapsed();
-        if elapsed >= FAILURE_BACKOFF {
-            self.failures.remove(&id);
-            return Ok(());
-        }
-        let age = elapsed.as_secs();
-        let wait = FAILURE_BACKOFF.saturating_sub(elapsed).as_secs().max(1);
-        Err(Error::internal(format!(
-            "MCP server '{server_name}' connection failed {age}s ago: {} (retry in {wait}s or run POST /mcp/servers/{id}/test to retry now)",
-            entry.reason
-        )))
-    }
-    pub(super) fn record_failure(&mut self, id: McpServerId, revision: i64, reason: &str) {
-        let clean = crate::redact::sanitize_text(reason, 256);
-        let msg = if clean.is_empty() {
-            "connection failed".to_owned()
-        } else {
-            clean
-        };
-        if self.failures.len() >= MAX_TRACKED_FAILURES && !self.failures.contains_key(&id) {
-            self.failures
-                .retain(|_, f| f.at.elapsed() < FAILURE_BACKOFF);
-            if self.failures.len() >= MAX_TRACKED_FAILURES
-                && let Some(&oldest) = self
-                    .failures
-                    .iter()
-                    .min_by_key(|(_, f)| f.at)
-                    .map(|(k, _)| k)
-            {
-                self.failures.remove(&oldest);
-            }
-        }
-        self.failures.insert(
-            id,
-            ConnectFailure {
-                at: Instant::now(),
-                revision,
-                reason: msg,
+pub(crate) struct ClientCells(Mutex<HashMap<SlotKey, Arc<OnceCell<Client>>>>);
+impl ClientControl for ClientCells {
+    fn status(&self, key: SlotKey) -> ClientStatus {
+        let cells = self.0.lock().unwrap();
+        match cells.get(&key).and_then(|cell| cell.get()) {
+            Some(c) => ClientStatus {
+                connected: true,
+                closed: c.is_closed(),
+                pid: c.stdio_pid(),
             },
-        );
-    }
-    pub(super) fn clear_failure(&mut self, id: McpServerId) {
-        self.failures.remove(&id);
-    }
-    fn record_observed_output(
-        &mut self,
-        server_id: McpServerId,
-        revision: i64,
-        tool_name: &str,
-        reply_value: &Value,
-    ) {
-        self.observed
-            .record_tool_result(server_id, revision, tool_name, reply_value);
-    }
-    fn lookup_observed_output(
-        &mut self,
-        server_id: McpServerId,
-        revision: i64,
-        tool_name: &str,
-        fingerprint: [u8; 32],
-    ) -> Option<(&'static str, String)> {
-        self.observed
-            .lookup_for_tool(server_id, revision, tool_name, fingerprint)
-    }
-    fn acquire(&mut self, bid: BranchId, id: McpServerId) -> Result<Arc<Slot>> {
-        let key = (bid, id);
-        let now = Instant::now();
-        if let Some((slot, touched)) = self.slots.get_mut(&key)
-            && slot.available()
-        {
-            *touched = now;
-            return Ok(slot.clone());
-        }
-        if self.slots.len() >= MAX_CONNECTIONS && !self.slots.contains_key(&key) {
-            let idle = self
-                .slots
-                .iter()
-                .filter(|(_, (slot, _))| Arc::strong_count(slot) == 1)
-                .min_by_key(|(_, (_, last))| *last)
-                .map(|(key, _)| *key)
-                .ok_or_else(|| Error::conflict("MCP connection limit reached"))?;
-            self.slots.remove(&idle);
-        }
-        let slot = Arc::new(Slot::default());
-        self.slots.insert(key, (slot.clone(), now));
-        Ok(slot)
-    }
-    fn forget(&mut self, id: McpServerId) {
-        self.configs.retain(|(key, _, _)| *key != id);
-        self.failures.remove(&id);
-        self.observed.forget_server(id);
-        self.slots.retain(|(_, server), (slot, _)| {
-            if *server == id {
-                slot.retire();
-                return false;
-            }
-            true
-        });
-    }
-    pub(crate) fn apply_sync_change(&mut self, change: crate::cluster::ledger::McpChange) {
-        if change.cancel_login {
-            self.oauth().cancel_login(change.id);
-        }
-        if change.evict_pool {
-            self.forget(change.id);
+            None => ClientStatus::default(),
         }
     }
-    pub fn forget_branch(&mut self, bid: BranchId) {
-        self.slots.retain(|(branch, _), (slot, _)| {
-            if *branch == bid {
-                slot.retire();
-                return false;
-            }
-            true
-        });
+    fn release(&self, key: SlotKey) {
+        let _cell = self.0.lock().unwrap().remove(&key);
     }
-
-    pub fn active_clients(&self, conn: &rusqlite::Connection) -> Result<Vec<ActiveMcpClientView>> {
-        let now = Instant::now();
-        let mut out = Vec::with_capacity(self.slots.len());
-        let ids: BTreeSet<_> = self
-            .slots
-            .iter()
-            .filter(|(_, (slot, _))| slot.available())
-            .map(|(&(_, server), _)| server)
-            .collect();
-        if ids.is_empty() {
-            return Ok(out);
-        }
-        let mut servers = HashMap::with_capacity(ids.len());
-        let mut stmt = conn.prepare_cached(
-            "SELECT s.id,s.name,s.transport,s.config_json,o.credentials,o.pending,o.rejected
-             FROM mcp_servers s LEFT JOIN mcp_oauth o ON o.server_id=s.id
-             WHERE s.id IN (SELECT value FROM json_each(?1)) AND s.deleted=0",
-        )?;
-        let mut rows = stmt.query([json!(ids)])?;
-        while let Some(r) = rows.next()? {
-            let server_id: McpServerId = r.get(0)?;
-            let (Ok(name), Ok(transport), Ok(config)) = (
-                r.get::<_, String>(1),
-                r.get::<_, String>(2),
-                r.get::<_, String>(3),
-            ) else {
-                continue;
-            };
-            let oauth = serde_json::from_str::<Value>(&config).is_ok_and(|v| !v["oauth"].is_null());
-            let (status, expires) = if oauth {
-                match (
-                    r.get::<_, Option<String>>(4),
-                    r.get::<_, Option<String>>(5),
-                    r.get::<_, bool>(6),
-                ) {
-                    (Ok(Some(creds)), Ok(_), Ok(false)) => (
-                        "authorized",
-                        serde_json::from_str::<Value>(&creds)
-                            .ok()
-                            .and_then(|v| v["expires_at"].as_i64()),
-                    ),
-                    (Ok(_), Ok(Some(_)), Ok(_)) => ("pending", None),
-                    _ => ("required", None),
-                }
-            } else {
-                ("disabled", None)
-            };
-            servers.insert(server_id, (name, transport, status, expires));
-        }
-        for (&(bid, server_id), (slot, touched)) in &self.slots {
-            if !slot.available() {
-                continue;
-            }
-            let (name, transport, oauth_status, oauth_expires_at) = servers
-                .get(&server_id)
-                .cloned()
-                .unwrap_or_else(|| (server_id.to_string(), "unknown".into(), "disabled", None));
-            let pid = slot.client.get().and_then(Client::stdio_pid);
-            let connected = slot.client.get().is_some();
-            let inflight_calls = Arc::strong_count(slot).saturating_sub(1);
-            out.push(ActiveMcpClientView {
-                branch_id: bid,
-                server_id,
-                name,
-                transport,
-                connected,
-                pid,
-                idle_ms: now.saturating_duration_since(*touched).as_millis() as u64,
-                inflight_calls,
-                oauth_status,
-                oauth_expires_at,
-            });
-        }
-        out.sort_by(|a, b| {
-            a.name
-                .cmp(&b.name)
-                .then_with(|| a.branch_id.cmp(&b.branch_id))
-        });
-        Ok(out)
+}
+impl ClientCells {
+    fn cell(&self, slot: &Slot) -> Arc<OnceCell<Client>> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(slot.key())
+            .or_default()
+            .clone()
     }
 }
 
-#[derive(serde::Serialize)]
-pub struct ActiveMcpClientView {
-    pub branch_id: BranchId,
-    pub server_id: McpServerId,
-    pub name: String,
-    pub transport: String,
-    pub connected: bool,
-    pub pid: Option<u32>,
-    pub idle_ms: u64,
-    pub inflight_calls: usize,
-    pub oauth_status: &'static str,
-    pub oauth_expires_at: Option<i64>,
-}
-
-pub async fn close(db: &Db) -> Result<()> {
-    let slots = db
-        .call(|s| Ok(std::mem::take(&mut s.runtime.mcp.slots)))
-        .await?;
-    futures_util::future::join_all(slots.into_values().map(|(slot, _)| async move {
+pub async fn close(app: &App) -> Result<()> {
+    let slots = app.db.drain_mcp().await?;
+    futures_util::future::join_all(slots.into_iter().map(|slot| async move {
         slot.retire();
-        match Arc::try_unwrap(slot) {
-            Ok(slot) => {
-                if let Some(client) = slot.client.into_inner() {
-                    client.close(Duration::from_secs(1)).await;
+        let cell = app.mcp_clients.0.lock().unwrap().remove(&slot.key());
+        if let Some(cell) = cell {
+            match Arc::try_unwrap(cell) {
+                Ok(cell) => {
+                    if let Some(client) = cell.into_inner() {
+                        client.close(Duration::from_secs(1)).await;
+                    }
                 }
-            }
-            Err(slot) => {
-                if let Some(client) = slot.client.get() {
-                    client.cancel();
+                Err(cell) => {
+                    if let Some(client) = cell.get() {
+                        client.cancel();
+                    }
                 }
             }
         }
@@ -356,41 +118,25 @@ pub async fn reap_idle(db: Db, stop: CancellationToken) {
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(60)) => {}
         }
-        if db
-            .call(|s| {
-                s.runtime.mcp.slots.retain(|_, (slot, last)| {
-                    if Arc::strong_count(slot) > 1 {
-                        *last = Instant::now();
-                    }
-                    last.elapsed() < IDLE_TIMEOUT && slot.available()
-                });
-                s.runtime
-                    .mcp
-                    .failures
-                    .retain(|_, f| f.at.elapsed() < FAILURE_BACKOFF);
-                Ok(())
-            })
-            .await
-            .is_err()
-        {
+        if db.reap_mcp().await.is_err() {
             break;
         }
     }
 }
 
-async fn require_endpoint(app: &App, endpoint: &config::Endpoint) -> Result<()> {
+async fn require_endpoint(app: &App, endpoint: &Endpoint) -> Result<()> {
     crate::delegation::checked_current(app)
         .await?
         .require_cap(crate::cluster::gov::CapPrimitive::Mcp)?;
-    if matches!(endpoint.transport, config::Transport::Stdio(_)) {
+    if matches!(endpoint.transport, Transport::Stdio(_)) {
         crate::delegation::require_proc_spawn(app).await?;
     }
     Ok(())
 }
 
-async fn connect(app: &App, endpoint: config::Endpoint) -> std::result::Result<Client, String> {
+async fn connect(app: &App, endpoint: Endpoint) -> std::result::Result<Client, String> {
     let client = match endpoint.transport {
-        config::Transport::Http {
+        Transport::Http {
             url,
             headers,
             oauth,
@@ -408,7 +154,7 @@ async fn connect(app: &App, endpoint: config::Endpoint) -> std::result::Result<C
             .await?;
             Client::connect_http(http, url, headers).await
         }
-        config::Transport::Stdio(config) => {
+        Transport::Stdio(config) => {
             let default_cwd = app.native.home_dir().map(std::path::Path::to_path_buf);
             // PATH and cwd can be on a slow filesystem. Starting the child must not stall the
             // daemon's single I/O thread. Its RAII guard also owns cleanup if this wait is cancelled.
@@ -507,19 +253,7 @@ async fn discover(
                 .collect();
             let observed_map = app
                 .db
-                .call(move |s| {
-                    let mut out = HashMap::new();
-                    for (name, fp) in lookup_keys {
-                        if let Some(obs) = s
-                            .runtime
-                            .mcp
-                            .lookup_observed_output(server_id, revision, &name, fp)
-                        {
-                            out.insert(name, obs);
-                        }
-                    }
-                    Ok(out)
-                })
+                .mcp_output_shapes(server_id, revision, lookup_keys)
                 .await
                 .unwrap_or_default();
 
@@ -595,7 +329,7 @@ pub async fn execute(
     if op == "mcp.servers" {
         return app
             .db
-            .call(|s| config::enabled_servers(&s.conn))
+            .enabled_mcp_servers()
             .await
             .map(Reply::value)
             .map_err(|e| e.to_string());
@@ -615,62 +349,38 @@ pub async fn execute(
     };
     let name = server.to_owned();
     let tool_name = tool.map(str::to_owned);
-    let lookup_name = name.clone();
     let endpoint = app
         .db
-        .call(move |s| {
-            let endpoint = config::endpoint(&s.conn, &lookup_name, &mut s.runtime.mcp)?;
-            if let (Some(allowed), Some(tool)) = (&endpoint.allowed_tools, tool_name)
-                && !allowed.contains(&tool)
-            {
-                return Err(Error::bad("MCP tool is not allowed for this service"));
-            }
-            Ok(endpoint)
-        })
+        .mcp_endpoint(name.clone(), tool_name)
         .await
         .map_err(|e| e.to_string())?;
     require_endpoint(app, &endpoint)
         .await
         .map_err(|e| e.to_string())?;
-    let checked = endpoint.clone();
     let slot = app
         .db
-        .call(move |s| {
-            let endpoint = config::endpoint(&s.conn, &name, &mut s.runtime.mcp)?;
-            if (endpoint.id, endpoint.revision) != (checked.id, checked.revision) {
-                return Err(Error::conflict(
-                    "MCP configuration changed during admission",
-                ));
-            }
-            let already_connected = s
-                .runtime
-                .mcp
-                .slots
-                .get(&(bid, endpoint.id))
-                .is_some_and(|(slot, _)| slot.available() && slot.client.get().is_some());
-            if !already_connected {
-                s.runtime
-                    .mcp
-                    .check_failure(endpoint.id, endpoint.revision, &name)?;
-            }
-            s.runtime.mcp.acquire(bid, endpoint.id)
-        })
+        .admit_mcp(
+            bid,
+            name,
+            &endpoint,
+            Arc::downgrade(&app.mcp_clients) as std::sync::Weak<dyn ClientControl>,
+        )
         .await
         .map_err(|e| e.to_string())?;
+    let cell = app.mcp_clients.cell(&slot);
     let server_id = endpoint.id;
     let server_revision = endpoint.revision;
     let allowed = endpoint.allowed_tools.as_ref();
     let duration = Duration::from_millis(endpoint.timeout_ms.into());
     let started = Instant::now();
     let mut sent = false;
-    let was_connected = slot.client.get().is_some();
+    let was_connected = cell.get().is_some();
     let mut connected = was_connected;
     let mut connect_failed: Option<String> = None;
     let result = timeout(duration, async {
         stage("connecting");
         slot.check()?;
-        let client = match slot
-            .client
+        let client = match cell
             .get_or_try_init(|| connect(app, (*endpoint).clone()))
             .await
         {
@@ -743,41 +453,25 @@ pub async fn execute(
     if let Some(reason) = connect_failed {
         let _ = app
             .db
-            .call(move |s| {
-                s.runtime
-                    .mcp
-                    .record_failure(server_id, server_revision, &reason);
-                Ok(())
-            })
+            .record_mcp_failure(server_id, server_revision, reason)
             .await;
     } else {
         if !was_connected && connected {
-            let _ = app
-                .db
-                .call(move |s| {
-                    s.runtime.mcp.clear_failure(server_id);
-                    Ok(())
-                })
-                .await;
+            let _ = app.db.clear_mcp_failure(server_id).await;
         }
         if op == "mcp.call"
             && let Ok(reply) = &result
             && reply.value["isError"] != true
             && let Some(tool_name) = tool
         {
-            let tool_name = tool_name.to_owned();
-            let value = reply.value.clone();
             let _ = app
                 .db
-                .call(move |s| {
-                    s.runtime.mcp.record_observed_output(
-                        server_id,
-                        server_revision,
-                        &tool_name,
-                        &value,
-                    );
-                    Ok(())
-                })
+                .observe_mcp_result(
+                    server_id,
+                    server_revision,
+                    tool_name.to_owned(),
+                    reply.value.clone(),
+                )
                 .await;
         }
     }

@@ -7,6 +7,7 @@ mod execution;
 pub(crate) use execution::{CallOutcome, CommitStep, DeferredReport, StepOutcome};
 mod history;
 mod inbox;
+pub(crate) mod mcp;
 mod sentinel;
 pub(crate) mod tasks;
 mod tools;

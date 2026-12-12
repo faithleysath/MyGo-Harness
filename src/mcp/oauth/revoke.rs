@@ -1,52 +1,16 @@
 use super::{
     Binding,
-    client::{ClientAuth, OAuthHttp, StoredCredentials},
+    client::{ClientAuth, OAuthHttp},
     decode, flow, validate_endpoint,
 };
-use crate::{App, Error, Result, id::McpServerId, store::DbTx};
+use crate::{
+    App, Error, Result,
+    id::McpServerId,
+    store::mcp::oauth::{Grant, StoredCredentials},
+};
 use axum::http::StatusCode;
 use reqwest::Url;
 use std::time::Duration;
-
-struct Grant {
-    endpoint: Option<String>,
-    credentials: Option<String>,
-    binding: Option<String>,
-    timeout: Duration,
-}
-
-// Keep decoding and network errors outside the transaction so neither can undo logout.
-fn take(
-    tx: &mut DbTx<'_>,
-    id: McpServerId,
-    expected: Option<&str>,
-    timeout: Duration,
-) -> Result<Grant> {
-    let (generation, grant) = tx.query_row(
-        "SELECT generation,json_extract(config_json,'$.url'),credentials,binding FROM mcp_servers
-         LEFT JOIN mcp_oauth ON server_id=id WHERE id=? AND deleted=0",
-        [id],
-        |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                Grant {
-                    endpoint: r.get(1)?,
-                    credentials: r.get(2)?,
-                    binding: r.get(3)?,
-                    timeout,
-                },
-            ))
-        },
-    )?;
-    if generation.is_some() && generation.as_deref() != expected {
-        return Err(Error::conflict(
-            "OAuth login changed while signing out; check the current login",
-        ));
-    }
-    tx.execute("DELETE FROM mcp_oauth WHERE server_id=?", [id])?;
-    super::storage::touch_shared_mcp_oauth(tx, id)?;
-    Ok(grant)
-}
 
 fn incomplete(reason: &str) -> Error {
     Error::new(
@@ -104,18 +68,7 @@ async fn send_revocation(
 }
 
 pub(super) async fn logout(app: &App, id: McpServerId) -> Result<()> {
-    let (generation, gate, timeout) = app
-        .db
-        .call(move |s| {
-            let (generation, ms): (Option<String>, u32) = s.conn.query_row(
-                "SELECT generation,timeout_ms FROM mcp_servers LEFT JOIN mcp_oauth ON server_id=id WHERE id=? AND deleted=0",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let gate = generation.as_ref().map(|g| s.runtime.mcp.refresh_gate(g));
-            Ok((generation, gate, Duration::from_millis(ms.min(5_000).into())))
-        })
-        .await?;
+    let (generation, gate, timeout) = app.db.mcp_logout_gate(id).await?;
     // A refresh that already sent its request may rotate both tokens. Wait outside
     // SQLite for its save. On timeout the generation-guarded DELETE still wins.
     let guard = match gate {
@@ -123,17 +76,7 @@ pub(super) async fn logout(app: &App, id: McpServerId) -> Result<()> {
         None => None,
     };
     let refresh_in_flight = generation.is_some() && guard.is_none();
-    let grant = app
-        .db
-        .write(
-            move |conn| take(conn, id, generation.as_deref(), timeout),
-            move |s, grant| {
-                s.runtime.mcp.oauth().cancel_login(id);
-                s.runtime.mcp.forget(id);
-                Ok(grant)
-            },
-        )
-        .await?;
+    let grant = app.db.take_mcp_grant(id, generation, timeout).await?;
     drop(guard);
     remote(grant, refresh_in_flight).await
 }

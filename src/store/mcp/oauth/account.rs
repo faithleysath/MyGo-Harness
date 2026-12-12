@@ -1,16 +1,14 @@
 use super::*;
-use client::{OAuthHttp, PendingState, StoredCredentials, now_epoch_secs};
-use rusqlite::OptionalExtension;
 
 #[derive(Clone)]
-pub(super) struct Account {
-    pub db: Db,
+pub(crate) struct Account {
+    pub(super) db: Db,
     pub id: McpServerId,
-    pub revision: i64,
+    pub(super) revision: i64,
     pub generation: String,
-    pub auth_config_ts: String,
-    pub auth_fingerprint: String,
-    pub allow_disabled: bool,
+    pub(super) auth_config_ts: String,
+    pub(super) auth_fingerprint: String,
+    pub(super) allow_disabled: bool,
 }
 
 // Every login/callback mutation is an UPDATE tied to the server revision & auth epoch. Only
@@ -45,11 +43,6 @@ pub(super) fn verified_endpoint(
         .map(str::to_owned)
 }
 
-pub(super) enum TokenError {
-    ReauthRequired,
-    Transient,
-}
-
 pub(super) fn touch_shared_mcp_oauth(
     tx: &mut crate::store::DbTx<'_>,
     id: McpServerId,
@@ -73,7 +66,7 @@ pub(super) fn touch_shared_mcp_oauth(
 
 impl Account {
     // Both issuer paths hold the generation gate through the network request and save.
-    async fn can_refresh(&self, token: &str) -> Result<bool> {
+    pub(crate) async fn can_refresh(&self, token: &str) -> Result<bool> {
         let id = self.id;
         let generation = self.generation.clone();
         let auth_config_ts = self.auth_config_ts.clone();
@@ -112,7 +105,7 @@ impl Account {
             .await
     }
 
-    pub async fn consume_pending(&self, state: &str) -> Result<()> {
+    pub(crate) async fn consume_pending(&self, state: &str) -> Result<()> {
         let account = self.clone();
         let state = state.to_owned();
         self.db.write(move |tx| {
@@ -125,7 +118,7 @@ impl Account {
         }, |_, ()| Ok(())).await
     }
 
-    pub async fn save_credentials(&self, credentials: StoredCredentials) -> Result<bool> {
+    pub(crate) async fn save_credentials(&self, credentials: StoredCredentials) -> Result<bool> {
         let value = encode(&credentials)?;
         let account = self.clone();
         // A callback creates the grant and needs its original revision. A refresh
@@ -159,7 +152,7 @@ impl Account {
             .await
     }
 
-    pub async fn load_credentials(&self) -> Result<Option<(StoredCredentials, bool)>> {
+    pub(crate) async fn load_credentials(&self) -> Result<Option<(StoredCredentials, bool)>> {
         let id = self.id;
         let generation = self.generation.clone();
         let auth_config_ts = self.auth_config_ts.clone();
@@ -202,11 +195,11 @@ impl Account {
             .await
     }
 
-    pub async fn reject(&self, token: String) {
+    pub(crate) async fn reject(&self, token: String) {
         let _ = self.reject_token(token, false).await;
     }
 
-    pub async fn on_refresh_token_rejected(&self, token: &str) -> Result<()> {
+    pub(crate) async fn on_refresh_token_rejected(&self, token: &str) -> Result<()> {
         self.reject_token(token.to_owned(), true).await
     }
 
@@ -228,56 +221,56 @@ impl Account {
             Ok(())
         }, |_, ()| Ok(())).await
     }
+
+    pub(crate) async fn save_pending_and_binding(
+        &self,
+        binding: &Binding,
+        pending: &PendingState,
+        register_listener: Option<CancellationToken>,
+    ) -> Result<()> {
+        let binding = encode(binding)?;
+        let pending = encode(pending)?;
+        let id = self.id;
+        let account = self.clone();
+        let listener_generation = account.generation.clone();
+        self.db
+            .write(
+                move |conn| {
+                    if conn.execute(
+                        &format!("UPDATE mcp_oauth SET binding=?6,pending=?7 WHERE {CURRENT}"),
+                        params![
+                            id,
+                            account.generation,
+                            account.revision,
+                            account.auth_config_ts,
+                            account.auth_fingerprint,
+                            binding,
+                            pending
+                        ],
+                    )? != 1
+                    {
+                        return Err(Error::conflict(
+                            "OAuth login superseded or configuration changed",
+                        ));
+                    }
+                    Ok(())
+                },
+                move |s, ()| {
+                    if let Some(stop) = register_listener {
+                        s.runtime
+                            .mcp
+                            .oauth
+                            .listeners
+                            .insert(id, (listener_generation, stop));
+                    }
+                    Ok(())
+                },
+            )
+            .await
+    }
 }
 
-pub(super) async fn save_pending_and_binding(
-    db: &Db,
-    account: &Account,
-    binding: &Binding,
-    pending: &PendingState,
-    register_listener: Option<CancellationToken>,
-) -> Result<()> {
-    let binding = encode(binding)?;
-    let pending = encode(pending)?;
-    let id = account.id;
-    let account = account.clone();
-    let listener_generation = account.generation.clone();
-    db.write(
-        move |conn| {
-            if conn.execute(
-                &format!("UPDATE mcp_oauth SET binding=?6,pending=?7 WHERE {CURRENT}"),
-                params![
-                    id,
-                    account.generation,
-                    account.revision,
-                    account.auth_config_ts,
-                    account.auth_fingerprint,
-                    binding,
-                    pending
-                ],
-            )? != 1
-            {
-                return Err(Error::conflict(
-                    "OAuth login superseded or configuration changed",
-                ));
-            }
-            Ok(())
-        },
-        move |s, ()| {
-            if let Some(stop) = register_listener {
-                s.runtime
-                    .mcp
-                    .oauth()
-                    .listeners
-                    .insert(id, (listener_generation, stop));
-            }
-            Ok(())
-        },
-    )
-    .await
-}
-
-pub(super) fn needs_refresh(creds: &StoredCredentials, rejected: bool) -> bool {
+pub(crate) fn needs_refresh(creds: &StoredCredentials, rejected: bool) -> bool {
     let Some(response) = &creds.token_response else {
         return false;
     };
@@ -296,60 +289,72 @@ pub(super) fn needs_refresh(creds: &StoredCredentials, rejected: bool) -> bool {
     false
 }
 
-pub(super) async fn acquire_valid_token(
-    oauth_http: &OAuthHttp,
-    binding: &Binding,
-    account: &Account,
-) -> std::result::Result<String, TokenError> {
-    let Some((creds, rejected)) = account
-        .load_credentials()
+pub(crate) struct Authorization {
+    pub account: Account,
+    pub binding: Binding,
+    pub endpoint: String,
+    pub gate: Arc<Mutex<()>>,
+}
+impl Db {
+    pub(crate) async fn mcp_authorization(
+        &self,
+        id: McpServerId,
+        revision: i64,
+        allow_disabled: bool,
+    ) -> Result<Authorization> {
+        let db = self.clone();
+        self.call(move |s| {
+            let sql = format!(
+                "SELECT o.generation, o.binding, m.transport, m.config_json,
+                                m.auth_config_ts, o.auth_config_ts, o.auth_fingerprint
+                         FROM mcp_oauth o JOIN mcp_servers m ON m.id=o.server_id
+                         WHERE m.id=? AND m.deleted=0 AND m.revision=? AND (m.enabled OR ?) AND {}",
+                AUTHORIZED_SQL
+            );
+            let (generation, raw, transport, config_json, m_auth_ts, o_auth_ts, o_fp): (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+            ) = s
+                .conn
+                .query_row(&sql, params![id, revision, allow_disabled], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Error::bad("MCP OAuth login required"),
+                    other => other.into(),
+                })?;
+            let endpoint =
+                verified_endpoint(&transport, &config_json, &m_auth_ts, &o_auth_ts, &o_fp)
+                    .ok_or_else(|| Error::bad("MCP OAuth login required"))?;
+            let gate = s.runtime.mcp.refresh_gate(&generation);
+            Ok(Authorization {
+                account: Account {
+                    db,
+                    id,
+                    revision,
+                    generation,
+                    auth_config_ts: m_auth_ts,
+                    auth_fingerprint: o_fp,
+                    allow_disabled,
+                },
+                binding: decode::<Binding>(&raw)?,
+                endpoint,
+                gate,
+            })
+        })
         .await
-        .map_err(|_| TokenError::Transient)?
-    else {
-        return Err(TokenError::ReauthRequired);
-    };
-    let Some(token_resp) = &creds.token_response else {
-        return Err(TokenError::ReauthRequired);
-    };
-    if creds.client_id != binding.client_id {
-        return Err(TokenError::ReauthRequired);
-    }
-    if !needs_refresh(&creds, rejected) {
-        return Ok(token_resp.access_token.clone());
-    }
-    let Some(refresh) = token_resp.refresh_token.as_deref() else {
-        return Err(TokenError::ReauthRequired);
-    };
-    if !account
-        .can_refresh(refresh)
-        .await
-        .map_err(|_| TokenError::Transient)?
-    {
-        return Err(TokenError::Transient);
-    }
-    let next_token = match oauth_http.refresh_token(binding, refresh).await {
-        Ok(tok) => tok,
-        Err(client::RefreshError::Rejected) => {
-            let _ = account.on_refresh_token_rejected(refresh).await;
-            return Err(TokenError::ReauthRequired);
-        }
-        Err(client::RefreshError::Transient) => return Err(TokenError::Transient),
-    };
-    let access_token = next_token.access_token.clone();
-    let granted_scopes = next_token
-        .scope
-        .as_deref()
-        .map(|s| s.split_whitespace().map(str::to_owned).collect())
-        .unwrap_or_else(|| creds.granted_scopes.clone());
-    let next_creds = StoredCredentials {
-        client_id: binding.client_id.clone(),
-        token_response: Some(next_token),
-        granted_scopes,
-        token_received_at: Some(now_epoch_secs()),
-        issuer: binding.metadata.issuer.clone(),
-    };
-    match account.save_credentials(next_creds).await {
-        Ok(true) => Ok(access_token),
-        Ok(false) | Err(_) => Err(TokenError::ReauthRequired),
     }
 }

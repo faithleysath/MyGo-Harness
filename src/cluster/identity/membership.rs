@@ -253,7 +253,7 @@ fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
     ] {
         conn.execute(&format!("DELETE FROM {table}"), [])?;
     }
-    crate::mcp::oauth::clear_all_pending_refreshes(conn)?;
+    crate::store::mcp::oauth::clear_all_pending_refreshes(conn)?;
     Ok(())
 }
 

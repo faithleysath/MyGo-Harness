@@ -161,7 +161,7 @@ impl ObservedCache {
     }
 }
 
-pub(super) fn tool_fingerprint(
+pub(crate) fn tool_fingerprint(
     description: Option<&str>,
     input_schema: &Map<String, Value>,
 ) -> [u8; 32] {
@@ -511,7 +511,7 @@ const UNSUPPORTED_SCHEMA_KEYWORDS: &[&str] =
 
 /// Render a JSON Schema subset as a compact single-line TypeScript type.
 /// Returns `None` when the schema uses unsupported combinators so callers can fall back to raw JSON Schema.
-pub(super) fn render_json_schema_ts(schema: &Value) -> Option<String> {
+pub(crate) fn render_json_schema_ts(schema: &Value) -> Option<String> {
     let root = schema.as_object()?;
     let mut defs: HashMap<String, &Map<String, Value>> = HashMap::new();
     for group in ["$defs", "definitions"] {

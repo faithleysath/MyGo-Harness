@@ -1,7 +1,7 @@
 use super::{
     Client,
     client::{KNOWN_VERSIONS, McpError},
-    config, connect,
+    connect,
 };
 use crate::{App, Json, Result, id::McpServerId};
 use axum::{
@@ -96,17 +96,9 @@ fn list_error(error: McpError) -> String {
 
 async fn test_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Result<Json<Probe>> {
     crate::delegation::current()?.require_cap(crate::cluster::gov::CapPrimitive::Mcp)?;
-    let endpoint = app
-        .db
-        .call(move |s| config::endpoint_by_id(&s.conn, id))
-        .await?;
+    let endpoint = app.db.mcp_probe_endpoint(id).await?;
     super::require_endpoint(&app, &endpoint).await?;
-    app.db
-        .call(move |s| {
-            s.runtime.mcp.clear_failure(id);
-            Ok(())
-        })
-        .await?;
+    app.db.clear_mcp_failure(id).await?;
     let endpoint_revision = endpoint.revision;
     let _permit = app.mcp_probes.try_acquire().map_err(|_| {
         crate::Error::new(
@@ -146,10 +138,7 @@ async fn test_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Res
                 let reason = error.clone();
                 let _ = app
                     .db
-                    .call(move |s| {
-                        s.runtime.mcp.record_failure(id, endpoint_revision, &reason);
-                        Ok(())
-                    })
+                    .record_mcp_failure(id, endpoint_revision, reason)
                     .await;
             }
             probe.error = Some(error);

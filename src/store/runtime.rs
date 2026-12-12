@@ -21,7 +21,7 @@ pub(crate) struct RuntimeState {
     pub(super) tasks: HashMap<MessageId, tasks::Task>,
     pub(super) capacity: tasks::Capacity,
     pub(super) task_counts: HashMap<BranchId, usize>,
-    pub mcp: crate::mcp::Connections,
+    pub mcp: super::mcp::Connections,
     pub(super) wake_sequences: BTreeMap<BranchId, watch::Sender<u64>>,
     pub(super) wake_cleanup_after: Option<BranchId>,
     pub(super) branch_run_gen: HashMap<BranchId, u64>,

@@ -1,8 +1,9 @@
 use super::client::OAuthHttp;
-use super::storage::TokenError;
+use super::token::TokenError;
 use super::*;
 use crate::cluster::Cluster;
 use crate::mcp::client::McpError;
+use crate::store::mcp::oauth::{self, needs_refresh};
 use tokio_util::task::TaskTracker;
 
 struct Authorization {
@@ -37,71 +38,15 @@ impl HttpClient {
         allow_disabled: bool,
     ) -> std::result::Result<Self, String> {
         let authorization = if oauth_enabled {
-            let (generation, binding, endpoint, gate, auth_config_ts, auth_fingerprint) = db
-                .call(move |s| {
-                    let sql = format!(
-                        "SELECT o.generation, o.binding, m.transport, m.config_json,
-                                m.auth_config_ts, o.auth_config_ts, o.auth_fingerprint
-                         FROM mcp_oauth o JOIN mcp_servers m ON m.id=o.server_id
-                         WHERE m.id=? AND m.deleted=0 AND m.revision=? AND (m.enabled OR ?) AND {}",
-                        storage::AUTHORIZED_SQL
-                    );
-                    let (generation, raw, transport, config_json, m_auth_ts, o_auth_ts, o_fp): (
-                        String,
-                        String,
-                        String,
-                        String,
-                        String,
-                        String,
-                        String,
-                    ) = s
-                        .conn
-                        .query_row(&sql, params![id, revision, allow_disabled], |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                                row.get(5)?,
-                                row.get(6)?,
-                            ))
-                        })
-                        .map_err(|e| match e {
-                            rusqlite::Error::QueryReturnedNoRows => {
-                                Error::bad("MCP OAuth login required")
-                            }
-                            other => other.into(),
-                        })?;
-                    let endpoint = storage::verified_endpoint(
-                        &transport,
-                        &config_json,
-                        &m_auth_ts,
-                        &o_auth_ts,
-                        &o_fp,
-                    )
-                    .ok_or_else(|| Error::bad("MCP OAuth login required"))?;
-                    let gate = s.runtime.mcp.refresh_gate(&generation);
-                    Ok((
-                        generation,
-                        decode::<Binding>(&raw)?,
-                        endpoint,
-                        gate,
-                        m_auth_ts,
-                        o_fp,
-                    ))
-                })
+            let oauth::Authorization {
+                account,
+                binding,
+                endpoint,
+                gate,
+            } = db
+                .mcp_authorization(id, revision, allow_disabled)
                 .await
                 .map_err(|e| e.to_string())?;
-            let account = Account {
-                db,
-                id,
-                revision,
-                generation,
-                auth_config_ts,
-                auth_fingerprint,
-                allow_disabled,
-            };
             let base = flow::discovery_base(&endpoint).map_err(|e| e.to_string())?;
             let oauth_http = OAuthHttp::new(&base)?;
             Some(Arc::new(Authorization {
@@ -133,7 +78,7 @@ impl HttpClient {
             return Err(McpError::AuthRequired);
         }
         if let Ok(Some((creds, rejected))) = auth.account.load_credentials().await
-            && storage::needs_refresh(&creds, rejected)
+            && needs_refresh(&creds, rejected)
         {
             let rejected_hash = rejected
                 .then_some(creds.token_response.as_ref())
@@ -158,7 +103,7 @@ impl HttpClient {
                     },
                 ) => {
                     if let Ok(Some((creds, rejected))) = auth.account.load_credentials().await
-                        && !storage::needs_refresh(&creds, rejected)
+                        && !needs_refresh(&creds, rejected)
                         && let Some(tr) = creds.token_response
                     {
                         return Ok(Some(tr.access_token));
@@ -181,7 +126,7 @@ impl HttpClient {
                 let _guard = guard;
                 tokio::time::timeout(
                     Duration::from_secs(45),
-                    storage::acquire_valid_token(&auth.oauth_http, &auth.binding, &auth.account),
+                    token::acquire_valid_token(&auth.oauth_http, &auth.binding, &auth.account),
                 )
                 .await
                 .map_err(|_| TokenError::Transient)?

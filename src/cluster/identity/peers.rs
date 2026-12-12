@@ -426,7 +426,7 @@ pub fn purge_peer_local_records(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool
         "DELETE FROM peer_gov_cursors WHERE peer_node_id=?",
         [node_id],
     )?;
-    crate::mcp::oauth::clear_pending_refreshes_for_coordinator(tx.conn, node_id)?;
+    crate::store::mcp::oauth::clear_pending_refreshes_for_coordinator(tx.conn, node_id)?;
     if changed > 0 {
         tx.stage_peers_changed();
     }
