@@ -40,10 +40,10 @@ impl Style {
                 } else {
                     STD_OUTPUT_HANDLE
                 });
-                return Self(
+                Self(
                     GetConsoleMode(handle, &mut mode) != 0
                         && SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0,
-                );
+                )
             }
         }
         #[cfg(not(windows))]

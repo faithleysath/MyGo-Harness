@@ -105,7 +105,7 @@ fn validate_log(file: &File) -> io::Result<()> {
             BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
         };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // The file owns the handle and the OS fills the fixed-size output synchronously.
+        // SAFETY: The file owns the handle and the OS fills the fixed-size output synchronously.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }

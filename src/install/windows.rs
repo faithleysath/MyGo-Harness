@@ -167,16 +167,14 @@ impl Key {
         let Some((kind, bytes)) = self.read(name)? else {
             return Ok(None);
         };
-        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || !bytes.len().is_multiple_of(2) {
+        let (pairs, remainder) = bytes.as_chunks::<2>();
+        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || !remainder.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("registry {name} is not a string"),
             ));
         }
-        let mut words: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_ne_bytes([b[0], b[1]]))
-            .collect();
+        let mut words: Vec<u16> = pairs.iter().copied().map(u16::from_ne_bytes).collect();
         if words.last() == Some(&0) {
             words.pop();
         }
