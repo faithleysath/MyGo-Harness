@@ -13,7 +13,7 @@ use mygo_state::store::mcp::oauth::{
     Account, Binding, Config, LOGIN_TTL, Precheck, RefreshCoordination, decode, parse,
     validate_endpoint,
 };
-use mygo_state::store::{Db, Error, Result};
+use mygo_state::store::{Db, Error, Result, delegation};
 use mygo_types::id::McpServerId;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,9 @@ pub async fn callback(mcp: &Mcp, id: McpServerId, url: String) -> Result<()> {
         && peer != mcp.settings.node_id
         && mcp.db.mcp_callback_peer(peer.clone()).await?
     {
+        if delegation::current()?.is_remote() {
+            return Err(Error::forbidden("multi-hop OAuth callback is forbidden"));
+        }
         return mcp.coordinator.forward_callback(peer, id, url).await;
     }
     complete_local(&mcp.db, id, &url, None).await
