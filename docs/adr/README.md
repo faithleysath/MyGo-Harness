@@ -146,6 +146,7 @@
 
 ### F2. 瘦身发版与编译边界：单后量子 TLS、局部 `-O3`、Nightly `build-std`（拒 UPX/PGO/Order-File）
 - **决策**：
+  - **Cargo Workspace 单向依赖**：在编译期约束库间依赖方向，由应用入口统一装配，保留单进程、单可执行文件，省去拆分服务的通信与部署成本。集群协调依赖本机执行，确需反向调用时才由使用方定义窄接口。状态层统一管理项目数据库访问（含特定场景下的离线只读），让跨域变更能在同一事务中提交或回滚。业务库不各自开连接。状态层对外只提供具体的读写操作，不开放任意 SQL 执行入口或事务上下文。
   - **单一后量子 TLS + 去重依赖端口映射**：全栈统一 `rustls + aws-lc-rs` 彻底剔除 `ring`/`native-tls`/OpenSSL；保持关闭 `iroh` 重体积 `portmapper` 特性，改用零依赖手写端口映射；
   - **全局 `-Oz` + 极少数纯密码/CPU 热点 crate 局部 `-O3`**：全局 `opt-level = "z"` + fat LTO + 单 CGU + `panic = "abort"` + strip，仅对体积小、纯计算密集的密码/编解码基础 crate 开 `-O3`，绝不对大状态机/泛型解析器盲目开 `-O3` 防 `.text` 膨胀；
   - **CI 守稳定版、发版锁 Nightly `build-std` + 传输压缩包**：日常开发与 CI 守稳定版；发版启用 `-Z build-std=std,panic_abort`、`immediate-abort`、去 panic 位置串、去 unwind 表及 Windows 静态 CRT（`+crt-static` + PE 导入表门禁），以原生未加壳二进制打确定性压缩包（`.dmg`/`.tar.gz`/`.zip`）分发；
