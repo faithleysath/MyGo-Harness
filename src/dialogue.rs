@@ -13,12 +13,15 @@ use axum::{
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
+use crate::http::ApiResult;
 use crate::{
     App, Error, Json, Result,
     cluster::exec::WriterTarget,
-    graph,
     id::{BranchId, EntryId, InboxId, MessageId},
     principal::MediaPrincipal,
+};
+use mygo_state::{
+    graph,
     store::{self, TurnInput, TurnReceipt},
 };
 
@@ -97,7 +100,7 @@ async fn append_message(
     State(app): State<App>,
     MediaPrincipal(author): MediaPrincipal,
     Json(req): Json<AppendMessage>,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let bid = req.branch_id;
     let input = store::AppendInput::new(req.kind, req.payload, req.entry_ids)?;
     require_local_writer(&app, bid).await?;
@@ -108,7 +111,7 @@ async fn append_message(
     Ok((StatusCode::CREATED, Json(json!({"message_id":id}))))
 }
 
-async fn get_message(State(app): State<App>, Path(mid): Path<MessageId>) -> Result<Response> {
+async fn get_message(State(app): State<App>, Path(mid): Path<MessageId>) -> ApiResult<Response> {
     let body = app.db.message_json(mid).await?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
@@ -151,7 +154,7 @@ async fn enqueue(
     MediaPrincipal(principal): MediaPrincipal,
     headers: HeaderMap,
     Json(req): Json<QueueRequest>,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let key = idempotency_key(&headers)?;
     let (created, id) = if app.exec.presence().known_peer_count() > 0
         && let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, false).await?
@@ -159,7 +162,8 @@ async fn enqueue(
         if principal != crate::principal::LOCAL_PRINCIPAL {
             return Err(Error::forbidden(
                 "delegated input cannot be forwarded to another execution node",
-            ));
+            )
+            .into());
         }
         app.exec
             .enqueue_remote(&peer, bid, req.content, req.entry_ids, key)
@@ -178,7 +182,7 @@ async fn create_turn(
     MediaPrincipal(principal): MediaPrincipal,
     headers: HeaderMap,
     Json(req): Json<TurnRequest>,
-) -> Result<(StatusCode, Json<TurnReceipt>)> {
+) -> ApiResult<(StatusCode, Json<TurnReceipt>)> {
     if req.auto_run {
         crate::delegation::current()?.require_exec()?;
     }
@@ -229,7 +233,7 @@ async fn external_event(
     MediaPrincipal(principal): MediaPrincipal,
     headers: HeaderMap,
     Json(req): Json<ExternalEventRequest>,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let wake = req.wake && req.notify;
     let key = idempotency_key(&headers)?;
     let input = store::ExternalEventInput {
@@ -266,21 +270,22 @@ async fn merge_route(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     Json(req): Json<MergeRequest>,
-) -> Result<Json<graph::Change>> {
+) -> ApiResult<Json<graph::Change>> {
     if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
-        return Err(Error::conflict(format!("branch is running on {peer}")));
+        return Err(Error::conflict(format!("branch is running on {peer}")).into());
     }
-    app.db
-        .merge_history(bid, req.target_head, req.source_head)
-        .await
-        .map(Json)
+    Ok(Json(
+        app.db
+            .merge_history(bid, req.target_head, req.source_head)
+            .await?,
+    ))
 }
 
 async fn subscription_route(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     Json(req): Json<Subscription>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     app.db
         .set_branch_subscription(bid, req.target_kind, req.target_id, req.muted)
         .await?;

@@ -1,0 +1,494 @@
+mod output;
+use crate::{
+    Error, Result,
+    id::{BranchId, ModelId, PlanId, RunId},
+    store::{Db, DbTx},
+};
+use mygo_base::truncate_utf8;
+use mygo_model::{Report, pricing};
+use rusqlite::{OptionalExtension, Row, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const MAX_STORED_RAW_USAGE_BYTES: usize = 64 * 1024;
+pub(crate) use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES as MAX_STORED_ERROR_SUMMARY_BYTES;
+const MAX_STORED_RESPONSE_ID_BYTES: usize = 1024;
+const MAX_STORED_METRICS_BYTES: usize = 4 * 1024;
+
+fn bounded_json(value: &Value, limit: usize) -> Option<String> {
+    struct Buffer {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit - self.bytes.len() {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = Buffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut buffer, value).ok()?;
+    String::from_utf8(buffer.bytes).ok()
+}
+
+pub(crate) fn finish(
+    report: &mut Report,
+    tx: &mut DbTx<'_>,
+    id: RunId,
+    status: &str,
+    reason: Option<&str>,
+    at: i64,
+) -> Result<()> {
+    tx.savepoint("finish_call", |tx| {
+        let Some(snapshot) = tx
+            .prepare_cached(
+                "SELECT pricing_snapshot FROM runs WHERE id=? AND outcome='running' AND replica_writer='' AND origin_node_id=(SELECT node_id FROM local_node WHERE id=1)",
+            )?
+            .query_row([id], |r| r.get::<_, Option<Value>>(0))
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let bound = crate::cluster::proofs::local_run_binding(tx, id)?;
+        let full_usage = report.usage.as_ref().filter(|v| v.is_object());
+        let bill = pricing::settle(
+            report.protocol,
+            report.cache_ttl.as_deref(),
+            snapshot,
+            full_usage,
+        );
+        let stored_usage = full_usage.and_then(|v| bounded_json(v, MAX_STORED_RAW_USAGE_BYTES));
+        let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
+        let stored_response_id = report.response_id.as_deref().filter(|s| s.len() <= MAX_STORED_RESPONSE_ID_BYTES);
+        if let Some(ended_at) = report.stream_ended_at {
+            let commit_ms = (crate::utc::now_ms() - ended_at).max(0);
+            let obj = report
+                .metrics
+                .get_or_insert_with(|| serde_json::json!({}));
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("commit_ms".into(), serde_json::json!(commit_ms));
+            }
+        }
+        let stored_metrics = report.metrics.as_ref().filter(|v| v.is_object())
+            .and_then(|v| bounded_json(v, MAX_STORED_METRICS_BYTES));
+        tx.prepare_cached(
+            "UPDATE runs SET finished_at=?, outcome=?, error_summary=?, upstream_response_id=?,
+                 http_status=?, raw_usage=?, input_uncached_tokens=?, cache_read_tokens=?, cache_write_tokens=?,
+                 cache_write_1h_tokens=?, output_tokens=?, cost_nano_usd=?, pricing_snapshot=?, cache_saved_nano_usd=?,
+                 request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, retry_count=?, metrics=? WHERE id=? AND outcome='running'",
+        )?
+        .execute(params![
+            at,
+            status,
+            stored_reason,
+            stored_response_id,
+            report.http_status,
+            stored_usage,
+            bill.input_uncached_tokens,
+            bill.cache_read_tokens,
+            bill.cache_write_tokens,
+            bill.cache_write_1h_tokens,
+            bill.output_tokens,
+            bill.cost_nano_usd,
+            bill.snapshot,
+            pricing::cache_saved_nano_usd(bill.snapshot.as_ref(), bill.cache_read_tokens).unwrap_or(0),
+            report.request_bytes.filter(|v| *v >= 0),
+            report.response_bytes.filter(|v| *v >= 0),
+            report.ttfb_ms.filter(|v| *v >= 0),
+            report.ttft_ms.filter(|v| *v >= 0),
+            bill.reasoning_tokens,
+            report.retry_count.max(0),
+            stored_metrics,
+            id
+        ])?;
+        crate::cluster::proofs::Proof::Run.sign_bound(tx, id.as_str(), Some(&bound))?;
+        tx.stage_graph();
+        Ok(())
+    })
+}
+
+fn rate_per_sec(quantity: i64, ms: i64) -> Option<f64> {
+    if quantity <= 0 || ms <= 0 {
+        return None;
+    }
+    Some(((quantity as f64) * 1000.0 / (ms as f64) * 100.0).round() / 100.0)
+}
+
+fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
+    let started_at: i64 = r.get("started_at")?;
+    let finished_at: Option<i64> = r.get("finished_at")?;
+    let duration_ms = finished_at.map(|f| (f - started_at).max(0));
+    let input_uncached_tokens: Option<i64> = r.get("input_uncached_tokens")?;
+    let cache_read_tokens: Option<i64> = r.get("cache_read_tokens")?;
+    let cache_write_tokens: Option<i64> = r.get("cache_write_tokens")?;
+    let output_tokens: Option<i64> = r.get("output_tokens")?;
+    let pricing_snapshot: Option<Value> = r.get("pricing_snapshot")?;
+    let request_bytes: Option<i64> = r.get("request_bytes")?;
+    let response_bytes: Option<i64> = r.get("response_bytes")?;
+    let ttfb_ms: Option<i64> = r.get("ttfb_ms")?;
+    let ttft_ms: Option<i64> = r.get("ttft_ms")?;
+    let metrics: Option<Value> = r.get("metrics")?;
+
+    let cache_hit_ratio = match (input_uncached_tokens, cache_read_tokens, cache_write_tokens) {
+        (Some(u), Some(cr), Some(cw)) => {
+            let total = u.saturating_add(cr).saturating_add(cw);
+            (total > 0).then(|| ((cr as f64 / total as f64) * 10000.0).round() / 10000.0)
+        }
+        _ => None,
+    };
+    let cache_saved_nano_usd =
+        pricing::cache_saved_nano_usd(pricing_snapshot.as_ref(), cache_read_tokens);
+    let generation_ms = duration_ms
+        .and_then(|d| ttft_ms.map(|t| d - t))
+        .filter(|ms| *ms > 0);
+    let net_tps = output_tokens.and_then(|tok| generation_ms.and_then(|ms| rate_per_sec(tok, ms)));
+    let effective_tps =
+        output_tokens.and_then(|tok| duration_ms.and_then(|ms| rate_per_sec(tok, ms)));
+    let upload_ms = metrics
+        .as_ref()
+        .and_then(|m| m.get("upload_ms"))
+        .and_then(Value::as_i64)
+        .filter(|ms| *ms > 0);
+    let tx_bytes_per_sec =
+        request_bytes.and_then(|b| upload_ms.or(ttfb_ms).and_then(|ms| rate_per_sec(b, ms)));
+    let stream_ms = duration_ms
+        .and_then(|d| ttfb_ms.map(|t| d - t))
+        .filter(|ms| *ms > 0);
+    let rx_bytes_per_sec =
+        response_bytes.and_then(|b| stream_ms.or(duration_ms).and_then(|ms| rate_per_sec(b, ms)));
+
+    Ok(json!({
+        "id": r.get::<_, RunId>("id")?,
+        "branch_id": r.get::<_, Option<BranchId>>("branch_id")?,
+        "model_id": r.get::<_, ModelId>("model_id")?,
+        "origin_node_id": r.get::<_, String>("origin_node_id")?,
+        "reasoning_effort": r.get::<_, Option<String>>("reasoning_effort")?,
+        "cache_ttl": r.get::<_, Option<String>>("cache_ttl")?,
+        "input_end_position": r.get::<_, Option<i64>>("input_end_position")?,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_ms": duration_ms,
+        "outcome": r.get::<_, String>("outcome")?,
+        "plan_id":r.get::<_,PlanId>("plan_id")?,
+        "attempt_no":r.get::<_,i64>("attempt_no")?,
+        "upstream_response_id": r.get::<_, Option<String>>("upstream_response_id")?,
+        "http_status": r.get::<_, Option<i64>>("http_status")?,
+        "error_summary": r.get::<_, Option<String>>("error_summary")?,
+        "raw_usage": r.get::<_, Option<Value>>("raw_usage")?,
+        "input_uncached_tokens": input_uncached_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "cache_write_1h_tokens": r.get::<_, Option<i64>>("cache_write_1h_tokens")?,
+        "output_tokens": output_tokens,
+        "reasoning_tokens": r.get::<_, Option<i64>>("reasoning_tokens")?,
+        "pricing_snapshot": pricing_snapshot,
+        "cost_nano_usd": r.get::<_, Option<i64>>("cost_nano_usd")?,
+        "cache_hit_ratio": cache_hit_ratio,
+        "cache_saved_nano_usd": cache_saved_nano_usd,
+        "request_bytes": request_bytes,
+        "response_bytes": response_bytes,
+        "ttfb_ms": ttfb_ms,
+        "ttft_ms": ttft_ms,
+        "retry_count": r.get::<_, i64>("retry_count")?,
+        "net_tps": net_tps,
+        "effective_tps": effective_tps,
+        "tx_bytes_per_sec": tx_bytes_per_sec,
+        "rx_bytes_per_sec": rx_bytes_per_sec,
+        "metrics": metrics,
+    }))
+}
+
+fn check_time_range(since: Option<i64>, until: Option<i64>) -> Result<()> {
+    if since.is_some_and(|v| v < 0) || until.is_some_and(|v| v < 0) {
+        return Err(Error::bad("since and until must be non-negative Unix ms"));
+    }
+    if let (Some(s), Some(u)) = (since, until)
+        && s > u
+    {
+        return Err(Error::bad("since must not exceed until"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Filter {
+    branch_id: Option<BranchId>,
+    model_id: Option<ModelId>,
+    after: Option<RunId>,
+    limit: Option<i64>,
+    ids: Option<String>,
+    since: Option<i64>,
+    until: Option<i64>,
+}
+
+// The time index cannot also deliver global ID order. Probe its covering keys only,
+// bounded by one page of candidates, before choosing it for a time-only ordered scan.
+fn small_time_window(
+    conn: &rusqlite::Connection,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> Result<bool> {
+    let (sql, bounds): (_, &[&dyn rusqlite::ToSql]) = match (&since, &until) {
+        (Some(lo), Some(hi)) => (
+            "SELECT 1 FROM runs WHERE started_at>=? AND started_at<=? LIMIT 1 OFFSET 200",
+            &[lo, hi],
+        ),
+        (Some(lo), None) => (
+            "SELECT 1 FROM runs WHERE started_at>=? LIMIT 1 OFFSET 200",
+            &[lo],
+        ),
+        (None, Some(hi)) => (
+            "SELECT 1 FROM runs WHERE started_at<=? LIMIT 1 OFFSET 200",
+            &[hi],
+        ),
+        _ => return Ok(false),
+    };
+    Ok(conn.prepare_cached(sql)?.query(bounds)?.next()?.is_none())
+}
+
+// Every filter combination is static. A leading + keeps a broad time filter from
+// displacing the ID cursor. Bounds are always bound as integers, matching column affinity.
+macro_rules! call_query {
+    ($q:expr, $small:expr, $prefix:expr, $tail:literal) => {{
+        macro_rules! times {
+            ($domain:literal, $index:literal, $col:literal) => {{
+                macro_rules! sql {
+                    ($time:expr) => {
+                        concat!(
+                            $prefix,
+                            " FROM runs ",
+                            $index,
+                            " WHERE 1",
+                            $domain,
+                            $time,
+                            $tail
+                        )
+                    };
+                }
+                match ($q.since.is_some(), $q.until.is_some()) {
+                    (false, false) => sql!(""),
+                    (true, false) => sql!(concat!(" AND ", $col, ">=?3")),
+                    (false, true) => sql!(concat!(" AND ", $col, "<=?4")),
+                    (true, true) => sql!(concat!(" AND ", $col, ">=?3 AND ", $col, "<=?4")),
+                }
+            }};
+        }
+        macro_rules! scoped {
+            ($where:literal, $index:literal) => {
+                if $small {
+                    times!($where, "INDEXED BY runs_by_started", "started_at")
+                } else {
+                    times!($where, $index, "started_at")
+                }
+            };
+        }
+        match ($q.branch_id.is_some(), $q.model_id.is_some()) {
+            (true, true) => scoped!(
+                " AND branch_id=?1 AND model_id=?2",
+                "INDEXED BY runs_by_branch"
+            ),
+            (true, false) => scoped!(" AND branch_id=?1", "INDEXED BY runs_by_branch"),
+            (false, true) => scoped!(" AND model_id=?2", "INDEXED BY runs_by_model"),
+            (false, false) if $small => times!("", "INDEXED BY runs_by_started", "started_at"),
+            (false, false) => times!("", "", "+started_at"),
+        }
+    }};
+}
+
+fn bind_filters(stmt: &mut rusqlite::Statement<'_>, q: &SummaryFilter) -> rusqlite::Result<()> {
+    if let Some(v) = &q.branch_id {
+        stmt.raw_bind_parameter(1, v)?;
+    }
+    if let Some(v) = &q.model_id {
+        stmt.raw_bind_parameter(2, v)?;
+    }
+    if let Some(v) = q.since {
+        stmt.raw_bind_parameter(3, v)?;
+    }
+    if let Some(v) = q.until {
+        stmt.raw_bind_parameter(4, v)?;
+    }
+    Ok(())
+}
+
+pub async fn list(db: &Db, q: Filter) -> Result<Vec<Value>> {
+    check_time_range(q.since, q.until)?;
+    if let Some(raw_ids) = q.ids {
+        if q.after.is_some() || q.limit.is_some() || q.since.is_some() || q.until.is_some() {
+            return Err(Error::bad(
+                "ids cannot be combined with after, limit, since, or until",
+            ));
+        }
+        let mut ids = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for part in raw_ids.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return Err(Error::bad("ids contains an empty entry"));
+            }
+            let id: RunId = trimmed.parse().map_err(Error::bad)?;
+            if seen.insert(id) {
+                if ids.len() >= 200 {
+                    return Err(Error::bad("expected 1..200 call ids"));
+                }
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Err(Error::bad("expected 1..200 call ids"));
+        }
+        return db
+            .call(move |s| {
+                let mut sql = String::from("SELECT * FROM runs WHERE id IN (");
+                sql.push_str(
+                    &std::iter::repeat_n("?", ids.len())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+                sql.push(')');
+                let mut bind: Vec<&dyn rusqlite::ToSql> =
+                    ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                if let Some(bid) = &q.branch_id {
+                    sql.push_str(" AND branch_id=?");
+                    bind.push(bid);
+                }
+                if let Some(mid) = &q.model_id {
+                    sql.push_str(" AND model_id=?");
+                    bind.push(mid);
+                }
+                sql.push_str(" ORDER BY id");
+                let mut stmt = s.conn.prepare(&sql)?;
+                Ok(stmt
+                    .query_map(rusqlite::params_from_iter(bind), row)?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .await;
+    }
+    let limit = q.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(Error::bad("expected limit 1..200"));
+    }
+    db.call(move |s| {
+        let filters = SummaryFilter {
+            branch_id: q.branch_id,
+            model_id: q.model_id,
+            since: q.since,
+            until: q.until,
+        };
+        let small = small_time_window(&s.conn, filters.since, filters.until)?;
+        let sql = call_query!(
+            filters,
+            small,
+            "SELECT *",
+            " AND id>?5 ORDER BY id LIMIT (?6+0)"
+        );
+        let mut stmt = s.conn.prepare_cached(sql)?;
+        bind_filters(&mut stmt, &filters)?;
+        stmt.raw_bind_parameter(5, q.after.as_ref().map_or("", RunId::as_str))?;
+        stmt.raw_bind_parameter(6, limit)?;
+        Ok(stmt
+            .raw_query()
+            .mapped(row)
+            .collect::<rusqlite::Result<_>>()?)
+    })
+    .await
+}
+
+pub async fn one(db: &Db, id: RunId) -> Result<Value> {
+    db.call(move |s| {
+        Ok(s.conn
+            .prepare_cached("SELECT * FROM runs WHERE id=?")?
+            .query_row([id], row)?)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryFilter {
+    branch_id: Option<BranchId>,
+    model_id: Option<ModelId>,
+    since: Option<i64>,
+    until: Option<i64>,
+}
+
+fn round2(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite())
+        .map(|x| (x * 100.0).round() / 100.0)
+}
+
+pub async fn summary(db: &Db, q: SummaryFilter) -> Result<Value> {
+    check_time_range(q.since, q.until)?;
+    db
+        .call(move |s| {
+            // Feed the original table order to the floating-point aggregates. Select only
+            // the numeric inputs and status so the sorter never carries JSON payloads.
+            let small = small_time_window(&s.conn, q.since, q.until)?;
+            let aggregate_sql = call_query!(q, small,
+                concat!("SELECT
+                   count(*),
+                   coalesce(sum(CASE WHEN outcome='ok' THEN 1 ELSE 0 END), 0),
+                   coalesce(sum(CASE WHEN outcome IN ('error','cancelled','unknown') THEN 1 ELSE 0 END), 0),
+                   coalesce(sum(coalesce(input_uncached_tokens, 0)), 0),
+                   coalesce(sum(coalesce(cache_read_tokens, 0)), 0),
+                   coalesce(sum(coalesce(cache_write_tokens, 0)), 0),
+                   coalesce(sum(coalesce(cache_write_1h_tokens, 0)), 0),
+                   coalesce(sum(coalesce(output_tokens, 0)), 0),
+                   coalesce(sum(coalesce(reasoning_tokens, 0)), 0),
+                   coalesce(sum(coalesce(cost_nano_usd, 0)), 0),
+                   coalesce(sum(CASE WHEN outcome='ok' AND cost_nano_usd IS NULL THEN 1 ELSE 0 END), 0),
+                   coalesce(sum(retry_count), 0),
+                   coalesce(sum(coalesce(request_bytes, 0)), 0),
+                   coalesce(sum(coalesce(response_bytes, 0)), 0),
+                   avg(CASE WHEN outcome='ok' AND ttfb_ms IS NOT NULL THEN CAST(ttfb_ms AS REAL) END),
+                   avg(CASE WHEN outcome='ok' AND ttft_ms IS NOT NULL THEN CAST(ttft_ms AS REAL) END),
+                   avg(CASE WHEN outcome='ok' AND output_tokens > 0 AND finished_at IS NOT NULL AND ttft_ms IS NOT NULL
+                                 AND (finished_at - started_at - ttft_ms) > 0
+                            THEN (CAST(output_tokens AS REAL) * 1000.0) / CAST(finished_at - started_at - ttft_ms AS REAL) END), coalesce(sum(cache_saved_nano_usd),0)", " FROM (SELECT ",
+                  "outcome,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,cost_nano_usd,cache_saved_nano_usd,",
+                  "retry_count,request_bytes,response_bytes,ttfb_ms,ttft_ms,finished_at,started_at"),
+                " ORDER BY rowid)");
+            let mut stmt = s.conn.prepare_cached(aggregate_sql)?;
+            bind_filters(&mut stmt, &q)?;
+            let mut summary = stmt.raw_query().next()?.map(|r| -> rusqlite::Result<Value> {
+                Ok(json!({
+                    "call_count": r.get::<_, i64>(0)?,
+                    "succeeded_count": r.get::<_, i64>(1)?,
+                    "failed_count": r.get::<_, i64>(2)?,
+                    "input_uncached_tokens": r.get::<_, i64>(3)?,
+                    "cache_read_tokens": r.get::<_, i64>(4)?,
+                    "cache_write_tokens": r.get::<_, i64>(5)?,
+                    "cache_write_1h_tokens": r.get::<_, i64>(6)?,
+                    "output_tokens": r.get::<_, i64>(7)?,
+                    "reasoning_tokens": r.get::<_, i64>(8)?,
+                    "cost_nano_usd": r.get::<_, i64>(9)?,
+                    "cache_saved_nano_usd": r.get::<_, i64>(17)?,
+                    "unpriced_succeeded_count": r.get::<_, i64>(10)?,
+                    "last_input_tokens": Value::Null,
+                    "retry_count": r.get::<_, i64>(11)?,
+                    "total_request_bytes": r.get::<_, i64>(12)?,
+                    "total_response_bytes": r.get::<_, i64>(13)?,
+                    "avg_ttfb_ms": round2(r.get(14)?),
+                    "avg_ttft_ms": round2(r.get(15)?),
+                    "avg_net_tps": round2(r.get(16)?),
+                }))
+            }).transpose()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let mut last = s.conn.prepare_cached(call_query!(q, small,
+                "SELECT coalesce(input_uncached_tokens,0)+coalesce(cache_read_tokens,0)+coalesce(cache_write_tokens,0)",
+                " AND outcome='ok' AND (input_uncached_tokens IS NOT NULL OR cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL) ORDER BY id DESC LIMIT 1"))?;
+            bind_filters(&mut last, &q)?;
+            summary["last_input_tokens"] = json!(last.raw_query().next()?.map(|r| r.get::<_, i64>(0)).transpose()?);
+            Ok(summary)
+        })
+        .await
+}

@@ -2,7 +2,7 @@
 members = [
     "crates/base", "crates/types", "crates/tools", "crates/events",
     "crates/netpath", "crates/trust", "crates/model", "crates/host",
-    "crates/sandbox", "crates/build-tools",
+    "crates/sandbox", "crates/state", "crates/build-tools",
 ]
 default-members = ["."]
 resolver = "3"
@@ -23,6 +23,7 @@ mygo-tools = { path = "crates/tools" }
 mygo-events = { path = "crates/events" }
 mygo-model = { path = "crates/model" }
 mygo-host = { path = "crates/host" }
+mygo-state = { path = "crates/state" }
 mygo-sandbox = { path = "crates/sandbox" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
@@ -73,9 +74,10 @@ name = "mygo"
 path = "src/main.rs"
 
 [dependencies]
-mygo-base = { workspace = true, features = ["blake3"] }
+mygo-base = { workspace = true, features = ["blake3", "url"] }
 mygo-netpath.workspace = true
-mygo-types = { workspace = true, features = ["sqlite"] }
+mygo-types.workspace = true
+mygo-state.workspace = true
 mygo-tools.workspace = true
 mygo-events.workspace = true
 mygo-trust.workspace = true
@@ -85,18 +87,13 @@ mygo-sandbox.workspace = true
 aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
-bytes.workspace = true
 blake3.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
-http.workspace = true
-iroh-base = { workspace = true, features = ["key"] }
 iroh = { workspace = true, features = ["unstable-net-report", "metrics"] }
-mime.workspace = true
 postcard.workspace = true
 reqwest.workspace = true
-rusqlite = { workspace = true, features = ["default", "serde_json", "blob"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -106,7 +103,6 @@ tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "net",
 tokio-util = { workspace = true, features = ["io", "codec", "rt"] }
 tower.workspace = true
 tracing.workspace = true
-url.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
@@ -132,8 +128,6 @@ windows-sys = { workspace = true, features = [
     "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading",
     "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
-# Generate SQLite bindings and leave the choice of Windows import library to build.rs.
-libsqlite3-sys.workspace = true
 
 [profile.dev.package.argon2]
 opt-level = 3

@@ -1,6 +1,7 @@
 use super::{Host, HostError, Reply, VmSlot};
-use crate::{blobs::PreparedBlob, delegation, native_ops::live::LiveState};
+use crate::{delegation, native_ops::live::LiveState};
 use mygo_sandbox::{Identity, Request};
+use mygo_state::blobs::PreparedBlob;
 use mygo_tools::JsMemorySnapshot;
 use std::sync::{Arc, Mutex};
 

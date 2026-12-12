@@ -3,12 +3,9 @@ use super::{
     client::{ClientAuth, OAuthHttp},
     decode, flow, validate_endpoint,
 };
-use crate::{
-    App, Error, Result,
-    id::McpServerId,
-    store::mcp::oauth::{Grant, StoredCredentials},
-};
+use crate::{App, Error, Result, id::McpServerId};
 use axum::http::StatusCode;
+use mygo_state::store::mcp::oauth::{Grant, StoredCredentials};
 use reqwest::Url;
 use std::time::Duration;
 

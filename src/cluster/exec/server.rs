@@ -12,11 +12,13 @@ use super::{
 };
 use crate::{
     App, Error, Result,
-    cluster::{InboundLimit, net::FrameReadErr as ReadExecErr, peer_media_principal},
+    cluster::InboundLimit,
+    cluster::net::FrameReadErr as ReadExecErr,
+    cluster::peer_media_principal,
     events::NextBranchNotice,
     id::{BranchId, InboxId},
-    store::Branch,
 };
+use mygo_types::Branch;
 
 pub struct ExecServer {
     app: App,

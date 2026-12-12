@@ -11,18 +11,18 @@ use crate::{
     App, Result,
     id::HistoryId,
     native_ops::{HostError, Reply, live::LiveState},
-    store::{
-        WakeDispatch,
-        tasks::{Call, Delivery, Observations, TaskPermit},
-    },
+};
+use mygo_state::store::{
+    WakeDispatch,
+    tasks::{Call, Delivery, Observations, TaskPermit},
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::{sync::watch, time::Instant};
 use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
 
-type Blocks = mygo_sandbox::Blocks<crate::blobs::PreparedBlob>;
-type Outcome = mygo_sandbox::Outcome<crate::blobs::PreparedBlob>;
+type Blocks = mygo_sandbox::Blocks<mygo_state::blobs::PreparedBlob>;
+type Outcome = mygo_sandbox::Outcome<mygo_state::blobs::PreparedBlob>;
 
 fn outcome_delivery(outcome: Outcome) -> Delivery {
     Delivery::new(outcome.output.into_output(), outcome.error)

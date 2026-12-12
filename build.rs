@@ -1,4 +1,4 @@
-use mygo_build_tools::{minify_json, minify_sql, write_lz4};
+use mygo_build_tools::{minify_json, write_lz4};
 use std::{env, path::Path, process::Command};
 
 fn git(args: &[&str]) -> Option<String> {
@@ -172,13 +172,6 @@ fn embed_static_text() {
         minify_json(&openapi).as_bytes(),
     );
 
-    println!("cargo::rerun-if-changed=schema.sql");
-    let schema = std::fs::read_to_string("schema.sql").expect("read schema.sql");
-    write_lz4(
-        &out_dir.join("schema.sql.lz4"),
-        minify_sql(&schema).as_bytes(),
-    );
-
     println!("cargo::rerun-if-changed=CHANGELOG.md");
     let changelog = std::fs::read("CHANGELOG.md").expect("read CHANGELOG.md");
     write_lz4(&out_dir.join("CHANGELOG.md.lz4"), &changelog);
@@ -239,13 +232,6 @@ fn main() {
     println!("cargo::rustc-env=MYGO_VERSION={version}");
     if env::var_os("CARGO_CFG_WINDOWS").is_some() {
         embed_windows_icon();
-        // WinSQLite uses stdcall on x86. rusqlite needs the standard C ABI there.
-        let library = if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86") {
-            "sqlite3"
-        } else {
-            "winsqlite3"
-        };
-        println!("cargo::rustc-link-lib=dylib={library}");
     }
 }
 

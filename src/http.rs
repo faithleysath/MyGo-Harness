@@ -9,7 +9,8 @@ use std::fmt;
 
 mod response;
 use crate::Error;
-pub(crate) use response::ErrorBody;
+pub(crate) use response::{ApiError, ErrorBody};
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 use response::json_into_response;
 
 /// Lean JSON extractor/responder replacing `axum::Json` (avoids `serde_path_to_error` monomorphization).
@@ -49,10 +50,10 @@ pub(crate) fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
 async fn read_json_body(req: Request) -> std::result::Result<Bytes, Box<Response>> {
     if !is_json_content_type(req.headers()) {
         return Err(Box::new(
-            Error::new(
+            ApiError(Error::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "Expected request with `Content-Type: application/json`".into(),
-            )
+            ))
             .into_response(),
         ));
     }
@@ -80,10 +81,10 @@ fn json_decode_err(err: serde_json::Error) -> Box<Response> {
         StatusCode::BAD_REQUEST
     };
     Box::new(
-        Error::new(
+        ApiError(Error::new(
             status,
             format!("Failed to deserialize the JSON body: {err}"),
-        )
+        ))
         .into_response(),
     )
 }
@@ -280,7 +281,10 @@ fn parse_query_pairs(parts: &Parts) -> Vec<(std::borrow::Cow<'_, str>, std::borr
 
 #[inline(never)]
 fn query_decode_err(err: QueryDeErr) -> Response {
-    Error::bad(format!("Failed to deserialize query string: {err}")).into_response()
+    ApiError(Error::bad(format!(
+        "Failed to deserialize query string: {err}"
+    )))
+    .into_response()
 }
 
 impl<T, S> FromRequestParts<S> for Query<T>

@@ -7,7 +7,7 @@ mod pairs;
 
 pub use action::{Action, ActionError, Script};
 pub use definitions::{definitions, strict_definitions};
-pub use host::{HostError, JsMemorySnapshot, Reply};
+pub use host::{HostError, JsMemorySnapshot, Reply, StdioConfig};
 pub use pairs::{PairError, ToolPairs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

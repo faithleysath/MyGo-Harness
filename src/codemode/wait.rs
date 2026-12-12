@@ -1,8 +1,6 @@
 use super::{Call, Host, HostInput, Outcome, VmSlot};
-use crate::{
-    App, Result,
-    store::tasks::{Observations, WAIT_LIMIT, Wait, WaitPoll},
-};
+use crate::{App, Result};
+use mygo_state::store::tasks::{Observations, WAIT_LIMIT, Wait, WaitPoll};
 use std::sync::Arc;
 use tokio::{
     sync::{oneshot, watch},

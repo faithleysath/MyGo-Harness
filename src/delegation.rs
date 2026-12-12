@@ -1,9 +1,11 @@
-pub(crate) use crate::store::delegation::{
-    ActorKind, DelegationContext, OriginPrincipal, current, inherit, restrict_worker, scope,
+use crate::{
+    App, Error, Result,
+    http::{ApiError, ApiResult},
 };
-use crate::{App, Error, Result};
 use axum::{extract::Request, middleware::Next};
+pub(crate) use mygo_state::store::delegation::{current, inherit, restrict_worker, scope};
 use mygo_tools::CapPrimitive;
+pub(crate) use mygo_trust::delegation::{ActorKind, DelegationContext, OriginPrincipal};
 
 pub fn direct(app: &App) -> DelegationContext {
     DelegationContext::direct(&app.cluster.local.node_id, &app.cluster.local.ceiling)
@@ -22,8 +24,8 @@ pub async fn checked(context: &DelegationContext, app: &App) -> Result<Delegatio
 
 pub(crate) struct DirectAdmin;
 impl<S: Sync> axum::extract::FromRequestParts<S> for DirectAdmin {
-    type Rejection = Error;
-    async fn from_request_parts(_: &mut axum::http::request::Parts, _: &S) -> Result<Self> {
+    type Rejection = ApiError;
+    async fn from_request_parts(_: &mut axum::http::request::Parts, _: &S) -> ApiResult<Self> {
         current()?.require_local_admin()?;
         Ok(Self)
     }
@@ -62,7 +64,9 @@ impl Domain {
                     (Self::Secrets, true) => d.secrets_read,
                     (Self::Secrets, false) => d.secrets_write,
                 } {
-                    return Err(Error::forbidden("operation outside delegated data scope"));
+                    return Err(ApiError(Error::forbidden(
+                        "operation outside delegated data scope",
+                    )));
                 }
                 Ok(next.run(req).await)
             },

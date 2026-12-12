@@ -1,12 +1,12 @@
 use crate::{
-    cluster::{
-        identity::PeerInfo,
-        net::{FrameReadErr as ReadFrameErr, PermittedBytes, read_json_frame, write_json_frame},
+    cluster::net::{
+        FrameReadErr as ReadFrameErr, PermittedBytes, read_json_frame, write_json_frame,
     },
     native_ops::{BODY_LIMIT, HostError},
 };
 use axum::body::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_trust::identity::PeerInfo;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::{sync::Arc, time::Duration};

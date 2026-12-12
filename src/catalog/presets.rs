@@ -1,6 +1,6 @@
-use super::state::supports_modality;
 use crate::{Error, Result};
 use axum::body::Bytes;
+use mygo_state::catalog::supports_modality;
 use mygo_types::Protocol;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};

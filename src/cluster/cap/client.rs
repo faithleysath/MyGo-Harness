@@ -13,7 +13,7 @@ use super::wire::{
 };
 use crate::{
     App,
-    cluster::{identity::PeerInfo, net::FrameReadErr as ReadFrameErr},
+    cluster::net::FrameReadErr as ReadFrameErr,
     native_ops::{
         self as ops, CapabilityContext, HostError, Reply, files,
         live::{CommandGuard, McpGuard, Stream},
@@ -22,6 +22,7 @@ use crate::{
 };
 use axum::body::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_trust::identity::PeerInfo;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Semaphore;

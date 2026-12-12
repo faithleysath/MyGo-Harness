@@ -2,7 +2,7 @@ use super::{
     Account, Binding,
     client::{self, OAuthHttp},
 };
-use crate::store::mcp::oauth::{StoredCredentials, needs_refresh, now_epoch_secs};
+use mygo_state::store::mcp::oauth::{StoredCredentials, needs_refresh, now_epoch_secs};
 pub(super) enum TokenError {
     ReauthRequired,
     Transient,

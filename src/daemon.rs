@@ -125,8 +125,9 @@ use crate::service;
 use crate::socket;
 use crate::{
     DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, DaemonOptions, api, catalog, cluster, codemode, docs,
-    events, mcp, observability, store, store::Db, system, update, utc, webui,
+    events, mcp, observability, system, update, utc, webui,
 };
+use mygo_state::{store, store::Db};
 use std::{fmt, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 struct StderrSubscriber(std::sync::atomic::AtomicU64, Option<LogSender>);
@@ -390,9 +391,9 @@ async fn start_daemon_components(
                 .build()
         };
         let streams = events::Hub::new().map_err(crate::Error::from)?;
-        let signal = Arc::new(cluster::ClusterSignal::new());
-        let presence = cluster::exec::PresenceState::new();
-        let db = Db::open(
+        let signal = Arc::new(mygo_state::cluster::ClusterSignal::new());
+        let presence = mygo_state::cluster::presence::PresenceState::new();
+        let (db, identity) = Db::open(
             Path::new("mygo.sqlite3"),
             options.allow_db_rollback,
             streams.clone(),
@@ -406,6 +407,7 @@ async fn start_daemon_components(
         let workers = TaskTracker::new();
         let cluster = cluster::Cluster::start(
             cluster::ClusterStart {
+                identity,
                 db: db.clone(),
                 streams: streams.clone(),
                 signal,

@@ -7,16 +7,18 @@ mod transport;
 pub(in crate::mcp) use client::header_has_bearer_challenge;
 pub(super) use transport::HttpClient;
 
-use crate::{App, Error, Json, Result, id::McpServerId, store::Db};
+use crate::http::ApiResult;
+use crate::{App, Error, Json, Result, id::McpServerId};
 use axum::{
     Router,
     extract::{Path, State},
     http::StatusCode,
     routing::{get, post},
 };
+use mygo_state::store::Db;
 use reqwest::Url;
 
-use crate::store::mcp::oauth::{
+use mygo_state::store::mcp::oauth::{
     Account, Binding, Config, LOGIN_TTL, Precheck, Status, decode, parse, validate_endpoint,
 };
 use serde::{Deserialize, Serialize};
@@ -42,11 +44,11 @@ struct Callback {
     url: String,
 }
 
-async fn status(State(app): State<App>, Path(id): Path<McpServerId>) -> Result<Json<Status>> {
-    app.db.mcp_oauth_status(id).await.map(Json)
+async fn status(State(app): State<App>, Path(id): Path<McpServerId>) -> ApiResult<Json<Status>> {
+    Ok(Json(app.db.mcp_oauth_status(id).await?))
 }
-async fn login(State(app): State<App>, Path(id): Path<McpServerId>) -> Result<Json<Login>> {
-    flow::start(&app, id).await.map(Json)
+async fn login(State(app): State<App>, Path(id): Path<McpServerId>) -> ApiResult<Json<Login>> {
+    Ok(Json(flow::start(&app, id).await?))
 }
 
 pub(crate) async fn complete_local(db: &Db, id: McpServerId, url: &str) -> Result<()> {
@@ -57,7 +59,7 @@ async fn callback(
     State(app): State<App>,
     Path(id): Path<McpServerId>,
     Json(body): Json<Callback>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     if let Some(initiator_node_id) = flow::callback_initiator_node(&body.url)? {
         let local_node_id = app.exec.presence().local_node_id();
         if initiator_node_id != local_node_id {
@@ -74,7 +76,7 @@ async fn callback(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn logout(State(app): State<App>, Path(id): Path<McpServerId>) -> Result<StatusCode> {
+async fn logout(State(app): State<App>, Path(id): Path<McpServerId>) -> ApiResult<StatusCode> {
     // An accepted logout must finish revocation even if the HTTP caller disconnects.
     app.workers
         .clone()
@@ -88,7 +90,7 @@ async fn logout(State(app): State<App>, Path(id): Path<McpServerId>) -> Result<S
 
 pub(crate) struct CoordinatorRefreshOutcome {
     pub status: crate::cluster::sync::OAuthRefreshStatus,
-    pub server: Option<crate::cluster::ledger::McpServerWire>,
+    pub server: Option<mygo_state::cluster::ledger::McpServerWire>,
     pub error: Option<String>,
 }
 

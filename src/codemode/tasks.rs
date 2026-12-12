@@ -6,10 +6,10 @@ use crate::{
         HostError,
         live::{LiveState, ProgressFingerprint},
     },
-    store::{
-        Db, WakeDispatch,
-        tasks::{TaskLaunch, TaskProgress},
-    },
+};
+use mygo_state::store::{
+    Db, WakeDispatch,
+    tasks::{TaskLaunch, TaskProgress},
 };
 use mygo_tools::Script;
 use serde_json::Value;

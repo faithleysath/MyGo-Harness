@@ -1,5 +1,9 @@
 mod codec;
 pub mod net_addr;
+#[cfg(feature = "url")]
+pub mod redact;
+#[cfg(feature = "url")]
+pub mod url_host;
 pub mod utc;
 
 pub use codec::{decompress_asset, decompress_asset_str};

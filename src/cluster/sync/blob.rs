@@ -1,11 +1,13 @@
 use super::{
     MAX_ATTACHMENT_PROBES, MAX_CHUNK_CONCURRENCY, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_TIMEOUT_DATA,
-    RPC_TIMEOUT_SHORT, RpcReq, RpcResp, SyncEngine,
-    blob_state::{BRANCH_BLOB_PAGE, MissingBlob, ScopedBlobRef, SeedScan},
-    ordered_chunks,
+    RPC_TIMEOUT_SHORT, RpcReq, RpcResp, SyncEngine, ordered_chunks,
 };
-use crate::{Error, Result, blobs, id::BranchId, principal::BlobOwnerKind};
+use crate::{Error, Result, id::BranchId, principal::BlobOwnerKind};
 use futures_util::{StreamExt, stream};
+use mygo_state::blobs;
+use mygo_state::cluster::sync::blob_state::{
+    BRANCH_BLOB_PAGE, MissingBlob, ScopedBlobRef, SeedScan,
+};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -97,7 +99,7 @@ impl SyncEngine {
     ) -> Result<blobs::PreparedBlob> {
         let total = usize::try_from(proof.byte_len)
             .ok()
-            .filter(|n| *n <= blobs::MAX_BLOB_BYTES)
+            .filter(|n| *n <= mygo_types::MAX_BLOB_BYTES)
             .ok_or_else(|| Error::bad("invalid blob length"))?;
         let (local, remote) = self.db.peer_sync_scopes(peer, mgen).await?;
         proof.authorize(&remote, &local)?;

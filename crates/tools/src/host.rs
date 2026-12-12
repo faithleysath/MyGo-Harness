@@ -85,3 +85,11 @@ pub struct JsMemorySnapshot {
     pub str_size: i64,
     pub atom_count: i64,
 }
+
+#[derive(Clone)]
+pub struct StdioConfig {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub cwd: Option<String>,
+}

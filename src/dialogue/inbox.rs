@@ -7,12 +7,13 @@ use axum::{
 use serde::Deserialize;
 
 use crate::branches::{check_limit, default_limit};
+use crate::http::ApiResult;
 use crate::{
-    App, Query, Result,
+    App, Query,
     cluster::exec::WriterTarget,
     id::{BranchId, InboxId},
-    store::InboxStatus,
 };
+use mygo_state::store::InboxStatus;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +29,7 @@ pub(super) async fn list(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     Query(page): Query<InboxPage>,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     check_limit(page.limit)?;
     let body = app
         .db
@@ -44,7 +45,7 @@ pub(super) async fn list(
 pub(super) async fn get(
     State(app): State<App>,
     Path((bid, id)): Path<(BranchId, InboxId)>,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     let body = app.db.inbox_item(bid, id).await?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
@@ -52,7 +53,7 @@ pub(super) async fn get(
 pub(super) async fn withdraw(
     State(app): State<App>,
     Path((bid, id)): Path<(BranchId, InboxId)>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     match app.exec.resolve_branch_writer(bid, true).await? {
         WriterTarget::Remote(peer) => app.exec.withdraw_remote(&peer, bid, id).await?,
         WriterTarget::Local => app.db.withdraw_local(bid, id).await?,

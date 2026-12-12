@@ -2,12 +2,7 @@ use crate::principal::BlobOwnerKind;
 pub mod api;
 pub mod cap;
 pub mod exec;
-pub mod gov;
-pub mod identity;
-pub mod ledger;
 pub mod net;
-pub(crate) mod proofs;
-pub(crate) mod records;
 pub mod sync;
 
 pub const DEFAULT_P2P_PORT: u16 = 26947;
@@ -21,36 +16,30 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-// These are the iroh-base value types re-exported by iroh, including its exact
-// EndpointId parser. No endpoint, connection or transport is needed in storage.
-use iroh_base::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
-pub(crate) use ledger::ClusterSignal;
-pub(crate) use mygo_trust::crypto;
-use mygo_trust::identity::validate_admin_label;
+use mygo_state::cluster::{ClusterSignal, gov, identity, presence::PresenceState};
+use mygo_trust::acl::{AclPreset, LocalCapCeiling, NodeAcl};
+use mygo_trust::crypto;
+use mygo_trust::gov::{
+    EnrollmentAuthBody, GovAction, RootNodeOverride, sign_enrollment_auth, sign_gov_event_admin,
+    sign_gov_event_root,
+};
+use mygo_trust::identity::{AdminRequestExport, validate_admin_label};
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
-use crate::{
-    Error, Result,
-    cluster::{
-        crypto::{
-            MlDsaKeyPair, RootKeyPair, create_admin_vault, generate_random_32, generate_ticket_id,
-            is_valid_admin_key_id, is_valid_cluster_id, is_valid_node_id,
-            validate_admin_passphrase,
-        },
-        gov::{
-            AclPreset, AdminRequestExport, EnrollmentAuthBody, GovAction, LocalAdminVaultRecord,
-            LocalCapCeiling, NodeAcl, RootNodeOverride, TicketWire, decode_admin_request,
-            decode_identity_export, decode_offline_grant, decode_ticket, encode_admin_request,
-            encode_ticket, sign_enrollment_auth, sign_gov_event_admin, sign_gov_event_root,
-        },
-        net::ActiveTicket,
+use crate::{Error, Result, cluster::net::ActiveTicket, events::Hub, id::BranchId};
+use mygo_state::{
+    cluster::gov::{
+        LocalAdminVaultRecord, TicketWire, decode_admin_request, decode_identity_export,
+        decode_offline_grant, decode_ticket, encode_admin_request, encode_ticket,
     },
-    events::Hub,
-    id::BranchId,
     store::Db,
+};
+use mygo_trust::crypto::{
+    MlDsaKeyPair, RootKeyPair, create_admin_vault, generate_random_32, generate_ticket_id,
+    is_valid_admin_key_id, is_valid_cluster_id, is_valid_node_id, validate_admin_passphrase,
 };
 
 fn peer_media_principal(node_id: &str) -> crate::principal::MediaPrincipal {
@@ -185,11 +174,12 @@ pub struct ClusterConfig {
 }
 
 pub struct ClusterStart {
+    pub identity: mygo_state::store::NetworkIdentity,
     pub cap_ceiling: LocalCapCeiling,
     pub db: Db,
     pub streams: Hub,
     pub signal: Arc<ClusterSignal>,
-    pub presence: Arc<exec::PresenceState>,
+    pub presence: Arc<PresenceState>,
     pub config: ClusterConfig,
     pub stopping: CancellationToken,
 }
@@ -267,7 +257,7 @@ async fn verify_events(
     db: &Db,
     cluster_id: &str,
     root: &crypto::TaggedPubKey,
-    events: Vec<gov::SignedGovEvent>,
+    events: Vec<mygo_trust::gov::SignedGovEvent>,
 ) -> Result<gov::VerifiedEvents> {
     let verification = gov::Verification::new(cluster_id, root)?;
     if events.is_empty() {
@@ -309,7 +299,7 @@ fn positive_expires_at(secs: Option<i64>, field: &str) -> Result<Option<i64>> {
 
 impl Cluster {
     pub async fn start(start: ClusterStart, workers: &TaskTracker) -> Result<Arc<Self>> {
-        let (local, secret_key) = start.db.local_transport_identity().await?;
+        let local = &start.identity.local;
         let bind_on_start = local.is_clustered()
             || start.presence.known_peer_count() > 0
             || start.config.bind_addr.is_some();
@@ -319,7 +309,8 @@ impl Cluster {
         });
         let net = net::ClusterNet::new(
             start.db.clone(),
-            (local, secret_key, policy.clone()),
+            start.identity,
+            policy.clone(),
             start.config,
             start.signal.clone(),
             start.presence,

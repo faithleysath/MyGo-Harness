@@ -1,0 +1,42 @@
+[package]
+name = "mygo-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mygo-base = { workspace = true, features = ["blake3", "url"] }
+mygo-types = { workspace = true, features = ["sqlite"] }
+mygo-tools.workspace = true
+mygo-events.workspace = true
+mygo-trust.workspace = true
+mygo-model.workspace = true
+base64.workspace = true
+bytes.workspace = true
+blake3.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+http.workspace = true
+iroh-base = { workspace = true, features = ["key"] }
+mime.workspace = true
+postcard.workspace = true
+rusqlite = { workspace = true, features = ["default", "serde_json", "blob"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "fs", "io-util"] }
+tokio-util.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Generate SQLite bindings and leave the choice of Windows import library to build.rs.
+libsqlite3-sys.workspace = true
+
+[build-dependencies]
+mygo-build-tools.workspace = true
+
+[lints]
+workspace = true

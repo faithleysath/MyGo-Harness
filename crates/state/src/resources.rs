@@ -1,0 +1,52 @@
+//! Directory canvases, revision-anchored comments and rendering of workspace resources.
+
+pub mod canvas;
+pub mod comments;
+mod references;
+mod render;
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::{Error, Result, id::EntryId, vfs::entry_heads};
+
+pub(crate) use render::{
+    ReferenceBatch, RenderedResource, ResourceDependency, dependencies_changed,
+    file_read_observation, render_resource,
+};
+
+fn entry_kind(conn: &Connection, id: EntryId) -> Result<String> {
+    conn.prepare_cached("SELECT kind FROM entries WHERE id=?1 AND deleted=0")?
+        .query_row([id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Error::not_found(format!("entry not found: {id}")))
+}
+
+fn ensure_directory(conn: &Connection, id: Option<EntryId>) -> Result<()> {
+    if let Some(id) = id
+        && entry_kind(conn, id)? != "dir"
+    {
+        return Err(Error::bad("directory_id must identify a directory"));
+    }
+    Ok(())
+}
+
+fn directory_key(id: &Option<EntryId>) -> &str {
+    id.as_ref().map_or("", EntryId::as_str)
+}
+
+fn page_limit(limit: Option<usize>) -> Result<usize> {
+    let limit = limit.unwrap_or(64);
+    if !(1..=128).contains(&limit) {
+        return Err(Error::bad("limit must be between 1 and 128"));
+    }
+    Ok(limit)
+}
+
+/// Each query asks for one extra row. Return the last emitted key only when another page exists.
+fn next_cursor<T, K>(rows: &mut Vec<T>, limit: usize, key: impl FnOnce(&T) -> K) -> Option<K> {
+    if rows.len() <= limit {
+        return None;
+    }
+    rows.truncate(limit);
+    rows.last().map(key)
+}

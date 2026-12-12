@@ -3,7 +3,8 @@ use super::{
     client::{KNOWN_VERSIONS, McpError},
     connect,
 };
-use crate::{App, Json, Result, id::McpServerId};
+use crate::http::ApiResult;
+use crate::{App, Json, id::McpServerId};
 use axum::{
     Router,
     extract::{Path, State},
@@ -94,8 +95,11 @@ fn list_error(error: McpError) -> String {
     "MCP catalog request failed; check the connection and server capabilities".into()
 }
 
-async fn test_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Result<Json<Probe>> {
-    crate::delegation::current()?.require_cap(crate::cluster::gov::CapPrimitive::Mcp)?;
+async fn test_server(
+    State(app): State<App>,
+    Path(id): Path<McpServerId>,
+) -> ApiResult<Json<Probe>> {
+    crate::delegation::current()?.require_cap(mygo_tools::CapPrimitive::Mcp)?;
     let endpoint = app.db.mcp_probe_endpoint(id).await?;
     super::require_endpoint(&app, &endpoint).await?;
     app.db.clear_mcp_failure(id).await?;

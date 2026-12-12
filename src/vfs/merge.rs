@@ -1,4 +1,4 @@
-use super::{WrittenFile, prepare_file};
+use crate::http::ApiResult;
 use crate::{
     App, Error, Json, Result,
     id::{EntryId, RevisionId},
@@ -8,6 +8,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
 };
+use mygo_state::vfs::{WrittenFile, prepare_file};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -209,8 +210,8 @@ pub(super) async fn merge(
     Path(id): Path<EntryId>,
     principal: MediaPrincipal,
     Json(req): Json<MergeRequest>,
-) -> Result<Json<WrittenFile>> {
-    let _permit = super::routes::WRITERS.try_acquire().map_err(|_| {
+) -> ApiResult<Json<WrittenFile>> {
+    let _permit = super::WRITERS.try_acquire().map_err(|_| {
         Error::new(
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "VFS write capacity exhausted".into(),

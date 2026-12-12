@@ -1,11 +1,13 @@
 use super::oauth;
-use crate::{App, Json, Result, id::McpServerId, store::mcp::config::McpServerInfo};
+use crate::http::ApiResult;
+use crate::{App, Json, id::McpServerId};
 use axum::{
     Router,
     extract::{Path, State},
     http::StatusCode,
     routing::get,
 };
+use mygo_state::store::mcp::config::McpServerInfo;
 use serde_json::{Map, Value};
 
 type Fields = Json<Map<String, Value>>;
@@ -20,21 +22,21 @@ pub fn routes() -> Router<App> {
         .merge(crate::delegation::Domain::Secrets.protect(oauth::routes()))
 }
 
-async fn list_servers(State(app): State<App>) -> Result<Json<Vec<McpServerInfo>>> {
-    app.db.mcp_servers().await.map(Json)
+async fn list_servers(State(app): State<App>) -> ApiResult<Json<Vec<McpServerInfo>>> {
+    Ok(Json(app.db.mcp_servers().await?))
 }
 
 async fn get_server(
     State(app): State<App>,
     Path(id): Path<McpServerId>,
-) -> Result<Json<McpServerInfo>> {
-    app.db.mcp_server(id).await.map(Json)
+) -> ApiResult<Json<McpServerInfo>> {
+    Ok(Json(app.db.mcp_server(id).await?))
 }
 
 async fn create_server(
     State(app): State<App>,
     Json(fields): Fields,
-) -> Result<(StatusCode, Json<McpServerInfo>)> {
+) -> ApiResult<(StatusCode, Json<McpServerInfo>)> {
     Ok((
         StatusCode::CREATED,
         Json(app.db.create_mcp_server(fields).await?),
@@ -45,11 +47,14 @@ async fn patch_server(
     State(app): State<App>,
     Path(id): Path<McpServerId>,
     Json(fields): Fields,
-) -> Result<Json<McpServerInfo>> {
-    app.db.patch_mcp_server(id, fields).await.map(Json)
+) -> ApiResult<Json<McpServerInfo>> {
+    Ok(Json(app.db.patch_mcp_server(id, fields).await?))
 }
 
-async fn delete_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Result<StatusCode> {
+async fn delete_server(
+    State(app): State<App>,
+    Path(id): Path<McpServerId>,
+) -> ApiResult<StatusCode> {
     app.db.delete_mcp_server(id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

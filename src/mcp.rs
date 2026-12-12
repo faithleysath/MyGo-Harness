@@ -12,17 +12,17 @@ use crate::{
     App, Result,
     id::{BranchId, McpServerId, MessageId},
     native_ops::Reply,
-    store::{
-        Db,
-        mcp::{
-            BYTE_LIMIT, ClientControl, ClientStatus, Slot, SlotKey,
-            config::{Endpoint, Transport},
-            shape,
-        },
-    },
 };
 use capabilities::AttemptError;
 use client::{Client, McpError};
+use mygo_state::store::{
+    Db,
+    mcp::{
+        BYTE_LIMIT, ClientControl, ClientStatus, Slot, SlotKey,
+        config::{Endpoint, Transport},
+        shape,
+    },
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -127,7 +127,7 @@ pub async fn reap_idle(db: Db, stop: CancellationToken) {
 async fn require_endpoint(app: &App, endpoint: &Endpoint) -> Result<()> {
     crate::delegation::checked_current(app)
         .await?
-        .require_cap(crate::cluster::gov::CapPrimitive::Mcp)?;
+        .require_cap(mygo_tools::CapPrimitive::Mcp)?;
     if matches!(endpoint.transport, Transport::Stdio(_)) {
         crate::delegation::require_proc_spawn(app).await?;
     }

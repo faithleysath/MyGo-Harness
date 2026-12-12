@@ -9,7 +9,7 @@ use retry::{HEADER_WAIT, UPLOAD_IDLE, read_error_detail, send_error};
 mod telemetry;
 use telemetry::{CallTelemetry, StreamTiming, extract_upstream_headers, http_version_str};
 mod output;
-use crate::store::RunInput as Input;
+use mygo_state::store::RunInput as Input;
 use output::Turn;
 
 mod replay;
@@ -48,7 +48,7 @@ pub struct Output {
     pub final_output_index: Option<u32>,
     pub tools: bool,
     pub tasks: JoinSet<Result<()>>,
-    pub deferred_waits: Vec<(crate::store::tasks::Call, String)>,
+    pub deferred_waits: Vec<(mygo_state::store::tasks::Call, String)>,
     pub current_head: Option<MessageId>,
 }
 

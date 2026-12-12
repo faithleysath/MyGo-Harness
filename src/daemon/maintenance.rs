@@ -1,4 +1,4 @@
-use crate::{media::UPLOAD_TTL_MS, store::Db};
+use mygo_state::{media::UPLOAD_TTL_MS, store::Db};
 use std::time::Duration;
 pub async fn reap_orphan_blobs(db: Db, stopping: tokio_util::sync::CancellationToken) {
     let mut cursor = (i64::MIN, i64::MIN);

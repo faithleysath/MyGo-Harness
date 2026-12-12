@@ -1,11 +1,11 @@
 use super::{Binding, Error, Result, validate_endpoint};
-use crate::outbound::is_loopback_host;
-use crate::outbound::{AddressClass, is_disallowed_hostname, literal_ip, normalize_host};
-use crate::store::mcp::oauth::{
-    AuthorizationMetadata, PendingState, TokenResponse, now_epoch_secs,
-};
+use crate::outbound::{AddressClass, is_disallowed_hostname};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use form_urlencoded::{Serializer, byte_serialize};
+use mygo_base::url_host::{is_loopback_host, literal_ip, normalize_host};
+use mygo_state::store::mcp::oauth::{
+    AuthorizationMetadata, PendingState, TokenResponse, now_epoch_secs,
+};
 use reqwest::{
     Client, StatusCode, Url,
     dns::{Addrs, Name, Resolve, Resolving},

@@ -1,13 +1,13 @@
-use super::{
-    VfsEntryInfo, current_revision,
-    snapshot::{self, Destination, VfsSnapshotView},
-};
 use crate::{
     App, Error, Result,
     id::{BranchId, SnapshotId},
     principal::BlobOwnerKind,
 };
 use axum::body::Bytes;
+use mygo_state::vfs::{
+    VfsEntryInfo, current_revision,
+    snapshot::{self, Destination, VfsSnapshotView},
+};
 
 pub(super) async fn hydrate(app: &App, entry: &VfsEntryInfo, hash: [u8; 32]) -> Result<()> {
     if !entry.local_present {

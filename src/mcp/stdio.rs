@@ -21,7 +21,7 @@ use tokio_util::{
 };
 
 use mygo_host::stdio as platform;
-pub(super) use mygo_host::stdio::StdioConfig;
+use mygo_tools::StdioConfig;
 
 const STDERR_RING_BYTES: usize = 8 * 1024;
 

@@ -1,12 +1,12 @@
 use super::refresh_shared_as_coordinator;
-pub(super) use crate::store::mcp::oauth::RefreshCoordination;
 use crate::{
     Error, Result,
-    cluster::{
-        ledger::McpServerWire,
-        sync::{OAuthRefreshOutcome, OAuthRefreshStatus, SyncEngine},
-    },
+    cluster::sync::{OAuthRefreshOutcome, OAuthRefreshStatus, SyncEngine},
     id::McpServerId,
+};
+pub(super) use mygo_state::store::mcp::oauth::RefreshCoordination;
+use mygo_state::{
+    cluster::ledger::McpServerWire,
     store::mcp::oauth::{PendingRefreshState, ReconciledOAuth, RefreshPlan},
 };
 

@@ -1,13 +1,14 @@
+use crate::http::ApiResult;
 use crate::{
     App, Error, Query, Result,
     id::{BranchId, HistoryId},
-    store,
 };
 use axum::{
     extract::{Path, State},
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
+use mygo_state::store;
 use serde::Deserialize;
 
 use crate::branches::{check_limit, default_limit};
@@ -80,12 +81,12 @@ pub(super) async fn history(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     Query(page): Query<HistoryPage>,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     check_limit(page.limit)?;
     if page.q.as_ref().is_some_and(|q| q.len() > 512)
         || page.kinds.as_ref().is_some_and(|k| k.len() > 256)
     {
-        return Err(Error::bad("history filter exceeds its byte limit"));
+        return Err(Error::bad("history filter exceeds its byte limit").into());
     }
     let parsed_ids: Option<Vec<HistoryId>> = if let Some(ref raw) = page.ids {
         if page.after.is_some()
@@ -93,9 +94,7 @@ pub(super) async fn history(
             || page.tail
             || page.q.as_deref().is_some_and(|s| !s.trim().is_empty())
         {
-            return Err(Error::bad(
-                "ids cannot be combined with after, before, tail, or q",
-            ));
+            return Err(Error::bad("ids cannot be combined with after, before, tail, or q").into());
         }
         let mut out = Vec::new();
         for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -104,7 +103,7 @@ pub(super) async fn history(
                 .map_err(|e: String| Error::bad(format!("invalid history ID {tok}: {e}")))?;
             out.push(id);
             if out.len() > 200 {
-                return Err(Error::bad("at most 200 ids per request"));
+                return Err(Error::bad("at most 200 ids per request").into());
             }
         }
         Some(out)
@@ -142,7 +141,7 @@ pub(super) async fn context(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     Query(page): Query<ContextPage>,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     check_page_mode(
         page.after.is_some(),
         page.before.is_some(),
@@ -150,9 +149,7 @@ pub(super) async fn context(
         page.limit,
     )?;
     if page.after.is_some_and(|v| v < 0) || page.before.is_some_and(|v| v <= 0) {
-        return Err(Error::bad(
-            "expected after >= 0, before > 0, and limit 1..200",
-        ));
+        return Err(Error::bad("expected after >= 0, before > 0, and limit 1..200").into());
     }
     let (body, view) = app
         .db

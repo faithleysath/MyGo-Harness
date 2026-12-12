@@ -1,5 +1,6 @@
+use crate::http::ApiResult;
 use crate::{
-    App, Error, Result,
+    App, Error,
     delegation::{DelegationContext, scope},
 };
 use axum::{extract::Request, middleware::Next, response::Response};
@@ -8,7 +9,7 @@ pub async fn dispatch(
     axum::extract::State(app): axum::extract::State<App>,
     req: Request,
     next: Next,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     let ctx = req
         .extensions()
         .get::<DelegationContext>()

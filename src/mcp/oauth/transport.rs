@@ -3,7 +3,7 @@ use super::token::TokenError;
 use super::*;
 use crate::cluster::Cluster;
 use crate::mcp::client::McpError;
-use crate::store::mcp::oauth::{self, needs_refresh};
+use mygo_state::store::mcp::oauth::{self, needs_refresh};
 use tokio_util::task::TaskTracker;
 
 struct Authorization {

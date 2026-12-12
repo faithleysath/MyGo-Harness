@@ -1,9 +1,7 @@
 use super::{Host, HostError, Reply};
+use crate::native_ops::{self, string};
 use crate::native_ops::{CapabilityContext, live::McpGuard};
-use crate::{
-    cluster::identity::ResolvedNode,
-    native_ops::{self, string},
-};
+use mygo_state::cluster::identity::ResolvedNode;
 use mygo_tools::CapPrimitive;
 use serde_json::Value;
 use std::time::Duration;

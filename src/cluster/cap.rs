@@ -1,7 +1,6 @@
 mod client;
 mod connection;
 mod server;
-mod state;
 mod streams;
 mod wire;
 pub(crate) use client::{execute_remote, read_remote_fs_bytes};

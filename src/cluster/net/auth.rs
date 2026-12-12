@@ -1,18 +1,17 @@
 use super::report::conn_global_remote_addr;
 use super::{CLUSTER_WIRE_VERSION, ClusterNet, HANDSHAKE_MAX_BYTES, Handshake, INCOMPATIBLE_WIRE};
-use crate::{
-    Error, Result,
-    cluster::{
-        crypto::{
-            TaggedPubKey, TaggedSig, auth_transcript, generate_random_32, is_valid_node_id,
-            verify_tagged,
-        },
-        gov::{self, SignedGovEvent},
-        identity::{OccupiedNames, PeerInfo, self_peer_info},
-    },
+use crate::{Error, Result};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use mygo_state::{
+    cluster::gov::{self},
+    cluster::identity::{OccupiedNames, self_peer_info},
     store::HandshakeLabel,
 };
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use mygo_trust::crypto::{
+    TaggedPubKey, TaggedSig, auth_transcript, generate_random_32, is_valid_node_id, verify_tagged,
+};
+use mygo_trust::gov::SignedGovEvent;
+use mygo_trust::identity::PeerInfo;
 use serde::{Deserialize, Serialize};
 
 const MAX_ADMISSION_PROOF_EVENTS: usize = 32;
@@ -193,7 +192,7 @@ impl ClusterNet {
         label: HandshakeLabel,
         transcript: [u8; 32],
     ) -> Result<TaggedSig> {
-        crate::cluster::run_crypto(self.db.handshake_signing_job(label, transcript)).await
+        crate::cluster::run_crypto(self.signer.signing_job(label, transcript)).await
     }
 
     pub(super) async fn verify_transcript(

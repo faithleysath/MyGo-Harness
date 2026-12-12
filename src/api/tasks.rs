@@ -1,4 +1,5 @@
-use crate::{App, Error, Json, Query, Result, id::BranchId};
+use crate::http::ApiResult;
+use crate::{App, Error, Json, Query, id::BranchId};
 use axum::{
     Router,
     extract::{Path, State},
@@ -25,23 +26,23 @@ async fn list_tasks(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     Query(q): Query<ListTasksQuery>,
-) -> Result<Json<Value>> {
-    app.exec.list_tasks(bid, q.include_output).await.map(Json)
+) -> ApiResult<Json<Value>> {
+    Ok(Json(app.exec.list_tasks(bid, q.include_output).await?))
 }
 
 async fn get_task(
     State(app): State<App>,
     Path((bid, tid)): Path<(BranchId, String)>,
-) -> Result<Json<Value>> {
-    app.exec.get_task(bid, tid).await.map(Json)
+) -> ApiResult<Json<Value>> {
+    Ok(Json(app.exec.get_task(bid, tid).await?))
 }
 
 async fn kill_task(
     State(app): State<App>,
     Path((bid, tid)): Path<(BranchId, String)>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     if !crate::delegation::current()?.can_exec_control {
-        return Err(Error::forbidden("exec.control required"));
+        return Err(Error::forbidden("exec.control required").into());
     }
-    app.exec.kill_task(bid, tid).await.map(Json)
+    Ok(Json(app.exec.kill_task(bid, tid).await?))
 }

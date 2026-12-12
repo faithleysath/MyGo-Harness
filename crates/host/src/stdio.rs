@@ -1,14 +1,7 @@
-use std::{collections::BTreeMap, io};
+use mygo_tools::StdioConfig;
+use std::io;
 
 pub use platform::{Child, Stderr, Stdin, Stdout, spawn};
-
-#[derive(Clone)]
-pub struct StdioConfig {
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub cwd: Option<String>,
-}
 
 #[cfg(unix)]
 mod platform {

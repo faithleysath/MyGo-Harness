@@ -1,51 +1,146 @@
-//! Directory canvases, revision-anchored comments and rendering of workspace resources.
+use crate::http::ApiResult;
+use crate::{
+    App, Json, Query,
+    id::{CommentId, EntryId, LinkId, PlacementId},
+    principal::MediaPrincipal,
+};
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::StatusCode,
+    routing::{get, patch, post},
+};
+use mygo_state::resources::{
+    canvas::{
+        CanvasLink, CanvasQuery, LinkInput, LinkPatch, PlacementInput, PlacementPatch,
+        PlacementView,
+    },
+    comments::{Comment, CommentPatch, ListQuery, NewComment},
+};
+use serde_json::Value;
 
-pub(crate) mod canvas;
-mod comments;
-mod references;
-mod render;
-
-mod routes;
-pub(crate) use routes::routes;
-use rusqlite::{Connection, OptionalExtension};
-
-use crate::{Error, Result, id::EntryId, vfs::entry_heads};
-
-pub(crate) use render::*;
-
-fn entry_kind(conn: &Connection, id: EntryId) -> Result<String> {
-    conn.prepare_cached("SELECT kind FROM entries WHERE id=?1 AND deleted=0")?
-        .query_row([id], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| Error::not_found(format!("entry not found: {id}")))
+pub(crate) fn routes() -> Router<App> {
+    Router::new()
+        .route("/canvas", get(get_canvas))
+        .route("/placements", post(post_placement))
+        .route(
+            "/placements/{id}",
+            patch(patch_placement).delete(delete_placement),
+        )
+        .route("/canvas/links", post(post_link))
+        .route("/canvas/links/{id}", patch(patch_link).delete(delete_link))
+        .route(
+            "/entries/{id}/comments",
+            get(get_comments).post(post_comment),
+        )
+        .route(
+            "/comments/{id}",
+            patch(patch_comment).delete(delete_comment),
+        )
+        .layer(DefaultBodyLimit::max(96 * 1024))
 }
 
-fn ensure_directory(conn: &Connection, id: Option<EntryId>) -> Result<()> {
-    if let Some(id) = id
-        && entry_kind(conn, id)? != "dir"
-    {
-        return Err(Error::bad("directory_id must identify a directory"));
-    }
-    Ok(())
+async fn get_canvas(
+    State(app): State<App>,
+    MediaPrincipal(principal): MediaPrincipal,
+    Query(query): Query<CanvasQuery>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(app.db.canvas_page(query, principal).await?))
 }
 
-fn directory_key(id: &Option<EntryId>) -> &str {
-    id.as_ref().map_or("", EntryId::as_str)
+async fn post_placement(
+    State(app): State<App>,
+    MediaPrincipal(principal): MediaPrincipal,
+    Json(input): Json<PlacementInput>,
+) -> ApiResult<(StatusCode, Json<PlacementView>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(app.db.create_placement(input, principal).await?),
+    ))
 }
 
-fn page_limit(limit: Option<usize>) -> Result<usize> {
-    let limit = limit.unwrap_or(64);
-    if !(1..=128).contains(&limit) {
-        return Err(Error::bad("limit must be between 1 and 128"));
-    }
-    Ok(limit)
+async fn patch_placement(
+    State(app): State<App>,
+    Path(id): Path<PlacementId>,
+    MediaPrincipal(principal): MediaPrincipal,
+    Json(input): Json<PlacementPatch>,
+) -> ApiResult<Json<PlacementView>> {
+    Ok(Json(app.db.update_placement(id, input, principal).await?))
 }
 
-/// Each query asks for one extra row. Return the last emitted key only when another page exists.
-fn next_cursor<T, K>(rows: &mut Vec<T>, limit: usize, key: impl FnOnce(&T) -> K) -> Option<K> {
-    if rows.len() <= limit {
-        return None;
-    }
-    rows.truncate(limit);
-    rows.last().map(key)
+async fn delete_placement(
+    State(app): State<App>,
+    Path(id): Path<PlacementId>,
+    MediaPrincipal(principal): MediaPrincipal,
+) -> ApiResult<StatusCode> {
+    app.db.delete_placement(id, principal).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn post_link(
+    State(app): State<App>,
+    MediaPrincipal(principal): MediaPrincipal,
+    Json(input): Json<LinkInput>,
+) -> ApiResult<(StatusCode, Json<CanvasLink>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(app.db.create_link(input, principal).await?),
+    ))
+}
+
+async fn patch_link(
+    State(app): State<App>,
+    Path(id): Path<LinkId>,
+    MediaPrincipal(principal): MediaPrincipal,
+    Json(input): Json<LinkPatch>,
+) -> ApiResult<Json<CanvasLink>> {
+    Ok(Json(app.db.update_link(id, input, principal).await?))
+}
+
+async fn delete_link(
+    State(app): State<App>,
+    Path(id): Path<LinkId>,
+    MediaPrincipal(principal): MediaPrincipal,
+) -> ApiResult<StatusCode> {
+    app.db.delete_link(id, principal).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_comments(
+    State(app): State<App>,
+    Path(id): Path<EntryId>,
+    MediaPrincipal(principal): MediaPrincipal,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(app.db.list_comments(id, q, principal).await?))
+}
+
+async fn post_comment(
+    State(app): State<App>,
+    Path(entry): Path<EntryId>,
+    MediaPrincipal(principal): MediaPrincipal,
+    Json(input): Json<NewComment>,
+) -> ApiResult<(StatusCode, Json<Comment>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(app.db.create_comment(entry, input, principal).await?),
+    ))
+}
+
+async fn patch_comment(
+    State(app): State<App>,
+    Path(id): Path<CommentId>,
+    MediaPrincipal(principal): MediaPrincipal,
+    Json(patch): Json<CommentPatch>,
+) -> ApiResult<Json<Comment>> {
+    Ok(Json(app.db.update_comment(id, patch, principal).await?))
+}
+
+async fn delete_comment(
+    State(app): State<App>,
+    Path(id): Path<CommentId>,
+    MediaPrincipal(principal): MediaPrincipal,
+) -> ApiResult<StatusCode> {
+    app.db.delete_comment(id, principal).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

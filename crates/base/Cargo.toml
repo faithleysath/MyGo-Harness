@@ -9,6 +9,7 @@ publish.workspace = true
 default = ["blake3"]
 
 [dependencies]
+url = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 
 [lints]

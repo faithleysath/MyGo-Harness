@@ -1,4 +1,4 @@
-mod state;
+use crate::http::ApiResult;
 use crate::{
     App, Error, Result,
     id::{BranchId, PlanId, RunId},
@@ -11,11 +11,8 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
+use mygo_state::plans;
 use serde::Deserialize;
-pub(crate) use state::{
-    Frozen, ReplayFrame, Selection, begin_attempt, drift_details, expire_staged, is_drift, prepare,
-    retry,
-};
 
 static XRAY_RESPONSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 struct XrayBody {
@@ -48,10 +45,10 @@ async fn preview(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     principal: crate::principal::MediaPrincipal,
-) -> Result<Response> {
-    state::require_read(&app.db, principal.0).await?;
+) -> ApiResult<Response> {
+    plans::require_read(&app.db, principal.0).await?;
     let slot = xray_slot()?;
-    response(state::preview(&app.db, bid).await?, StatusCode::OK, slot)
+    response(plans::preview(&app.db, bid).await?, StatusCode::OK, slot).map_err(Into::into)
 }
 
 #[derive(Default, Deserialize)]
@@ -64,7 +61,7 @@ async fn stage(
     Path(bid): Path<BranchId>,
     principal: crate::principal::MediaPrincipal,
     body: Bytes,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     app.db.require_workspace_write(principal.0).await?;
     let slot = xray_slot()?;
     let req: StageBody = if body.is_empty() {
@@ -73,39 +70,42 @@ async fn stage(
         serde_json::from_slice(&body).map_err(|e| Error::bad(e.to_string()))?
     };
     response(
-        state::stage(&app.db, bid, req.preview_fingerprint).await?,
+        plans::stage(&app.db, bid, req.preview_fingerprint).await?,
         StatusCode::CREATED,
         slot,
     )
+    .map_err(Into::into)
 }
 
 async fn get_plan(
     State(app): State<App>,
     Path(pid): Path<PlanId>,
     principal: crate::principal::MediaPrincipal,
-) -> Result<Response> {
-    state::require_read(&app.db, principal.0).await?;
+) -> ApiResult<Response> {
+    plans::require_read(&app.db, principal.0).await?;
     let slot = xray_slot()?;
     response(
-        state::historical(&app.db, pid, None).await?,
+        plans::historical(&app.db, pid, None).await?,
         StatusCode::OK,
         slot,
     )
+    .map_err(Into::into)
 }
 
 async fn run_plan(
     State(app): State<App>,
     Path(rid): Path<RunId>,
     principal: crate::principal::MediaPrincipal,
-) -> Result<Response> {
-    state::require_read(&app.db, principal.0).await?;
-    let pid = state::run_plan(&app.db, rid).await?;
+) -> ApiResult<Response> {
+    plans::require_read(&app.db, principal.0).await?;
+    let pid = plans::run_plan(&app.db, rid).await?;
     let slot = xray_slot()?;
     response(
-        state::historical(&app.db, pid, Some(rid)).await?,
+        plans::historical(&app.db, pid, Some(rid)).await?,
         StatusCode::OK,
         slot,
     )
+    .map_err(Into::into)
 }
 
 fn response(

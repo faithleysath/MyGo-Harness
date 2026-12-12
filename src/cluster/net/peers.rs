@@ -5,18 +5,14 @@ use super::{
     AuxConnMap, AuxKind, AuxLockMap, AuxPeerEntry, CLUSTER_ALPN, ClusterNet, DIAL_TIMEOUT,
     DialGuard, HANDSHAKE_TIMEOUT, PeerEntry, RECONNECT_INTERVAL,
 };
-use crate::{
-    Error, Result,
-    cluster::{
-        DEFAULT_P2P_PORT,
-        crypto::TaggedPubKey,
-        identity::{PeerInfo, decode_endpoint_addr, extract_known_ports},
-    },
-};
+use crate::{Error, Result, cluster::DEFAULT_P2P_PORT};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, TransportAddr,
     endpoint::{Connection, RecvStream, SendStream},
 };
+use mygo_state::cluster::identity::{decode_endpoint_addr, extract_known_ports};
+use mygo_trust::crypto::TaggedPubKey;
+use mygo_trust::identity::PeerInfo;
 use std::{
     collections::HashSet,
     net::SocketAddr,

@@ -325,7 +325,7 @@ fn bound_target(raw: String) -> String {
 }
 
 fn sanitize_http_url(url: &Url) -> String {
-    bound_target(crate::redact::sanitize_url(url))
+    bound_target(sanitize_url(url))
 }
 
 pub fn sanitize_mygo_path(path: &str) -> String {
@@ -380,7 +380,7 @@ fn format_http_message(
     let detail_budget = MAX_HTTP_ERROR_BYTES
         .saturating_sub(prefix.len() + suffix.len())
         .max(32);
-    let clean = crate::redact::sanitize_text(detail, detail_budget);
+    let clean = mygo_base::redact::sanitize_text(detail, detail_budget);
     let clean = truncate_utf8_ellipsis(&clean, detail_budget);
     format!("{prefix}{clean}{suffix}")
 }
@@ -462,7 +462,7 @@ fn classify_reqwest_error(e: reqwest::Error, target: &str, reading_body: bool) -
         if let Some(io_err) = err.downcast_ref::<io::Error>() {
             inspect_io_error(io_err, &mut is_tls, &mut io_kind);
         }
-        let clean = crate::redact::sanitize_text(&err.to_string(), MAX_HTTP_ERROR_BYTES);
+        let clean = mygo_base::redact::sanitize_text(&err.to_string(), MAX_HTTP_ERROR_BYTES);
         if !clean.is_empty() && !(next.is_some() && is_generic_wrapper(&clean)) {
             push_dedup_segment(&mut segments, clean);
         }
@@ -542,4 +542,18 @@ pub fn is_read_method(op: &str, args: &Value) -> Result<bool, HostError> {
         parse_method(&HttpCtx::new(op, None), args)?,
         Method::GET | Method::HEAD
     ))
+}
+
+fn sanitize_url(url: &reqwest::Url) -> String {
+    let mut clean = url.clone();
+    let had_query = clean.query().is_some();
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.set_query(None);
+    clean.set_fragment(None);
+    let mut out = String::from(clean);
+    if had_query {
+        out.push_str("?[redacted]");
+    }
+    out
 }

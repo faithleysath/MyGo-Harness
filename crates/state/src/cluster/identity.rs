@@ -1,0 +1,426 @@
+mod status;
+pub use status::{ClusterSnapshot, SelfGovernanceSummary};
+mod peers;
+pub use peers::ResolvedNode;
+pub(crate) use peers::{
+    count_peers, get_peer, is_peer_active_in_gov, list_peers, purge_peer_local_records,
+    resolve_node_target, sample_peers_for_pex, upsert_peer_if_gen, upsert_peer_if_gen_with_live,
+};
+mod membership;
+pub use membership::JoinCluster;
+pub(crate) use membership::collect_occupied_names;
+
+use std::{collections::HashSet, net::SocketAddr};
+
+use super::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+use mygo_base::net_addr::is_global_ip;
+use mygo_trust::identity::MAX_ADDRS_PER_PEER;
+pub(crate) use mygo_trust::identity::{
+    PeerInfo, validate_node_description, validate_node_domain, validate_node_name,
+};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Error, Result,
+    cluster::{
+        crypto::{ALG_ML_DSA_65, MlDsaKeyPair, TaggedPubKey, derive_node_id, generate_random_32},
+        gov::{AclPreset, NodeAcl},
+    },
+};
+
+pub const MAX_CLUSTER_PEERS: usize = 256;
+pub const MAX_PEX_PEERS: usize = 64;
+const MAX_LOCAL_PUBLIC_ADDRS: usize = 4;
+const MAX_ENTITY_NAME_BYTES: usize = 128;
+const MAX_NODE_TAG_BYTES: usize = 48;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NamedEntry {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OccupiedNames {
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    #[serde(default)]
+    pub providers: Vec<NamedEntry>,
+    #[serde(default)]
+    pub mcp_servers: Vec<NamedEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NameRename {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EntryRename {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct JoinRenames {
+    pub node: Option<NameRename>,
+    pub providers: Vec<EntryRename>,
+    pub mcp_servers: Vec<EntryRename>,
+}
+
+pub struct JoinOutcome {
+    pub cluster_id: String,
+    pub peer: PeerInfo,
+    pub preset: AclPreset,
+    pub acl: NodeAcl,
+    pub expires_at: Option<i64>,
+    pub renamed: JoinRenames,
+}
+
+#[derive(Clone)]
+pub struct LocalNode {
+    pub iroh_endpoint_id: String,
+    pub node_pq_pubkey: TaggedPubKey,
+    pub node_id: String,
+    pub cluster_id: String,
+    pub root_pubkey: Option<TaggedPubKey>,
+    pub name: String,
+    pub description: String,
+    pub domain: String,
+    pub last_public_addrs: Vec<SocketAddr>,
+    pub eager_seed: bool,
+    pub db_epoch: String,
+    pub meta_seq: i64,
+    pub membership_gen: i64,
+}
+
+impl LocalNode {
+    pub fn is_clustered(&self) -> bool {
+        !self.cluster_id.is_empty() && self.root_pubkey.is_some()
+    }
+}
+
+pub fn current_os() -> &'static str {
+    std::env::consts::OS
+}
+
+pub fn current_arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
+pub(crate) fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
+    Ok(mygo_trust::identity::validate_peer_fields::<EndpointId>(
+        peer,
+    )?)
+}
+
+pub(crate) fn ensure_local_node(
+    conn: &Connection,
+    default_node_name: fn() -> String,
+) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM local_node WHERE id=1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    let iroh_secret = generate_random_32()?;
+    let iroh_endpoint_id = SecretKey::from_bytes(&iroh_secret).public().to_string();
+    let pq_seed = generate_random_32()?;
+    let pq_kp = MlDsaKeyPair::from_seed(&pq_seed)?;
+    let pq_pk = pq_kp.public_key();
+    let node_id = derive_node_id(&pq_pk)?;
+    let mut epoch_bytes = [0u8; 16];
+    getrandom::fill(&mut epoch_bytes).map_err(|_| Error::internal("entropy unavailable"))?;
+    let mut db_epoch = String::with_capacity(32);
+    for b in epoch_bytes {
+        use std::fmt::Write;
+        let _ = write!(db_epoch, "{b:02x}");
+    }
+    let name = default_node_name();
+    conn.execute(
+        "INSERT INTO local_node(
+            id, iroh_secret_key, iroh_endpoint_id,
+            node_pq_alg, node_pq_seed, node_pq_pubkey, node_id,
+            cluster_id, root_pubkey_alg, root_pubkey,
+            name, description, db_epoch, meta_seq, membership_gen, gov_rev
+         ) VALUES(1,?1,?2,?3,?4,?5,?6,'',0,X'',?7,'',?8,1,1,0)",
+        params![
+            iroh_secret.as_slice(),
+            iroh_endpoint_id,
+            ALG_ML_DSA_65 as i64,
+            pq_seed.as_slice(),
+            pq_pk.bytes,
+            node_id,
+            name,
+            db_epoch,
+        ],
+    )?;
+    Ok(())
+}
+
+impl crate::store::Db {
+    pub async fn local_relay_allowed(&self) -> Result<bool> {
+        self.call(|s| Ok(crate::cluster::gov::self_effective_acl(&s.conn, &s.ceiling)?.allow_relay))
+            .await
+    }
+}
+
+pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
+    conn.query_row(
+        "SELECT iroh_endpoint_id, node_pq_alg, node_pq_pubkey,
+                node_id, cluster_id, root_pubkey_alg, root_pubkey,
+                name, description, domain, last_public_addrs, db_epoch, meta_seq, membership_gen, eager_seed
+         FROM local_node WHERE id=1",
+        [],
+        |r| {
+            let node_pq_alg: i64 = r.get(1)?;
+            let node_pq_pubkey = TaggedPubKey {
+                alg: node_pq_alg as u8,
+                bytes: r.get(2)?,
+            };
+            let cluster_id: String = r.get(4)?;
+            let root_alg: i64 = r.get(5)?;
+            let root_bytes: Vec<u8> = r.get(6)?;
+            let root_pubkey = if cluster_id.is_empty() {
+                None
+            } else {
+                Some(TaggedPubKey {
+                    alg: root_alg as u8,
+                    bytes: root_bytes,
+                })
+            };
+            let raw_public: String = r.get(10)?;
+            let last_public_addrs = serde_json::from_str::<Vec<String>>(&raw_public)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|s| {
+                    s.strip_prefix("ip:")
+                        .unwrap_or(&s)
+                        .parse::<SocketAddr>()
+                        .ok()
+                })
+                .filter(|sa| sa.port() > 0 && is_global_ip(sa.ip()))
+                .take(MAX_LOCAL_PUBLIC_ADDRS)
+                .collect();
+            Ok(LocalNode {
+                iroh_endpoint_id: r.get(0)?,
+                node_pq_pubkey,
+                node_id: r.get(3)?,
+                cluster_id,
+                root_pubkey,
+                name: r.get(7)?,
+                description: r.get(8)?,
+                domain: r.get(9)?,
+                last_public_addrs,
+                db_epoch: r.get(11)?,
+                meta_seq: r.get(12)?,
+                membership_gen: r.get(13)?,
+                eager_seed: r.get(14)?,
+            })
+        },
+    )
+    .map_err(Into::into)
+}
+
+fn update_self_meta(
+    conn: &Connection,
+    name: Option<String>,
+    description: Option<String>,
+    domain: Option<String>,
+) -> Result<LocalNode> {
+    let current = load_local_node(conn)?;
+    let next_name = match name {
+        Some(n) => validate_node_name(&n)?,
+        None => current.name,
+    };
+    let next_desc = match description {
+        Some(d) => validate_node_description(&d)?,
+        None => current.description,
+    };
+    let next_domain = match domain {
+        Some(d) => validate_node_domain(&d)?,
+        None => current.domain,
+    };
+    conn.execute(
+        "UPDATE local_node SET name=?1, description=?2, domain=?3, meta_seq=meta_seq+1 WHERE id=1",
+        params![next_name, next_desc, next_domain],
+    )?;
+    load_local_node(conn)
+}
+
+pub(crate) fn save_local_public_addrs(conn: &Connection, addrs: &[SocketAddr]) -> Result<bool> {
+    let mut normalized: Vec<SocketAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|sa| sa.port() > 0 && is_global_ip(sa.ip()))
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized.truncate(MAX_LOCAL_PUBLIC_ADDRS);
+    if normalized.is_empty() {
+        return Ok(false);
+    }
+    let encoded: Vec<String> = normalized
+        .into_iter()
+        .map(|sa| format!("ip:{sa}"))
+        .collect();
+    let json = serde_json::to_string(&encoded)
+        .map_err(|e| Error::internal(format!("failed to encode local public addrs: {e}")))?;
+    let current: String = conn.query_row(
+        "SELECT last_public_addrs FROM local_node WHERE id=1",
+        [],
+        |r| r.get(0),
+    )?;
+    if current == json {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE local_node SET last_public_addrs=?1 WHERE id=1",
+        [&json],
+    )?;
+    Ok(true)
+}
+
+pub fn encode_endpoint_addrs(addr: &EndpointAddr) -> Vec<String> {
+    let mut out = Vec::new();
+    for relay in addr.relay_urls() {
+        out.push(format!("relay:{relay}"));
+    }
+    for ip in addr.ip_addrs() {
+        out.push(format!("ip:{ip}"));
+    }
+    out
+}
+
+pub fn decode_endpoint_addr(iroh_endpoint_id: &str, addrs: &[String]) -> Result<EndpointAddr> {
+    let id: EndpointId = iroh_endpoint_id
+        .parse()
+        .map_err(|_| Error::bad("invalid peer iroh_endpoint_id"))?;
+    let mut out = EndpointAddr::new(id);
+    for entry in addrs {
+        if let Some(raw) = entry.strip_prefix("relay:") {
+            if let Ok(relay) = raw.parse::<RelayUrl>() {
+                out = out.with_relay_url(relay);
+            }
+        } else if let Some(raw) = entry.strip_prefix("ip:")
+            && let Ok(sock) = raw.parse::<SocketAddr>()
+        {
+            out = out.with_ip_addr(sock);
+        }
+    }
+    Ok(out)
+}
+
+pub fn sanitize_addrs(addrs: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut relays = Vec::new();
+    let mut global_ips = Vec::new();
+    let mut local_ips = Vec::new();
+    for a in addrs {
+        if a.len() > 512 || !seen.insert(a.clone()) {
+            continue;
+        }
+        if let Some(r) = a.strip_prefix("relay:") {
+            if r.parse::<RelayUrl>().is_ok() {
+                relays.push(a.clone());
+            }
+        } else if let Some(raw_ip) = a.strip_prefix("ip:")
+            && let Ok(sock) = raw_ip.parse::<SocketAddr>()
+            && sock.port() > 0
+        {
+            if is_global_ip(sock.ip()) {
+                global_ips.push(a.clone());
+            } else {
+                local_ips.push(a.clone());
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(MAX_ADDRS_PER_PEER);
+    for bucket in [relays, global_ips, local_ips] {
+        for entry in bucket {
+            if out.len() >= MAX_ADDRS_PER_PEER {
+                return out;
+            }
+            out.push(entry);
+        }
+    }
+    out
+}
+
+pub fn has_direct_ip(addrs: &[String]) -> bool {
+    addrs.iter().any(|a| {
+        a.strip_prefix("ip:")
+            .is_some_and(|ip| ip.parse::<SocketAddr>().is_ok())
+    })
+}
+
+pub(crate) fn has_global_direct_ip(addrs: &[String]) -> bool {
+    addrs.iter().any(|a| {
+        a.strip_prefix("ip:")
+            .and_then(|ip| ip.parse::<SocketAddr>().ok())
+            .is_some_and(|sa| is_global_ip(sa.ip()))
+    })
+}
+
+pub fn extract_known_ports(addrs: &[String]) -> Vec<u16> {
+    let mut global_ports = Vec::new();
+    let mut local_ports = Vec::new();
+    for a in addrs {
+        if let Some(raw) = a.strip_prefix("ip:")
+            && let Ok(sa) = raw.parse::<SocketAddr>()
+            && sa.port() > 0
+        {
+            if is_global_ip(sa.ip()) {
+                if !global_ports.contains(&sa.port()) {
+                    global_ports.push(sa.port());
+                }
+            } else if !local_ports.contains(&sa.port()) {
+                local_ports.push(sa.port());
+            }
+        }
+    }
+    for p in local_ports {
+        if !global_ports.contains(&p) {
+            global_ports.push(p);
+        }
+    }
+    global_ports.truncate(2);
+    global_ports
+}
+
+pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
+    let now = crate::utc::now_ms();
+    PeerInfo {
+        node_id: local.node_id.clone(),
+        iroh_endpoint_id: local.iroh_endpoint_id.clone(),
+        name: local.name.clone(),
+        description: local.description.clone(),
+        domain: local.domain.clone(),
+        os: current_os().to_owned(),
+        arch: current_arch().to_owned(),
+        meta_seq: local.meta_seq,
+        addrs: sanitize_addrs(&encode_endpoint_addrs(addr)),
+        addrs_ts: now,
+        last_seen_at: now,
+    }
+}
+
+pub(crate) fn assert_membership_gen(conn: &Connection, expected_gen: i64) -> Result<()> {
+    let current_gen: i64 = conn.query_row(
+        "SELECT membership_gen FROM local_node WHERE id=1",
+        [],
+        |r| r.get(0),
+    )?;
+    if current_gen != expected_gen {
+        return Err(Error::conflict(
+            "cluster membership changed during synchronization",
+        ));
+    }
+    Ok(())
+}

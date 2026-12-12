@@ -1,14 +1,16 @@
 mod execution;
 
+use crate::http::ApiResult;
 use crate::{
     App, Error, Json, Query, Result,
     id::{BranchId, HistoryId},
-    store::{Branch, RunAnchor, StartRun, WakeDispatch},
 };
 use axum::{
     body::Bytes,
     extract::{Path, State},
 };
+use mygo_state::store::{RunAnchor, StartRun, WakeDispatch};
+use mygo_types::Branch;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -26,7 +28,7 @@ tokio::task_local! {pub(crate) static REMOTE_ANCHOR:RunAnchor;}
 
 #[derive(Clone)]
 struct StartIntent {
-    selection: crate::plans::Selection,
+    selection: mygo_state::plans::Selection,
     principal: String,
     accepted: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -69,19 +71,19 @@ pub async fn start(
     Path(bid): Path<BranchId>,
     principal: crate::principal::MediaPrincipal,
     body: Bytes,
-) -> Result<Json<Branch>> {
+) -> ApiResult<Json<Branch>> {
     let req: StartRunBody = if body.is_empty() {
         StartRunBody::default()
     } else {
         serde_json::from_slice(&body).map_err(|e| Error::bad(e.to_string()))?
     };
     app.db.require_workspace_write(principal.0.clone()).await?;
-    let selection = crate::plans::Selection {
+    let selection = mygo_state::plans::Selection {
         plan_id: req.plan_id,
         preview_fingerprint: req.preview_fingerprint,
     };
     if selection.plan_id.is_some() && selection.preview_fingerprint.is_some() {
-        return Err(Error::bad("specify plan_id or preview_fingerprint"));
+        return Err(Error::bad("specify plan_id or preview_fingerprint").into());
     }
     if selection.reviewed()
         && let Some(target) = req.node.clone()
@@ -97,7 +99,7 @@ pub async fn start(
         .scope(intent.clone(), start_branch(&app, bid, req.node))
         .await?;
     if intent.selection.reviewed() && !intent.accepted.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(Error::conflict("branch already running"));
+        return Err(Error::conflict("branch already running").into());
     }
     Ok(Json(result))
 }
@@ -164,7 +166,7 @@ impl App {
         };
         let prepared = if selection.reviewed() {
             self.db.require_inactive_run(bid).await?;
-            Some(crate::plans::prepare(&self.db, bid, &selection).await?)
+            Some(mygo_state::plans::prepare(&self.db, bid, &selection).await?)
         } else {
             None
         };
@@ -187,8 +189,8 @@ impl App {
             })
             .await;
         match (result, review_fingerprint) {
-            (Err(err), Some(fp)) if crate::plans::is_drift(&err) => {
-                Err(crate::plans::drift_details(&self.db, bid, &fp, err).await)
+            (Err(err), Some(fp)) if mygo_state::plans::is_drift(&err) => {
+                Err(mygo_state::plans::drift_details(&self.db, bid, &fp, err).await)
             }
             (result, _) => result,
         }
@@ -212,12 +214,13 @@ pub async fn pause(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     Query(q): Query<Pause>,
-) -> Result<Json<Branch>> {
+) -> ApiResult<Json<Branch>> {
     if !crate::delegation::current()?.can_exec_control {
-        return Err(Error::forbidden("exec.control required"));
+        return Err(Error::forbidden("exec.control required").into());
     }
-    app.exec
-        .pause_run(&app, bid, matches!(q.mode, PauseMode::Hard))
-        .await
-        .map(Json)
+    Ok(Json(
+        app.exec
+            .pause_run(&app, bid, matches!(q.mode, PauseMode::Hard))
+            .await?,
+    ))
 }

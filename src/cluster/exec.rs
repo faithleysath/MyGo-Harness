@@ -9,18 +9,14 @@ use crate::{
     Error, Result,
     cluster::net::{FrameReadErr as ReadExecErr, read_json_frame, write_json_frame},
     id::{BranchId, EntryId, InboxId, McpServerId, MessageId},
-    store::{Branch, BranchStatus},
 };
+use mygo_types::{Branch, BranchStatus};
 
 mod plane;
-mod presence;
 mod server;
-mod state;
 
+use mygo_state::cluster::presence::{NodePresence, RunClaim};
 pub use plane::{DeleteGateGuard, ExecPlane, WriterTarget};
-pub use presence::{
-    BranchOccupancy, NodePresence, PeerNetSummary, PeerWorkload, PresenceState, RunClaim,
-};
 pub use server::ExecServer;
 
 const EXEC_REQ_HEADER_MAX: usize = 8 * 1024 * 1024;
@@ -60,7 +56,7 @@ enum ExecReq {
     StartRun {
         branch_id: BranchId,
         target: String,
-        anchor: crate::store::RunAnchor,
+        anchor: mygo_state::store::RunAnchor,
         delegation: Box<crate::delegation::DelegationContext>,
     },
     PauseRun {

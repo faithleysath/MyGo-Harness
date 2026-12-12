@@ -2,7 +2,9 @@ use crate::{
     App, Error, Result,
     id::{BranchId, MessageId},
     model::{self, Failure},
-    store::{CallOutcome, CommitStep, Control, DeferredReport, RunInput, StartedRun, StepOutcome},
+};
+use mygo_state::store::{
+    CallOutcome, CommitStep, Control, DeferredReport, RunInput, StartedRun, StepOutcome,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -77,7 +79,7 @@ impl App {
             if control.soft.is_cancelled() {
                 return Err(Error::conflict("paused"));
             }
-            crate::plans::retry(&self.db, bid, pid, run_gen).await?
+            mygo_state::plans::retry(&self.db, bid, pid, run_gen).await?
         } else {
             let needed = self.db.needs_run_input(bid, control).await?;
             if !needed {
@@ -86,11 +88,11 @@ impl App {
             if self.exec.presence().has_null_attachments() {
                 self.cluster.ensure_branch_blobs(bid).await?;
             }
-            crate::vfs::ensure_skills_md_blobs(self).await?;
-            let direct = crate::plans::Selection::default();
+            crate::vfs::skills_routes::ensure_skills_md_blobs(self).await?;
+            let direct = mygo_state::plans::Selection::default();
             let mut round = 0;
             loop {
-                let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=crate::plans::prepare(&self.db,bid,&direct)=>res};
+                let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=mygo_state::plans::prepare(&self.db,bid,&direct)=>res};
                 let started = match frozen {
                     Ok(frozen) => {
                         self.db
@@ -100,7 +102,7 @@ impl App {
                     Err(e) => Err(e),
                 };
                 match started {
-                    Err(e) if crate::plans::is_drift(&e) && round < 2 => {
+                    Err(e) if mygo_state::plans::is_drift(&e) && round < 2 => {
                         round += 1;
                         continue;
                     }

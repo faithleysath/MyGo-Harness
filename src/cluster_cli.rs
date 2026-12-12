@@ -5,10 +5,8 @@ mod display;
 mod execute;
 mod prompt;
 
-use crate::{
-    cluster::gov::{AclPreset, CapPrimitives, DataScopes, ExecScopes, NodeAcl, NodeSelector},
-    daemon_client::ConnectArgs,
-};
+use crate::daemon_client::ConnectArgs;
+use mygo_trust::acl::{AclPreset, CapPrimitives, DataScopes, ExecScopes, NodeAcl, NodeSelector};
 
 pub struct Options {
     connect: ConnectArgs,

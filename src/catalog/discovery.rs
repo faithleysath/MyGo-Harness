@@ -1,7 +1,5 @@
-use super::{
-    presets::{Directory, PresetModel},
-    state::{self, Provider},
-};
+use super::presets::{Directory, PresetModel};
+use crate::http::ApiResult;
 use crate::{App, Error, Query, Result, id::ProviderId};
 use axum::{
     Router,
@@ -11,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use mygo_state::catalog::{self, Provider};
 use mygo_types::Protocol;
 use reqwest::{Client, RequestBuilder, header::HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -226,9 +225,9 @@ struct PresetQuery {
     refresh: Option<u8>,
 }
 
-async fn presets(State(app): State<App>, Query(query): Query<PresetQuery>) -> Result<Response> {
+async fn presets(State(app): State<App>, Query(query): Query<PresetQuery>) -> ApiResult<Response> {
     if query.refresh.is_some_and(|n| n > 1) {
-        return Err(Error::bad("refresh must be 0 or 1"));
+        return Err(Error::bad("refresh must be 0 or 1").into());
     }
     let (directory, warning) = app
         .discovery
@@ -330,14 +329,14 @@ struct Candidate<'a> {
     matched: bool,
 }
 
-async fn remote_models(State(app): State<App>, Path(id): Path<ProviderId>) -> Result<Response> {
+async fn remote_models(State(app): State<App>, Path(id): Path<ProviderId>) -> ApiResult<Response> {
     let _permit = app.discovery.remote_requests.try_acquire().map_err(|_| {
         Error::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many concurrent model list requests".into(),
         )
     })?;
-    let provider = state::discovery_provider(&app.db, id).await?;
+    let provider = catalog::discovery_provider(&app.db, id).await?;
     let keys = tokio::time::timeout(TIMEOUT, list_remote(&app.client, &provider))
         .await
         .map_err(|_| upstream("provider model list", "request timed out"))??;
@@ -345,7 +344,7 @@ async fn remote_models(State(app): State<App>, Path(id): Path<ProviderId>) -> Re
         Ok((dir, warning)) => (Some(dir), warning),
         Err(error) => (None, Some(error.to_string())),
     };
-    let (keys, existing) = state::match_remote_models(&app.db, id, keys).await?;
+    let (keys, existing) = catalog::match_remote_models(&app.db, id, keys).await?;
     let bytes = tokio::task::spawn_blocking(move || {
         let metadata = directory
             .as_ref()

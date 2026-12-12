@@ -20,7 +20,7 @@ struct VfsMountGuard {
     vfs_path: String,
     sync_back: bool,
     cleanup: TempDirCleanup,
-    baseline: crate::vfs::MountBaseline,
+    baseline: mygo_state::vfs::MountBaseline,
 }
 
 /// Optional `vfsMount`: checks out a distributed VFS subtree to a temp directory, sets `MYGO_VFS_MOUNT`,
@@ -53,7 +53,7 @@ async fn prepare_vfs_mount(
     if !ctx.data_scopes.sessions_read || (sync_back && !ctx.data_scopes.sessions_write) {
         return Err("vfsMount outside delegated workspace scope".into());
     }
-    let norm = crate::vfs::normalize_path(&vfs_path).map_err(|e| e.to_string())?;
+    let norm = mygo_state::vfs::normalize_path(&vfs_path).map_err(|e| e.to_string())?;
     // The worker owns cleanup even if the caller drops this future during creation.
     let create = tokio::task::spawn_blocking(|| {
         let mut builder = tempfile::Builder::new();
@@ -74,7 +74,7 @@ async fn prepare_vfs_mount(
     let baseline = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err("vfsMount cancelled".into()),
-        result = crate::vfs::export_mount(app, &norm, &tmp_dir) => result.map_err(|e| e.to_string())?,
+        result = crate::vfs::mount::export_mount(app, &norm, &tmp_dir) => result.map_err(|e| e.to_string())?,
     };
     command.set_mount(&tmp_dir);
     Ok(Some(VfsMountGuard {
@@ -124,7 +124,7 @@ async fn finalize_vfs_mount(
         let report = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("vfsMount sync-back cancelled".into()),
-            report = crate::vfs::sync_back_mount(app, &vfs_path, dir, baseline, author) => report.map_err(|e| e.to_string())?,
+            report = crate::vfs::mount::sync_back_mount(app, &vfs_path, dir, baseline, author) => report.map_err(|e| e.to_string())?,
         };
         app.db
             .publish_mount_sync(vfs_path, &report)

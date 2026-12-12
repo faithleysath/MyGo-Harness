@@ -1,5 +1,4 @@
 use super::{ClusterNet, MAX_GLOBAL_INFLIGHT_RPC};
-use crate::cluster::exec::PeerNetSummary;
 use iroh::{
     Endpoint, TransportAddr,
     endpoint::{Connection, LocalTransportAddr},
@@ -11,6 +10,7 @@ use mygo_netpath::{
     punch::{Nat4DirectHub, NatFilterLevel, is_nat4_addr},
     relay::format_peer_relay_addr,
 };
+use mygo_state::cluster::presence::PeerNetSummary;
 use serde::Serialize;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Weak, time::Duration};
 

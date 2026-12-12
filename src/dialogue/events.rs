@@ -1,5 +1,6 @@
+use crate::http::ApiResult;
 use crate::{
-    App, Result,
+    App,
     events::{BranchEventStream, NextBranchNotice, Notice, text_frame},
     id::{BranchId, MessageId},
 };
@@ -42,7 +43,7 @@ fn sse_response(stream: impl Stream<Item = Bytes> + Send + 'static) -> Response 
         .into_response()
 }
 
-pub async fn subscribe_global(State(app): State<App>) -> Result<Response> {
+pub async fn subscribe_global(State(app): State<App>) -> ApiResult<Response> {
     // Register on the writer thread so every change after this read is already queued.
     let (rx, cursor) = app.db.open_workspace_stream().await?;
     Ok(sse_response(futures_util::stream::unfold(
@@ -118,7 +119,7 @@ impl SeenSavedMessages {
     }
 }
 
-pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Result<Response> {
+pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> ApiResult<Response> {
     let shared = (app.exec.presence().known_peer_count() > 0).then(|| app.clone());
     let local = app
         .db

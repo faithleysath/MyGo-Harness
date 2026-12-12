@@ -1,11 +1,11 @@
 use super::*;
-use crate::store::mcp::oauth::{LoginStart, PendingLogin, StoredCredentials, now_epoch_secs};
 use axum::{
     Router,
     http::{HeaderMap, Uri, header},
     routing::get,
 };
 use client::{OAuthHttp, build_authorization_url, find_bearer_challenge};
+use mygo_state::store::mcp::oauth::{LoginStart, PendingLogin, StoredCredentials, now_epoch_secs};
 use std::collections::BTreeMap;
 use tokio::net::TcpListener;
 
@@ -160,10 +160,10 @@ fn serve_callback(
                 if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some(host.as_str())
                     || uri.authority().is_some()
                 {
-                    return Err(Error::bad("invalid OAuth callback host"));
+                    return Err(Error::bad("invalid OAuth callback host").into());
                 }
                 complete(&db, id, &format!("http://{host}{uri}"), Some(generation)).await?;
-                Ok::<_, Error>((
+                Ok::<_, crate::http::ApiError>((
                     [
                         (header::CACHE_CONTROL, "no-store"),
                         (header::REFERRER_POLICY, "no-referrer"),

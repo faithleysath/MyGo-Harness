@@ -3,10 +3,10 @@ use super::display::{v_arr, v_bool, v_str};
 use super::prompt::{confirm_action, obtain_mnemonic, obtain_passphrase, obtain_public_token};
 use super::{Command, ExpirySpec, Options};
 use crate::{
-    cluster::gov::{AclPreset, NodeAcl},
     daemon_client::{ApiClient, Endpoint, run_cli_async},
     style::Style,
 };
+use mygo_trust::acl::{AclPreset, NodeAcl};
 use serde_json::{Value, json};
 use std::{process::ExitCode, time::Duration};
 

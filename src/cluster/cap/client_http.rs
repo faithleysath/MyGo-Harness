@@ -9,10 +9,7 @@ use super::wire::{
 };
 use super::wire::{sleep_deadline, write_chunked_frames};
 use crate::{
-    cluster::{
-        identity::PeerInfo,
-        net::{FrameReadErr as ReadFrameErr, PermittedBytes},
-    },
+    cluster::net::{FrameReadErr as ReadFrameErr, PermittedBytes},
     native_ops::{
         self as ops, CapabilityContext, HostError, Reply, streams::Resource as StreamResource,
     },
@@ -20,6 +17,7 @@ use crate::{
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_trust::identity::PeerInfo;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;

@@ -1,11 +1,12 @@
-use super::{
+use crate::{App, Error, Result, principal::BlobOwnerKind};
+use axum::body::Bytes;
+use mygo_state::blobs;
+use mygo_state::vfs::{
     MAX_ENTRIES, MAX_PATH, MAX_TREE_BYTES, MAX_VFS_FILE_BYTES, MountBaseline, VfsSyncBackReport,
     join,
     mount_state::{MountWriteback, SLICE, Scan, host_name},
     normalize_path,
 };
-use crate::{App, Error, Result, blobs, principal::BlobOwnerKind};
-use axum::body::Bytes;
 use std::{fs::File, io::Read, path::Path};
 use tokio::{
     io::AsyncWriteExt,

@@ -1,10 +1,8 @@
 use super::wire::{CapReq, write_request};
-use crate::{
-    cluster::{identity::PeerInfo, net::ClusterNet},
-    native_ops::HostError,
-};
+use crate::{cluster::net::ClusterNet, native_ops::HostError};
 use axum::body::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+use mygo_trust::identity::PeerInfo;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 pub(super) async fn open_cap_bi(

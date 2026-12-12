@@ -1,8 +1,8 @@
+use crate::http::ApiResult;
 use crate::{
     App, Error, Json, Query, Result,
     cluster::exec::{DeleteGateGuard, WriterTarget},
     id::BranchId,
-    store::Branch,
 };
 use axum::{
     Router,
@@ -10,6 +10,7 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
+use mygo_types::Branch;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -26,7 +27,7 @@ type Document = Json<Map<String, Value>>;
 async fn create_branch(
     State(app): State<App>,
     body: Option<Document>,
-) -> Result<(StatusCode, Json<Branch>)> {
+) -> ApiResult<(StatusCode, Json<Branch>)> {
     let created = app
         .db
         .create_branch(body.map(|x| x.0).unwrap_or_default())
@@ -34,30 +35,28 @@ async fn create_branch(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-async fn get_branch(State(app): State<App>, Path(bid): Path<BranchId>) -> Result<Json<Branch>> {
-    app.db.branch_view(bid).await.map(Json)
+async fn get_branch(State(app): State<App>, Path(bid): Path<BranchId>) -> ApiResult<Json<Branch>> {
+    Ok(Json(app.db.branch_view(bid).await?))
 }
 
 async fn patch_branch(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     Json(fields): Document,
-) -> Result<Json<Branch>> {
+) -> ApiResult<Json<Branch>> {
     if fields.is_empty() {
-        return Err(Error::bad("expected branch settings"));
+        return Err(Error::bad("expected branch settings").into());
     }
     let probe_remote = fields.contains_key("head_message_id");
     match app.exec.resolve_branch_writer(bid, probe_remote).await? {
-        WriterTarget::Remote(peer_id) => app
-            .exec
-            .patch_branch_remote(&peer_id, bid, fields)
-            .await
-            .map(Json),
-        WriterTarget::Local => app.db.patch_branch_local(bid, fields).await.map(Json),
+        WriterTarget::Remote(peer_id) => Ok(Json(
+            app.exec.patch_branch_remote(&peer_id, bid, fields).await?,
+        )),
+        WriterTarget::Local => Ok(Json(app.db.patch_branch_local(bid, fields).await?)),
     }
 }
 
-async fn delete_branch(State(app): State<App>, Path(bid): Path<BranchId>) -> Result<StatusCode> {
+async fn delete_branch(State(app): State<App>, Path(bid): Path<BranchId>) -> ApiResult<StatusCode> {
     let delete_gate = app.exec.acquire_delete_gate(bid).await?;
     // The SQLite job can outlive its HTTP caller. Keep its grant through commit or rollback.
     app.workers
@@ -65,6 +64,7 @@ async fn delete_branch(State(app): State<App>, Path(bid): Path<BranchId>) -> Res
         .spawn(finish_delete(app, bid, delete_gate))
         .await
         .map_err(|_| Error::internal("branch delete interrupted; check branch state"))?
+        .map_err(Into::into)
 }
 
 async fn finish_delete(
@@ -99,7 +99,7 @@ pub(crate) fn check_limit(limit: i64) -> Result<()> {
 async fn list_branches(
     State(app): State<App>,
     Query(page): Query<BranchListPage>,
-) -> Result<Json<Vec<Branch>>> {
+) -> ApiResult<Json<Vec<Branch>>> {
     check_limit(page.limit)?;
-    app.db.list_branches(page.after, page.limit).await.map(Json)
+    Ok(Json(app.db.list_branches(page.after, page.limit).await?))
 }

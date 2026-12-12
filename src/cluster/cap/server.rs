@@ -123,13 +123,11 @@ impl CapServer {
         let (envelope, req_body) = req;
         let req = envelope.operation;
         let prim = match &req {
-            CapReq::Call { method, .. } => crate::cluster::gov::CapPrimitive::from_method(method),
+            CapReq::Call { method, .. } => mygo_tools::CapPrimitive::from_method(method),
             CapReq::FsReadStream { .. }
             | CapReq::FsWriteStream { .. }
-            | CapReq::FsReadDir { .. } => Some(crate::cluster::gov::CapPrimitive::Fs),
-            CapReq::HttpStream { method, .. } => {
-                crate::cluster::gov::CapPrimitive::from_method(method)
-            }
+            | CapReq::FsReadDir { .. } => Some(mygo_tools::CapPrimitive::Fs),
+            CapReq::HttpStream { method, .. } => mygo_tools::CapPrimitive::from_method(method),
         };
         let Some(prim) = prim else {
             Self::send_err(

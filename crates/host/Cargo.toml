@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-mygo-base.workspace = true
+mygo-base = { workspace = true, features = ["url"] }
 mygo-tools.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true

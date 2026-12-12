@@ -5,27 +5,28 @@ use super::auth::{
 use super::report::{conn_direct_remote_addr, conn_global_remote_addr, conn_selected_rtt_ms};
 use super::{
     ADMISSION_MAX_BYTES, CLUSTER_WIRE_VERSION, ClusterNet, DIAL_TIMEOUT, HANDSHAKE_MAX_BYTES,
-    HANDSHAKE_TIMEOUT, Handshake, JOIN_ALPN, control, state::BootstrapPath,
+    HANDSHAKE_TIMEOUT, Handshake, JOIN_ALPN, control,
 };
-use crate::{
-    Error, Result,
-    cluster::{
-        crypto::{
-            MlDsaKeyPair, auth_transcript, derive_node_id, generate_random_32, is_valid_node_id,
-            ticket_mac, verify_ticket_mac,
-        },
-        gov::{
-            self, BootstrapPeer, GovAction, MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER,
-            MAX_TICKET_BOOTSTRAP_PEERS, SignedGovEvent, TicketWire, sign_gov_event_ticket,
-        },
-        identity::{LocalNode, OccupiedNames, PeerInfo, self_peer_info},
-    },
-};
+use crate::{Error, Result};
 use iroh::{
     EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
 };
 use mygo_netpath::is_global_ip;
+use mygo_state::cluster::net::BootstrapPath;
+use mygo_state::{
+    cluster::gov::{
+        self, BootstrapPeer, MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER,
+        MAX_TICKET_BOOTSTRAP_PEERS, TicketWire,
+    },
+    cluster::identity::{LocalNode, OccupiedNames, self_peer_info},
+};
+use mygo_trust::crypto::{
+    MlDsaKeyPair, auth_transcript, derive_node_id, generate_random_32, is_valid_node_id,
+    ticket_mac, verify_ticket_mac,
+};
+use mygo_trust::gov::{GovAction, SignedGovEvent, sign_gov_event_ticket};
+use mygo_trust::identity::PeerInfo;
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,

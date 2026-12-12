@@ -95,7 +95,7 @@ async fn node_index(uri: axum::http::Uri, headers: HeaderMap) -> Response {
         .strip_prefix("/nodes/")
         .unwrap_or("")
         .trim_end_matches('/');
-    if !crate::cluster::crypto::is_valid_node_id(node) {
+    if !mygo_trust::crypto::is_valid_node_id(node) {
         return StatusCode::NOT_FOUND.into_response();
     }
     // The browser holds this daemon's credentials. Only data requests are proxied to the node.

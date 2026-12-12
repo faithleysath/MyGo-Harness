@@ -1,12 +1,12 @@
-use super::index::{
+use super::*;
+use mygo_state::blobs;
+use mygo_state::cluster::sync::index::{
     Access, BATCH_BYTES, Expansion, HEX, LEAF_LIMIT, PrefixPage, RECORD_BYTES, RecordPage,
     valid_summary, verify_batch,
 };
-use super::*;
-use crate::blobs;
+use mygo_state::cluster::sync::reconcile::{Change, RecordPull, Revision};
+use mygo_state::cluster::sync::{config_records, dialogue, metadata};
 use serde_json::Value;
-mod state;
-use state::{Change, RecordPull, Revision};
 
 pub(super) const PREFIX_RESPONSE_MAX: usize = LEAF_LIMIT * 64 + 128;
 const ROUND_STEPS: usize = 64;
@@ -458,7 +458,7 @@ impl SyncEngine {
             if self.net.membership_gen() != mgen {
                 return Err(Error::conflict("membership generation changed"));
             }
-            let limit = super::super::identity::MAX_CLUSTER_PEERS * Scope::ALL.len();
+            let limit = mygo_state::cluster::identity::MAX_CLUSTER_PEERS * Scope::ALL.len();
             if walks.len() >= limit {
                 walks.retain(|(generation, peer, _), _| {
                     *generation == mgen && self.net.is_peer_online(peer)
@@ -712,7 +712,7 @@ fn charge_content(budget: &mut Budget, kind: &str, value: &Value) {
     let bytes = value[field]
         .as_u64()
         .unwrap_or(0)
-        .min(blobs::MAX_BLOB_BYTES as u64);
+        .min(mygo_types::MAX_BLOB_BYTES as u64);
     budget.bytes = budget.bytes.saturating_add(bytes as usize);
 }
 

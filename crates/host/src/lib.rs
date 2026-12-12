@@ -7,7 +7,6 @@ pub mod outbound;
 pub mod proc_cage;
 #[cfg(unix)]
 mod process;
-pub mod redact;
 pub mod stdio;
 pub mod streams;
 #[cfg(windows)]

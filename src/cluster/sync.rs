@@ -13,35 +13,30 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     Error, Result,
-    cluster::{
-        ClusterSignal, WeakMap,
-        gov::GovDelta,
-        identity::{MAX_PEX_PEERS, PeerInfo},
-        ledger::McpServerWire,
-        net::{
-            ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
-            RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
-        },
+    cluster::WeakMap,
+    cluster::net::{
+        ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
+        RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
     },
     events::Hub,
     id::{BranchId, McpServerId},
-    store::Db,
 };
+use mygo_state::{
+    cluster::ClusterSignal, cluster::gov::GovDelta, cluster::identity::MAX_PEX_PEERS,
+    cluster::ledger::McpServerWire, store::Db,
+};
+use mygo_trust::identity::PeerInfo;
 
 mod blob;
-mod blob_state;
-mod config_records;
-mod dialogue;
-mod index;
-mod mcp_state;
-mod metadata;
 mod reconcile;
-mod state;
-use blob_state::ScopedBlobRef;
-use index::{Leaf, PrefixSummary, RecordValue, Scope};
+use mygo_state::cluster::sync::{
+    MAX_CHUNK_BYTES,
+    blob_state::ScopedBlobRef,
+    index::{self, Leaf, PrefixSummary, RecordValue, Scope},
+};
 use reconcile::{PullRound, Walk};
 
-const _: () = assert!(RPC_BODY_MAX == state::MAX_CHUNK_BYTES);
+const _: () = assert!(RPC_BODY_MAX == MAX_CHUNK_BYTES);
 
 const MAX_CHUNK_CONCURRENCY: usize = 4;
 const MAX_ATT_BYTE_PERMITS: usize = 128 * 1024 * 1024 / RPC_BYTE_UNIT;

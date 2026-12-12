@@ -1,5 +1,5 @@
 use super::{Slot, client::McpError};
-use crate::redact::sanitize_text;
+use mygo_base::redact::sanitize_text;
 
 const MAX_MESSAGE_BYTES: usize = 256;
 

@@ -1,10 +1,7 @@
 use super::help::{help, subcommand_help};
 use super::{AclOverrides, Command, ExpirySpec, Options};
-use crate::{
-    Cli, CliArgs,
-    cluster::gov::{AclPreset, CapPrimitives, DataScopes, ExecScopes},
-    daemon_client::ConnectArgs,
-};
+use crate::{Cli, CliArgs, daemon_client::ConnectArgs};
+use mygo_trust::acl::{AclPreset, CapPrimitives, DataScopes, ExecScopes};
 use std::{ffi::OsString, process::ExitCode};
 
 fn parse_role(raw: &str) -> Result<AclPreset, String> {

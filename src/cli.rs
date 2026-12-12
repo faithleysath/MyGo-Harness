@@ -134,7 +134,7 @@ pub(crate) struct DaemonOptions {
     pub(crate) cluster_local: bool,
     pub(crate) cluster_bind: Option<SocketAddr>,
     pub(crate) cluster_public_addrs: Vec<SocketAddr>,
-    pub(crate) cap_ceiling: cluster::gov::LocalCapCeiling,
+    pub(crate) cap_ceiling: mygo_trust::acl::LocalCapCeiling,
     pub(crate) allow_db_rollback: bool,
     #[cfg(unix)]
     pub(crate) unix_socket: Option<PathBuf>,
@@ -335,7 +335,7 @@ impl DaemonOptions {
         let mut cluster_local = false;
         let mut cluster_bind: Option<SocketAddr> = None;
         let mut cluster_public_addrs: Vec<SocketAddr> = Vec::new();
-        let mut cap_ceiling = cluster::gov::LocalCapCeiling::default();
+        let mut cap_ceiling = mygo_trust::acl::LocalCapCeiling::default();
         let mut allow_db_rollback = false;
         #[cfg(unix)]
         let mut unix_socket: Option<PathBuf> = None;
@@ -397,7 +397,7 @@ impl DaemonOptions {
                 }
                 "--cap-deny" => {
                     let val = args.take_str(inline, "--cap-deny")?;
-                    let allowed = cluster::gov::LocalCapCeiling::parse_deny_list(&val)
+                    let allowed = mygo_trust::acl::LocalCapCeiling::parse_deny_list(&val)
                         .map_err(|e| e.to_string())?;
                     cap_ceiling.allowed_provide = cap_ceiling.allowed_provide.intersect(&allowed);
                 }

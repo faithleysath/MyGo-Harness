@@ -1709,6 +1709,7 @@ name = "mygo-base"
 version = "0.2.1"
 dependencies = [
  "blake3",
+ "url",
 ]
 
 [[package]]
@@ -1738,16 +1739,11 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "blake3",
- "bytes",
  "find-msvc-tools",
  "form_urlencoded",
  "futures-util",
  "getrandom 0.4.3",
- "http",
  "iroh",
- "iroh-base",
- "libsqlite3-sys",
- "mime",
  "mygo-base",
  "mygo-build-tools",
  "mygo-events",
@@ -1755,12 +1751,12 @@ dependencies = [
  "mygo-model",
  "mygo-netpath",
  "mygo-sandbox",
+ "mygo-state",
  "mygo-tools",
  "mygo-trust",
  "mygo-types",
  "postcard",
  "reqwest",
- "rusqlite",
  "rustix",
  "rustls",
  "semver",
@@ -1772,7 +1768,6 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
- "url",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -1840,6 +1835,38 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "mygo-state"
+version = "0.2.1"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "bytes",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
+ "iroh-base",
+ "libsqlite3-sys",
+ "mime",
+ "mygo-base",
+ "mygo-build-tools",
+ "mygo-events",
+ "mygo-model",
+ "mygo-tools",
+ "mygo-trust",
+ "mygo-types",
+ "postcard",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

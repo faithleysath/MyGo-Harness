@@ -18,14 +18,29 @@ pub(crate) struct ErrorBody {
     pub(crate) error: String,
 }
 
-impl IntoResponse for Error {
+pub(crate) struct ApiError(pub(crate) Error);
+
+impl From<Error> for ApiError {
+    fn from(error: Error) -> Self {
+        Self(error)
+    }
+}
+
+impl From<mygo_trust::Error> for ApiError {
+    fn from(error: mygo_trust::Error) -> Self {
+        Self(error.into())
+    }
+}
+
+impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = if let Some(mut details) = self.2 {
-            details.insert("error".into(), self.1.into());
+        let Self(err) = self;
+        let body = if let Some(mut details) = err.2 {
+            details.insert("error".into(), err.1.into());
             serde_json::to_vec(&details)
         } else {
-            serde_json::to_vec(&ErrorBody { error: self.1 })
+            serde_json::to_vec(&ErrorBody { error: err.1 })
         };
-        (self.0, json_into_response(body)).into_response()
+        (err.0, json_into_response(body)).into_response()
     }
 }

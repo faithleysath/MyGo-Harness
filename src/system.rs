@@ -1,3 +1,4 @@
+use crate::http::ApiResult;
 use crate::{App, Error, Json, Query, Result};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{
@@ -263,7 +264,7 @@ pub fn routes(app: App) -> Router {
         .with_state(app)
 }
 
-async fn get_info(State(app): State<App>) -> Result<Json<SystemInfo>> {
+async fn get_info(State(app): State<App>) -> ApiResult<Json<SystemInfo>> {
     let mode = app.system.mode().await;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let (can_update, can_restart) = (
@@ -298,7 +299,7 @@ async fn get_changelog() -> Json<ChangelogResponse> {
 async fn check_updates(
     State(app): State<App>,
     Query(query): Query<UpdatesQuery>,
-) -> Result<Json<serde_json::Value>> {
+) -> ApiResult<Json<serde_json::Value>> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let refresh = is_truthy(query.refresh.as_deref());
@@ -384,7 +385,7 @@ fn map_input_io_err(e: std::io::Error) -> Error {
 async fn start_update(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
-) -> Result<(StatusCode, Json<UpdateJobStatus>)> {
+) -> ApiResult<(StatusCode, Json<UpdateJobStatus>)> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let asset = update::platform_asset()
@@ -564,13 +565,14 @@ async fn start_update(
 async fn trigger_restart(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
-) -> Result<(StatusCode, Json<UpdateJobStatus>)> {
+) -> ApiResult<(StatusCode, Json<UpdateJobStatus>)> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let Some(scope) = app.system.running_scope().await else {
             return Err(Error::conflict(
                 "restart from WebUI is only available when running as a managed background service",
-            ));
+            )
+            .into());
         };
         let mut guard = app
             .system
@@ -598,14 +600,15 @@ async fn trigger_restart(
     }
 }
 
-async fn get_permissions(State(app): State<App>) -> Result<Json<serde_json::Value>> {
+async fn get_permissions(State(app): State<App>) -> ApiResult<Json<serde_json::Value>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        return Err(Error::new(
+        Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "macOS permission management is only available on macOS".into(),
-        ));
+        )
+        .into())
     }
     #[cfg(target_os = "macos")]
     {
@@ -626,14 +629,15 @@ async fn request_permissions(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     body: Option<Json<serde_json::Value>>,
-) -> Result<Json<serde_json::Value>> {
+) -> ApiResult<Json<serde_json::Value>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, body);
-        return Err(Error::new(
+        Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "macOS permission management is only available on macOS".into(),
-        ));
+        )
+        .into())
     }
     #[cfg(target_os = "macos")]
     {
@@ -659,14 +663,15 @@ async fn open_permission_settings(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<serde_json::Value>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, body);
-        return Err(Error::new(
+        Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "macOS permission management is only available on macOS".into(),
-        ));
+        )
+        .into())
     }
     #[cfg(target_os = "macos")]
     {
@@ -685,14 +690,15 @@ async fn open_permission_settings(
 async fn setup_permission_signing(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
-) -> Result<Json<serde_json::Value>> {
+) -> ApiResult<Json<serde_json::Value>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        return Err(Error::new(
+        Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "macOS local code signing is only available on macOS".into(),
-        ));
+        )
+        .into())
     }
     #[cfg(target_os = "macos")]
     {
@@ -700,7 +706,8 @@ async fn setup_permission_signing(
         if scope == Some(Scope::System) {
             return Err(Error::bad(
                 "local code signing is only supported for user-scope services (LaunchAgent)",
-            ));
+            )
+            .into());
         }
         let mut guard = app.system.try_claim_busy(
             &app,

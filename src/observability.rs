@@ -3,17 +3,13 @@ use std::{env, fs, path::Path, sync::OnceLock};
 use axum::{Router, extract::State, routing::get};
 use serde_json::{Value, json};
 
+use crate::http::ApiResult;
 use crate::{
-    App, Json, Result,
-    cluster::{
-        cap::CapServer,
-        exec::ExecServer,
-        identity::{current_arch, current_os},
-        net::MAX_GLOBAL_INFLIGHT_RPC,
-    },
-    codemode,
-    events::HubStats,
-    media,
+    App, Json, cluster::cap::CapServer, cluster::exec::ExecServer,
+    cluster::net::MAX_GLOBAL_INFLIGHT_RPC, codemode, events::HubStats, media,
+};
+use mygo_state::{
+    cluster::identity::{current_arch, current_os},
     store::RuntimeSnapshot,
 };
 
@@ -171,7 +167,7 @@ fn sqlite_file_sizes(db_path: &Path) -> (u64, u64, u64) {
     (db_bytes, wal_bytes, shm_bytes)
 }
 
-async fn runtime_snapshot(State(app): State<App>) -> Result<Json<Value>> {
+async fn runtime_snapshot(State(app): State<App>) -> ApiResult<Json<Value>> {
     let mode = app.system.mode().await;
     let started_at = started_at_ms();
     let uptime_ms = (crate::utc::now_ms() - started_at).max(0);

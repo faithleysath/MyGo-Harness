@@ -11,22 +11,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
-use crate::{
-    App, Error, Json, Result,
-    cluster::{
-        exec::PeerWorkload,
-        gov::{
-            self, AclPreset, GovNodeRecord, LocalCapCeiling, NodeAcl, RootNodeOverride,
-            encode_identity_export,
-        },
-        identity::{
-            ClusterSnapshot, LocalNode, SelfGovernanceSummary, current_arch, current_os,
-            encode_endpoint_addrs,
-        },
-        sync::SyncSummary,
+use crate::http::ApiResult;
+use crate::{App, Error, Json, Result, cluster::sync::SyncSummary, id::BranchId};
+use mygo_state::{
+    cluster::gov::{GovNodeRecord, encode_identity_export},
+    cluster::identity::{
+        ClusterSnapshot, LocalNode, SelfGovernanceSummary, current_arch, current_os,
+        encode_endpoint_addrs,
     },
-    id::BranchId,
+    cluster::presence::PeerWorkload,
 };
+use mygo_trust::acl::{AclPreset, LocalCapCeiling, NodeAcl, effective_remote_capabilities};
+use mygo_trust::gov::RootNodeOverride;
 
 pub fn routes() -> Router<App> {
     Router::new()
@@ -134,7 +130,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         !revoked
             && !expired
             && !self_gov_summary.revoked
-            && gov::effective_remote_capabilities(
+            && effective_remote_capabilities(
                 &self_gov_summary.acl,
                 acl,
                 &self_id,
@@ -277,7 +273,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
     }))
 }
 
-async fn status(State(app): State<App>) -> Result<Json<Value>> {
+async fn status(State(app): State<App>) -> ApiResult<Json<Value>> {
     Ok(Json(load_cluster_status(&app).await?))
 }
 
@@ -290,7 +286,7 @@ struct PatchSelf {
     eager_seed: Option<bool>,
 }
 
-async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Result<Json<Value>> {
+async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> ApiResult<Json<Value>> {
     let eager_seed = body.eager_seed;
     let (local, hlc_drift_ms, gov_summary) = app
         .db
@@ -307,7 +303,7 @@ async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Resu
     )))
 }
 
-async fn get_identity(State(app): State<App>) -> Result<Json<Value>> {
+async fn get_identity(State(app): State<App>) -> ApiResult<Json<Value>> {
     let local = app.db.public_node_identity().await?;
     let identity = encode_identity_export(&local)?;
     Ok(Json(json!({
@@ -335,7 +331,7 @@ async fn init_cluster(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<InitClusterBody>,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     let passphrase = Zeroizing::new(body.admin_passphrase);
     let outcome = app
         .cluster
@@ -363,7 +359,7 @@ async fn create_ticket(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<CreateTicketBody>,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     let passphrase = Zeroizing::new(body.admin_passphrase);
     let outcome = app
         .cluster
@@ -393,7 +389,7 @@ async fn create_grant(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<CreateGrantBody>,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     let passphrase = Zeroizing::new(body.admin_passphrase);
     let outcome = app
         .cluster
@@ -422,7 +418,7 @@ async fn join(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<JoinBody>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let outcome = app
         .cluster
         .join_with_token(body.token, body.force, body.import_existing)
@@ -445,7 +441,10 @@ async fn join(
     })))
 }
 
-async fn leave(_: crate::delegation::DirectAdmin, State(app): State<App>) -> Result<Json<Value>> {
+async fn leave(
+    _: crate::delegation::DirectAdmin,
+    State(app): State<App>,
+) -> ApiResult<Json<Value>> {
     let _ = app.cluster.leave_cluster().await?;
     Ok(Json(load_cluster_status(&app).await?))
 }
@@ -476,7 +475,7 @@ async fn update_node_acl(
     State(app): State<App>,
     Path(node_id): Path<String>,
     Json(body): Json<UpdateNodeAclBody>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let passphrase = Zeroizing::new(body.admin_passphrase);
     let expires_at = resolve_expires_at(body.expires_in_secs, body.expires_at)?;
     app.cluster
@@ -498,7 +497,7 @@ async fn revoke_node(
     State(app): State<App>,
     Path(node_id): Path<String>,
     Json(body): Json<RevokeNodeBody>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     let passphrase = Zeroizing::new(body.admin_passphrase);
     app.cluster
         .revoke_node(passphrase, node_id, body.reason)
@@ -520,7 +519,7 @@ async fn prepare_admin(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<PrepareAdminBody>,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     let passphrase = Zeroizing::new(body.admin_passphrase);
     let outcome = app
         .cluster
@@ -541,7 +540,7 @@ async fn root_grant_admin(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<RootGrantAdminBody>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let mnemonic = Zeroizing::new(body.mnemonic);
     let outcome = app
         .cluster
@@ -566,7 +565,7 @@ async fn root_revoke_admin(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<RootRevokeAdminBody>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let mnemonic = Zeroizing::new(body.mnemonic);
     app.cluster
         .root_revoke_admin(
@@ -605,7 +604,7 @@ async fn root_override_node(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<RootOverrideNodeBody>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let mnemonic = Zeroizing::new(body.mnemonic);
     let state = match body.action {
         RootOverrideAction::SetAcl => {
@@ -639,7 +638,7 @@ struct SyncBody {
 async fn sync_now(
     State(app): State<App>,
     body: Option<Json<SyncBody>>,
-) -> Result<Json<SyncSummary>> {
+) -> ApiResult<Json<SyncSummary>> {
     let bid = body.and_then(|b| b.0.branch_id);
     let summary = app.cluster.sync.sync_now(bid).await?;
     Ok(Json(summary))
@@ -696,9 +695,9 @@ async fn proxy_node_api(
     State(app): State<App>,
     Path((node_id, rest)): Path<(String, String)>,
     request: Request,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     if !super::is_valid_node_id(&node_id) {
-        return Err(Error::bad("invalid node_id"));
+        return Err(Error::bad("invalid node_id").into());
     }
     let clean_rest = rest.trim_start_matches('/');
     if clean_rest.is_empty()
@@ -707,7 +706,7 @@ async fn proxy_node_api(
             .any(|b| b.is_ascii_control() || b == b' ')
         || clean_rest.split('/').any(|seg| seg == "..")
     {
-        return Err(Error::bad("invalid proxied API path"));
+        return Err(Error::bad("invalid proxied API path").into());
     }
 
     let query = request.uri().query();
@@ -786,4 +785,5 @@ async fn proxy_node_api(
     builder
         .body(proxied.body)
         .map_err(|e| Error::internal(format!("build proxy response: {e}")))
+        .map_err(Into::into)
 }

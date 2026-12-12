@@ -12,7 +12,6 @@ mod auth;
 mod join;
 mod peers;
 mod report;
-mod state;
 use report::endpoint_udp_ports;
 mod nat_orch;
 
@@ -40,16 +39,18 @@ use zeroize::Zeroizing;
 
 use crate::{
     Error, Result,
-    cluster::{
-        ClusterSignal, DEFAULT_P2P_PORT, WeakMap,
-        cap::CapServer,
-        crypto::{TaggedPubKey, TaggedSig},
-        exec::{ExecPlane, ExecServer, PresenceState},
-        gov::{AclPreset, NodeAcl},
-        identity::LocalNode,
-    },
-    store::{Db, Handshake},
+    cluster::DEFAULT_P2P_PORT,
+    cluster::WeakMap,
+    cluster::cap::CapServer,
+    cluster::exec::{ExecPlane, ExecServer},
 };
+use mygo_state::{
+    cluster::ClusterSignal,
+    cluster::presence::PresenceState,
+    store::{Db, Handshake, HandshakeSigner, NetworkIdentity},
+};
+use mygo_trust::acl::{AclPreset, NodeAcl};
+use mygo_trust::crypto::{TaggedPubKey, TaggedSig};
 
 pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
@@ -175,6 +176,7 @@ pub struct ClusterNet {
     // Shutdown stores None if it wins the race with the first bind.
     endpoint: OnceCell<Option<Endpoint>>,
     secret_key: SecretKey,
+    signer: HandshakeSigner,
     local_iroh_id: String,
     config: crate::cluster::ClusterConfig,
     auth: Mutex<NetAuthState>,
@@ -231,7 +233,12 @@ impl Drop for DialGuard {
 impl ClusterNet {
     pub fn new(
         db: Db,
-        (local, secret_key, policy): (LocalNode, SecretKey, Arc<crate::cluster::LocalNodePolicy>),
+        NetworkIdentity {
+            local,
+            transport: secret_key,
+            signer,
+        }: NetworkIdentity,
+        policy: Arc<crate::cluster::LocalNodePolicy>,
         config: crate::cluster::ClusterConfig,
         signal: Arc<ClusterSignal>,
         presence: Arc<PresenceState>,
@@ -245,6 +252,7 @@ impl ClusterNet {
             db,
             endpoint: OnceCell::new(),
             secret_key,
+            signer,
             local_iroh_id,
             config,
             membership_gen_fast: AtomicI64::new(local.membership_gen),

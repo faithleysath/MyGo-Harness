@@ -1,4 +1,4 @@
-use super::skills::{CreateSkill, PutFiles, SkillSummary};
+use crate::http::ApiResult;
 use crate::{
     App, Json, Result,
     principal::{BlobOwnerKind, MediaPrincipal},
@@ -9,6 +9,7 @@ use axum::{
     http::StatusCode,
     routing::{get, put},
 };
+use mygo_state::vfs::skills::{CreateSkill, PutFiles, SkillSummary};
 use serde_json::{Value, json};
 
 pub async fn ensure_skills_md_blobs(app: &App) -> Result<()> {
@@ -36,7 +37,7 @@ pub(super) fn routes() -> Router<App> {
         .route("/skills/{name}/files", put(put_files))
 }
 
-async fn index(State(app): State<App>, actor: MediaPrincipal) -> Result<Json<Value>> {
+async fn index(State(app): State<App>, actor: MediaPrincipal) -> ApiResult<Json<Value>> {
     ensure_for(&app, &actor.0).await?;
     let data = app.db.skill_catalog(actor.0).await?;
     Ok(Json(
@@ -48,7 +49,7 @@ async fn get_skill(
     State(app): State<App>,
     actor: MediaPrincipal,
     Path(name): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let result = app.db.skill_details(name, actor.0).await?;
     Ok(Json(result))
 }
@@ -57,7 +58,7 @@ async fn create(
     State(app): State<App>,
     actor: MediaPrincipal,
     Json(req): Json<CreateSkill>,
-) -> Result<(StatusCode, Json<SkillSummary>)> {
+) -> ApiResult<(StatusCode, Json<SkillSummary>)> {
     let data = app.db.create_skill(req, actor.0).await?;
     Ok((StatusCode::CREATED, Json(data)))
 }
@@ -67,7 +68,7 @@ async fn put_files(
     Path(name): Path<String>,
     actor: MediaPrincipal,
     Json(req): Json<PutFiles>,
-) -> Result<Json<SkillSummary>> {
+) -> ApiResult<Json<SkillSummary>> {
     let skill = app.db.update_skill_files(name, req, actor.0).await?;
     Ok(Json(skill))
 }
@@ -76,7 +77,7 @@ async fn delete(
     State(app): State<App>,
     actor: MediaPrincipal,
     Path(name): Path<String>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     app.db.delete_skill(name, actor.0).await?;
     Ok(StatusCode::NO_CONTENT)
 }

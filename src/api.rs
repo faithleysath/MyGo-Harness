@@ -1,6 +1,7 @@
 mod delegation;
 mod tasks;
-use crate::{App, Error, ErrorBody, Json, Result, agent, dialogue, store::ReleaseSettings};
+use crate::http::ApiResult;
+use crate::{App, Error, ErrorBody, Json, agent, dialogue};
 use axum::{
     Router,
     extract::{Request, State},
@@ -8,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use mygo_state::store::ReleaseSettings;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 pub async fn authorize_tcp(
@@ -108,7 +110,7 @@ pub fn bind_routes(app: &mut App) -> (Router, Arc<Router>) {
 async fn get_release_settings(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
-) -> Result<Json<ReleaseSettings>> {
+) -> ApiResult<Json<ReleaseSettings>> {
     let settings = app.db.release_settings().await?;
     Ok(Json(settings))
 }
@@ -117,9 +119,9 @@ async fn put_release_settings(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(settings): Json<ReleaseSettings>,
-) -> Result<Json<ReleaseSettings>> {
+) -> ApiResult<Json<ReleaseSettings>> {
     if !matches!(settings.release_channel.as_str(), "stable" | "prerelease") {
-        return Err(Error::bad("invalid release channel"));
+        return Err(Error::bad("invalid release channel").into());
     }
     crate::update::config::release_sources(&settings.release_source)
         .map_err(|_| Error::bad("invalid release source"))?;

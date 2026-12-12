@@ -1,4 +1,4 @@
-pub(crate) use crate::store::ReleaseSettings;
+pub(crate) use mygo_state::store::ReleaseSettings;
 use reqwest::Url;
 use std::{io, net::IpAddr};
 

@@ -1,449 +1,327 @@
-use crate::principal::{BlobOwnerKind, BlobScope};
-mod reader;
-mod routes;
-mod stream;
-mod validation;
-use mygo_model::input::media_kind;
-pub(crate) use reader::MediaBlob;
-pub(crate) use routes::{download_source, routes, source_id, upload_pool_stats};
-use rusqlite::Connection;
-use serde_json::{Value, json};
-use std::collections::BTreeSet;
-use tokio::sync::SemaphorePermit;
-
-use crate::{
-    Error, Result,
-    blobs::{self, BlobSource, PreparedBlob, ResolvedBlobRef},
-    id::{EntryId, InboxId, MessageId, RevisionId, UploadId},
-    store::{Db, DbTx},
+use crate::principal::BlobOwnerKind;
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
-use crate::principal::LOCAL_PRINCIPAL;
-pub(crate) use mygo_tools::limits::MAX_ATTACHMENT_BYTES;
-const MAX_PARTS: usize = 1024;
-pub(crate) const UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-const SIGNATURE_BYTES: usize = 4096;
+use crate::http::ApiResult;
+use crate::{App, Error, Json, Query, Result, id::RevisionId};
+use mygo_state::blobs::{self, BlobSource};
+use mygo_state::mime_types::any_concrete_mime;
+use mygo_tools::limits::MAX_ATTACHMENT_BYTES;
 
-pub(crate) use crate::mime_types::any_concrete_mime;
-
-pub fn attachment_mime(raw: &str) -> Result<mime::Mime> {
-    let mime = any_concrete_mime(raw)?;
-    if !matches!(mime.type_().as_str(), "image" | "audio" | "video") {
-        return Err(Error::bad("expected an image, audio or video MIME type"));
-    }
-    Ok(mime)
+use crate::principal::MediaPrincipal;
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/uploads", post(upload))
+        .route("/uploads/{id}/raw", get(upload_raw))
+        .route("/uploads/{id}/save", post(save_upload))
+        .route("/messages/{id}/parts/{idx}/raw", get(message_raw))
+        .route("/messages/{id}/parts/{idx}/save", post(save_message_part))
 }
 
-impl Db {
-    pub(super) async fn record_upload(
-        &self,
-        blob: PreparedBlob,
-        mime: String,
-        filename: String,
-        principal: String,
-        permits: (SemaphorePermit<'static>, SemaphorePermit<'static>),
-    ) -> Result<Value> {
-        self.write(
-            move |tx| {
-                let _permits = permits;
-                let (id, r, expires_at) = new_upload(tx, &blob, &mime, &filename, &principal)?;
-                Ok(json!({
-                    "upload_id":id, "mime_type":r.mime_type, "filename":r.filename,
-                    "byte_len":r.byte_len, "expires_at":expires_at,
-                }))
-            },
-            |_, v| Ok(v),
-        )
-        .await
-    }
+const UPLOAD_CLIENTS: usize = 8;
+const UPLOAD_BUDGET: usize = 2 * MAX_ATTACHMENT_BYTES;
+const BLOCK_BYTES: usize = 64 * 1024;
+static UPLOAD_SLOTS: Semaphore = Semaphore::const_new(UPLOAD_CLIENTS);
+static UPLOAD_BYTES: Semaphore = Semaphore::const_new(UPLOAD_BUDGET);
 
-    pub(super) async fn save_media_file(
-        &self,
-        source: BlobSource,
-        path: String,
-        base_revision: Option<RevisionId>,
-        principal: String,
-    ) -> Result<crate::vfs::VfsEntryInfo> {
-        self.write(
-            move |tx| {
-                blobs::require_workspace_write(tx, &principal)?;
-                let r = blobs::resolve_source(tx, &source, &principal)?;
-                crate::vfs::write_file_from_source(tx, &path, &r, base_revision.as_slice())
-            },
-            |s, entry| {
-                s.publish_global(
-                    "vfs.updated",
-                    json!({
-                        "path":entry.path, "entry_id":entry.entry_id,
-                        "revision_id":entry.revision_id, "op":"write",
-                    }),
-                );
-                if crate::vfs::is_skill_descendant(&entry.path) {
-                    s.publish_global("skills.updated", json!({"path":entry.path}));
+pub(crate) fn upload_pool_stats() -> (usize, usize, usize, usize) {
+    (
+        UPLOAD_CLIENTS - UPLOAD_SLOTS.available_permits(),
+        UPLOAD_CLIENTS,
+        UPLOAD_BUDGET - UPLOAD_BYTES.available_permits(),
+        UPLOAD_BUDGET,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadQuery {
+    filename: Option<String>,
+}
+
+async fn upload(
+    State(app): State<App>,
+    principal: MediaPrincipal,
+    Query(query): Query<UploadQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Response> {
+    let mut content_types = headers.get_all(header::CONTENT_TYPE).iter();
+    let raw_mime = content_types
+        .next()
+        .map(|v| v.to_str().map_err(|_| Error::bad("invalid Content-Type")))
+        .transpose()?
+        .unwrap_or("application/octet-stream");
+    if content_types.next().is_some() {
+        return Err(Error::bad("expected one Content-Type").into());
+    }
+    let mime = any_concrete_mime(raw_mime)?.essence_str().to_owned();
+    let name = query
+        .filename
+        .as_deref()
+        .or_else(|| headers.get("x-filename").and_then(|v| v.to_str().ok()))
+        .unwrap_or("");
+    let filename = mygo_state::media::filename(name, &mime);
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| Error::bad("invalid Content-Length"))
+        })
+        .transpose()?;
+    let limit = || {
+        Error::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "upload exceeds 50 MiB".into(),
+        )
+    };
+    if declared.is_some_and(|n| n > MAX_ATTACHMENT_BYTES) {
+        return Err(limit().into());
+    }
+    let busy = |_| {
+        Error::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "upload capacity exhausted".into(),
+        )
+    };
+    let slot = UPLOAD_SLOTS.try_acquire().map_err(busy)?;
+    let mut budget = UPLOAD_BYTES
+        .try_acquire_many(declared.unwrap_or(0) as u32)
+        .map_err(busy)?;
+    let mut blocks = Vec::<Bytes>::new();
+    let mut current = Vec::<u8>::new();
+    let mut received = 0usize;
+    let mut stream = body.into_data_stream();
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = app.stopping.cancelled() => return Err(Error::new(StatusCode::SERVICE_UNAVAILABLE,"daemon stopping".into()).into()),
+            frame = stream.next() => frame,
+        };
+        let Some(frame) = frame else { break };
+        let frame = frame.map_err(|_| Error::bad("incomplete upload body"))?;
+        if frame.len() > MAX_ATTACHMENT_BYTES - received {
+            return Err(limit().into());
+        }
+        if declared.is_some_and(|n| received + frame.len() > n) {
+            return Err(Error::bad("upload differs from Content-Length").into());
+        }
+        let mut slice = frame.as_ref();
+        while !slice.is_empty() {
+            if current.capacity() == 0 {
+                let cap = BLOCK_BYTES.min(declared.unwrap_or(MAX_ATTACHMENT_BYTES) - received);
+                if declared.is_none() {
+                    budget.merge(UPLOAD_BYTES.try_acquire_many(cap as u32).map_err(busy)?);
                 }
-                Ok(entry)
-            },
-        )
+                current = Vec::with_capacity(cap);
+            }
+            let n = slice.len().min(current.capacity() - current.len());
+            current.extend_from_slice(&slice[..n]);
+            received += n;
+            slice = &slice[n..];
+            if current.len() == current.capacity() {
+                blocks.push(std::mem::take(&mut current).into());
+            }
+        }
+    }
+    if received == 0 || declared.is_some_and(|n| n != received) {
+        return Err(Error::bad("expected a complete, nonempty upload").into());
+    }
+    if !current.is_empty() {
+        blocks.push(current.into());
+    }
+    let blob = blobs::prepare_blocks(blocks).await?;
+    let saved = app
+        .db
+        .record_upload(blob, mime, filename, principal.0, (slot, budget))
+        .await?;
+    Ok((StatusCode::CREATED, Json(saved)).into_response())
+}
+
+async fn upload_raw(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    principal: MediaPrincipal,
+) -> ApiResult<Response> {
+    download_source(&app, &BlobSource::upload(source_id(&id)?), &principal.0)
         .await
-    }
+        .map_err(Into::into)
 }
 
-fn new_upload(
-    tx: &mut DbTx<'_>,
-    blob: &PreparedBlob,
-    mime: &str,
-    filename: &str,
-    principal: &str,
-) -> Result<(UploadId, ResolvedBlobRef, i64)> {
-    if blob.is_empty() || principal.is_empty() {
-        return Err(Error::bad("an upload requires nonempty bytes and a caller"));
+async fn message_raw(
+    State(app): State<App>,
+    Path((id, idx)): Path<(String, usize)>,
+    principal: MediaPrincipal,
+) -> ApiResult<Response> {
+    download_source(
+        &app,
+        &BlobSource::message_part(source_id(&id)?, idx),
+        &principal.0,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+pub async fn download_source(app: &App, source: &BlobSource, principal: &str) -> Result<Response> {
+    if source.owner_kind == BlobOwnerKind::Revision && source.slot.is_empty() {
+        app.cluster
+            .sync
+            .hydrate_pending_revision(
+                source.owner_id.parse().map_err(Error::bad)?,
+                principal.to_owned(),
+            )
+            .await?;
     }
-    blobs::require_active_caller(tx, principal)?;
-    let mime = any_concrete_mime(mime)?;
+    let (r, present) = app
+        .db
+        .download_source_info(source.clone(), principal.to_owned())
+        .await?;
+    if !present {
+        app.cluster
+            .ensure_blob_ref(source.owner_kind, &source.owner_id, &source.slot, r.hash)
+            .await?;
+    }
+    let stream = app
+        .db
+        .open_download(source.clone(), principal.to_owned(), r)
+        .await?;
+    let mime = any_concrete_mime(&stream.reference().mime_type)?;
     let mime = mime.essence_str();
-    validation::check_signature(mime, &blob.prefix(SIGNATURE_BYTES))?;
-    let reference = ResolvedBlobRef {
-        hash: blobs::store_prepared(tx, blob)?,
-        byte_len: blob.len() as i64,
-        mime_type: mime.to_owned(),
-        filename: validation::filename(filename, mime),
-    };
-    let id = UploadId::new()?;
-    let expires = crate::utc::now_ms() + UPLOAD_TTL_MS;
-    blobs::insert_ref(
-        tx,
-        BlobOwnerKind::TempUpload,
-        id.as_str(),
-        "",
-        &reference,
-        BlobScope::Local,
-        Some(expires),
-        principal,
-        None,
-    )?;
-    Ok((id, reference, expires))
+    let inline = matches!(
+        mime,
+        "image/png"
+            | "image/jpeg"
+            | "image/webp"
+            | "image/gif"
+            | "text/plain"
+            | "audio/mpeg"
+            | "audio/wav"
+            | "video/mp4"
+            | "video/webm"
+    );
+    let disposition = content_disposition(&stream.reference().filename, inline);
+    let headers = [
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(mime).map_err(|_| Error::conflict("invalid stored MIME type"))?,
+        ),
+        (
+            header::CONTENT_LENGTH,
+            HeaderValue::from(stream.reference().byte_len as u64),
+        ),
+        (header::CONTENT_DISPOSITION, disposition),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'",
+            ),
+        ),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+        (
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        ),
+    ];
+    Ok((
+        headers,
+        Body::from_stream(stream.raw_chunks(app.db.clone())),
+    )
+        .into_response())
 }
 
-pub(crate) fn save_prepared_upload(
-    tx: &mut DbTx<'_>,
-    blob: &PreparedBlob,
-    mime: &str,
-    filename: &str,
-    principal: &str,
-) -> Result<UploadId> {
-    new_upload(tx, blob, mime, filename, principal).map(|(id, _, _)| id)
+fn content_disposition(filename: &str, inline: bool) -> HeaderValue {
+    let disposition = if inline { "inline" } else { "attachment" };
+    if filename.is_empty() {
+        return HeaderValue::from_static(disposition);
+    }
+    let mut out = format!("{disposition}; filename=\"");
+    for c in filename.chars() {
+        out.push(
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                c
+            } else {
+                '_'
+            },
+        );
+    }
+    out.push_str("\"; filename*=UTF-8''");
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in filename.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    HeaderValue::from_str(&out).unwrap_or(HeaderValue::from_static("attachment"))
 }
 
-fn at_part(index: usize, error: Error) -> Error {
-    Error::new(error.0, format!("content[{index}]: {error}"))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Save {
+    path: String,
+    base_revision: Option<RevisionId>,
 }
 
-fn source_object(raw: &Value) -> Result<BlobSource> {
-    let fields = raw
-        .as_object()
-        .filter(|v| v.len() == 3)
-        .ok_or_else(|| Error::bad("invalid media source"))?;
-    let field = |key: &str, max: usize| -> Result<String> {
-        fields
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| s.len() <= max)
-            .map(str::to_owned)
-            .ok_or_else(|| Error::bad(format!("invalid media source {key}")))
-    };
-    Ok(BlobSource {
-        owner_kind: field("owner_kind", 16)?.parse().map_err(Error::bad)?,
-        owner_id: field("owner_id", 30)?,
-        slot: field("slot", 20)?,
-    })
-}
-
-fn source_for_part(conn: &Connection, part: &Value) -> Result<BlobSource> {
-    let obj = part
-        .as_object()
-        .filter(|_| media_kind(part).is_some())
-        .ok_or_else(|| Error::bad("expected a media or file part"))?;
-    if obj.contains_key("blob_hash")
-        && !["source", "entry_id", "upload_id", "vfs_path"]
-            .iter()
-            .any(|k| obj.contains_key(*k))
-    {
+pub(crate) fn source_id<K: crate::id::Prefix>(id: &str) -> Result<crate::id::Id<K>> {
+    if blobs::hex_decode_32(id).is_ok() {
         return Err(Error::forbidden(
             "a digest does not grant access to a media source",
         ));
     }
-    if obj.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "type"
-                | "source"
-                | "entry_id"
-                | "revision_id"
-                | "upload_id"
-                | "vfs_path"
-                | "blob_hash"
-                | "mime_type"
-                | "filename"
-                | "byte_len"
-        )
-    }) {
-        return Err(Error::bad("unknown media part field"));
-    }
-    if ["source", "entry_id", "upload_id", "vfs_path"]
-        .iter()
-        .filter(|k| obj.contains_key(**k))
-        .count()
-        != 1
-    {
-        return Err(Error::bad("expected exactly one media source"));
-    }
-    if obj.contains_key("revision_id") && !obj.contains_key("entry_id") {
-        return Err(Error::bad("revision_id requires entry_id"));
-    }
-    if let Some(raw) = obj.get("source") {
-        return source_object(raw);
-    }
-    let field = |key: &str| -> Result<&str> {
-        obj.get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::bad(format!("invalid {key}")))
-    };
-    if obj.contains_key("upload_id") {
-        return Ok(BlobSource::upload(
-            field("upload_id")?
-                .parse::<UploadId>()
-                .map_err(Error::bad)?,
-        ));
-    }
-    let info = if obj.contains_key("entry_id") {
-        let entry_id = field("entry_id")?.parse::<EntryId>().map_err(Error::bad)?;
-        if obj.contains_key("revision_id") {
-            let revision_id = field("revision_id")?
-                .parse::<RevisionId>()
-                .map_err(Error::bad)?;
-            if !conn
-                .prepare_cached("SELECT 1 FROM entry_revisions WHERE id=?1 AND entry_id=?2")?
-                .exists((revision_id, entry_id))?
-            {
-                return Err(Error::not_found("file revision not found"));
-            }
-            return Ok(BlobSource::revision(revision_id));
-        }
-        crate::vfs::stat_by_id(conn, entry_id)?
-    } else {
-        crate::vfs::stat(conn, field("vfs_path")?)?
-    }
-    .ok_or_else(|| Error::not_found("media file not found"))?;
-    if info.entry_type != "file" {
-        return Err(Error::bad("media source must be a file"));
-    }
-    let rev = info
-        .revision_id
-        .filter(|_| info.heads.len() == 1)
-        .ok_or_else(|| Error::conflict("select a file revision for this media part"))?;
-    Ok(BlobSource::revision(rev))
+    id.parse().map_err(Error::bad)
 }
 
-fn check_part_reference(conn: &Connection, part: &Value, r: &ResolvedBlobRef) -> Result<()> {
-    let kind = media_kind(part).ok_or_else(|| Error::bad("expected a media part"))?;
-    let mime = any_concrete_mime(&r.mime_type)?;
-    if kind != "file" && (r.byte_len == 0 || kind != mime.type_().as_str()) {
-        return Err(Error::bad("media type or length conflicts with its source"));
-    }
-    if let Some(v) = part.get("blob_hash") {
-        let hash =
-            blobs::hex_decode_32(v.as_str().ok_or_else(|| Error::bad("invalid blob_hash"))?)?;
-        if hash != r.hash {
-            return Err(Error::conflict("digest differs from authorized source"));
-        }
-    }
-    if let Some(v) = part.get("mime_type") {
-        let claimed =
-            any_concrete_mime(v.as_str().ok_or_else(|| Error::bad("invalid mime_type"))?)?;
-        if claimed.essence_str() != mime.essence_str() {
-            return Err(Error::bad("MIME type differs from source"));
-        }
-    }
-    if part
-        .get("filename")
-        .is_some_and(|v| v.as_str() != Some(&r.filename))
-        || part
-            .get("byte_len")
-            .is_some_and(|v| v.as_i64() != Some(r.byte_len))
-    {
-        return Err(Error::bad("file metadata differs from source"));
-    }
-    // A workspace can contain arbitrary file bytes. Check the actual prefix before any inline replay.
-    if kind != "file"
-        && let Some((prefix, _)) = blobs::read_prefix(conn, &r.hash, SIGNATURE_BYTES)?
-    {
-        validation::check_signature(mime.essence_str(), &prefix)?;
-    }
-    Ok(())
+async fn save_upload(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    principal: MediaPrincipal,
+    Json(input): Json<Save>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let source = BlobSource::upload(source_id(&id)?);
+    save(app, source, principal, input)
+        .await
+        .map_err(Into::into)
 }
 
-fn input_source(conn: &Connection, part: &Value, principal: &str) -> Result<BlobSource> {
-    if part.get("vfs_path").is_some() || part.get("entry_id").is_some() {
-        blobs::require_workspace_read(conn, principal)?;
-    }
-    source_for_part(conn, part)
+async fn save_message_part(
+    State(app): State<App>,
+    Path((id, idx)): Path<(String, usize)>,
+    principal: MediaPrincipal,
+    Json(input): Json<Save>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let source = BlobSource::message_part(source_id(&id)?, idx);
+    save(app, source, principal, input)
+        .await
+        .map_err(Into::into)
 }
 
-pub(crate) fn resolve_part(
-    conn: &Connection,
-    part: &Value,
-    principal: &str,
-) -> Result<ResolvedBlobRef> {
-    let source = input_source(conn, part, principal)?;
-    let reference = blobs::resolve_source(conn, &source, principal)?;
-    check_part_reference(conn, part, &reference)?;
-    Ok(reference)
-}
-
-fn replay_inbox_ref(conn: &Connection, source: &BlobSource) -> Result<ResolvedBlobRef> {
-    let id = source.owner_id.parse::<InboxId>().map_err(Error::bad)?;
-    let idx = source
-        .slot
-        .parse::<usize>()
-        .map_err(|_| Error::bad("invalid inbox part index"))?;
-    if idx.to_string() != source.slot
-        || !conn
-            .prepare_cached("SELECT 1 FROM inbox WHERE id=?1 AND withdrawn=0 AND consumed_by_message_id IS NULL")?
-            .exists([id])?
-    {
-        return Err(Error::conflict("inbox media pin has expired"));
-    }
-    blobs::lookup_ref(conn, BlobOwnerKind::InboxPart, id.as_str(), &source.slot)?
-        .ok_or_else(|| Error::conflict("missing inbox media pin"))
-}
-
-/// The encoder calls this only on a stored message, a live inbox row or a server-rendered revision.
-/// In particular, an external client cannot borrow another inbox's private staging pin.
-pub(crate) fn resolve_replay_part(conn: &Connection, part: &Value) -> Result<ResolvedBlobRef> {
-    let source = source_for_part(conn, part)?;
-    let r = match source.owner_kind.as_str() {
-        "inbox_part" => replay_inbox_ref(conn, &source)?,
-        "message_part" | "revision" => blobs::resolve_source(conn, &source, LOCAL_PRINCIPAL)?,
-        _ => return Err(Error::conflict("model media needs an immutable source pin")),
-    };
-    check_part_reference(conn, part, &r)?;
-    Ok(r)
-}
-
-#[derive(Clone, Copy)]
-enum Owner {
-    Message(MessageId),
-    Inbox(InboxId),
-}
-
-impl Owner {
-    fn source(self, index: usize) -> BlobSource {
-        match self {
-            Self::Message(id) => BlobSource::message_part(id, index),
-            Self::Inbox(id) => BlobSource::inbox_part(id, index),
-        }
-    }
-}
-
-fn bind_parts(tx: &mut DbTx<'_>, owner: Owner, content: &mut Value, principal: &str) -> Result<()> {
-    let Some(parts) = content.as_array_mut() else {
-        return Ok(());
-    };
-    if parts.len() > MAX_PARTS {
-        return Err(Error::bad("too many message parts"));
-    }
-    if parts.iter().any(|p| media_kind(p).is_some()) {
-        blobs::require_workspace_write(tx, principal)?;
-    }
-    let mut uploads = BTreeSet::new();
-    for (index, part) in parts.iter_mut().enumerate() {
-        let Some(kind) = media_kind(part) else {
-            continue;
-        };
-        let source = input_source(tx, part, principal).map_err(|e| at_part(index, e))?;
-        let r = blobs::resolve_source(tx, &source, principal).map_err(|e| at_part(index, e))?;
-        check_part_reference(tx, part, &r).map_err(|e| at_part(index, e))?;
-        let pin = owner.source(index);
-        blobs::put_ref(
-            tx,
-            pin.owner_kind,
-            &pin.owner_id,
-            &pin.slot,
-            &r,
-            BlobScope::Workspace,
-        )?;
-        if source.owner_kind == BlobOwnerKind::TempUpload {
-            uploads.insert(source.owner_id);
-        }
-        *part = json!({"type":kind,"source":pin,"blob_hash":blobs::hex_encode(&r.hash),"byte_len":r.byte_len,"mime_type":r.mime_type,"filename":r.filename});
-    }
-    // An upload may appear in several slots of one message. Consume it after all pins exist.
-    for id in uploads {
-        tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='temp_upload' AND owner_id=?1 AND slot='' AND created_by=?2")?.execute((id, principal))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn bind_message_parts(
-    tx: &mut DbTx<'_>,
-    id: MessageId,
-    content: &mut Value,
-    principal: &str,
-) -> Result<()> {
-    bind_parts(tx, Owner::Message(id), content, principal)
-}
-
-pub(crate) fn bind_inbox_parts(
-    tx: &mut DbTx<'_>,
-    id: InboxId,
-    content: &mut Value,
-    principal: &str,
-) -> Result<()> {
-    bind_parts(tx, Owner::Inbox(id), content, principal)
-}
-
-pub(crate) fn consume_inbox_parts(
-    tx: &mut DbTx<'_>,
-    inbox: InboxId,
-    message: MessageId,
-    content: &mut Value,
-) -> Result<()> {
-    if let Some(parts) = content.as_array_mut() {
-        if parts.len() > MAX_PARTS {
-            return Err(Error::bad("too many message parts"));
-        }
-        for (index, part) in parts.iter_mut().enumerate() {
-            if media_kind(part).is_none() {
-                continue;
-            }
-            let source = source_for_part(tx, part)?;
-            if source.owner_kind != BlobOwnerKind::InboxPart
-                || source.owner_id != inbox.as_str()
-                || source.slot != index.to_string()
-            {
-                return Err(Error::conflict(
-                    "media slot does not belong to the consumed inbox row",
-                ));
-            }
-            let r = replay_inbox_ref(tx, &source)?;
-            check_part_reference(tx, part, &r)?;
-            let pin = BlobSource::message_part(message, index);
-            blobs::put_ref(
-                tx,
-                BlobOwnerKind::MessagePart,
-                message.as_str(),
-                &pin.slot,
-                &r,
-                BlobScope::Workspace,
-            )?;
-            part["source"] = json!(pin);
-        }
-    }
-    release_inbox_parts(tx, inbox)
-}
-
-pub(crate) fn release_inbox_parts(tx: &mut DbTx<'_>, inbox: InboxId) -> Result<()> {
-    tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='inbox_part' AND owner_id=?1")?
-        .execute([inbox])?;
-    Ok(())
+async fn save(
+    app: App,
+    source: BlobSource,
+    principal: MediaPrincipal,
+    input: Save,
+) -> Result<(StatusCode, Json<Value>)> {
+    let entry = app
+        .db
+        .save_media_file(source, input.path, input.base_revision, principal.0)
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!({"entry":entry}))))
 }

@@ -1,9 +1,7 @@
 use super::{Host, HostError, Reply};
-use crate::{
-    id::{EntryId, RevisionId, SnapshotId},
-    store::tasks::TaskWrite,
-    vfs,
-};
+use crate::id::{EntryId, RevisionId, SnapshotId};
+use mygo_state::store::tasks::TaskWrite;
+use mygo_state::vfs;
 use mygo_tools::limits::BODY_LIMIT;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -104,7 +102,7 @@ async fn dispatch(
                     ));
                 }
             };
-            let (info, bytes) = vfs::ensure_and_read_file(app, path, BODY_LIMIT)
+            let (info, bytes) = crate::vfs::io::ensure_and_read_file(app, path, BODY_LIMIT)
                 .await
                 .map_err(api_error)?;
             if bytes.len() > BODY_LIMIT {
@@ -225,7 +223,7 @@ async fn dispatch(
             let path = req_str(&args, "path")?;
             let label = optional_str(&args, "label")?.unwrap_or("Snapshot");
             json_reply(
-                vfs::create_snapshot(app, path, Some(host.cap.bid), label)
+                crate::vfs::io::create_snapshot(app, path, Some(host.cap.bid), label)
                     .await
                     .map_err(api_error)?,
             )
@@ -234,15 +232,21 @@ async fn dispatch(
             let id: SnapshotId = parse_id(req_str(&args, "snapshotId")?, "snapshotId")?;
             if op == "vfs.restore" {
                 return json_reply(
-                    vfs::restore_snapshot(app, None, id, crate::principal::LOCAL_PRINCIPAL)
-                        .await
-                        .map_err(api_error)?,
+                    crate::vfs::io::restore_snapshot(
+                        app,
+                        None,
+                        id,
+                        crate::principal::LOCAL_PRINCIPAL,
+                    )
+                    .await
+                    .map_err(api_error)?,
                 );
             }
             let path = req_str(&args, "destPath")?;
-            let count = vfs::fork_snapshot(app, id, path, crate::principal::LOCAL_PRINCIPAL)
-                .await
-                .map_err(api_error)?;
+            let count =
+                crate::vfs::io::fork_snapshot(app, id, path, crate::principal::LOCAL_PRINCIPAL)
+                    .await
+                    .map_err(api_error)?;
             Ok(Reply::value(
                 json!({"snapshot_id":id,"dest_path":path,"count":count}),
             ))
