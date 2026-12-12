@@ -143,37 +143,26 @@ impl ClusterNet {
             });
         }
 
-        let body_stream = futures_util::stream::unfold(
-            Some((guard, stopping.clone(), peer_cancel, budget)),
-            |state| async move {
-                let (mut guard, stopping, peer_cancel, budget) = state?;
+        // After HttpHead only the peer's End frame can complete the body successfully.
+        let body_stream = futures_util::stream::try_unfold(
+            (guard, stopping.clone(), peer_cancel, budget),
+            |(mut guard, stopping, peer_cancel, budget)| async move {
                 loop {
                     let next = tokio::select! {
                         biased;
-                        _ = stopping.cancelled() => return None,
-                        _ = peer_cancel.cancelled() => return None,
+                        _ = stopping.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
+                        _ = peer_cancel.cancelled() => return Err(io::ErrorKind::UnexpectedEof.into()),
                         res = next_stream_frame(&mut guard, &budget) => res,
                     };
-                    match next {
-                        Ok(Some((CapServerMsg::Chunk, data))) => {
+                    match next.map_err(|e| io::Error::other(e.message().to_owned()))? {
+                        Some((CapServerMsg::Chunk, data)) => {
                             let bytes: Bytes = data.into_vec().into();
                             if !bytes.is_empty() {
-                                return Some((
-                                    Ok::<Bytes, io::Error>(bytes),
-                                    Some((guard, stopping, peer_cancel, budget)),
-                                ));
+                                return Ok(Some((bytes, (guard, stopping, peer_cancel, budget))));
                             }
                         }
-                        Ok(None) => return None,
-                        Ok(Some(_)) => {
-                            return Some((
-                                Err(io::Error::other("unexpected remote stream frame")),
-                                None,
-                            ));
-                        }
-                        Err(e) => {
-                            return Some((Err(io::Error::other(e.message().to_owned())), None));
-                        }
+                        None => return Ok(None),
+                        Some(_) => return Err(io::Error::other("unexpected remote stream frame")),
                     }
                 }
             },
