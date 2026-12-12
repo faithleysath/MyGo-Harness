@@ -14,6 +14,7 @@ use std::{
 };
 
 use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+use mygo_netpath::is_global_ip;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -220,7 +221,6 @@ pub fn validate_node_domain(raw: &str) -> Result<String> {
     Ok(lower)
 }
 
-pub use super::net_addr::is_global_ip;
 pub fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
     validate_node_name(&peer.name)?;
     validate_node_description(&peer.description)?;

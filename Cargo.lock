@@ -1712,6 +1712,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mygo-build-tools"
+version = "0.2.1"
+dependencies = [
+ "mygo-base",
+]
+
+[[package]]
 name = "mygo-events"
 version = "0.2.1"
 dependencies = [
@@ -1738,15 +1745,14 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "iroh",
- "iroh-base",
  "libsqlite3-sys",
  "mime",
  "mygo-base",
+ "mygo-build-tools",
  "mygo-events",
+ "mygo-netpath",
  "mygo-tools",
  "mygo-types",
- "n0-watcher",
- "noq-udp",
  "postcard",
  "reqwest",
  "rquickjs",
@@ -1764,6 +1770,24 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mygo-netpath"
+version = "0.2.1"
+dependencies = [
+ "futures-util",
+ "getrandom 0.4.3",
+ "iroh",
+ "iroh-base",
+ "mygo-base",
+ "n0-watcher",
+ "noq-udp",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

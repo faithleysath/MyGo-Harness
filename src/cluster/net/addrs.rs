@@ -1,7 +1,9 @@
 use super::ClusterNet;
 use super::report::{endpoint_udp_ports, summarize_net_report};
-use crate::cluster::{
-    identity::{encode_endpoint_addrs, is_global_ip, sanitize_addrs, save_local_public_addrs},
+use crate::cluster::identity::{encode_endpoint_addrs, sanitize_addrs, save_local_public_addrs};
+use iroh::{Endpoint, EndpointAddr, unstable_net_report::NetReport};
+use mygo_netpath::{
+    is_global_ip,
     portmap::{acquire_port_mapping, renew_port_mapping},
     punch::NatFilterLevel,
     stun::{
@@ -9,7 +11,6 @@ use crate::cluster::{
         probe_public_ips, probe_single_private_witness_v4,
     },
 };
-use iroh::{Endpoint, EndpointAddr, unstable_net_report::NetReport};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,

@@ -122,7 +122,7 @@ impl CustomSender for Nat4DirectSender {
         };
         tunnel
             .last_active_ms
-            .store(crate::utc::now_ms(), Ordering::Relaxed);
+            .store(mygo_base::utc::now_ms(), Ordering::Relaxed);
         if let Some(seg) = transmit.segment_size
             && seg > 0
         {

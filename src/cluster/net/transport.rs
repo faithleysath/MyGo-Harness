@@ -1,17 +1,16 @@
 use super::{CAP_ALPN, CLUSTER_ALPN, ClusterNet, EXEC_ALPN, JOIN_ALPN, RPC_BYTE_UNIT};
 use crate::{
     Error, Result,
-    cluster::{
-        DEFAULT_P2P_PORT, DEFAULT_P2P_PORT_ATTEMPTS,
-        identity::load_local_node,
-        punch::Nat4DirectTransport,
-        relay::{ClusterPathSelector, PeerRelayTransport},
-    },
+    cluster::{DEFAULT_P2P_PORT, DEFAULT_P2P_PORT_ATTEMPTS, identity::load_local_node},
 };
 use axum::body::Bytes;
 use iroh::{
     Endpoint, RelayMode,
     endpoint::{BindOpts, IdleTimeout, QuicTransportConfig, RecvStream, SendStream, presets},
+};
+use mygo_netpath::{
+    punch::Nat4DirectTransport,
+    relay::{ClusterPathSelector, PeerRelayTransport},
 };
 use serde::Serialize;
 use std::{

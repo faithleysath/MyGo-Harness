@@ -12,7 +12,7 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::cluster::identity::is_global_ip;
+use crate::is_global_ip;
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_BINDING_REQUEST: u16 = 0x0001;
@@ -34,8 +34,8 @@ const WITNESS_OP_ECHO_CROSS_IP: u8 = 3;
 const WITNESS_FLAG_ALT_PORT_REPLY: u8 = 0x01;
 const WITNESS_FRAME_LEN: usize = 30;
 const MAX_WITNESS_REPLIES: u32 = 32;
-pub const WITNESS_MIN_TTL_MS: u16 = 1500;
-pub const WITNESS_MAX_TTL_MS: u16 = 8000;
+const WITNESS_MIN_TTL_MS: u16 = 1500;
+const WITNESS_MAX_TTL_MS: u16 = 8000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WitnessKind {
@@ -83,7 +83,7 @@ pub struct PrivateWitness {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ProbeBatchResult {
+pub(crate) struct ProbeBatchResult {
     pub samples: Vec<StunSample>,
     /// Index in the caller's `private_witnesses` slice of the fastest responsive private witness.
     pub fastest_private_idx: Option<usize>,
@@ -112,20 +112,20 @@ const NAT4_WITNESS_SERVERS: &[(&str, u16, Option<u16>)] = &[
 ];
 
 #[derive(Clone, Copy, Debug)]
-pub struct StunReply {
+struct StunReply {
     pub mapped: SocketAddr,
     pub other: Option<SocketAddr>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct StunSample {
+pub(crate) struct StunSample {
     pub target: SocketAddrV4,
     pub mapped: SocketAddrV4,
     pub at: Instant,
 }
 
 #[derive(Clone, Debug)]
-pub struct WitnessSet {
+pub(crate) struct WitnessSet {
     pub primary: Vec<SocketAddrV4>,
     pub alt_ports: Vec<SocketAddrV4>,
 }
@@ -170,7 +170,7 @@ pub async fn probe_public_ips(
 }
 
 /// Resolve the curated CN + global IPv4 STUN witness list concurrently.
-pub async fn resolve_nat4_witnesses() -> WitnessSet {
+pub(crate) async fn resolve_nat4_witnesses() -> WitnessSet {
     let futs = NAT4_WITNESS_SERVERS
         .iter()
         .map(|&(host, port, alt)| async move {
@@ -208,7 +208,7 @@ pub async fn resolve_nat4_witnesses() -> WitnessSet {
 /// Send concurrent RFC 5389 STUN binding requests from `sock` to all `targets` and collect replies.
 /// If `follow_other_port` is true, automatically sends one follow-up probe to any RFC 5780
 /// `OTHER-ADDRESS` (or same-IP alternate port) to help distinguish ADM from APDM.
-pub async fn probe_batch_v4(
+pub(crate) async fn probe_batch_v4(
     sock: &UdpSocket,
     targets: &[SocketAddrV4],
     budget: Duration,
@@ -308,7 +308,7 @@ pub async fn probe_batch_v4(
 /// Probe the same `target` sequentially from `count` fresh ephemeral UDPv4 sockets to measure
 /// the NAT allocator's step and background drift rate. All sockets remain open during the batch
 /// so the NAT cannot recycle ports mid-measurement.
-pub async fn probe_alloc_sequence_v4(
+pub(crate) async fn probe_alloc_sequence_v4(
     target: SocketAddrV4,
     count: usize,
     gap: Duration,
@@ -583,14 +583,14 @@ pub enum WitnessBindMode {
 }
 
 impl WitnessBindMode {
-    pub fn kind(self) -> WitnessKind {
+    fn kind(self) -> WitnessKind {
         match self {
             Self::PublicDirect { .. } | Self::PortMapped { .. } => WitnessKind::PublicIp,
             Self::Nat1FullCone { .. } => WitnessKind::Nat1FullCone,
         }
     }
 
-    pub fn ip(self) -> Ipv4Addr {
+    fn ip(self) -> Ipv4Addr {
         match self {
             Self::PublicDirect { ip, .. }
             | Self::PortMapped { ip, .. }
@@ -982,7 +982,7 @@ pub async fn probe_filter_port_change_v4(
 
 /// Concurrent IPv4 probe combining authenticated private cluster dual-port witnesses AND public
 /// RFC 5389 STUN witnesses on the exact same UDP socket.
-pub async fn probe_batch_v4_with_private(
+pub(crate) async fn probe_batch_v4_with_private(
     sock: &UdpSocket,
     private_witnesses: &[PrivateWitness],
     public_targets: &[SocketAddrV4],
@@ -1147,7 +1147,7 @@ pub async fn probe_batch_v4_with_private(
 
 /// Sequential allocation probe using an authenticated private cluster witness (much lower RTT and
 /// immune to overseas STUN drops).
-pub async fn probe_alloc_sequence_private_v4(
+pub(crate) async fn probe_alloc_sequence_private_v4(
     witness: &PrivateWitness,
     count: usize,
     gap: Duration,

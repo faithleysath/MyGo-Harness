@@ -1,17 +1,15 @@
 use super::transport::write_framed_chunks;
 use super::transport::{read_frame_bounded, write_frame_timed};
 use super::{ClusterNet, RPC_READ_DEADLINE, RPC_WRITE_DEADLINE};
-use crate::{
-    Error, Result,
-    cluster::{
-        punch::{PunchAnswer, PunchOffer},
-        stun::{WitnessEchoReq, WitnessEchoResp, WitnessOpenReq, WitnessOpenResp},
-    },
-};
+use crate::{Error, Result};
 use axum::body::Bytes;
 use iroh::{
     EndpointId,
     endpoint::{RecvStream, SendStream},
+};
+use mygo_netpath::{
+    punch::{PunchAnswer, PunchOffer},
+    stun::{WitnessEchoReq, WitnessEchoResp, WitnessOpenReq, WitnessOpenResp},
 };
 use serde::{Deserialize, Serialize};
 use std::{

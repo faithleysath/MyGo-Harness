@@ -17,6 +17,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(feature = "blake3")]
 pub fn hex_decode_32(hex: &str) -> Result<[u8; 32], blake3::HexError> {
     blake3::Hash::from_hex(hex).map(|h| *h.as_bytes())
 }

@@ -21,12 +21,12 @@ use n0_watcher::Watchable;
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::cluster::punch::MYGO_NAT4_DIRECT_TRANSPORT_ID;
+use crate::punch::MYGO_NAT4_DIRECT_TRANSPORT_ID;
 
 /// Custom transport ID for MyGo 1-hop peer-assisted signaling and relay ("MYGORLY1").
-pub const MYGO_PEER_RELAY_TRANSPORT_ID: u64 = 0x4D59_474F_524C_5931;
-pub const RELAY_STREAM_MAGIC: u8 = 0x52; // 'R'
-pub const MAX_RELAY_PACKET_BYTES: usize = 4096;
+const MYGO_PEER_RELAY_TRANSPORT_ID: u64 = 0x4D59_474F_524C_5931;
+const RELAY_STREAM_MAGIC: u8 = 0x52; // 'R'
+const MAX_RELAY_PACKET_BYTES: usize = 4096;
 const OUTBOUND_QUEUE_CAP: usize = 64;
 const INBOUND_QUEUE_CAP: usize = 256;
 const MAX_HELPERS_PER_TARGET: usize = 2;
@@ -51,14 +51,14 @@ struct InboundPacket {
     payload: Vec<u8>,
 }
 
-pub fn make_peer_relay_addr(helper: EndpointId, peer: EndpointId) -> CustomAddr {
+fn make_peer_relay_addr(helper: EndpointId, peer: EndpointId) -> CustomAddr {
     let mut data = [0u8; 64];
     data[..32].copy_from_slice(helper.as_bytes());
     data[32..64].copy_from_slice(peer.as_bytes());
     CustomAddr::from_parts(MYGO_PEER_RELAY_TRANSPORT_ID, &data)
 }
 
-pub fn parse_peer_relay_addr(addr: &CustomAddr) -> Option<(EndpointId, EndpointId)> {
+fn parse_peer_relay_addr(addr: &CustomAddr) -> Option<(EndpointId, EndpointId)> {
     if addr.id() != MYGO_PEER_RELAY_TRANSPORT_ID {
         return None;
     }

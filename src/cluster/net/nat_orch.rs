@@ -1,19 +1,17 @@
 use super::auth::close_auth_failure;
 use super::report::{conn_direct_rtt_ms, conn_ip_remote_addr, conn_selected_rtt_ms};
 use super::{CLUSTER_ALPN, ClusterNet, HANDSHAKE_TIMEOUT};
-use crate::{
-    Error, Result,
-    cluster::{
-        identity::{is_global_ip, list_peers},
-        portmap::PortMapLease,
-        punch::{PunchAnswer, PunchOffer},
-        stun::{
-            PrivateWitness, WitnessBindMode, WitnessEchoReq, WitnessEchoResp, WitnessKind,
-            WitnessOpenReq, WitnessOpenResp, send_cross_ip_witness_echo, serve_dual_port_witness,
-        },
+use crate::{Error, Result, cluster::identity::list_peers};
+use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
+use mygo_netpath::{
+    is_global_ip,
+    portmap::PortMapLease,
+    punch::{PunchAnswer, PunchOffer},
+    stun::{
+        PrivateWitness, WitnessBindMode, WitnessEchoReq, WitnessEchoResp, WitnessKind,
+        WitnessOpenReq, WitnessOpenResp, send_cross_ip_witness_echo, serve_dual_port_witness,
     },
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},

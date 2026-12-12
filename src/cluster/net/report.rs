@@ -1,15 +1,15 @@
 use super::{ClusterNet, MAX_GLOBAL_INFLIGHT_RPC};
-use crate::cluster::{
-    exec::PeerNetSummary,
-    identity::is_global_ip,
-    portmap::{PortMapLease, PortMapView},
-    punch::{Nat4DirectHub, NatFilterLevel, is_nat4_addr},
-    relay::format_peer_relay_addr,
-};
+use crate::cluster::exec::PeerNetSummary;
 use iroh::{
     Endpoint, TransportAddr,
     endpoint::{Connection, LocalTransportAddr},
     unstable_net_report::NetReport,
+};
+use mygo_netpath::{
+    is_global_ip,
+    portmap::{PortMapLease, PortMapView},
+    punch::{Nat4DirectHub, NatFilterLevel, is_nat4_addr},
+    relay::format_peer_relay_addr,
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Weak, time::Duration};

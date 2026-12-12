@@ -26,6 +26,13 @@ use std::{
 };
 
 use iroh::{Endpoint, EndpointAddr, SecretKey, endpoint::Connection};
+use mygo_netpath::{
+    dns::DomainResolver,
+    is_global_ip,
+    portmap::{PortMapLease, release_port_mapping},
+    punch::Nat4DirectHub,
+    relay::PeerRelayHub,
+};
 use tokio::sync::{Notify, OnceCell, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
@@ -36,13 +43,9 @@ use crate::{
         ClusterSignal, DEFAULT_P2P_PORT, WeakMap,
         cap::CapServer,
         crypto::{TaggedPubKey, TaggedSig},
-        dns::DomainResolver,
         exec::{ExecPlane, ExecServer, PresenceState},
         gov::{AclPreset, NodeAcl},
-        identity::{LocalNode, is_global_ip},
-        portmap::{PortMapLease, release_port_mapping},
-        punch::Nat4DirectHub,
-        relay::PeerRelayHub,
+        identity::LocalNode,
     },
     store::Db,
 };

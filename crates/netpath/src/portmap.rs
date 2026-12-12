@@ -15,7 +15,7 @@ use tokio::{
     net::{TcpStream, UdpSocket},
 };
 
-use crate::cluster::identity::is_global_ip;
+use crate::{is_global_ip, net_addr::is_cgnat_v4};
 
 const PMP_PCP_PORT: u16 = 5351;
 const SSDP_MULTICAST: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
@@ -46,13 +46,13 @@ pub struct MappedWitnessPorts {
 #[derive(Clone, Debug)]
 pub struct PortMapLease {
     pub protocol: &'static str,
-    pub gateway: Ipv4Addr,
-    pub local_v4: Option<Ipv4Addr>,
-    pub local_v6: Option<Ipv6Addr>,
+    gateway: Ipv4Addr,
+    local_v4: Option<Ipv4Addr>,
+    local_v6: Option<Ipv6Addr>,
     pub internal_v4_port: Option<u16>,
     pub internal_v6_port: Option<u16>,
     pub external_v4: Option<SocketAddrV4>,
-    pub witness_v4_ports: Option<MappedWitnessPorts>,
+    witness_v4_ports: Option<MappedWitnessPorts>,
     pub ipv6_pinhole: bool,
     pub renew_after: Duration,
     backend: LeaseBackend,
@@ -122,10 +122,8 @@ struct RouterEndpoint {
     path: String,
 }
 
-use super::net_addr::is_cgnat_v4;
-
 /// Only allow RFC 1918 private, RFC 6598 CGNAT, or link-local IPv4 router addresses.
-pub(crate) fn is_lan_gateway_v4(ip: Ipv4Addr) -> bool {
+fn is_lan_gateway_v4(ip: Ipv4Addr) -> bool {
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
         return false;
     }

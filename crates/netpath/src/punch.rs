@@ -28,8 +28,8 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::cluster::{
-    identity::is_global_ip,
+use crate::{
+    is_global_ip,
     net_addr::is_cgnat_v4,
     stun::{
         PrivateWitness, WitnessSet, probe_alloc_sequence_private_v4, probe_alloc_sequence_v4,
@@ -38,7 +38,7 @@ use crate::cluster::{
 };
 
 /// Custom transport ID for MyGo UDP NAT4 direct hole-punched paths ("MYGONAT4").
-pub const MYGO_NAT4_DIRECT_TRANSPORT_ID: u64 = 0x4D59_474F_4E41_5434;
+pub(crate) const MYGO_NAT4_DIRECT_TRANSPORT_ID: u64 = 0x4D59_474F_4E41_5434;
 
 /// First 3 bytes of UDP punch control frames.
 /// Byte 0 = 0x19 has top two bits `00` (RFC 9443 non-QUIC multiplexing), so it can
@@ -77,14 +77,14 @@ const CROSS_HALF: u16 = 64;
 const BLADE_STRIDE: u32 = 32;
 const BLADE_AFFINITY_STRIDE: u32 = 10;
 
-pub fn make_nat4_addr(peer: EndpointId, session_id: u64) -> CustomAddr {
+fn make_nat4_addr(peer: EndpointId, session_id: u64) -> CustomAddr {
     let mut data = [0u8; 40];
     data[..32].copy_from_slice(peer.as_bytes());
     data[32..40].copy_from_slice(&session_id.to_be_bytes());
     CustomAddr::from_parts(MYGO_NAT4_DIRECT_TRANSPORT_ID, &data)
 }
 
-pub fn parse_nat4_addr(addr: &CustomAddr) -> Option<(EndpointId, u64)> {
+fn parse_nat4_addr(addr: &CustomAddr) -> Option<(EndpointId, u64)> {
     if addr.id() != MYGO_NAT4_DIRECT_TRANSPORT_ID {
         return None;
     }
@@ -111,7 +111,7 @@ pub fn is_nat4_addr(addr: &CustomAddr) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Nat4WireKind {
+enum Nat4WireKind {
     Cone,
     QuasiCone,
     SplitEim,
@@ -125,21 +125,21 @@ pub enum Nat4WireKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WrapMode {
+enum WrapMode {
     Full,
     LowHalf,
     DualHalfCard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BladeInfo {
+struct BladeInfo {
     pub ip: [u8; 4],
     pub port: u16,
     pub rate_pps: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PbaRange {
+struct PbaRange {
     pub lo: u16,
     pub hi: u16,
 }
@@ -161,26 +161,26 @@ impl PbaRange {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Nat4WireProfile {
-    pub kind: Nat4WireKind,
-    pub primary_ip: [u8; 4],
-    pub base_port: u16,
-    pub addr_only_dep: bool,
-    pub step: i16,
-    pub drift_rate_pps: u16,
-    pub wrap_mode: WrapMode,
-    pub queues: Vec<u16>,
-    pub static_ports: Vec<u16>,
-    pub pba_blocks: Vec<PbaRange>,
-    pub blades: Vec<BladeInfo>,
-    pub mod_step: u8,
-    pub mod_rem: u8,
+    kind: Nat4WireKind,
+    primary_ip: [u8; 4],
+    base_port: u16,
+    addr_only_dep: bool,
+    step: i16,
+    drift_rate_pps: u16,
+    wrap_mode: WrapMode,
+    queues: Vec<u16>,
+    static_ports: Vec<u16>,
+    pba_blocks: Vec<PbaRange>,
+    blades: Vec<BladeInfo>,
+    mod_step: u8,
+    mod_rem: u8,
     pub sample_age_ms: u16,
     /// Optional router-mapped `100.64.0.0/10` CGNAT WAN endpoint for intra-pool sidecar racing.
     pub cgnat_wan: Option<([u8; 4], u16)>,
 }
 
 impl Nat4WireProfile {
-    pub fn primary_ipv4(&self) -> Ipv4Addr {
+    fn primary_ipv4(&self) -> Ipv4Addr {
         Ipv4Addr::from(self.primary_ip)
     }
 
@@ -190,11 +190,11 @@ impl Nat4WireProfile {
         (port != 0 && is_cgnat_v4(v4)).then_some(SocketAddrV4::new(v4, port))
     }
 
-    pub fn is_cone_like(&self) -> bool {
+    fn is_cone_like(&self) -> bool {
         matches!(self.kind, Nat4WireKind::Cone | Nat4WireKind::QuasiCone)
     }
 
-    pub fn is_predictable_seq(&self) -> bool {
+    fn is_predictable_seq(&self) -> bool {
         match self.kind {
             Nat4WireKind::Stepped => self.drift_rate_pps < EASY_SYM_ESCALATE_RATE_PPS,
             Nat4WireKind::MultiQueue => true,
@@ -202,7 +202,7 @@ impl Nat4WireProfile {
         }
     }
 
-    pub fn single_pba(&self) -> Option<PbaRange> {
+    fn single_pba(&self) -> Option<PbaRange> {
         if self.pba_blocks.len() == 1 {
             let b = self.pba_blocks[0];
             if b.lo >= 1024 && b.hi > b.lo && b.span() <= MAX_PBA_SPAN {
@@ -212,7 +212,7 @@ impl Nat4WireProfile {
         None
     }
 
-    pub fn compact_pba_span(&self) -> Option<u32> {
+    fn compact_pba_span(&self) -> Option<u32> {
         self.single_pba()
             .filter(|b| b.is_compact())
             .map(PbaRange::span)
@@ -1519,7 +1519,7 @@ impl Nat4DirectHub {
             remote,
             local,
             strategy,
-            last_active_ms: AtomicI64::new(crate::utc::now_ms()),
+            last_active_ms: AtomicI64::new(mygo_base::utc::now_ms()),
             cancel: tunnel_cancel.clone(),
         });
 
@@ -1571,7 +1571,7 @@ impl Nat4DirectHub {
                     _ = tunnel_cancel.cancelled() => break,
                     _ = idle_tick.tick() => {
                         let last = entry.last_active_ms.load(Ordering::Relaxed);
-                        if crate::utc::now_ms().saturating_sub(last) > TUNNEL_IDLE_TIMEOUT.as_millis() as i64 {
+                        if mygo_base::utc::now_ms().saturating_sub(last) > TUNNEL_IDLE_TIMEOUT.as_millis() as i64 {
                             break;
                         }
                     }
@@ -1582,7 +1582,7 @@ impl Nat4DirectHub {
                         if n == 0 || src != remote {
                             continue;
                         }
-                        entry.last_active_ms.store(crate::utc::now_ms(), Ordering::Relaxed);
+                        entry.last_active_ms.store(mygo_base::utc::now_ms(), Ordering::Relaxed);
                         if is_punch_control(&buf[..n]) {
                             if Instant::now() <= ack_grace_until
                                 && let Some((sub, sid, tok)) = decode_punch_frame(&buf[..n])

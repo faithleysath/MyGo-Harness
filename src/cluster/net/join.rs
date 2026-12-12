@@ -19,7 +19,7 @@ use crate::{
             MAX_TICKET_BOOTSTRAP_PEERS, SignedGovEvent, TicketWire, sign_gov_event_ticket,
         },
         identity::{
-            LocalNode, OccupiedNames, PeerInfo, collect_occupied_names, is_global_ip, list_peers,
+            LocalNode, OccupiedNames, PeerInfo, collect_occupied_names, list_peers,
             load_local_node, self_peer_info, upsert_peer_if_gen_with_live,
         },
     },
@@ -28,6 +28,7 @@ use iroh::{
     EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
 };
+use mygo_netpath::is_global_ip;
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,

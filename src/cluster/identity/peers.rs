@@ -1,4 +1,3 @@
-use super::super::net_addr::is_global_ip;
 use super::{
     MAX_CLUSTER_PEERS, PeerInfo, current_arch, current_os, has_global_direct_ip, load_local_node,
     sanitize_addrs, validate_peer_fields,
@@ -11,6 +10,7 @@ use crate::{
     },
     store::DbTx,
 };
+use mygo_netpath::is_global_ip;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashMap, net::SocketAddr};
 

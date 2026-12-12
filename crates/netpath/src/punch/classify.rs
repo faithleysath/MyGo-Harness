@@ -3,7 +3,7 @@ use super::{
     MAX_PBA_SPAN, MAX_QUEUES, MAX_STATIC_PORTS, Nat4Catalog, Nat4WireKind, Nat4WireProfile,
     PbaRange, QueueMemory, WrapMode,
 };
-use crate::cluster::stun::{StunSample, WitnessSet};
+use crate::stun::{StunSample, WitnessSet};
 use std::{
     collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddrV4},
