@@ -9,6 +9,10 @@ pub use mygo_trust::gov::{
     decode_enrollment_auth_body, decode_gov_body, sign_enrollment_auth, sign_gov_event_admin,
     sign_gov_event_root, sign_gov_event_ticket,
 };
+mod root;
+pub(crate) use root::{RootChange, RootPlan};
+mod admin;
+pub(crate) use admin::AdminEvent;
 mod tokens;
 pub use tokens::{
     AdminRequestExport, BootstrapPeer, MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER,
@@ -16,14 +20,18 @@ pub use tokens::{
     decode_admin_request, decode_identity_export, decode_offline_grant, decode_ticket,
     encode_admin_request, encode_identity_export, encode_offline_grant, encode_ticket,
 };
+mod admission;
+mod replication;
+pub(crate) use admission::TicketAdmission;
 mod verify;
-pub use verify::{VerifiedEvents, insert_verified, verify_events};
+pub(super) use verify::insert_verified;
+pub(crate) use verify::{Verification, VerifiedEvents};
 mod queries;
 pub(crate) use queries::active_peer;
 mod replay;
-pub use queries::{
+pub(crate) use queries::{
     admission_proof, allocate_local_admin_seq, list_gov_admins, list_gov_nodes, load_gov_node,
-    load_local_admin_vault, max_root_seq, read_gov_delta, self_effective_acl,
+    max_root_seq, read_gov_delta, self_effective_acl,
 };
 
 use serde::{Deserialize, Serialize};
@@ -81,13 +89,11 @@ impl GovNodeRecord {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct LocalAdminVaultRecord {
+pub(crate) struct LocalAdminVaultRecord {
     pub admin_key_id: String,
     pub cluster_id: String,
     pub public_key: TaggedPubKey,
     pub vault_envelope: Vec<u8>,
-    pub next_admin_seq: u64,
     pub created_at: i64,
 }
 

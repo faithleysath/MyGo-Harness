@@ -35,12 +35,11 @@ pub async fn execute(
             if host.cap.cancel.is_cancelled() {
                 return Err("cancelled".into());
             }
-            let online = host.cap.app.cluster.net.online_peer_ids();
             let nodes = host
                 .cap
                 .app
-                .db
-                .task_nodes(online)
+                .cluster
+                .list_nodes()
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             return Ok(Reply::value(Value::Array(nodes)));
@@ -82,7 +81,7 @@ pub async fn execute(
         .cap
         .app
         .db
-        .task_target(target)
+        .resolve_node(target)
         .await
         .map_err(|e| HostError::from(e.to_string()))?
         .map_err(|(code, msg)| HostError::coded(code, msg))?;

@@ -3,6 +3,7 @@ use super::{
     ADMIN_REQ_PREFIX, GRANT_PREFIX, IDENTITY_PREFIX, MAX_WIRE_STR_BYTES, SignedGovEvent,
     TICKET_PREFIX,
 };
+use crate::cluster::EndpointId;
 use crate::{
     Error, Result,
     cluster::{
@@ -11,7 +12,6 @@ use crate::{
     },
 };
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
-use iroh::EndpointId;
 pub use mygo_trust::identity::{AdminRequestExport, NodeIdentityExport};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

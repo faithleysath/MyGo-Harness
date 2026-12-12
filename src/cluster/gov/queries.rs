@@ -3,8 +3,8 @@ use super::acl::{
     NodeSelector,
 };
 use super::{
-    GovAction, GovAdminRecord, GovDelta, GovNodeRecord, LocalAdminVaultRecord,
-    MAX_GOV_EVENTS_PER_PAGE, MAX_GOV_PAGE_BYTES, SignedGovEvent,
+    GovAction, GovAdminRecord, GovDelta, GovNodeRecord, MAX_GOV_EVENTS_PER_PAGE,
+    MAX_GOV_PAGE_BYTES, SignedGovEvent,
 };
 use super::{GovEventBody, decode_gov_body};
 use crate::cluster::crypto::TaggedSig;
@@ -27,34 +27,6 @@ pub fn max_root_seq(conn: &Connection, cluster_id: &str) -> Result<u64> {
         |r| r.get(0),
     )?;
     Ok(seq.max(0) as u64)
-}
-
-pub fn load_local_admin_vault(
-    conn: &Connection,
-    cluster_id: &str,
-) -> Result<Option<LocalAdminVaultRecord>> {
-    conn.prepare_cached(
-        "SELECT admin_key_id, cluster_id, alg, public_key, vault_envelope, next_admin_seq, created_at
-         FROM local_admin_vault WHERE cluster_id=?1 LIMIT 1",
-    )?
-    .query_row([cluster_id], |r| {
-        let alg: i64 = r.get(2)?;
-        let pk_bytes: Vec<u8> = r.get(3)?;
-        let next_seq: i64 = r.get(5)?;
-        Ok(LocalAdminVaultRecord {
-            admin_key_id: r.get(0)?,
-            cluster_id: r.get(1)?,
-            public_key: TaggedPubKey {
-                alg: alg as u8,
-                bytes: pk_bytes,
-            },
-            vault_envelope: r.get(4)?,
-            next_admin_seq: next_seq.max(1) as u64,
-            created_at: r.get(6)?,
-        })
-    })
-    .optional()
-    .map_err(Into::into)
 }
 
 pub fn allocate_local_admin_seq(conn: &Connection, admin_key_id: &str) -> Result<u64> {

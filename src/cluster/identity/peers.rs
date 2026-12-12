@@ -8,9 +8,9 @@ use crate::{
         crypto::is_valid_node_id,
         gov::{self, AclPreset, LocalCapCeiling},
     },
-    store::DbTx,
+    store::{Db, DbTx},
 };
-use mygo_netpath::is_global_ip;
+use mygo_base::net_addr::is_global_ip;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashMap, net::SocketAddr};
 
@@ -308,76 +308,85 @@ pub fn resolve_node_target(
     Err(("ENODENOTFOUND", format!("node not found: {target}")))
 }
 
-pub fn list_cluster_nodes(
-    conn: &Connection,
-    ceiling: &LocalCapCeiling,
-    online: &[String],
-) -> Result<Vec<serde_json::Value>> {
-    let local = load_local_node(conn)?;
-    let self_acl = gov::self_effective_acl(conn, ceiling)?;
-    let self_preset =
-        gov::load_gov_node(conn, &local.node_id)?.map_or(AclPreset::Admin, |n| n.preset);
-    let peers = list_peers(conn)?;
-    let gov_map: HashMap<String, gov::GovNodeRecord> = gov::list_gov_nodes(conn)?
-        .into_iter()
-        .map(|g| (g.node_id.clone(), g))
-        .collect();
-    let mut nodes = Vec::with_capacity(1 + peers.len());
-    nodes.push((
-        local.name.clone(),
-        local.node_id.clone(),
-        serde_json::json!({
-            "id": local.node_id,
-            "name": local.name,
-            "description": local.description,
-            "os": current_os(),
-            "arch": current_arch(),
-            "online": true,
-            "role": self_preset.as_str(),
-            "exec_run": self_acl.exec.run,
-            "capabilities": {
-                "fs": ceiling.allowed_provide.fs,
-                "http": ceiling.allowed_provide.http,
-                "proc": ceiling.allowed_provide.proc,
-                "mcp": ceiling.allowed_provide.mcp,
-                "mygo_api": ceiling.allowed_provide.mygo_api,
-            },
-        }),
-    ));
-    let no_ceiling = LocalCapCeiling::default();
-    for peer in peers {
-        let Some(g) = gov_map.get(&peer.node_id) else {
-            continue;
-        };
-        if !g.is_active() {
-            continue;
-        }
-        let online = online.binary_search(&peer.node_id).is_ok();
-        let caps = gov::effective_remote_capabilities(
-            &self_acl,
-            &g.acl,
-            &local.node_id,
-            &peer.node_id,
-            &no_ceiling,
-        );
-        nodes.push((
-            peer.name.clone(),
-            peer.node_id.clone(),
-            serde_json::json!({
-                "id": peer.node_id,
-                "name": peer.name,
-                "description": peer.description,
-                "os": peer.os,
-                "arch": peer.arch,
-                "online": online,
-                "role": g.preset.as_str(),
-                "exec_run": g.acl.exec.run,
-                "capabilities": caps,
-            }),
-        ));
+#[derive(serde::Serialize)]
+pub(crate) struct ClusterNode {
+    pub(crate) id: String,
+    name: String,
+    description: String,
+    os: String,
+    arch: String,
+    role: &'static str,
+    exec_run: bool,
+    capabilities: gov::CapPrimitives,
+}
+
+impl Db {
+    pub(crate) async fn resolve_node(
+        &self,
+        target: String,
+    ) -> Result<std::result::Result<ResolvedNode, (&'static str, String)>> {
+        self.call(move |s| Ok(resolve_node_target(&s.conn, &target)))
+            .await
     }
-    nodes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(nodes.into_iter().map(|(_, _, v)| v).collect())
+
+    pub(crate) async fn list_cluster_nodes(&self) -> Result<Vec<ClusterNode>> {
+        self.call(|s| {
+            let conn = &s.conn;
+            let ceiling = &s.ceiling;
+            let local = load_local_node(conn)?;
+            let self_acl = gov::self_effective_acl(conn, ceiling)?;
+            let self_preset =
+                gov::load_gov_node(conn, &local.node_id)?.map_or(AclPreset::Admin, |n| n.preset);
+            let peers = list_peers(conn)?;
+            let gov_map: HashMap<String, gov::GovNodeRecord> = gov::list_gov_nodes(conn)?
+                .into_iter()
+                .map(|g| (g.node_id.clone(), g))
+                .collect();
+            let mut nodes = Vec::with_capacity(1 + peers.len());
+
+            nodes.push(ClusterNode {
+                id: local.node_id.clone(),
+                name: local.name,
+                description: local.description,
+                os: current_os().into(),
+                arch: current_arch().into(),
+                role: self_preset.as_str(),
+                exec_run: self_acl.exec.run,
+                capabilities: ceiling.allowed_provide.clone(),
+            });
+            let no_ceiling = LocalCapCeiling::default();
+            for peer in peers {
+                let Some(g) = gov_map.get(&peer.node_id) else {
+                    continue;
+                };
+                if !g.is_active() {
+                    continue;
+                }
+
+                let caps = gov::effective_remote_capabilities(
+                    &self_acl,
+                    &g.acl,
+                    &local.node_id,
+                    &peer.node_id,
+                    &no_ceiling,
+                );
+
+                nodes.push(ClusterNode {
+                    id: peer.node_id,
+                    name: peer.name,
+                    description: peer.description,
+                    os: peer.os,
+                    arch: peer.arch,
+                    role: g.preset.as_str(),
+                    exec_run: g.acl.exec.run,
+                    capabilities: caps,
+                });
+            }
+            nodes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+            Ok(nodes)
+        })
+        .await
+    }
 }
 
 pub fn sample_peers_for_pex(mut peers: Vec<PeerInfo>, limit: usize) -> Vec<PeerInfo> {

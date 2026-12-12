@@ -1,4 +1,5 @@
 mod codec;
+pub mod net_addr;
 pub mod utc;
 
 pub use codec::{decompress_asset, decompress_asset_str};

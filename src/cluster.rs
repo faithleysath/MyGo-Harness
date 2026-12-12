@@ -21,11 +21,14 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+// These are the iroh-base value types re-exported by iroh, including its exact
+// EndpointId parser. No endpoint, connection or transport is needed in storage.
+use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+pub(crate) use ledger::ClusterSignal;
 pub(crate) use mygo_trust::crypto;
 use mygo_trust::identity::validate_admin_label;
-use rusqlite::params;
 use serde::Serialize;
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
@@ -39,11 +42,9 @@ use crate::{
         },
         gov::{
             AclPreset, AdminRequestExport, EnrollmentAuthBody, GovAction, LocalAdminVaultRecord,
-            LocalCapCeiling, NodeAcl, OfflineGrantWire, RootNodeOverride, TicketWire,
-            allocate_local_admin_seq, decode_admin_request, decode_identity_export,
-            decode_offline_grant, decode_ticket, encode_admin_request, encode_offline_grant,
-            encode_ticket, load_gov_node, load_local_admin_vault, max_root_seq,
-            sign_enrollment_auth, sign_gov_event_admin, sign_gov_event_root,
+            LocalCapCeiling, NodeAcl, RootNodeOverride, TicketWire, decode_admin_request,
+            decode_identity_export, decode_offline_grant, decode_ticket, encode_admin_request,
+            encode_ticket, sign_enrollment_auth, sign_gov_event_admin, sign_gov_event_root,
         },
         net::ActiveTicket,
     },
@@ -176,82 +177,6 @@ impl<K: Ord + Clone, V> WeakMap<K, V> {
     }
 }
 
-#[derive(Default)]
-struct SignalState {
-    gov: bool,
-    catalog: bool,
-    graph: bool,
-    self_meta: bool,
-}
-
-#[derive(Default)]
-pub struct DirtyBatch {
-    pub gov: bool,
-    pub catalog: bool,
-    pub graph: bool,
-    pub self_meta: bool,
-}
-
-pub struct ClusterSignal {
-    state: Mutex<SignalState>,
-    notify: Notify,
-}
-
-impl Default for ClusterSignal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ClusterSignal {
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::default(),
-            notify: Notify::new(),
-        }
-    }
-
-    pub fn notify_gov(&self) {
-        self.state.lock().unwrap().gov = true;
-        self.notify.notify_one();
-    }
-
-    pub fn notify_changes(&self, catalog: bool, graph: bool) {
-        if !catalog && !graph {
-            return;
-        }
-        {
-            let mut st = self.state.lock().unwrap();
-            if catalog {
-                st.catalog = true;
-            }
-            if graph {
-                st.graph = true;
-            }
-        }
-        self.notify.notify_one();
-    }
-
-    pub fn notify_self_meta(&self) {
-        self.state.lock().unwrap().self_meta = true;
-        self.notify.notify_one();
-    }
-
-    pub fn take(&self) -> DirtyBatch {
-        let mut st = self.state.lock().unwrap();
-        DirtyBatch {
-            gov: std::mem::take(&mut st.gov),
-            catalog: std::mem::take(&mut st.catalog),
-            graph: std::mem::take(&mut st.graph),
-            self_meta: std::mem::take(&mut st.self_meta),
-        }
-    }
-
-    pub async fn notified(&self) {
-        self.notify.notified().await;
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ClusterConfig {
     pub local_only: bool,
@@ -319,7 +244,6 @@ pub struct Cluster {
     db: Db,
     workers: TaskTracker,
     join_gate: Arc<AsyncMutex<()>>,
-    pub(crate) presence: Arc<exec::PresenceState>,
     pub net: Arc<net::ClusterNet>,
     pub sync: Arc<sync::SyncEngine>,
 }
@@ -339,6 +263,42 @@ async fn run_crypto<T: Send + 'static>(
     .map_err(|e| Error::internal(format!("cluster crypto job failed: {e}")))?
 }
 
+async fn verify_events(
+    db: &Db,
+    cluster_id: &str,
+    root: &crypto::TaggedPubKey,
+    events: Vec<gov::SignedGovEvent>,
+) -> Result<gov::VerifiedEvents> {
+    let verification = gov::Verification::new(cluster_id, root)?;
+    if events.is_empty() {
+        return verification.verify();
+    }
+    let parsed = run_crypto(move || verification.parse(events)).await?;
+    let batch = db.lookup_gov_signers(parsed).await?;
+    if !batch.has_new_events() {
+        return batch.verify();
+    }
+    run_crypto(move || batch.verify()).await
+}
+
+pub(crate) fn default_node_name() -> String {
+    let raw = std::env::var("MYGO_NODE_NAME")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+        });
+    raw.map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.contains('\0') && s.len() <= 128)
+        .unwrap_or_else(|| "mygo-node".to_owned())
+}
+
 fn positive_expires_at(secs: Option<i64>, field: &str) -> Result<Option<i64>> {
     match secs {
         Some(s) if s <= 0 => Err(Error::bad(format!("{field} must be positive"))),
@@ -349,10 +309,7 @@ fn positive_expires_at(secs: Option<i64>, field: &str) -> Result<Option<i64>> {
 
 impl Cluster {
     pub async fn start(start: ClusterStart, workers: &TaskTracker) -> Result<Arc<Self>> {
-        let local = start
-            .db
-            .call(|s| identity::load_local_node(&s.conn))
-            .await?;
+        let (local, secret_key) = start.db.local_transport_identity().await?;
         let bind_on_start = local.is_clustered()
             || start.presence.known_peer_count() > 0
             || start.config.bind_addr.is_some();
@@ -362,10 +319,10 @@ impl Cluster {
         });
         let net = net::ClusterNet::new(
             start.db.clone(),
-            (local, policy.clone()),
+            (local, secret_key, policy.clone()),
             start.config,
             start.signal.clone(),
-            start.presence.clone(),
+            start.presence,
             start.stopping.clone(),
         );
         let sync = sync::SyncEngine::new(
@@ -386,10 +343,22 @@ impl Cluster {
             db: start.db,
             workers: workers.clone(),
             join_gate: Arc::new(AsyncMutex::new(())),
-            presence: start.presence,
             net,
             sync,
         }))
+    }
+
+    pub(crate) async fn list_nodes(&self) -> Result<Vec<serde_json::Value>> {
+        let nodes = self.db.list_cluster_nodes().await?;
+        Ok(nodes
+            .into_iter()
+            .map(|node| {
+                let online = node.id == self.local.node_id || self.net.is_peer_online(&node.id);
+                let mut value = serde_json::json!(node);
+                value["online"] = online.into();
+                value
+            })
+            .collect())
     }
 
     pub async fn shutdown(&self) {
@@ -404,23 +373,7 @@ impl Cluster {
     ) -> Result<InitClusterOutcome> {
         validate_admin_passphrase(&admin_passphrase)?;
         let _guard = self.join_gate.lock().await;
-        let (local, hlc1, hlc2, hlc3) = self
-            .db
-            .call(|s| {
-                let local = identity::load_local_node(&s.conn)?;
-                if local.is_clustered() {
-                    return Err(Error::conflict(
-                        "node already belongs to a cluster; leave the current cluster first",
-                    ));
-                }
-                s.transaction(|tx| {
-                    let t1 = tx.tick_hlc()?;
-                    let t2 = tx.tick_hlc()?;
-                    let t3 = tx.tick_hlc()?;
-                    Ok((local, t1, t2, t3))
-                })
-            })
-            .await?;
+        let (local, hlc1, hlc2, hlc3) = self.db.prepare_genesis().await?;
 
         let admin_label = validate_admin_label(label, &local.name)?;
 
@@ -480,7 +433,6 @@ impl Cluster {
                     cluster_id: cluster_id.clone(),
                     public_key: admin_pk,
                     vault_envelope: envelope,
-                    next_admin_seq: 1,
                     created_at: now,
                 };
                 Ok((cluster_id, root_pk, vault, vec![ev1, ev2, ev3], mnemonic))
@@ -488,88 +440,41 @@ impl Cluster {
             .await
             .map_err(|e| Error::internal(format!("cluster init crypto task failed: {e}")))??;
 
-        let events = gov::verify_events(&self.db, &cluster_id, &root_pk, events).await?;
+        let events = verify_events(&self.db, &cluster_id, &root_pk, events).await?;
         let admin_key_id = vault_rec.admin_key_id.clone();
-        let cid_db = cluster_id.clone();
-        let rpk_db = root_pk.clone();
         let net = self.net.clone();
         let sync = self.sync.clone();
-        let presence = self.presence.clone();
         // A bind failure must leave creation retryable, with the root mnemonic still unissued.
         net.ensure_endpoint().await?;
+        let cid = cluster_id.clone();
         self.db
-            .write(
-                move |tx| {
-                    identity::apply_init_cluster(
-                        tx,
-                        cid_db,
-                        rpk_db,
-                        vault_rec,
-                        events,
-                        import_existing,
-                    )
-                },
-                move |s, next_gen| {
-                    net.switch_membership(next_gen, cluster_id.clone(), Some(root_pk));
+            .commit_genesis(
+                vault_rec,
+                root_pk,
+                events,
+                import_existing,
+                move |next_gen, root| {
+                    net.switch_membership(next_gen, cid, Some(root));
                     sync.on_membership_switched();
-                    presence.clear_all_remote();
-                    s.publish_global("cluster.updated", serde_json::json!({}));
-                    Ok(InitClusterOutcome {
-                        cluster_id,
-                        admin_key_id,
-                        mnemonic: (*mnemonic).clone(),
-                    })
                 },
             )
-            .await
+            .await?;
+        Ok(InitClusterOutcome {
+            cluster_id,
+            admin_key_id,
+            mnemonic: (*mnemonic).clone(),
+        })
     }
 
     async fn unlock_local_admin(
         &self,
         passphrase: Zeroizing<String>,
-    ) -> Result<(
-        identity::LocalNode,
-        LocalAdminVaultRecord,
-        crypto::UnlockedAdmin,
-        u64,
-    )> {
-        let (local, vault, root_epoch) = self
-            .db
-            .call(|s| {
-                let local = identity::load_local_node(&s.conn)?;
-                if !local.is_clustered() {
-                    return Err(Error::bad("node is not in a cluster"));
-                }
-                let vault =
-                    load_local_admin_vault(&s.conn, &local.cluster_id)?.ok_or_else(|| {
-                        Error::forbidden("this node does not hold an admin key vault")
-                    })?;
-                let active = gov::list_gov_admins(&s.conn)?.into_iter().any(|a| {
-                    a.admin_key_id == vault.admin_key_id
-                        && !a.revoked
-                        && a.expires_at.is_none_or(|exp| crate::utc::now_ms() < exp)
-                });
-                if !active {
-                    return Err(Error::forbidden(
-                        "local admin key is not authorized or has been revoked",
-                    ));
-                }
-                let root_epoch = max_root_seq(&s.conn, &local.cluster_id)?;
-                Ok((local, vault, root_epoch))
-            })
-            .await?;
-        let (vault, admin) = tokio::task::spawn_blocking(move || {
-            let admin = crypto::unlock_admin(
-                &vault.cluster_id,
-                &vault.admin_key_id,
-                &passphrase,
-                &vault.vault_envelope,
-            )?;
-            Ok::<_, mygo_trust::Error>((vault, admin))
-        })
-        .await
-        .map_err(|e| Error::internal(format!("vault unlock task failed: {e}")))??;
-        Ok((local, vault, admin, root_epoch))
+    ) -> Result<(identity::LocalNode, String, crypto::UnlockedAdmin, u64)> {
+        let (local, vault, root_epoch) = self.db.active_admin_vault().await?;
+        let (admin_key_id, admin) = tokio::task::spawn_blocking(move || vault.unlock(&passphrase))
+            .await
+            .map_err(|e| Error::internal(format!("vault unlock task failed: {e}")))??;
+        Ok((local, admin_key_id, admin, root_epoch))
     }
 
     fn apply_replay_disconnects(&self, outcome: &gov::ReplayOutcome, extra_peer: Option<&str>) {
@@ -586,36 +491,26 @@ impl Cluster {
         }
     }
 
-    async fn sign_and_commit_admin_event<T: Send + 'static>(
+    async fn sign_admin_event(
         &self,
         passphrase: Zeroizing<String>,
-        pre_check: impl FnOnce(&rusqlite::Connection, &str) -> Result<()> + Send + 'static,
         action: GovAction,
-        post_tx: impl FnOnce(&mut crate::store::DbTx<'_>, &str, &str, gov::ReplayOutcome) -> Result<T>
-        + Send
-        + 'static,
-    ) -> Result<T> {
-        let (local, vault, admin_seed, root_epoch) = self.unlock_local_admin(passphrase).await?;
+    ) -> Result<gov::AdminEvent> {
+        let (local, admin_key_id, admin_seed, root_epoch) =
+            self.unlock_local_admin(passphrase).await?;
         let root_pk = local
             .root_pubkey
             .clone()
             .ok_or_else(|| Error::internal("missing cluster root_pubkey"))?;
-        let aid = vault.admin_key_id.clone();
-        let (admin_seq, hlc_ts) = self
-            .db
-            .call(move |s| {
-                pre_check(&s.conn, &aid)?;
-                s.transaction(|tx| Ok((allocate_local_admin_seq(tx.conn, &aid)?, tx.tick_hlc()?)))
-            })
-            .await?;
-
+        let aid = admin_key_id.clone();
+        let (admin_seq, hlc_ts, action) = self.db.prepare_admin_event(aid, action).await?;
         let cid = local.cluster_id.clone();
         let ev = tokio::task::spawn_blocking(move || {
             let admin_kp = admin_seed.into_key_pair()?;
             sign_gov_event_admin(
                 &admin_kp,
                 cid,
-                vault.admin_key_id,
+                admin_key_id,
                 admin_seq,
                 root_epoch,
                 hlc_ts,
@@ -625,58 +520,24 @@ impl Cluster {
         .await
         .map_err(|e| Error::internal(format!("admin governance signing failed: {e}")))??;
 
-        let cid_db = local.cluster_id;
         let generation = local.membership_gen;
         let event_id = ev.event_id.clone();
-        let verified = gov::verify_events(&self.db, &cid_db, &root_pk, vec![ev]).await?;
-        self.db
-            .write(
-                move |tx| {
-                    identity::assert_membership_gen(tx, generation)?;
-                    let (_, out) = gov::insert_verified(tx, verified)?;
-                    post_tx(tx, &cid_db, &event_id, out)
-                },
-                |s, res| {
-                    s.publish_global("cluster.updated", serde_json::json!({}));
-                    Ok(res)
-                },
-            )
-            .await
+        let verified = verify_events(&self.db, &local.cluster_id, &root_pk, vec![ev]).await?;
+        Ok(gov::AdminEvent {
+            generation,
+            event_id,
+            verified,
+        })
     }
 
-    async fn sign_and_commit_root_events<P: Send + 'static>(
+    async fn sign_and_commit_root_events(
         &self,
         mnemonic: Zeroizing<String>,
-        hlc_count: usize,
-        prepare: impl FnOnce(&rusqlite::Connection, &identity::LocalNode) -> Result<P> + Send + 'static,
-        build_actions: impl FnOnce(P) -> Vec<GovAction> + Send + 'static,
-        purge_peer: Option<String>,
-    ) -> Result<gov::ReplayOutcome> {
-        let (local, next_root, hlcs, prep) = self
-            .db
-            .call(move |s| {
-                let local = identity::load_local_node(&s.conn)?;
-                if !local.is_clustered() {
-                    return Err(Error::bad("node is not in a cluster"));
-                }
-                let prep = prepare(&s.conn, &local)?;
-                let next_root = max_root_seq(&s.conn, &local.cluster_id)? + 1;
-                let hlcs = s.transaction(|tx| {
-                    let mut v = Vec::with_capacity(hlc_count);
-                    for _ in 0..hlc_count {
-                        v.push(tx.tick_hlc()?);
-                    }
-                    Ok(v)
-                })?;
-                Ok((local, next_root, hlcs, prep))
-            })
-            .await?;
-
-        let expected_cid = local.cluster_id.clone();
-        let expected_rpk = local
-            .root_pubkey
-            .clone()
-            .ok_or_else(|| Error::internal("missing cluster root_pubkey"))?;
+        change: gov::RootChange,
+    ) -> Result<()> {
+        let gov::RootPlan { epoch, actions } = self.db.prepare_root_change(change).await?;
+        let expected_cid = epoch.cluster_id.clone();
+        let next_root = epoch.next_root;
         let events = tokio::task::spawn_blocking(move || -> Result<_> {
             let root_kp = RootKeyPair::from_mnemonic(&mnemonic)?;
             if root_kp.cluster_id() != expected_cid {
@@ -684,9 +545,8 @@ impl Cluster {
                     "root recovery mnemonic does not match this cluster",
                 ));
             }
-            let actions = build_actions(prep);
             let mut evs = Vec::with_capacity(actions.len());
-            for (idx, (action, hlc)) in actions.into_iter().zip(hlcs).enumerate() {
+            for (idx, (action, hlc)) in actions.into_iter().enumerate() {
                 evs.push(sign_gov_event_root(
                     &root_kp,
                     expected_cid.clone(),
@@ -700,32 +560,10 @@ impl Cluster {
         .await
         .map_err(|e| Error::internal(format!("root governance signing failed: {e}")))??;
 
-        let verified =
-            gov::verify_events(&self.db, &local.cluster_id, &expected_rpk, events).await?;
-        let generation = local.membership_gen;
-        let purge_db = purge_peer.clone();
-        let outcome = self
-            .db
-            .write(
-                move |tx| {
-                    identity::assert_membership_gen(tx, generation)?;
-                    if max_root_seq(tx, &local.cluster_id)? + 1 != next_root {
-                        return Err(Error::conflict("root epoch changed while signing"));
-                    }
-                    let (_, out) = gov::insert_verified(tx, verified)?;
-                    if let Some(ref pid) = purge_db {
-                        let _ = identity::purge_peer_local_records(tx, pid);
-                    }
-                    Ok(out)
-                },
-                |s, out| {
-                    s.publish_global("cluster.updated", serde_json::json!({}));
-                    Ok(out)
-                },
-            )
-            .await?;
+        let verified = verify_events(&self.db, &epoch.cluster_id, &epoch.root, events).await?;
+        let (outcome, purge_peer) = self.db.commit_root_change(epoch, verified).await?;
         self.apply_replay_disconnects(&outcome, purge_peer.as_deref());
-        Ok(outcome)
+        Ok(())
     }
 
     pub async fn create_enrollment_ticket(
@@ -744,19 +582,15 @@ impl Cluster {
         let ticket_expires_at = crate::utc::now_ms() + ttl_secs * 1000;
         let node_expires_at = positive_expires_at(node_expires_in_secs, "node_expires_in_secs")?;
 
-        let (local, vault, admin_seed, root_epoch) = self.unlock_local_admin(passphrase).await?;
+        let (local, admin_key_id, admin_seed, root_epoch) =
+            self.unlock_local_admin(passphrase).await?;
         let root_pk = local
             .root_pubkey
             .clone()
             .ok_or_else(|| Error::internal("missing cluster root_pubkey"))?;
         let endpoint_addr = self.net.ensure_endpoint().await?.addr();
-        let aid = vault.admin_key_id.clone();
-        let (admin_seq, hlc_ts) = self
-            .db
-            .call(move |s| {
-                s.transaction(|tx| Ok((allocate_local_admin_seq(tx.conn, &aid)?, tx.tick_hlc()?)))
-            })
-            .await?;
+        let aid = admin_key_id.clone();
+        let (admin_seq, hlc_ts) = self.db.reserve_ticket(aid).await?;
 
         let ticket_id = generate_ticket_id()?;
         let ticket_secret = generate_random_32()?;
@@ -764,7 +598,7 @@ impl Cluster {
         let (cid, tid_clone, aid_clone, acl_clone, enroll_seed_clone) = (
             local.cluster_id.clone(),
             ticket_id.clone(),
-            vault.admin_key_id.clone(),
+            admin_key_id,
             acl.clone(),
             enroll_seed.clone(),
         );
@@ -856,10 +690,9 @@ impl Cluster {
             .net
             .collect_bootstrap_peer_infos(gov::MAX_GRANT_BOOTSTRAP_PEERS)
             .await;
-        let grant = self
-            .sign_and_commit_admin_event(
+        let event = self
+            .sign_admin_event(
                 passphrase,
-                |_, _| Ok(()),
                 GovAction::AdmitNode {
                     node_id: target_node_id,
                     node_pq_pubkey: target.node_pq_pubkey,
@@ -869,25 +702,11 @@ impl Cluster {
                     expires_at,
                     ticket_id: None,
                 },
-                move |tx, cid, event_id, _| {
-                    let issuer = identity::load_local_node(tx)?;
-                    if !gov::load_gov_node(tx, &proof_target)?
-                        .is_some_and(|n| n.is_active() && n.last_event_id == event_id)
-                    {
-                        return Err(Error::conflict("grant did not admit target"));
-                    }
-                    encode_offline_grant(&OfflineGrantWire {
-                        cluster_id: cid.to_owned(),
-                        root_pubkey: issuer
-                            .root_pubkey
-                            .clone()
-                            .ok_or_else(|| Error::conflict("missing cluster root"))?,
-                        issuer_peer: identity::self_peer_info(&issuer, &endpoint_addr),
-                        bootstrap_peers,
-                        gov_events: gov::admission_proof(tx, cid, &[tx.node_id, &proof_target])?,
-                    })
-                },
             )
+            .await?;
+        let grant = self
+            .db
+            .commit_offline_grant(event, proof_target, endpoint_addr, bootstrap_peers)
             .await?;
 
         Ok(IssuedGrantOutcome {
@@ -907,12 +726,11 @@ impl Cluster {
     ) -> Result<identity::JoinOutcome> {
         let trimmed = token.trim().to_owned();
         let local_policy = self.local.clone();
-        let (db, net, sync, join_gate, presence) = (
+        let (db, net, sync, join_gate) = (
             self.db.clone(),
             self.net.clone(),
             self.sync.clone(),
             self.join_gate.clone(),
-            self.presence.clone(),
         );
 
         self.workers
@@ -935,17 +753,7 @@ impl Cluster {
                             return Err(Error::bad("cannot join own node ticket"));
                         }
                         let cid_pre = ticket.cluster_id()?;
-                        let cid_check = cid_pre.clone();
-                        db.call(move |s| {
-                            let local = identity::load_local_node(&s.conn)?;
-                            if local.is_clustered() && local.cluster_id != cid_check && !force {
-                                return Err(Error::conflict(
-                                    "node already belongs to another cluster; pass force=true to switch clusters",
-                                ));
-                            }
-                            Ok(())
-                        })
-                        .await?;
+                        db.check_ticket_cluster(cid_pre.clone(), force).await?;
                         let (issuer_peer, bootstrap_peers, gov_events, occupied) =
                             net.request_ticket_admission(&ticket).await?;
                         (
@@ -974,39 +782,19 @@ impl Cluster {
                         ));
                     };
 
-                let gov_events = gov::verify_events(&db, &cid, &rpk, gov_events).await?;
+                let gov_events = verify_events(&db, &cid, &rpk, gov_events).await?;
                 let (cid_sw, rpk_sw) = (cid.clone(), rpk.clone());
-                let ceiling = local_policy.ceiling.clone();
                 let (changed, next_gen, outcome) = db
-                    .write(
-                        move |tx| {
-                            identity::apply_join_cluster(
-                                tx,
-                                cid,
-                                rpk,
-                                issuer_peer,
-                                &bootstrap_peers,
-                                gov_events,
-                                occupied.as_ref(),
-                                force,
-                                import_existing,
-                                &ceiling,
-                            )
-                        },
-                        move |s, (changed, next_gen, outcome)| {
-                            if changed {
-                                presence.clear_all_remote();
-                            }
-                            if !outcome.renamed.providers.is_empty() {
-                                s.publish_global("catalog.updated", serde_json::json!({}));
-                            }
-                            for r in &outcome.renamed.mcp_servers {
-                                s.publish_global("mcp.updated", serde_json::json!({ "id": r.id }));
-                            }
-                            s.publish_global("cluster.updated", serde_json::json!({}));
-                            Ok((changed, next_gen, outcome))
-                        },
-                    )
+                    .join_cluster(identity::JoinCluster {
+                        cluster_id: cid,
+                        root_pubkey: rpk,
+                        issuer_peer,
+                        bootstrap_peers,
+                        gov_events,
+                        occupied,
+                        force,
+                        import_existing,
+                    })
                     .await?;
                 if changed {
                     net.switch_membership(next_gen, cid_sw, Some(rpk_sw));
@@ -1036,39 +824,18 @@ impl Cluster {
         }
         let acl = custom_acl.unwrap_or_else(|| preset.default_acl());
         acl.validate()?;
-        let target_check = target_node_id.clone();
-        let outcome = self
-            .sign_and_commit_admin_event(
+        let event = self
+            .sign_admin_event(
                 passphrase,
-                move |conn, aid| {
-                    let target = load_gov_node(conn, &target_check)?.ok_or_else(|| {
-                        Error::new(
-                            axum::http::StatusCode::NOT_FOUND,
-                            "node not found in governance".into(),
-                        )
-                    })?;
-                    if target.revoked {
-                        return Err(Error::conflict("cannot update ACL of a revoked node"));
-                    }
-                    let is_other_admin = gov::list_gov_admins(conn)?.into_iter().any(|a| {
-                        !a.revoked && a.bound_node_id == target_check && a.admin_key_id != aid
-                    });
-                    if is_other_admin {
-                        return Err(Error::forbidden(
-                            "only the Root key can modify another Admin node",
-                        ));
-                    }
-                    Ok(())
-                },
                 GovAction::UpdateNodeAcl {
                     node_id: target_node_id,
                     preset,
                     acl,
                     expires_at,
                 },
-                |_, _, _, out| Ok(out),
             )
             .await?;
+        let outcome = self.db.commit_node_change(event, None).await?;
         self.apply_replay_disconnects(&outcome, None);
         Ok(())
     }
@@ -1085,34 +852,18 @@ impl Cluster {
         if target_node_id == self.local.node_id.as_str() {
             return Err(Error::bad("cannot revoke the local node with Admin key"));
         }
-        let target_check = target_node_id.clone();
-        let tid_db = target_node_id.clone();
-        self.sign_and_commit_admin_event(
-            passphrase,
-            move |conn, _| {
-                if load_gov_node(conn, &target_check)?.is_none() {
-                    return Err(Error::new(
-                        axum::http::StatusCode::NOT_FOUND,
-                        "node not found in governance".into(),
-                    ));
-                }
-                let is_admin_node = gov::list_gov_admins(conn)?
-                    .into_iter()
-                    .any(|a| !a.revoked && a.bound_node_id == target_check);
-                if is_admin_node {
-                    return Err(Error::forbidden(
-                        "only the Root key can revoke an Admin node",
-                    ));
-                }
-                Ok(())
-            },
-            GovAction::RevokeNode {
-                node_id: target_node_id.clone(),
-                reason,
-            },
-            move |tx, _, _, _| identity::purge_peer_local_records(tx, &tid_db),
-        )
-        .await?;
+        let event = self
+            .sign_admin_event(
+                passphrase,
+                GovAction::RevokeNode {
+                    node_id: target_node_id.clone(),
+                    reason,
+                },
+            )
+            .await?;
+        self.db
+            .commit_node_change(event, Some(target_node_id.clone()))
+            .await?;
         self.net.disconnect_peer(&target_node_id);
         Ok(())
     }
@@ -1125,7 +876,7 @@ impl Cluster {
         force: bool,
     ) -> Result<PreparedAdminOutcome> {
         validate_admin_passphrase(&passphrase)?;
-        let local = self.db.call(|s| identity::load_local_node(&s.conn)).await?;
+        let local = self.db.local_node().await?;
         let cluster_id = if local.is_clustered() {
             if let Some(ref cid) = target_cluster_id
                 && cid != &local.cluster_id
@@ -1154,27 +905,16 @@ impl Cluster {
                 .await
                 .map_err(|e| Error::internal(e.to_string()))??;
         let now = crate::utc::now_ms();
-        let (aid_db, cid_db, pk_db) = (admin_key_id.clone(), cluster_id.clone(), admin_pk.clone());
         self.db
-            .write(
-                move |tx| {
-                    if force {
-                        tx.execute("DELETE FROM local_admin_vault WHERE cluster_id=?1", [&cid_db])?;
-                    } else if tx.prepare_cached("SELECT 1 FROM local_admin_vault WHERE cluster_id=?")?.exists([&cid_db])? {
-                        return Err(Error::conflict("admin vault already exists for this cluster"));
-                    }
-                    tx.conn.execute(
-                        "INSERT INTO local_admin_vault(
-                            admin_key_id, cluster_id, alg, public_key, vault_envelope, next_admin_seq, created_at
-                         ) VALUES(?1,?2,?3,?4,?5,1,?6)",
-                        params![aid_db, cid_db, pk_db.alg as i64, pk_db.bytes, envelope, now],
-                    )?;
-                    Ok(())
+            .save_admin_vault(
+                LocalAdminVaultRecord {
+                    admin_key_id: admin_key_id.clone(),
+                    cluster_id: cluster_id.clone(),
+                    public_key: admin_pk.clone(),
+                    vault_envelope: envelope,
+                    created_at: now,
                 },
-                |s, ()| {
-                    s.publish_global("cluster.updated", serde_json::json!({}));
-                    Ok(())
-                },
+                force,
             )
             .await?;
 
@@ -1202,45 +942,21 @@ impl Cluster {
     ) -> Result<RootGrantAdminOutcome> {
         let req = decode_admin_request(&admin_request_str)?;
         let expires_at = positive_expires_at(expires_in_secs, "expires_in_secs")?;
-        let target_node_id = req.node_id.clone();
-        let already_active = self
-            .db
-            .call(move |s| {
-                Ok(load_gov_node(&s.conn, &target_node_id)?.is_some_and(|n| n.is_active()))
-            })
-            .await?;
-        let req_clone = req.clone();
+        let admin_key_id = req.admin_key_id.clone();
+        let bound_node_id = req.node_id.clone();
+        let already_active = self.db.gov_node_active(bound_node_id.clone()).await?;
         self.sign_and_commit_root_events(
             mnemonic,
-            2,
-            |_, _| Ok(()),
-            move |()| {
-                vec![
-                    GovAction::AdmitNode {
-                        node_id: req_clone.node_id.clone(),
-                        node_pq_pubkey: req_clone.node_pq_pubkey,
-                        iroh_endpoint_id: req_clone.iroh_endpoint_id,
-                        preset: AclPreset::Admin,
-                        acl: NodeAcl::full_member(),
-                        expires_at: None,
-                        ticket_id: None,
-                    },
-                    GovAction::GrantAdmin {
-                        admin_key_id: req_clone.admin_key_id,
-                        admin_pubkey: req_clone.admin_pubkey,
-                        bound_node_id: req_clone.node_id,
-                        label: req_clone.label,
-                        expires_at,
-                    },
-                ]
+            gov::RootChange::Grant {
+                request: req,
+                expires_at,
             },
-            None,
         )
         .await?;
 
         Ok(RootGrantAdminOutcome {
-            admin_key_id: req.admin_key_id,
-            bound_node_id: req.node_id,
+            admin_key_id,
+            bound_node_id,
             node_admitted: !already_active,
         })
     }
@@ -1256,61 +972,14 @@ impl Cluster {
         if !is_valid_admin_key_id(&admin_key_id) {
             return Err(Error::bad("invalid admin_key_id"));
         }
-        let aid_check = admin_key_id.clone();
-        let bound_node_id = self
-            .db
-            .call(move |s| {
-                let local = identity::load_local_node(&s.conn)?;
-                if !local.is_clustered() {
-                    return Err(Error::bad("node is not in a cluster"));
-                }
-                let admin = gov::list_gov_admins(&s.conn)?
-                    .into_iter()
-                    .find(|a| a.admin_key_id == aid_check)
-                    .ok_or_else(|| {
-                        Error::new(
-                            axum::http::StatusCode::NOT_FOUND,
-                            "admin_key_id not found in governance".into(),
-                        )
-                    })?;
-                Ok(admin.bound_node_id)
-            })
-            .await?;
-        let aid_prep = admin_key_id.clone();
-        let bound_clone = bound_node_id.clone();
-        let purge = also_revoke_node.then_some(bound_node_id);
         self.sign_and_commit_root_events(
             mnemonic,
-            if also_revoke_node { 2 } else { 1 },
-            move |conn, local| {
-                Ok(match valid_through_seq {
-                    Some(v) => v,
-                    None => {
-                        let known: i64 = conn.query_row(
-                            "SELECT coalesce(max(signer_seq), 0) FROM gov_events
-                             WHERE cluster_id=?1 AND signer_id=?2",
-                            params![&local.cluster_id, &aid_prep],
-                            |r| r.get(0),
-                        )?;
-                        known.max(0) as u64
-                    }
-                })
+            gov::RootChange::Revoke {
+                admin_key_id,
+                valid_through_seq,
+                reason,
+                also_revoke_node,
             },
-            move |resolved_vts| {
-                let mut actions = vec![GovAction::RevokeAdmin {
-                    admin_key_id,
-                    valid_through_seq: resolved_vts,
-                    reason: reason.clone(),
-                }];
-                if also_revoke_node {
-                    actions.push(GovAction::RootOverrideNode {
-                        node_id: bound_clone,
-                        state: RootNodeOverride::Revoke { reason },
-                    });
-                }
-                actions
-            },
-            purge,
         )
         .await?;
         Ok(())
@@ -1328,28 +997,12 @@ impl Cluster {
         if let RootNodeOverride::SetAcl { ref acl, .. } = state {
             acl.validate()?;
         }
-        let target_check = target_node_id.clone();
-        let purge =
-            matches!(state, RootNodeOverride::Revoke { .. }).then_some(target_node_id.clone());
         self.sign_and_commit_root_events(
             mnemonic,
-            1,
-            move |conn, _| {
-                if load_gov_node(conn, &target_check)?.is_none() {
-                    return Err(Error::new(
-                        axum::http::StatusCode::NOT_FOUND,
-                        "node not found in governance".into(),
-                    ));
-                }
-                Ok(())
+            gov::RootChange::Override {
+                node_id: target_node_id,
+                state,
             },
-            move |()| {
-                vec![GovAction::RootOverrideNode {
-                    node_id: target_node_id,
-                    state,
-                }]
-            },
-            purge,
         )
         .await?;
         Ok(())
@@ -1360,17 +1013,10 @@ impl Cluster {
         let net = self.net.clone();
         let sync = self.sync.clone();
         let join_gate = self.join_gate.clone();
-        let presence = self.presence.clone();
         self.workers
             .spawn(async move {
                 let _guard = join_gate.lock().await;
-                let (new_gen, updated) = db
-                    .write(identity::apply_leave, move |s, res| {
-                        presence.clear_all_remote();
-                        s.publish_global("cluster.updated", serde_json::json!({}));
-                        Ok(res)
-                    })
-                    .await?;
+                let (new_gen, updated) = db.leave_cluster().await?;
                 net.switch_membership(new_gen, String::new(), None);
                 sync.on_membership_switched();
                 Ok(updated)

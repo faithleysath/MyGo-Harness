@@ -11,7 +11,7 @@ use crate::{
             verify_tagged,
         },
         gov::{self, SignedGovEvent},
-        identity::{LocalNode, OccupiedNames, PeerInfo, load_local_node, self_peer_info},
+        identity::{OccupiedNames, PeerInfo, self_peer_info},
     },
 };
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -173,37 +173,18 @@ impl ClusterNet {
         let nid = peer_node_id.to_owned();
         let ep = remote_ep.to_owned();
         let generation = self.membership_gen();
-        let check_id = nid.clone();
-        let check_ep = ep.clone();
         let needs_proof = !proof.is_empty()
             && self
                 .db
-                .call(move |s| {
-                    Ok(gov::load_gov_node(&s.conn, &check_id)?
-                        .is_none_or(|n| !n.is_active() || n.iroh_endpoint_id != check_ep))
-                })
+                .needs_admission_proof(nid.clone(), ep.clone())
                 .await?;
         let verified = if needs_proof {
-            Some(gov::verify_events(&self.db, &cid, &rpk, proof).await?)
+            Some(crate::cluster::verify_events(&self.db, &cid, &rpk, proof).await?)
         } else {
             None
         };
         self.db
-            .call(move |s| {
-                crate::cluster::identity::assert_membership_gen(&s.conn, generation)?;
-                if let Some(batch) = verified {
-                    s.transaction(|tx| gov::insert_verified(tx, batch).map(|_| ()))?;
-                }
-                let node = gov::load_gov_node(&s.conn, &nid)?
-                    .ok_or_else(|| Error::bad("unknown cluster peer"))?;
-                if !node.is_active() {
-                    return Err(Error::forbidden("peer revoked or expired"));
-                }
-                if node.iroh_endpoint_id != ep {
-                    return Err(Error::bad("peer iroh_endpoint_id mismatch with governance"));
-                }
-                Ok(node)
-            })
+            .authenticate_member(generation, nid, ep, verified)
             .await
     }
 
@@ -212,8 +193,8 @@ impl ClusterNet {
         label: &'static [u8],
         transcript: [u8; 32],
     ) -> Result<TaggedSig> {
-        let key = self.db.node_key.clone();
-        crate::cluster::run_crypto(move || Ok(key.sign_transcript(label, &transcript)?)).await
+        let db = self.db.clone();
+        crate::cluster::run_crypto(move || db.sign_node_transcript(label, &transcript)).await
     }
 
     pub(super) async fn verify_transcript(
@@ -223,26 +204,6 @@ impl ClusterNet {
         sig: TaggedSig,
     ) -> Result<()> {
         crate::cluster::run_crypto(move || Ok(verify_tagged(&key, label, &transcript, &sig)?)).await
-    }
-
-    async fn load_local_with_proof(
-        &self,
-        require_active: bool,
-    ) -> Result<(LocalNode, Vec<SignedGovEvent>)> {
-        self.db
-            .call(move |s| {
-                let local = load_local_node(&s.conn)?;
-                if require_active
-                    && !gov::load_gov_node(&s.conn, &local.node_id)?
-                        .as_ref()
-                        .is_some_and(gov::GovNodeRecord::is_active)
-                {
-                    return Err(Error::forbidden("local node is not active in governance"));
-                }
-                let proof = gov::admission_proof(&s.conn, &local.cluster_id, &[&local.node_id])?;
-                Ok((local, proof))
-            })
-            .await
     }
 
     #[allow(
@@ -259,7 +220,7 @@ impl ClusterNet {
         srv_label: &'static [u8],
         cli_label: &'static [u8],
     ) -> Result<(PeerInfo, Option<String>)> {
-        let (local, proof) = self.load_local_with_proof(false).await?;
+        let (local, proof) = self.db.load_local_with_proof(false).await?;
         let self_info = self_peer_info(&local, &self.endpoint_addr());
         let observed_remote = conn_global_remote_addr(conn).map(|a| a.to_string());
         let client_nonce = *generate_random_32()?;
@@ -354,7 +315,7 @@ impl ClusterNet {
         srv_label: &'static [u8],
         cli_label: &'static [u8],
     ) -> Result<(PeerInfo, Option<String>)> {
-        let (local, self_proof) = self.load_local_with_proof(true).await?;
+        let (local, self_proof) = self.db.load_local_with_proof(true).await?;
         let remote_ep = conn.remote_id().to_string();
         let (mut send, mut recv) = conn
             .accept_bi()

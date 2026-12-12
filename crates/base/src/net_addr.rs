@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// RFC 6598 Shared Address Space (`100.64.0.0/10`), commonly used on carrier CGNAT WAN links.
-pub(crate) fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+pub fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 100 && (o[1] & 0xC0) == 64
 }

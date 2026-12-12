@@ -266,13 +266,27 @@ impl WriterStats {
 
 #[derive(Clone)]
 pub struct Db {
-    pub(crate) node_key: Arc<MlDsaKeyPair>,
+    node_key: Arc<MlDsaKeyPair>,
     tx: mpsc::Sender<Command>,
     db_path: Arc<PathBuf>,
     writer: Arc<WriterStats>,
 }
 
 impl Db {
+    pub(crate) fn sign_node_transcript(
+        &self,
+        label: &'static [u8],
+        transcript: &[u8; 32],
+    ) -> Result<mygo_trust::crypto::TaggedSig> {
+        match label {
+            b"mygo-auth-srv" | b"mygo-auth-cli" | b"mygo-cap-srv" | b"mygo-cap-cli"
+            | b"mygo-exec-srv" | b"mygo-exec-cli" | b"mygo-join-srv" | b"mygo-join-cli" => {
+                Ok(self.node_key.sign_transcript(label, transcript)?)
+            }
+            _ => Err(Error::bad("invalid handshake signature domain")),
+        }
+    }
+
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
@@ -338,6 +352,7 @@ impl Db {
         sync_tx: Arc<ClusterSignal>,
         presence: Arc<PresenceState>,
         ceiling: crate::cluster::gov::LocalCapCeiling,
+        default_node_name: fn() -> String,
     ) -> Result<Self> {
         let mut options = OpenOptions::new();
         options.create(true).write(true).truncate(false);
@@ -379,7 +394,7 @@ impl Db {
         } else {
             seed_id_clock(&tx)?;
         }
-        crate::cluster::identity::ensure_local_node(&tx)?;
+        crate::cluster::identity::ensure_local_node(&tx, default_node_name)?;
         let mut hlc = HlcClock::default();
         hlc.seed_from_db(&tx)?;
         let local = crate::cluster::identity::load_local_node(&tx)?;

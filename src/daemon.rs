@@ -399,6 +399,7 @@ async fn start_daemon_components(
             signal.clone(),
             presence.clone(),
             options.cap_ceiling.clone(),
+            cluster::default_node_name,
         )?;
         let client = make_client()?;
         let stopping = CancellationToken::new();

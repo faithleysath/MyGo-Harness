@@ -282,24 +282,4 @@ impl Db {
         self.call(move |s| vfs::list_snapshots(&s.conn, &path))
             .await
     }
-    pub(crate) async fn task_nodes(
-        &self,
-        online: Vec<String>,
-    ) -> crate::Result<Vec<serde_json::Value>> {
-        self.call(move |s| {
-            crate::cluster::identity::list_cluster_nodes(&s.conn, &s.ceiling, &online)
-        })
-        .await
-    }
-    pub(crate) async fn task_target(
-        &self,
-        target: String,
-    ) -> crate::Result<Result<crate::cluster::identity::ResolvedNode, (&'static str, String)>> {
-        self.call(move |s| {
-            Ok(crate::cluster::identity::resolve_node_target(
-                &s.conn, &target,
-            ))
-        })
-        .await
-    }
 }

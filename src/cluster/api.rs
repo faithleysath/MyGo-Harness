@@ -16,14 +16,14 @@ use crate::{
     cluster::{
         exec::PeerWorkload,
         gov::{
-            self, AclPreset, GovAdminRecord, GovNodeRecord, LocalCapCeiling, NodeAcl,
-            NodeIdentityExport, RootNodeOverride, encode_identity_export,
+            self, AclPreset, GovNodeRecord, LocalCapCeiling, NodeAcl, NodeIdentityExport,
+            RootNodeOverride, encode_identity_export,
         },
         identity::{
-            LocalNode, current_arch, current_os, encode_endpoint_addrs, list_peers,
-            load_local_node, update_self_meta,
+            ClusterSnapshot, LocalNode, SelfGovernanceSummary, current_arch, current_os,
+            encode_endpoint_addrs,
         },
-        sync::{SyncEngine, SyncSummary},
+        sync::SyncSummary,
     },
     id::BranchId,
 };
@@ -49,18 +49,6 @@ pub fn routes() -> Router<App> {
 
 fn no_store_json<T: Serialize>(status: StatusCode, body: T) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
-}
-
-struct SelfGovernanceSummary {
-    preset: AclPreset,
-    acl: NodeAcl,
-    expires_at: Option<i64>,
-    revoked: bool,
-    has_admin_vault: bool,
-    local_admin_key_id: Option<String>,
-    is_active_admin: bool,
-    missing_blobs: i64,
-    missing_bytes: i64,
 }
 
 fn build_self_node_status(
@@ -109,95 +97,17 @@ fn build_self_node_status(
     })
 }
 
-fn load_self_gov_summary(
-    conn: &rusqlite::Connection,
-    local: &LocalNode,
-    ceiling: &LocalCapCeiling,
-    admins: &[GovAdminRecord],
-    self_gov: Option<&GovNodeRecord>,
-) -> Result<SelfGovernanceSummary> {
-    let now_ms = crate::utc::now_ms();
-    let vault = if local.is_clustered() {
-        gov::load_local_admin_vault(conn, &local.cluster_id)?
-    } else {
-        None
-    };
-    let local_admin_key_id = vault.as_ref().map(|v| v.admin_key_id.clone());
-    let is_active_admin = local_admin_key_id.as_deref().is_some_and(|aid| {
-        admins.iter().any(|a| {
-            a.admin_key_id == aid && !a.revoked && a.expires_at.is_none_or(|exp| now_ms < exp)
-        })
-    });
-    let (preset, acl, expires_at, revoked) = if local.is_clustered() {
-        let (preset, expires_at, revoked) = self_gov
-            .map(|n| (n.preset, n.expires_at, n.revoked))
-            .unwrap_or((AclPreset::Custom, None, false));
-        (
-            preset,
-            gov::self_effective_acl(conn, ceiling)?,
-            expires_at,
-            revoked,
-        )
-    } else {
-        let preset = if ceiling.worker_mode {
-            AclPreset::Worker
-        } else {
-            AclPreset::Admin
-        };
-        (
-            preset,
-            ceiling.apply_to_self_acl(&NodeAcl::full_member()),
-            None,
-            false,
-        )
-    };
-    let visible = crate::delegation::current()?
-        .data_scopes
-        .intersect(&acl.data);
-    let (missing_blobs, missing_bytes) = SyncEngine::missing_blob_counts(conn, &visible)?;
-    Ok(SelfGovernanceSummary {
-        preset,
-        acl,
-        expires_at,
-        revoked,
-        has_admin_vault: vault.is_some(),
-        local_admin_key_id,
-        is_active_admin,
-        missing_blobs,
-        missing_bytes,
-    })
-}
-
 async fn load_cluster_status(app: &App) -> Result<Value> {
     let online_set: HashSet<String> = app.cluster.net.online_peer_ids().into_iter().collect();
-    let ceiling = app.cluster.local.ceiling.clone();
-    let (local, gov_rev, peers, gov_nodes, admins, self_gov_summary, hlc_drift_ms) = app
-        .db
-        .call(move |s| {
-            let local = load_local_node(&s.conn)?;
-            let gov_rev: i64 =
-                s.conn
-                    .query_row("SELECT gov_rev FROM local_node WHERE id=1", [], |r| {
-                        r.get(0)
-                    })?;
-            let peers = list_peers(&s.conn)?;
-            let gov_nodes = gov::list_gov_nodes(&s.conn)?;
-            let admins = gov::list_gov_admins(&s.conn)?;
-            let self_gov = gov_nodes.iter().find(|n| n.node_id == local.node_id);
-            let self_gov_summary =
-                load_self_gov_summary(&s.conn, &local, &ceiling, &admins, self_gov)?;
-            let drift = s.hlc_drift_ms();
-            Ok((
-                local,
-                gov_rev,
-                peers,
-                gov_nodes,
-                admins,
-                self_gov_summary,
-                drift,
-            ))
-        })
-        .await?;
+    let ClusterSnapshot {
+        local,
+        gov_rev,
+        peers,
+        gov_nodes,
+        admins,
+        self_gov_summary,
+        hlc_drift_ms,
+    } = app.db.cluster_snapshot().await?;
 
     let mode = if local.is_clustered() {
         "cluster"
@@ -391,31 +301,9 @@ async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Resu
     if eager_seed.is_some() {
         crate::delegation::current()?.require_local_admin()?;
     }
-    let ceiling = app.cluster.local.ceiling.clone();
     let (local, hlc_drift_ms, gov_summary) = app
         .db
-        .write(
-            move |tx| {
-                if let Some(enabled) = eager_seed {
-                    tx.execute("UPDATE local_node SET eager_seed=?1 WHERE id=1", [enabled])?;
-                }
-                if public_meta {
-                    update_self_meta(tx, body.name, body.description, body.domain)
-                } else {
-                    load_local_node(tx)
-                }
-            },
-            move |s, updated| {
-                if public_meta {
-                    s.sync_tx.notify_self_meta();
-                }
-                let admins = gov::list_gov_admins(&s.conn)?;
-                let self_gov = gov::load_gov_node(&s.conn, &updated.node_id)?;
-                let summary =
-                    load_self_gov_summary(&s.conn, &updated, &ceiling, &admins, self_gov.as_ref())?;
-                Ok((updated, s.hlc_drift_ms(), summary))
-            },
-        )
+        .patch_local_node(body.name, body.description, body.domain, eager_seed)
         .await?;
     if eager_seed.is_some() {
         app.cluster.sync.wake_eager_seed();
@@ -429,7 +317,7 @@ async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Resu
 }
 
 async fn get_identity(State(app): State<App>) -> Result<Json<Value>> {
-    let local = app.db.call(|s| load_local_node(&s.conn)).await?;
+    let local = app.db.local_node().await?;
     let export = NodeIdentityExport {
         node_id: local.node_id.clone(),
         node_pq_pubkey: local.node_pq_pubkey,
@@ -843,50 +731,7 @@ async fn proxy_node_api(
         _ => format!("/{clean_rest}"),
     };
 
-    let ceiling = app.cluster.local.ceiling.clone();
-    let target_id = node_id.clone();
-    let peer = app
-        .db
-        .call(move |s| {
-            let local = load_local_node(&s.conn)?;
-            if !local.is_clustered() {
-                return Err(Error::bad("this node is not in a cluster"));
-            }
-            if local.node_id == target_id {
-                return Err(Error::bad(
-                    "cannot proxy to the local node itself; call the local API directly",
-                ));
-            }
-            let Some(peer) = list_peers(&s.conn)?
-                .into_iter()
-                .find(|p| p.node_id == target_id)
-            else {
-                return Err(Error::new(StatusCode::NOT_FOUND, "node not found".into()));
-            };
-            let Some(target_gov) = gov::load_gov_node(&s.conn, &target_id)? else {
-                return Err(Error::forbidden(
-                    "target node is not admitted in cluster governance",
-                ));
-            };
-            if !target_gov.is_active() {
-                return Err(Error::forbidden("target node is revoked or expired"));
-            }
-            let self_acl = gov::self_effective_acl(&s.conn, &ceiling)?;
-            let eff = gov::effective_remote_capabilities(
-                &self_acl,
-                &target_gov.acl,
-                &local.node_id,
-                &target_id,
-                &LocalCapCeiling::default(),
-            );
-            if !eff.mygo_api {
-                return Err(Error::forbidden(
-                    "remote API ('mygo_api') is not permitted for this node by cluster ACL",
-                ));
-            }
-            Ok(peer)
-        })
-        .await?;
+    let peer = app.db.authorized_api_peer(node_id).await?;
 
     let (parts, body) = request.into_parts();
     let mut forwarded_headers = Map::new();

@@ -1,16 +1,15 @@
 use super::queries::next_gov_rev;
 use super::replay::replay_governance;
 use super::{ReplayOutcome, SignedGovEvent};
+use crate::cluster::EndpointId;
 use crate::{
     Error, Result,
     cluster::{
         crypto::{TaggedPubKey, derive_cluster_id, is_valid_cluster_id},
         ledger::hlc_wall_ms,
-        run_crypto,
     },
-    store::DbTx,
+    store::{Db, DbTx},
 };
-use iroh::EndpointId;
 use mygo_trust::gov::{ParsedEvent, verify_signatures};
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
@@ -22,45 +21,68 @@ pub struct VerifiedEvents {
     rows: Vec<ParsedEvent>,
 }
 
-pub async fn verify_events(
-    db: &crate::store::Db,
-    cluster_id: &str,
-    root: &TaggedPubKey,
-    events: Vec<SignedGovEvent>,
-) -> Result<VerifiedEvents> {
-    let cid = cluster_id.to_owned();
-    if !is_valid_cluster_id(&cid) || derive_cluster_id(root)? != cid {
-        return Err(Error::bad("cluster_id does not match root_pubkey"));
+// The root and parsed events travel together. Only verify() can release the
+// batch to a writer. The caller schedules parsing and signature work off-thread.
+pub(crate) struct Verification {
+    batch: VerifiedEvents,
+    root: TaggedPubKey,
+    admin_keys: HashMap<String, TaggedPubKey>,
+}
+
+impl Verification {
+    pub(crate) fn new(cluster_id: &str, root: &TaggedPubKey) -> Result<Self> {
+        if !is_valid_cluster_id(cluster_id) || derive_cluster_id(root)? != cluster_id {
+            return Err(Error::bad("cluster_id does not match root_pubkey"));
+        }
+        Ok(Self {
+            batch: VerifiedEvents {
+                cluster_id: cluster_id.to_owned(),
+                known: Vec::new(),
+                rows: Vec::new(),
+            },
+            root: root.clone(),
+            admin_keys: HashMap::new(),
+        })
     }
-    if events.is_empty() {
-        return Ok(VerifiedEvents {
-            cluster_id: cid,
-            known: Vec::new(),
-            rows: Vec::new(),
-        });
-    }
-    let root = root.clone();
-    let (cid, parsed) = run_crypto(move || -> Result<_> {
-        let mut parsed = Vec::with_capacity(events.len());
+
+    pub(crate) fn parse(mut self, events: Vec<SignedGovEvent>) -> Result<Self> {
+        self.batch.rows.reserve(events.len());
         for event in events {
-            parsed.push(ParsedEvent::parse::<EndpointId, _>(
+            self.batch.rows.push(ParsedEvent::parse::<EndpointId, _>(
                 event,
-                &cid,
+                &self.batch.cluster_id,
                 hlc_wall_ms,
             )?);
         }
-        Ok((cid, parsed))
-    })
-    .await?;
+        Ok(self)
+    }
 
-    let (mut batch, admin_keys) = db
-        .call(move |s| {
-            let mut batch = VerifiedEvents {
-                cluster_id: cid,
-                known: Vec::new(),
-                rows: Vec::new(),
-            };
-            let mut keys = HashMap::new();
+    pub(crate) fn has_new_events(&self) -> bool {
+        !self.batch.rows.is_empty()
+    }
+
+    pub(crate) fn verify(mut self) -> Result<VerifiedEvents> {
+        if self.has_new_events() {
+            verify_signatures(
+                &self.batch.cluster_id,
+                &self.root,
+                &mut self.batch.rows,
+                self.admin_keys,
+            )?;
+        }
+        Ok(self.batch)
+    }
+}
+
+impl Db {
+    pub(crate) async fn lookup_gov_signers(
+        &self,
+        mut verification: Verification,
+    ) -> Result<Verification> {
+        self.call(move |s| {
+            let batch = &mut verification.batch;
+            let parsed = std::mem::take(&mut batch.rows);
+            let keys = &mut verification.admin_keys;
             let mut existing = s
                 .conn
                 .prepare_cached("SELECT 1 FROM gov_events WHERE event_id=? AND cluster_id=?")?;
@@ -90,17 +112,10 @@ pub async fn verify_events(
                 }
                 batch.rows.push(row);
             }
-            Ok((batch, keys))
+            Ok(verification)
         })
-        .await?;
-    if batch.rows.is_empty() {
-        return Ok(batch);
+        .await
     }
-    run_crypto(move || {
-        verify_signatures(&batch.cluster_id, &root, &mut batch.rows, admin_keys)?;
-        Ok(batch)
-    })
-    .await
 }
 
 pub fn insert_verified(tx: &mut DbTx<'_>, batch: VerifiedEvents) -> Result<(usize, ReplayOutcome)> {

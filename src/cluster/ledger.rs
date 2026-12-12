@@ -32,9 +32,11 @@ macro_rules! model_wire_sql {
 mod catalog;
 mod context;
 mod hlc;
+mod signal;
+pub(crate) use signal::ClusterSignal;
 mod wire;
 
-pub use catalog::*;
-pub use context::*;
-pub use hlc::*;
+pub(crate) use catalog::*;
+pub(crate) use context::*;
+pub(crate) use hlc::*;
 pub use wire::*;

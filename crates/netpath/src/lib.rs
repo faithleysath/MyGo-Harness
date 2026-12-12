@@ -1,5 +1,5 @@
 pub mod dns;
-mod net_addr;
+use mygo_base::net_addr;
 pub mod portmap;
 pub mod punch;
 pub mod relay;

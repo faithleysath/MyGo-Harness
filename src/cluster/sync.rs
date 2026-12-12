@@ -20,8 +20,7 @@ use crate::{
         gov::{self, GovDelta},
         identity::{
             MAX_PEX_PEERS, PeerInfo, assert_membership_gen, list_peers, load_local_node,
-            purge_peer_local_records, sample_peers_for_pex, self_peer_info, upsert_peer_if_gen,
-            upsert_peer_if_gen_with_live,
+            sample_peers_for_pex, self_peer_info, upsert_peer_if_gen, upsert_peer_if_gen_with_live,
         },
         ledger::McpServerWire,
         net::{
@@ -847,22 +846,9 @@ impl SyncEngine {
                 peer_db_epoch,
                 since_gov_rev,
             } => {
-                let peer = from_peer.to_owned();
                 let delta = self
                     .db
-                    .call(move |s| {
-                        let local = load_local_node(&s.conn)?;
-                        if local.membership_gen != conn_gen {
-                            return Err(Error::conflict("membership changed"));
-                        }
-                        active_peer(&s.conn, &peer)?;
-                        let rev = if peer_db_epoch == local.db_epoch {
-                            since_gov_rev.max(0)
-                        } else {
-                            0
-                        };
-                        gov::read_gov_delta(&s.conn, rev)
-                    })
+                    .governance_delta(from_peer.to_owned(), conn_gen, peer_db_epoch, since_gov_rev)
                     .await?;
                 Ok((RpcResp::GovDelta(delta), None))
             }
@@ -1244,22 +1230,9 @@ impl SyncEngine {
             if self.net.membership_gen() != expected_mgen {
                 break;
             }
-            let pid = peer_id.to_owned();
             let (stored_epoch, since_rev) = self
                 .db
-                .call(move |s| {
-                    assert_membership_gen(&s.conn, expected_mgen)?;
-                    active_peer(&s.conn, &pid)?;
-                    let row: Option<(String, i64)> = s
-                        .conn
-                        .prepare_cached(
-                            "SELECT remote_db_epoch, last_remote_gov_rev
-                             FROM peer_gov_cursors WHERE peer_node_id=?1",
-                        )?
-                        .query_row([&pid], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?;
-                    Ok(row.unwrap_or_else(|| (String::new(), 0)))
-                })
+                .governance_cursor(peer_id.to_owned(), expected_mgen)
                 .await?;
             let (resp, body) = self
                 .rpc(
@@ -1287,33 +1260,17 @@ impl SyncEngine {
                 break;
             }
             let root = root.ok_or_else(|| Error::conflict("missing cluster root"))?;
-            let verified = gov::verify_events(&self.db, &cid, &root, delta.events).await?;
-            let pid_w = peer_id.to_owned();
+            let verified = super::verify_events(&self.db, &cid, &root, delta.events).await?;
             let (inserted, outcome) = self
                 .db
-                .call(move |s| {
-                    s.transaction_silent(|tx| {
-                        assert_membership_gen(tx, expected_mgen)?;
-                        active_peer(tx, &pid_w)?;
-                        let (inserted,outcome) = gov::insert_verified(tx,verified)?;
-                        for revoked in &outcome.newly_revoked_peers {
-                            let _ = purge_peer_local_records(tx, revoked);
-                        }
-                        if !delta.db_epoch.is_empty() {
-                            tx.prepare_cached(
-                                "INSERT INTO peer_gov_cursors(peer_node_id, remote_db_epoch, last_remote_gov_rev)
-                                 VALUES(?1, ?2, ?3)
-                                 ON CONFLICT(peer_node_id) DO UPDATE SET
-                                   remote_db_epoch=excluded.remote_db_epoch,
-                                   last_remote_gov_rev=excluded.last_remote_gov_rev",
-                            )?
-                            .execute(params![pid_w, delta.db_epoch, delta.next_gov_rev])?;
-                        }
-                        Ok((inserted, outcome))
-                    })
-                })
+                .merge_governance(
+                    peer_id.to_owned(),
+                    expected_mgen,
+                    verified,
+                    delta.db_epoch,
+                    delta.next_gov_rev,
+                )
                 .await?;
-
             total_inserted += inserted;
             if inserted > 0 {
                 self.streams.publish_global("cluster.updated", json!({}));

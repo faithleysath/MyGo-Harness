@@ -18,10 +18,7 @@ use crate::{
             self, BootstrapPeer, GovAction, MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER,
             MAX_TICKET_BOOTSTRAP_PEERS, SignedGovEvent, TicketWire, sign_gov_event_ticket,
         },
-        identity::{
-            LocalNode, OccupiedNames, PeerInfo, collect_occupied_names, list_peers,
-            load_local_node, self_peer_info, upsert_peer_if_gen_with_live,
-        },
+        identity::{LocalNode, OccupiedNames, PeerInfo, self_peer_info},
     },
 };
 use iroh::{
@@ -136,27 +133,16 @@ impl ClusterNet {
         let local_only = self.config.local_only;
         let Ok(rows) = self
             .db
-            .call(move |s| {
-                let peers = list_peers(&s.conn)?;
-                let mut out = Vec::new();
-                for p in peers {
-                    if let Some(&(live_global, live_direct, rtt_ms)) =
-                        online_snapshot.get(&p.node_id)
-                    {
-                        let allow_relay = gov::load_gov_node(&s.conn, &p.node_id)?
-                            .is_some_and(|g| g.is_active() && g.acl.allow_relay);
-                        out.push((p, allow_relay, live_global, live_direct, rtt_ms));
-                    }
-                }
-                Ok(out)
-            })
+            .bootstrap_candidates(online_snapshot.keys().cloned().collect())
             .await
         else {
             return Vec::new();
         };
-
         let mut ranked: Vec<(u8, f64, PeerInfo)> = Vec::new();
-        for (mut p, allow_relay, live_global, live_direct, rtt_ms) in rows {
+        for (mut p, allow_relay) in rows {
+            let Some(&(live_global, live_direct, rtt_ms)) = online_snapshot.get(&p.node_id) else {
+                continue;
+            };
             let live_addr = if local_only { live_direct } else { live_global };
             let compact = Self::compact_addrs_for_ticket(&p.addrs, live_addr, false, local_only);
             let has_direct_reach = !p.domain.is_empty() || !compact.is_empty();
@@ -232,7 +218,7 @@ impl ClusterNet {
             last_seen_at: 0,
         };
         let endpoint = self.ensure_endpoint().await?;
-        let local = self.db.call(|s| load_local_node(&s.conn)).await?;
+        let local = self.db.local_node().await?;
         let self_info = self_peer_info(&local, &self.endpoint_addr());
 
         // 1. Try dialing the ticket issuer directly first (shorter timeout when bootstrap relays exist).
@@ -670,12 +656,7 @@ impl ClusterNet {
             reject_proxy(send, "invalid join proxy target").await;
             return;
         }
-        let ceiling = self.local.ceiling.clone();
-        let allow_relay = self
-            .db
-            .call(move |s| Ok(gov::self_effective_acl(&s.conn, &ceiling)?.allow_relay))
-            .await
-            .unwrap_or(false);
+        let allow_relay = self.db.local_relay_allowed().await.unwrap_or(false);
         if !allow_relay {
             reject_proxy(send, "relay disabled on bootstrap node").await;
             return;
@@ -862,7 +843,7 @@ impl ClusterNet {
             .await;
         };
 
-        let local = match self.db.call(|s| load_local_node(&s.conn)).await {
+        let local = match self.db.local_node().await {
             Ok(l) => l,
             Err(_) => return reject(send, "internal error loading local node").await,
         };
@@ -958,18 +939,10 @@ impl ClusterNet {
         self.record_observed_addr(observed_self.as_deref()).await;
         let cid_for_db = cluster_id.clone();
         let acl = ticket.acl.clone();
-        let target = client_node_id.clone();
+        let target = client_node_id;
         let cid = cluster_id.clone();
         let admission = async {
-            let hlc_ts = self
-                .db
-                .call(move |s| {
-                    s.transaction(|tx| {
-                        crate::cluster::identity::assert_membership_gen(tx, mgen)?;
-                        tx.tick_hlc()
-                    })
-                })
-                .await?;
+            let hlc_ts = self.db.ticket_admission_hlc(mgen).await?;
             let admit_ev = crate::cluster::run_crypto(move || {
                 let enroll_kp = MlDsaKeyPair::from_seed(&ticket.enroll_seed)?;
                 Ok(sign_gov_event_ticket(
@@ -992,49 +965,23 @@ impl ClusterNet {
             .await?;
             let event_id = admit_ev.event_id.clone();
             let verified =
-                gov::verify_events(&self.db, &cluster_id, &root_pk, vec![admit_ev]).await?;
+                crate::cluster::verify_events(&self.db, &cluster_id, &root_pk, vec![admit_ev])
+                    .await?;
             let bootstrap_peers = self
                 .collect_bootstrap_peer_infos(MAX_GRANT_BOOTSTRAP_PEERS)
                 .await;
-            let ceiling = self.local.ceiling.clone();
             self.db
-                .call(move |s| {
-                    s.transaction(|tx| {
-                        let cur = load_local_node(tx.conn)?;
-                        if cur.membership_gen != mgen || cur.cluster_id != cid_for_db {
-                            return Err(Error::conflict("membership changed during admission"));
-                        }
-                        gov::insert_verified(tx, verified)?;
-                        let member = gov::load_gov_node(tx, &client_node_id)?
-                            .filter(|n| {
-                                n.is_active()
-                                    && n.last_event_id == event_id
-                                    && n.iroh_endpoint_id == remote_peer.iroh_endpoint_id
-                            })
-                            .ok_or_else(|| Error::forbidden("ticket did not admit this peer"))?;
-                        let recipient = member.acl.data.intersect(&acl.data);
-                        let issuer = gov::self_effective_acl(tx, &ceiling)?.data;
-                        let occupied = collect_occupied_names(
-                            tx.conn,
-                            &remote_peer.node_id,
-                            recipient.catalog_read && issuer.catalog_read && issuer.catalog_write,
-                            recipient.secrets_read && issuer.secrets_read && issuer.secrets_write,
-                        )?;
-                        let now = crate::utc::now_ms();
-                        upsert_peer_if_gen_with_live(
-                            tx,
-                            &cur.node_id,
-                            &remote_peer,
-                            now,
-                            true,
-                            live_direct,
-                            mgen,
-                        )?;
-                        let gov_events = gov::admission_proof(
-                            tx,
-                            &cid_for_db,
-                            &[&cur.node_id, &client_node_id],
-                        )?;
+                .admit_ticket(
+                    gov::TicketAdmission {
+                        generation: mgen,
+                        cluster_id: cid_for_db,
+                        event_id,
+                        verified,
+                        peer: remote_peer,
+                        live_direct,
+                        scopes: acl.data,
+                    },
+                    move |gov_events, occupied| {
                         let reply = AuthMsg::JoinAdmission {
                             ok: true,
                             reason: None,
@@ -1047,8 +994,8 @@ impl ClusterNet {
                             return Err(Error::conflict("admission reply exceeds frame budget"));
                         }
                         Ok(frame)
-                    })
-                })
+                    },
+                )
                 .await
         }
         .await;

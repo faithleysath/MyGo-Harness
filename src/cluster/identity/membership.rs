@@ -7,9 +7,9 @@ use crate::{
     Error, Result,
     cluster::{
         crypto::TaggedPubKey,
-        gov::{self, DataScopes, LocalAdminVaultRecord, LocalCapCeiling, VerifiedEvents},
+        gov::{self, DataScopes, LocalAdminVaultRecord, VerifiedEvents},
     },
-    store::DbTx,
+    store::{Db, DbTx},
 };
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
@@ -276,14 +276,14 @@ fn set_record_publication(
     crate::cluster::records::initialize(tx, &shared)
 }
 
-pub fn apply_init_cluster(
+fn apply_init_cluster(
     tx: &mut DbTx<'_>,
-    cluster_id: String,
-    root_pubkey: TaggedPubKey,
+    root_pubkey: &TaggedPubKey,
     admin_vault: LocalAdminVaultRecord,
     genesis_events: VerifiedEvents,
     import_existing: bool,
 ) -> Result<i64> {
+    let cluster_id = &admin_vault.cluster_id;
     let local = load_local_node(tx.conn)?;
     if local.is_clustered() {
         return Err(Error::conflict(
@@ -304,20 +304,7 @@ pub fn apply_init_cluster(
             next_gen,
         ],
     )?;
-    tx.conn.execute(
-        "INSERT INTO local_admin_vault(
-            admin_key_id, cluster_id, alg, public_key, vault_envelope, next_admin_seq, created_at
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            admin_vault.admin_key_id,
-            admin_vault.cluster_id,
-            admin_vault.public_key.alg as i64,
-            admin_vault.public_key.bytes,
-            admin_vault.vault_envelope,
-            admin_vault.next_admin_seq as i64,
-            admin_vault.created_at,
-        ],
-    )?;
+    admin_vault.insert(tx)?;
     gov::insert_verified(tx, genesis_events)?;
     let self_gov = gov::load_gov_node(tx.conn, &local.node_id)?
         .filter(|n| n.is_active())
@@ -336,22 +323,18 @@ pub fn apply_init_cluster(
     Ok(next_gen)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "atomic cluster join transaction writing identity, root trust, and initial governance state"
-)]
-pub fn apply_join_cluster(
-    tx: &mut DbTx<'_>,
-    cluster_id: String,
-    root_pubkey: TaggedPubKey,
-    issuer_peer: PeerInfo,
-    bootstrap_peers: &[PeerInfo],
-    gov_events: VerifiedEvents,
-    occupied: Option<&OccupiedNames>,
-    force: bool,
-    import_existing: bool,
-    ceiling: &LocalCapCeiling,
-) -> Result<(bool, i64, JoinOutcome)> {
+fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(bool, i64, JoinOutcome)> {
+    let JoinCluster {
+        cluster_id,
+        root_pubkey,
+        issuer_peer,
+        bootstrap_peers,
+        gov_events,
+        occupied,
+        force,
+        import_existing,
+    } = join;
+    let ceiling = tx.ceiling;
     let mut local = load_local_node(tx.conn)?;
     let cluster_changed =
         local.cluster_id != cluster_id || local.root_pubkey.as_ref() != Some(&root_pubkey);
@@ -408,14 +391,14 @@ pub fn apply_join_cluster(
         let effective = ceiling.apply_to_self_acl(&self_gov.acl).data;
         let renamed = if let Some(occ) = occupied {
             let scoped = OccupiedNames {
-                nodes: occ.nodes.clone(),
+                nodes: occ.nodes,
                 providers: if effective.catalog_read {
-                    occ.providers.clone()
+                    occ.providers
                 } else {
                     Vec::new()
                 },
                 mcp_servers: if effective.secrets_read {
-                    occ.mcp_servers.clone()
+                    occ.mcp_servers
                 } else {
                     Vec::new()
                 },
@@ -437,7 +420,7 @@ pub fn apply_join_cluster(
 
     let now = crate::utc::now_ms();
     upsert_peer(tx, &local.node_id, &issuer_peer, now, true)?;
-    for bp in bootstrap_peers {
+    for bp in &bootstrap_peers {
         if bp.node_id != local.node_id
             && bp.node_id != issuer_peer.node_id
             && validate_peer_fields(bp).is_ok()
@@ -461,7 +444,7 @@ pub fn apply_join_cluster(
     ))
 }
 
-pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
+fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
     let local = load_local_node(tx.conn)?;
     let next_gen = local.membership_gen + 1;
     clear_cluster_state_tables(tx)?;
@@ -478,4 +461,101 @@ pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
     tx.stage_peers_changed();
     let updated = load_local_node(tx.conn)?;
     Ok((next_gen, updated))
+}
+
+pub(crate) struct JoinCluster {
+    pub(crate) cluster_id: String,
+    pub(crate) root_pubkey: TaggedPubKey,
+    pub(crate) issuer_peer: PeerInfo,
+    pub(crate) bootstrap_peers: Vec<PeerInfo>,
+    pub(crate) gov_events: VerifiedEvents,
+    pub(crate) occupied: Option<OccupiedNames>,
+    pub(crate) force: bool,
+    pub(crate) import_existing: bool,
+}
+
+impl Db {
+    pub(crate) async fn prepare_genesis(&self) -> Result<(LocalNode, String, String, String)> {
+        self.call(|s| {
+            let local = load_local_node(&s.conn)?;
+            if local.is_clustered() {
+                return Err(Error::conflict(
+                    "node already belongs to a cluster; leave the current cluster first",
+                ));
+            }
+            s.transaction(|tx| {
+                let t1 = tx.tick_hlc()?;
+                let t2 = tx.tick_hlc()?;
+                let t3 = tx.tick_hlc()?;
+                Ok((local, t1, t2, t3))
+            })
+        })
+        .await
+    }
+
+    // Creation installs transport membership before the next queued job can run.
+    pub(crate) async fn commit_genesis(
+        &self,
+        vault: LocalAdminVaultRecord,
+        root: TaggedPubKey,
+        events: VerifiedEvents,
+        import_existing: bool,
+        activate: impl FnOnce(i64, TaggedPubKey) + Send + 'static,
+    ) -> Result<()> {
+        self.write(
+            move |tx| {
+                let generation = apply_init_cluster(tx, &root, vault, events, import_existing)?;
+                Ok((generation, root))
+            },
+            move |s, (generation, root)| {
+                activate(generation, root);
+                s.presence.clear_all_remote();
+                s.publish_global("cluster.updated", serde_json::json!({}));
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn check_ticket_cluster(&self, cid_check: String, force: bool) -> Result<()> {
+        self.call(move |s| {
+            let local = load_local_node(&s.conn)?;
+            if local.is_clustered() && local.cluster_id != cid_check && !force {
+                return Err(Error::conflict(
+                    "node already belongs to another cluster; pass force=true to switch clusters",
+                ));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn join_cluster(&self, join: JoinCluster) -> Result<(bool, i64, JoinOutcome)> {
+        self.write(
+            move |tx| apply_join_cluster(tx, join),
+            move |s, (changed, next_gen, outcome)| {
+                if changed {
+                    s.presence.clear_all_remote();
+                }
+                if !outcome.renamed.providers.is_empty() {
+                    s.publish_global("catalog.updated", serde_json::json!({}));
+                }
+                for r in &outcome.renamed.mcp_servers {
+                    s.publish_global("mcp.updated", serde_json::json!({ "id": r.id }));
+                }
+                s.publish_global("cluster.updated", serde_json::json!({}));
+                Ok((changed, next_gen, outcome))
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn leave_cluster(&self) -> Result<(i64, LocalNode)> {
+        self.write(apply_leave, move |s, res| {
+            s.presence.clear_all_remote();
+            s.publish_global("cluster.updated", serde_json::json!({}));
+            Ok(res)
+        })
+        .await
+    }
 }

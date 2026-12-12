@@ -231,14 +231,13 @@ impl Drop for DialGuard {
 impl ClusterNet {
     pub fn new(
         db: Db,
-        (local, policy): (LocalNode, Arc<crate::cluster::LocalNodePolicy>),
+        (local, secret_key, policy): (LocalNode, SecretKey, Arc<crate::cluster::LocalNodePolicy>),
         config: crate::cluster::ClusterConfig,
         signal: Arc<ClusterSignal>,
         presence: Arc<PresenceState>,
         stopping: CancellationToken,
     ) -> Arc<Self> {
         let gen_cancel = stopping.child_token();
-        let secret_key = local.iroh_secret_key_obj();
         let local_iroh_id = secret_key.public().to_string();
         let relay_hub = PeerRelayHub::new(secret_key.public());
         let punch_hub = Nat4DirectHub::new();

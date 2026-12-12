@@ -1,16 +1,18 @@
+mod status;
+pub(crate) use status::{ClusterSnapshot, SelfGovernanceSummary};
 mod peers;
-pub use peers::{
-    ResolvedNode, count_peers, get_peer, is_peer_active_in_gov, list_cluster_nodes, list_peers,
+pub(crate) use peers::{
+    ResolvedNode, count_peers, get_peer, is_peer_active_in_gov, list_peers,
     purge_peer_local_records, resolve_node_target, sample_peers_for_pex, upsert_peer_if_gen,
     upsert_peer_if_gen_with_live,
 };
 mod membership;
-pub use membership::{apply_init_cluster, apply_join_cluster, apply_leave, collect_occupied_names};
+pub(crate) use membership::{JoinCluster, collect_occupied_names};
 
-use std::{collections::HashSet, fs, net::SocketAddr};
+use std::{collections::HashSet, net::SocketAddr};
 
-use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
-use mygo_netpath::is_global_ip;
+use super::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+use mygo_base::net_addr::is_global_ip;
 use mygo_trust::identity::MAX_ADDRS_PER_PEER;
 pub use mygo_trust::identity::{
     PeerInfo, validate_node_description, validate_node_domain, validate_node_name,
@@ -79,7 +81,6 @@ pub struct JoinOutcome {
 
 #[derive(Clone)]
 pub struct LocalNode {
-    iroh_secret_key: [u8; 32],
     pub iroh_endpoint_id: String,
     pub node_pq_pubkey: TaggedPubKey,
     pub node_id: String,
@@ -99,10 +100,6 @@ impl LocalNode {
     pub fn is_clustered(&self) -> bool {
         !self.cluster_id.is_empty() && self.root_pubkey.is_some()
     }
-
-    pub fn iroh_secret_key_obj(&self) -> SecretKey {
-        SecretKey::from_bytes(&self.iroh_secret_key)
-    }
 }
 
 pub fn current_os() -> &'static str {
@@ -113,31 +110,16 @@ pub fn current_arch() -> &'static str {
     std::env::consts::ARCH
 }
 
-fn default_node_name() -> String {
-    let raw = std::env::var("MYGO_NODE_NAME")
-        .ok()
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .or_else(|| std::env::var("COMPUTERNAME").ok())
-        .or_else(|| fs::read_to_string("/etc/hostname").ok())
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .and_then(|out| String::from_utf8(out.stdout).ok())
-        });
-    raw.map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && !s.contains('\0') && s.len() <= 128)
-        .unwrap_or_else(|| "mygo-node".to_owned())
-}
-
 pub fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
     Ok(mygo_trust::identity::validate_peer_fields::<EndpointId>(
         peer,
     )?)
 }
 
-pub fn ensure_local_node(conn: &Connection) -> Result<()> {
+pub(crate) fn ensure_local_node(
+    conn: &Connection,
+    default_node_name: fn() -> String,
+) -> Result<()> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM local_node WHERE id=1)",
         [],
@@ -181,7 +163,46 @@ pub fn ensure_local_node(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
+// Only endpoint startup receives an opaque transport key. Status, proofs and
+// membership changes never carry the transport seed in a LocalNode snapshot.
+impl crate::store::Db {
+    pub(crate) async fn local_transport_identity(&self) -> Result<(LocalNode, SecretKey)> {
+        self.call(|s| {
+            let (local, seed) = load_identity(&s.conn)?;
+            Ok((local, SecretKey::from_bytes(&seed)))
+        })
+        .await
+    }
+
+    pub(crate) async fn bootstrap_candidates(
+        &self,
+        online: HashSet<String>,
+    ) -> Result<Vec<(PeerInfo, bool)>> {
+        self.call(move |s| {
+            let mut candidates = Vec::new();
+            for peer in list_peers(&s.conn)? {
+                if online.contains(&peer.node_id) {
+                    let allow_relay = crate::cluster::gov::load_gov_node(&s.conn, &peer.node_id)?
+                        .is_some_and(|g| g.is_active() && g.acl.allow_relay);
+                    candidates.push((peer, allow_relay));
+                }
+            }
+            Ok(candidates)
+        })
+        .await
+    }
+
+    pub(crate) async fn local_relay_allowed(&self) -> Result<bool> {
+        self.call(|s| Ok(crate::cluster::gov::self_effective_acl(&s.conn, &s.ceiling)?.allow_relay))
+            .await
+    }
+}
+
+pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
+    load_identity(conn).map(|(local, _)| local)
+}
+
+fn load_identity(conn: &Connection) -> Result<(LocalNode, zeroize::Zeroizing<[u8; 32]>)> {
     conn.query_row(
         "SELECT iroh_secret_key, iroh_endpoint_id, node_pq_alg, node_pq_pubkey,
                 node_id, cluster_id, root_pubkey_alg, root_pubkey,
@@ -189,14 +210,7 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
          FROM local_node WHERE id=1",
         [],
         |r| {
-            let isk: Vec<u8> = r.get(0)?;
-            let iroh_secret_key: [u8; 32] = isk.try_into().map_err(|_| {
-                rusqlite::Error::InvalidColumnType(
-                    0,
-                    "iroh_secret_key".into(),
-                    rusqlite::types::Type::Blob,
-                )
-            })?;
+            let seed = zeroize::Zeroizing::new(r.get::<_, [u8; 32]>(0)?);
             let node_pq_alg: i64 = r.get(2)?;
             let node_pq_pubkey = TaggedPubKey {
                 alg: node_pq_alg as u8,
@@ -226,8 +240,7 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                 .filter(|sa| sa.port() > 0 && is_global_ip(sa.ip()))
                 .take(MAX_LOCAL_PUBLIC_ADDRS)
                 .collect();
-            Ok(LocalNode {
-                iroh_secret_key,
+            let local = LocalNode {
                 iroh_endpoint_id: r.get(1)?,
                 node_pq_pubkey,
                 node_id: r.get(4)?,
@@ -241,13 +254,14 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                 meta_seq: r.get(13)?,
                 membership_gen: r.get(14)?,
                 eager_seed: r.get(15)?,
-            })
+            };
+            Ok((local, seed))
         },
     )
     .map_err(Into::into)
 }
 
-pub fn update_self_meta(
+fn update_self_meta(
     conn: &Connection,
     name: Option<String>,
     description: Option<String>,
@@ -273,7 +287,7 @@ pub fn update_self_meta(
     load_local_node(conn)
 }
 
-pub fn save_local_public_addrs(conn: &Connection, addrs: &[SocketAddr]) -> Result<bool> {
+pub(crate) fn save_local_public_addrs(conn: &Connection, addrs: &[SocketAddr]) -> Result<bool> {
     let mut normalized: Vec<SocketAddr> = addrs
         .iter()
         .copied()
@@ -430,7 +444,7 @@ pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
     }
 }
 
-pub fn assert_membership_gen(conn: &Connection, expected_gen: i64) -> Result<()> {
+pub(crate) fn assert_membership_gen(conn: &Connection, expected_gen: i64) -> Result<()> {
     let current_gen: i64 = conn.query_row(
         "SELECT membership_gen FROM local_node WHERE id=1",
         [],
