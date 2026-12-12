@@ -1,11 +1,21 @@
-use super::*;
-use crate::{
-    cluster::proofs::{self, Proof},
-    id::{InboxId, MessageId, ModelId},
-    store::DbTx,
+use super::{
+    index::{Access, Scope},
+    mcp_state::catalog_scopes,
+    state::MAX_CHUNK_BYTES,
 };
-use rusqlite::Connection;
-use serde_json::Value;
+use crate::{
+    Error, Result,
+    cluster::{
+        gov,
+        identity::assert_membership_gen,
+        proofs::{self, Proof},
+    },
+    id::{BranchId, InboxId, MessageId, ModelId},
+    store::{Db, DbTx},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +38,7 @@ pub(super) struct BranchRecord {
     deleted_ts: String,
 }
 impl BranchRecord {
-    pub fn apply(self, tx: &mut DbTx<'_>) -> Result<bool> {
+    pub(super) fn apply(self, tx: &mut DbTx<'_>) -> Result<bool> {
         if self.title.len() > 4096
             || self.last_error.len() > 16384
             || !matches!(self.deleted, 0 | 1)
@@ -65,9 +75,9 @@ impl BranchRecord {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageRecord {
-    pub id: MessageId,
+    pub(super) id: MessageId,
     parent_id: Option<MessageId>,
-    pub(super) depth: i64,
+    depth: i64,
     branch_origin_id: BranchId,
     kind: String,
     turn_id: Option<MessageId>,
@@ -75,19 +85,68 @@ pub(super) struct MessageRecord {
     inbox_id: Option<InboxId>,
     origin_node_id: String,
     origin_sig: String,
-    pub payload_hash: String,
-    pub payload_source: MessageId,
-    pub payload_bytes: usize,
+    payload_hash: String,
+    payload_source: MessageId,
+    pub(super) payload_bytes: usize,
     observations_json: String,
     source_origin_ids_json: String,
     send_to_llm: i64,
     created_at: i64,
 }
 impl MessageRecord {
-    pub fn ready(&self, conn: &Connection) -> Result<bool> {
+    pub(super) fn body_hash(&self) -> Result<[u8; 32]> {
+        if self.payload_source != self.id || !(1..=8 * 1024 * 1024).contains(&self.payload_bytes) {
+            return Err(Error::bad("invalid message body descriptor"));
+        }
+        crate::blobs::hex_decode_32(&self.payload_hash)
+    }
+
+    pub(super) fn verify_body(self, bytes: Vec<u8>, hash: [u8; 32]) -> Result<(Self, String)> {
+        let kind = &self.kind;
+        let id = self.id;
+        if blake3::hash(&bytes).as_bytes() != &hash {
+            return Err(Error::bad("message body differs from its declared digest"));
+        }
+        let raw =
+            String::from_utf8(bytes).map_err(|_| Error::bad("invalid message body encoding"))?;
+        let payload: Value =
+            serde_json::from_str(&raw).map_err(|_| Error::bad("invalid message body"))?;
+        crate::graph::validate_prepared_message(kind, &payload)?;
+        let (kind, body) = crate::graph::replay_message(kind, &payload)?;
+        let field = if kind == "tool_result" {
+            "output"
+        } else {
+            "content"
+        };
+        if let Some(parts) = body[field].as_array() {
+            for (i, p) in parts.iter().enumerate() {
+                if matches!(
+                    p["type"].as_str(),
+                    Some("image" | "video" | "file" | "audio")
+                ) && (p["source"]["owner_kind"] != "message_part"
+                    || p["source"]["owner_id"] != id.as_str()
+                    || p["source"]["slot"].as_str() != Some(i.to_string().as_str()))
+                {
+                    return Err(Error::forbidden("message media lacks its own source"));
+                }
+            }
+        }
+        Ok((self, raw))
+    }
+
+    pub(super) async fn prepare(self, db: &Db, peer: &str, mgen: i64) -> Result<Option<Self>> {
+        let peer = peer.to_owned();
+        db.call(move |s| {
+            Scope::Workspace.authorize(&s.conn, &peer, mgen, &s.ceiling, Access::Pull)?;
+            Ok(self.ready(&s.conn)?.then_some(self))
+        })
+        .await
+    }
+
+    fn ready(&self, conn: &Connection) -> Result<bool> {
         Ok(conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM branches WHERE id=?1) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=?2)) AND (?3 IS NULL OR EXISTS(SELECT 1 FROM inbox WHERE id=?3))")?.query_row(params![self.branch_origin_id,self.parent_id,self.inbox_id], |r|r.get(0))?)
     }
-    pub fn apply(
+    pub(super) fn apply(
         self,
         tx: &mut DbTx<'_>,
         raw: String,
@@ -244,7 +303,7 @@ impl MessageRecord {
         Ok(())
     }
 }
-impl SyncEngine {
+impl Db {
     pub(super) async fn message_chunk(
         &self,
         peer: String,
@@ -254,14 +313,13 @@ impl SyncEngine {
         len: u32,
     ) -> Result<Vec<u8>> {
         let end = u64::from(offset) + u64::from(len);
-        if len == 0 || len as usize > RPC_BODY_MAX || end > 8 * 1024 * 1024 {
+        if len == 0 || len as usize > MAX_CHUNK_BYTES || end > 8 * 1024 * 1024 {
             return Err(Error::bad("invalid message range"));
         }
-        let ceiling = self.local.ceiling.clone();
-        self.db
+        self
             .call(move |s| {
                 assert_membership_gen(&s.conn, mgen)?;
-                let (local, remote) = catalog_scopes(&s.conn, &peer, &ceiling)?;
+                let (local, remote) = catalog_scopes(&s.conn, &peer, &s.ceiling)?;
                 if !Scope::Workspace.permits(&remote, &local) {
                     return Err(Error::forbidden("message outside workspace scope"));
                 }
@@ -289,81 +347,6 @@ impl SyncEngine {
             })
             .await
     }
-
-    pub(super) async fn fetch_message(
-        &self,
-        peer: &str,
-        mgen: i64,
-        m: &MessageRecord,
-    ) -> Result<String> {
-        if m.payload_source != m.id || !(1..=8 * 1024 * 1024).contains(&m.payload_bytes) {
-            return Err(Error::bad("invalid message body descriptor"));
-        }
-        let hash = crate::blobs::hex_decode_32(&m.payload_hash)?;
-        let units =
-            (m.payload_bytes + m.payload_bytes.min(RPC_BODY_MAX)).div_ceil(RPC_BYTE_UNIT) as u32;
-        let _permit = self.acquire_staging_budget(units, "message").await?;
-        let mut bytes = Vec::with_capacity(m.payload_bytes);
-        while bytes.len() < m.payload_bytes {
-            let (local, remote) = self.load_peer_sync_scopes(peer, mgen).await?;
-            if !Scope::Workspace.permits(&local, &remote) {
-                return Err(Error::forbidden("message outside workspace scope"));
-            }
-            let len = (m.payload_bytes - bytes.len()).min(RPC_BODY_MAX);
-            let (RpcResp::MessageChunk, body) = self
-                .rpc(
-                    peer,
-                    mgen,
-                    &RpcReq::MessageChunk {
-                        id: m.id,
-                        offset: bytes.len() as u32,
-                        len: len as u32,
-                    },
-                    RPC_TIMEOUT_DATA,
-                )
-                .await?
-            else {
-                return Err(Error::bad("unexpected message response"));
-            };
-            if body.len() != len {
-                return Err(Error::conflict("incomplete message body"));
-            }
-            bytes.extend_from_slice(&body);
-        }
-        let kind = m.kind.clone();
-        let id = m.id;
-        self.run_blocking(move || {
-            if blake3::hash(&bytes).as_bytes() != &hash {
-                return Err(Error::bad("message body differs from its declared digest"));
-            }
-            let raw = String::from_utf8(bytes)
-                .map_err(|_| Error::bad("invalid message body encoding"))?;
-            let payload: Value =
-                serde_json::from_str(&raw).map_err(|_| Error::bad("invalid message body"))?;
-            crate::graph::validate_prepared_message(&kind, &payload)?;
-            let (kind, body) = crate::graph::replay_message(&kind, &payload)?;
-            let field = if kind == "tool_result" {
-                "output"
-            } else {
-                "content"
-            };
-            if let Some(parts) = body[field].as_array() {
-                for (i, p) in parts.iter().enumerate() {
-                    if matches!(
-                        p["type"].as_str(),
-                        Some("image" | "video" | "file" | "audio")
-                    ) && (p["source"]["owner_kind"] != "message_part"
-                        || p["source"]["owner_id"] != id.as_str()
-                        || p["source"]["slot"].as_str() != Some(i.to_string().as_str()))
-                    {
-                        return Err(Error::forbidden("message media lacks its own source"));
-                    }
-                }
-            }
-            Ok(raw)
-        })
-        .await?
-    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -373,7 +356,7 @@ pub(super) struct HeadChange {
     tag: String,
 }
 impl HeadChange {
-    pub fn apply(self, tx: &mut DbTx<'_>, removed: bool) -> Result<bool> {
+    pub(super) fn apply(self, tx: &mut DbTx<'_>, removed: bool) -> Result<bool> {
         if self.tag.is_empty() {
             return Err(Error::bad("empty branch head tag"));
         }
@@ -410,7 +393,7 @@ pub(super) struct InboxRecord {
     withdrawal_sig: Option<String>,
 }
 impl InboxRecord {
-    pub fn apply(
+    pub(super) fn apply(
         self,
         tx: &mut DbTx<'_>,
         _peer: &str,

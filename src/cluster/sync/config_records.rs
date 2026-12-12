@@ -1,10 +1,13 @@
-use super::*;
+use super::index::Scope;
 use crate::{
+    Error, Result,
     cluster::ledger::{self, ProviderWire, *},
     id::ProviderId,
     store::DbTx,
 };
-use serde_json::Value;
+use rusqlite::OptionalExtension;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 pub(super) enum ConfigRecord {
     Provider(ProviderWire),
@@ -22,7 +25,7 @@ pub(super) struct ProviderKey {
 }
 
 impl ConfigRecord {
-    pub fn apply(self, tx: &mut DbTx<'_>) -> Result<bool> {
+    pub(super) fn apply(self, tx: &mut DbTx<'_>) -> Result<bool> {
         match self {
             Self::Provider(mut p) => {
                 // Moving an endpoint must never send the old destination's key to the new one.
@@ -73,7 +76,7 @@ impl ConfigRecord {
         }
         Ok(true)
     }
-    pub fn decode(scope: Scope, kind: &str, mut value: Value) -> Result<Option<Self>> {
+    pub(super) fn decode(scope: Scope, kind: &str, mut value: Value) -> Result<Option<Self>> {
         let invalid = |_| Error::bad("invalid configuration operation");
         let map = value
             .as_object_mut()

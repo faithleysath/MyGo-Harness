@@ -1,4 +1,3 @@
-use crate::cluster::gov::active_peer;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -7,7 +6,6 @@ use std::{
 
 use axum::body::Bytes;
 use futures_util::{Stream, StreamExt, stream};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
@@ -17,11 +15,8 @@ use crate::{
     Error, Result,
     cluster::{
         ClusterSignal, WeakMap,
-        gov::{self, GovDelta},
-        identity::{
-            MAX_PEX_PEERS, PeerInfo, assert_membership_gen, list_peers, load_local_node,
-            sample_peers_for_pex, self_peer_info, upsert_peer_if_gen, upsert_peer_if_gen_with_live,
-        },
+        gov::GovDelta,
+        identity::{MAX_PEX_PEERS, PeerInfo},
         ledger::McpServerWire,
         net::{
             ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
@@ -34,14 +29,19 @@ use crate::{
 };
 
 mod blob;
+mod blob_state;
 mod config_records;
 mod dialogue;
+mod index;
 mod mcp_state;
 mod metadata;
 mod reconcile;
-use blob::ScopedBlobRef;
-use mcp_state::catalog_scopes;
-use reconcile::{Leaf, PrefixSummary, PullRound, RecordValue, Scope, Walk};
+mod state;
+use blob_state::ScopedBlobRef;
+use index::{Leaf, PrefixSummary, RecordValue, Scope};
+use reconcile::{PullRound, Walk};
+
+const _: () = assert!(RPC_BODY_MAX == state::MAX_CHUNK_BYTES);
 
 const MAX_CHUNK_CONCURRENCY: usize = 4;
 const MAX_ATT_BYTE_PERMITS: usize = 128 * 1024 * 1024 / RPC_BYTE_UNIT;
@@ -658,7 +658,7 @@ impl SyncEngine {
         let (header_limit, body_limit) = match req {
             RpcReq::RecordRoot { .. } | RpcReq::NotifyDirty { .. } | RpcReq::Reconcile => (1024, 0),
             RpcReq::RecordPrefix { .. } => (reconcile::PREFIX_RESPONSE_MAX, 0),
-            RpcReq::ReadRecords { .. } => (reconcile::BATCH_BYTES + 128, 0),
+            RpcReq::ReadRecords { .. } => (index::BATCH_BYTES + 128, 0),
             RpcReq::GovSync { .. } => (RPC_RESP_HEADER_MAX, 0),
             RpcReq::MessageChunk { len, .. } | RpcReq::GetBlobChunk { len, .. } => {
                 (1024, (*len as usize).min(RPC_BODY_MAX))
@@ -770,7 +770,8 @@ impl SyncEngine {
                     // A large page may have waited for a codec worker since its SQL read.
                     if let Some(scope) = record_scope
                         && !self
-                            .load_peer_sync_scopes(&from_peer, conn_gen)
+                            .db
+                            .peer_sync_scopes(&from_peer, conn_gen)
                             .await
                             .is_ok_and(|(local, remote)| scope.permits(&remote, &local))
                     {
@@ -790,21 +791,6 @@ impl SyncEngine {
                 }
             }
         }
-    }
-
-    async fn load_peer_sync_scopes(
-        &self,
-        peer_id: &str,
-        expected_mgen: i64,
-    ) -> Result<(gov::DataScopes, gov::DataScopes)> {
-        let ceiling = self.local.ceiling.clone();
-        let pid = peer_id.to_owned();
-        self.db
-            .call(move |s| {
-                assert_membership_gen(&s.conn, expected_mgen)?;
-                catalog_scopes(&s.conn, &pid, &ceiling)
-            })
-            .await
     }
 
     async fn acquire_staging_budget(
@@ -830,17 +816,7 @@ impl SyncEngine {
         if self.net.membership_gen() != conn_gen {
             return Err(Error::conflict("membership generation changed"));
         }
-        let ceiling = self.local.ceiling.clone();
-        let from_id = from_peer.to_owned();
-        let (peer_gov, self_acl) = self
-            .db
-            .call(move |s| {
-                assert_membership_gen(&s.conn, conn_gen)?;
-                let peer_gov = active_peer(&s.conn, &from_id)?;
-                let self_acl = gov::self_effective_acl(&s.conn, &ceiling)?;
-                Ok((peer_gov, self_acl))
-            })
-            .await?;
+        let (peer_acl, self_acl) = self.db.sync_acls(from_peer, conn_gen).await?;
         match req {
             RpcReq::GovSync {
                 peer_db_epoch,
@@ -863,8 +839,8 @@ impl SyncEngine {
                     .record_observed_addr(observed_addr.as_deref())
                     .await;
                 let live_direct = self.net.peer_direct_remote_addr(from_peer);
-                let helper_found = peer_gov.acl.allow_relay
-                    && self.net.update_peer_helpers(from_peer, direct_peers);
+                let helper_found =
+                    peer_acl.allow_relay && self.net.update_peer_helpers(from_peer, direct_peers);
                 let addr = self.net.endpoint_addr();
                 let my_direct_peers = if self_acl.allow_relay {
                     self.net.direct_peer_ids(Some(from_peer))
@@ -877,25 +853,7 @@ impl SyncEngine {
                     .map(|sa| sa.to_string());
                 let (my_info, my_peers, discovered) = self
                     .db
-                    .call(move |s| {
-                        let (local, changed) = s.transaction(|tx| {
-                            let local = load_local_node(tx.conn)?;
-                            if local.membership_gen != conn_gen {
-                                return Err(Error::conflict("membership changed during PEX"));
-                            }
-                            let changed = apply_pex_peers(
-                                tx,
-                                &local.node_id,
-                                &self_info,
-                                &peers,
-                                live_direct,
-                                conn_gen,
-                            )?;
-                            Ok((local, changed))
-                        })?;
-                        let my_peers = sample_peers_for_pex(list_peers(&s.conn)?, MAX_PEX_PEERS);
-                        Ok((self_peer_info(&local, &addr), my_peers, changed))
-                    })
+                    .reply_peer_exchange(conn_gen, addr, self_info, peers, live_direct)
                     .await?;
                 if discovered || helper_found {
                     self.net.wake_dialer();
@@ -916,7 +874,7 @@ impl SyncEngine {
                 graph,
             } => {
                 let reader = &self_acl.data;
-                let writer = &peer_gov.acl.data;
+                let writer = &peer_acl.data;
                 let want_catalog = catalog
                     && (Scope::Catalog.permits(reader, writer)
                         || Scope::Secrets.permits(reader, writer));
@@ -933,7 +891,8 @@ impl SyncEngine {
             RpcReq::MessageChunk { id, offset, len } => Ok((
                 RpcResp::MessageChunk,
                 Some(
-                    self.message_chunk(from_peer.to_owned(), conn_gen, id, offset, len)
+                    self.db
+                        .message_chunk(from_peer.to_owned(), conn_gen, id, offset, len)
                         .await?,
                 ),
             )),
@@ -951,7 +910,7 @@ impl SyncEngine {
                     ));
                 };
                 let round = self.run_record_round(from_peer, conn_gen).await?;
-                self.load_peer_sync_scopes(from_peer, conn_gen).await?;
+                self.db.peer_sync_scopes(from_peer, conn_gen).await?;
                 Ok((
                     RpcResp::Reconciled {
                         complete: round.complete,
@@ -961,9 +920,14 @@ impl SyncEngine {
                     None,
                 ))
             }
-            RpcReq::RecordRoot { scope } => {
-                Ok((self.serve_root(from_peer, conn_gen, scope).await?, None))
-            }
+            RpcReq::RecordRoot { scope } => Ok((
+                RpcResp::RecordRoot(
+                    self.db
+                        .record_root(from_peer, conn_gen, scope, index::Access::Serve)
+                        .await?,
+                ),
+                None,
+            )),
             RpcReq::RecordPrefix { scope, prefix } => Ok((
                 self.serve_prefix(from_peer, conn_gen, scope, prefix)
                     .await?,
@@ -991,8 +955,8 @@ impl SyncEngine {
                 rejected_token_hash,
                 hops_left,
             } => {
-                if !peer_gov.acl.data.secrets_read
-                    || !peer_gov.acl.data.secrets_write
+                if !peer_acl.data.secrets_read
+                    || !peer_acl.data.secrets_write
                     || !self_acl.data.secrets_write
                 {
                     return Err(Error::forbidden(
@@ -1048,31 +1012,12 @@ impl SyncEngine {
     async fn exchange_peers_with(&self, peer_id: &str) -> Result<()> {
         let mgen = self.net.membership_gen();
         let addr = self.net.endpoint_addr();
-        let ceiling = self.local.ceiling.clone();
-        let peer_id_owned = peer_id.to_owned();
         let observed_remote = self
             .net
             .peer_global_remote_addr(peer_id)
             .map(|sa| sa.to_string());
-        let (self_info, peers, self_allow_relay, peer_allow_relay) = self
-            .db
-            .call(move |s| {
-                let local = load_local_node(&s.conn)?;
-                if local.membership_gen != mgen {
-                    return Err(Error::conflict("membership changed"));
-                }
-                let self_acl = gov::self_effective_acl(&s.conn, &ceiling)?;
-                let peer_relay = gov::load_gov_node(&s.conn, &peer_id_owned)?
-                    .is_some_and(|g| g.is_active() && g.acl.allow_relay);
-                let my_peers = sample_peers_for_pex(list_peers(&s.conn)?, MAX_PEX_PEERS);
-                Ok((
-                    self_peer_info(&local, &addr),
-                    my_peers,
-                    self_acl.allow_relay,
-                    peer_relay,
-                ))
-            })
-            .await?;
+        let (self_info, peers, self_allow_relay, peer_allow_relay) =
+            self.db.prepare_peer_exchange(peer_id, mgen, addr).await?;
         let my_direct_peers = if self_allow_relay {
             self.net.direct_peer_ids(Some(peer_id))
         } else {
@@ -1110,15 +1055,7 @@ impl SyncEngine {
                 peer_allow_relay && self.net.update_peer_helpers(peer_id, direct_peers);
             let discovered = self
                 .db
-                .call(move |s| {
-                    s.transaction(|tx| {
-                        let local = load_local_node(tx.conn)?;
-                        if local.membership_gen != mgen {
-                            return Ok(false);
-                        }
-                        apply_pex_peers(tx, &local.node_id, &self_info, &peers, live_direct, mgen)
-                    })
-                })
+                .accept_peer_exchange(mgen, self_info, peers, live_direct)
                 .await?;
             if discovered || helper_found {
                 self.net.wake_dialer();
@@ -1168,7 +1105,7 @@ impl SyncEngine {
 
         stream::iter(targets)
             .for_each_concurrent(8, |peer| async move {
-                let Ok((local, remote)) = self.load_peer_sync_scopes(&peer, mgen).await else {
+                let Ok((local, remote)) = self.db.peer_sync_scopes(&peer, mgen).await else {
                     return;
                 };
                 let send_gov = gov;
@@ -1352,7 +1289,7 @@ impl SyncEngine {
             let ours = self.pull_records_from_peer(peer, mgen).await?;
             rows += ours.catalog_rows;
             graph |= ours.graph_changed;
-            let (local, remote) = self.load_peer_sync_scopes(peer, mgen).await?;
+            let (local, remote) = self.db.peer_sync_scopes(peer, mgen).await?;
             let supply = [Scope::Catalog, Scope::Secrets, Scope::Workspace]
                 .into_iter()
                 .any(|scope| scope.permits(&remote, &local));
@@ -1371,7 +1308,7 @@ impl SyncEngine {
                 if !body.is_empty() {
                     return Err(Error::bad("unexpected reconciliation body"));
                 }
-                self.load_peer_sync_scopes(peer, mgen).await?;
+                self.db.peer_sync_scopes(peer, mgen).await?;
                 (complete, more, changed)
             } else {
                 (true, false, false)
@@ -1402,14 +1339,7 @@ impl SyncEngine {
         let _exclusive = self.sync_now_gate.lock().await;
         let summary = self.sync_with_peers(None, true).await?;
         if let Some(bid) = branch_id {
-            self.db
-                .call(move |s| {
-                    s.conn
-                        .prepare_cached("SELECT 1 FROM branches WHERE id=?1 AND deleted=0")?
-                        .query_row([bid], |_| Ok(()))?;
-                    Ok(())
-                })
-                .await?;
+            self.db.require_sync_branch(bid).await?;
             self.ensure_branch_blobs(bid).await?;
         }
         Ok(summary)
@@ -1504,23 +1434,6 @@ impl SyncEngine {
             })
             .await;
     }
-}
-
-fn apply_pex_peers(
-    tx: &mut crate::store::DbTx<'_>,
-    local_node_id: &str,
-    self_info: &PeerInfo,
-    peers: &[PeerInfo],
-    live_direct: Option<std::net::SocketAddr>,
-    mgen: i64,
-) -> Result<bool> {
-    let now = crate::utc::now_ms();
-    let mut changed =
-        upsert_peer_if_gen_with_live(tx, local_node_id, self_info, now, true, live_direct, mgen)?;
-    for p in peers {
-        changed |= upsert_peer_if_gen(tx, local_node_id, p, now, false, mgen)?;
-    }
-    Ok(changed)
 }
 
 impl crate::cluster::net::SyncHandler for SyncEngine {

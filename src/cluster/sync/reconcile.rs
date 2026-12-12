@@ -1,26 +1,17 @@
-use super::*;
-use crate::{
-    blobs,
-    cluster::{gov::DataScopes, records},
+use super::index::{
+    Access, BATCH_BYTES, Expansion, HEX, LEAF_LIMIT, PrefixPage, RECORD_BYTES, RecordPage,
+    valid_summary, verify_batch,
 };
-use rusqlite::Connection;
+use super::*;
+use crate::blobs;
 use serde_json::Value;
-
 mod state;
-use state::{Change, RecordPull, Revision, fingerprint};
+use state::{Change, RecordPull, Revision};
 
-pub(super) type Fingerprint = [u8; 32];
-pub(super) type PrefixSummary = (u64, Fingerprint);
-pub(super) type Leaf = (Fingerprint, Fingerprint);
-const HEX: &[u8; 16] = b"0123456789abcdef";
-const LEAF_LIMIT: usize = 32;
 pub(super) const PREFIX_RESPONSE_MAX: usize = LEAF_LIMIT * 64 + 128;
 const ROUND_STEPS: usize = 64;
 const ROUND_BYTES: usize = 16 * 1024 * 1024;
 const ROUND_TIME: Duration = Duration::from_secs(2);
-pub(super) const BATCH_BYTES: usize = 2 * 1024 * 1024;
-// An 8 MiB signed inbox body plus observations can more than double when quoted in JSON.
-const RECORD_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) fn read_page<'de, D, T>(decoder: D) -> std::result::Result<Vec<T>, D::Error>
 where
@@ -62,21 +53,6 @@ pub(super) struct RecordStream {
     len: u32,
 }
 
-#[derive(Serialize, Deserialize)]
-pub(super) enum RecordValue {
-    Stale,
-    Unavailable,
-    Value(String, String),
-}
-impl RecordValue {
-    pub(super) fn bytes(&self) -> usize {
-        match self {
-            Self::Value(kind, raw) => kind.len() + raw.len() + 16,
-            _ => 1,
-        }
-    }
-}
-
 #[derive(Default, Clone, Copy)]
 struct Issues {
     pending: usize,
@@ -100,63 +76,6 @@ impl Budget {
             || self.bytes >= ROUND_BYTES
             || self.started.elapsed() >= ROUND_TIME
     }
-}
-
-struct Candidate {
-    leaf: Leaf,
-    kind: String,
-    raw: String,
-    value: Value,
-}
-impl Candidate {
-    fn priority(&self) -> (u8, i64, Fingerprint) {
-        let rank = match self.kind.as_str() {
-            "entry.upsert" | "provider.upsert" => 0,
-            "model.upsert" | "branch.upsert" => 1,
-            "inbox.upsert" => 2,
-            "entry.revision" | "message.append" => 3,
-            "plan.upsert" | "snapshot.create" | "placement.upsert" => 4,
-            "blob.ref" | "branch.head_add" | "branch.head_remove" | "turn.settled" => 6,
-            _ => 5,
-        };
-        (rank, self.value["depth"].as_i64().unwrap_or(0), self.leaf.0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(super) enum Scope {
-    Workspace,
-    Catalog,
-    Secrets,
-    Calls,
-}
-impl Scope {
-    const ALL: [Self; 4] = [Self::Catalog, Self::Secrets, Self::Workspace, Self::Calls];
-
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Workspace => "workspace",
-            Self::Catalog => "catalog",
-            Self::Secrets => "secrets",
-            Self::Calls => "calls",
-        }
-    }
-
-    pub(super) fn permits(self, reader: &DataScopes, supplier: &DataScopes) -> bool {
-        match self {
-            Self::Workspace | Self::Calls => {
-                reader.sessions_read && supplier.sessions_read && supplier.sessions_write
-            }
-            Self::Catalog => reader.catalog_read && supplier.catalog_read && supplier.catalog_write,
-            Self::Secrets => reader.secrets_read && supplier.secrets_read && supplier.secrets_write,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Access {
-    Pull,
-    Serve,
 }
 
 // Keep only the unvisited siblings on a single path and one leaf page. A root change
@@ -218,11 +137,6 @@ impl Walk {
     }
 }
 
-enum Expansion {
-    Children(Vec<(u8, PrefixSummary)>),
-    Leaves(Vec<Leaf>),
-}
-
 pub(super) struct PullRound {
     pub(super) catalog_rows: usize,
     pub(super) graph_changed: bool,
@@ -267,35 +181,6 @@ struct ScopeRound {
 }
 
 impl SyncEngine {
-    async fn record_query<T: Send + 'static>(
-        &self,
-        peer: &str,
-        mgen: i64,
-        scope: Scope,
-        access: Access,
-        query: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let peer = peer.to_owned();
-        let ceiling = self.local.ceiling.clone();
-        self.db
-            .call(move |s| {
-                scope.authorize(&s.conn, &peer, mgen, &ceiling, access)?;
-                query(&s.conn)
-            })
-            .await
-    }
-
-    pub(super) async fn serve_root(&self, peer: &str, mgen: i64, scope: Scope) -> Result<RpcResp> {
-        self.record_query(peer, mgen, scope, Access::Serve, move |conn| {
-            Ok(RpcResp::RecordRoot(records::summary(
-                conn,
-                scope.name(),
-                "",
-            )?))
-        })
-        .await
-    }
-
     pub(super) async fn serve_prefix(
         &self,
         peer: &str,
@@ -303,32 +188,12 @@ impl SyncEngine {
         scope: Scope,
         prefix: String,
     ) -> Result<RpcResp> {
-        if prefix.len() > 64 || !prefix.bytes().all(|b| HEX.contains(&b)) {
-            return Err(Error::bad("invalid record prefix"));
-        }
-        self.record_query(peer, mgen, scope, Access::Serve, move |conn| {
-            let (count, _) = records::summary(conn, scope.name(), &prefix)?;
-            if count <= LEAF_LIMIT as u64 {
-                return Ok(RpcResp::RecordLeaves(records::leaves(
-                    conn,
-                    scope.name(),
-                    &prefix,
-                    LEAF_LIMIT,
-                )?));
-            }
-            if prefix.len() == 64 {
-                return Err(Error::internal("inconsistent record count"));
-            }
-            let mut children = Box::new([(0, [0; 32]); 16]);
-            let mut child = prefix;
-            for (slot, digit) in children.iter_mut().zip(HEX) {
-                child.push(*digit as char);
-                *slot = records::summary(conn, scope.name(), &child)?;
-                child.pop();
-            }
-            Ok(RpcResp::RecordChildren(children))
-        })
-        .await
+        Ok(
+            match self.db.record_prefix(peer, mgen, scope, prefix).await? {
+                PrefixPage::Children(children) => RpcResp::RecordChildren(children),
+                PrefixPage::Leaves(leaves) => RpcResp::RecordLeaves(leaves),
+            },
+        )
     }
 
     pub(super) async fn serve_records(
@@ -338,51 +203,19 @@ impl SyncEngine {
         scope: Scope,
         leaves: Vec<Leaf>,
     ) -> Result<(RpcResp, Option<Vec<u8>>)> {
-        if leaves.is_empty()
-            || leaves.len() > LEAF_LIMIT
-            || leaves.windows(2).any(|w| w[0].0 >= w[1].0)
-        {
-            return Err(Error::bad("invalid record key batch"));
-        }
-        self.record_query(peer, mgen, scope, Access::Serve, move |conn| {
-            let mut rows = Vec::new();
-            let mut bytes = 0;
-            for (key, hash) in leaves {
-                let row = if fingerprint(conn, scope, &key)? != Some(hash) {
-                    RecordValue::Stale
-                } else {
-                    match records::payload(conn, scope.name(), &key) {
-                        Ok(Some((kind, raw))) if kind.len() <= 64 && raw.len() <= RECORD_BYTES => {
-                            if raw.len() > BATCH_BYTES {
-                                if !rows.is_empty() {
-                                    break;
-                                }
-                                let descriptor = RecordStream {
-                                    kind,
-                                    leaf: (key, hash),
-                                    len: raw.len() as u32,
-                                };
-                                return Ok((
-                                    RpcResp::RecordStream(descriptor),
-                                    Some(raw.into_bytes()),
-                                ));
-                            }
-                            RecordValue::Value(kind, raw)
-                        }
-                        Ok(None) => RecordValue::Stale,
-                        _ => RecordValue::Unavailable,
-                    }
-                };
-                let cost = row.bytes();
-                if !rows.is_empty() && bytes + cost > BATCH_BYTES {
-                    break;
+        Ok(
+            match self.db.record_page(peer, mgen, scope, leaves).await? {
+                RecordPage::Batch(rows) => (RpcResp::Records(rows), None),
+                RecordPage::Large { kind, leaf, raw } => {
+                    let descriptor = RecordStream {
+                        kind,
+                        leaf,
+                        len: raw.len() as u32,
+                    };
+                    (RpcResp::RecordStream(descriptor), Some(raw))
                 }
-                bytes += cost;
-                rows.push(row);
-            }
-            Ok((RpcResp::Records(rows), None))
-        })
-        .await
+            },
+        )
     }
 
     pub(super) async fn send_record_stream(
@@ -394,17 +227,11 @@ impl SyncEngine {
         descriptor: RecordStream,
         raw: Vec<u8>,
     ) -> Result<()> {
-        let (key, hash) = descriptor.leaf;
+        let leaf = descriptor.leaf;
         let header = Bytes::from(encode_rpc(&RpcResp::RecordStream(descriptor))?);
         let data = Bytes::from(raw);
         for offset in (0..data.len()).step_by(RPC_BODY_MAX) {
-            self.record_query(peer, mgen, scope, Access::Serve, move |conn| {
-                if fingerprint(conn, scope, &key)? != Some(hash) {
-                    return Err(Error::conflict("record changed during transfer"));
-                }
-                Ok(())
-            })
-            .await?;
+            self.db.check_record_supply(peer, mgen, scope, leaf).await?;
             let chunk = data.slice(offset..data.len().min(offset + RPC_BODY_MAX));
             tokio::time::timeout(RPC_WRITE_DEADLINE, async {
                 if offset == 0 {
@@ -446,8 +273,7 @@ impl SyncEngine {
         }
         let mut raw = vec![0; len];
         for chunk in raw.chunks_mut(RPC_BODY_MAX) {
-            self.record_query(peer, mgen, scope, Access::Pull, |_| Ok(()))
-                .await?;
+            self.db.check_record_pull(peer, mgen, scope).await?;
             tokio::time::timeout(RPC_TIMEOUT_DATA, recv.read_exact(chunk))
                 .await
                 .map_err(|_| Error::conflict("record read timed out"))?
@@ -475,8 +301,7 @@ impl SyncEngine {
         scope: Scope,
         req: RpcReq,
     ) -> Result<RpcResp> {
-        self.record_query(peer, mgen, scope, Access::Pull, |_| Ok(()))
-            .await?;
+        self.db.check_record_pull(peer, mgen, scope).await?;
         let (reply, body) = self
             .rpc(peer, mgen, &req, RPC_TIMEOUT_DATA)
             .await
@@ -502,11 +327,7 @@ impl SyncEngine {
         if !valid_summary(remote) {
             return Err(Error::bad("invalid record root"));
         }
-        let local = self
-            .record_query(peer, mgen, scope, Access::Pull, move |conn| {
-                records::summary(conn, scope.name(), "")
-            })
-            .await?;
+        let local = self.db.record_root(peer, mgen, scope, Access::Pull).await?;
         Ok((local, remote))
     }
 
@@ -521,51 +342,18 @@ impl SyncEngine {
             scope,
             prefix: prefix.clone(),
         };
-        let reply = self.record_rpc(peer, mgen, scope, req).await?;
-        self.record_query(peer, mgen, scope, Access::Pull, move |conn| match reply {
-            RpcResp::RecordChildren(children) if prefix.len() < 64 => {
-                let actual = combine(children.iter().copied())?;
-                if actual.0 <= LEAF_LIMIT as u64 {
-                    return Err(Error::bad("unexpected record prefix split"));
-                }
-                let mut child = prefix;
-                let mut missing = Vec::new();
-                for (digit, remote) in children.iter().copied().enumerate().rev() {
-                    if remote.0 == 0 {
-                        continue;
-                    }
-                    child.push(HEX[digit] as char);
-                    if records::summary(conn, scope.name(), &child)? != remote {
-                        missing.push((digit as u8, remote));
-                    }
-                    child.pop();
-                }
-                Ok((Expansion::Children(missing), actual))
-            }
-            RpcResp::RecordLeaves(mut leaves) if leaves.len() <= LEAF_LIMIT => {
-                if leaves.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-                    || leaves.iter().any(|(key, _)| {
-                        !blake3::Hash::from_bytes(*key).to_hex().starts_with(&prefix)
-                    })
-                {
-                    return Err(Error::bad("invalid record leaf page"));
-                }
-                let actual = combine(leaves.iter().map(|&(_, hash)| (1, hash)))?;
-                let mut missing = Vec::new();
-                for (key, hash) in leaves.drain(..) {
-                    if fingerprint(conn, scope, &key)? != Some(hash) {
-                        missing.push((key, hash));
-                    }
-                }
-                Ok((Expansion::Leaves(missing), actual))
-            }
-            _ => Err(Error::bad("unexpected record prefix response")),
-        })
-        .await
+        let page = match self.record_rpc(peer, mgen, scope, req).await? {
+            RpcResp::RecordChildren(children) => PrefixPage::Children(children),
+            RpcResp::RecordLeaves(leaves) => PrefixPage::Leaves(leaves),
+            _ => return Err(Error::bad("unexpected record prefix response")),
+        };
+        self.db
+            .compare_prefix(peer, mgen, scope, prefix, page)
+            .await
     }
 
     pub(super) async fn pull_round(&self, peer: &str, mgen: i64) -> Result<PullRound> {
-        let (local, remote) = self.load_peer_sync_scopes(peer, mgen).await?;
+        let (local, remote) = self.db.peer_sync_scopes(peer, mgen).await?;
         let scopes = Scope::ALL
             .into_iter()
             .filter(|scope| scope.permits(&local, &remote));
@@ -741,50 +529,15 @@ impl SyncEngine {
         budget.bytes += bytes;
         // An unserved suffix is independent of all previously attempted records.
         walk.leaves.extend(leaves.drain(rows.len()..));
-        self.record_query(peer, mgen, scope, Access::Pull, |_| Ok(()))
-            .await?;
-        let verify = move || {
-            let mut issues = Issues::default();
-            let mut candidates = Vec::new();
-            for (leaf, row) in leaves.into_iter().zip(rows) {
-                match row {
-                    RecordValue::Stale => issues.pending += 1,
-                    RecordValue::Unavailable => issues.rejected += 1,
-                    RecordValue::Value(kind, raw) => {
-                        if kind.len() > 64
-                            || raw.len() > RECORD_BYTES
-                            || records::digest(scope.name(), &kind, &raw) != leaf.1
-                        {
-                            issues.rejected += 1;
-                            continue;
-                        }
-                        match serde_json::from_str::<Value>(&raw) {
-                            Ok(value)
-                                if records::identity(scope.name(), &kind, &value)
-                                    .is_ok_and(|key| key == leaf.0) =>
-                            {
-                                candidates.push(Candidate {
-                                    leaf,
-                                    kind,
-                                    raw,
-                                    value,
-                                });
-                            }
-                            _ => issues.rejected += 1,
-                        }
-                    }
-                }
-            }
-            candidates.sort_unstable_by_key(Candidate::priority);
-            (candidates, issues)
-        };
-        let (candidates, issues) = if bytes > OFFLOAD_BYTES_THRESHOLD {
+        self.db.check_record_pull(peer, mgen, scope).await?;
+        let verify = move || verify_batch(scope, leaves, rows);
+        let (candidates, pending, rejected) = if bytes > OFFLOAD_BYTES_THRESHOLD {
             self.run_blocking(verify).await?
         } else {
             verify()
         };
-        walk.issues.rejected += issues.rejected;
-        walk.issues.pending += issues.pending;
+        walk.issues.rejected += rejected;
+        walk.issues.pending += pending;
         let mut changed = 0;
         let mut retry = Vec::new();
         for (index, mut record) in candidates.into_iter().enumerate() {
@@ -849,6 +602,47 @@ impl SyncEngine {
         pull.commit(&self.db, change).await
     }
 
+    async fn fetch_message(
+        &self,
+        peer: &str,
+        mgen: i64,
+        m: dialogue::MessageRecord,
+    ) -> Result<(dialogue::MessageRecord, String)> {
+        let hash = m.body_hash()?;
+        let units =
+            (m.payload_bytes + m.payload_bytes.min(RPC_BODY_MAX)).div_ceil(RPC_BYTE_UNIT) as u32;
+        let _permit = self.acquire_staging_budget(units, "message").await?;
+        let mut bytes = Vec::with_capacity(m.payload_bytes);
+        while bytes.len() < m.payload_bytes {
+            let (local, remote) = self.db.peer_sync_scopes(peer, mgen).await?;
+            if !Scope::Workspace.permits(&local, &remote) {
+                return Err(Error::forbidden("message outside workspace scope"));
+            }
+            let len = (m.payload_bytes - bytes.len()).min(RPC_BODY_MAX);
+            let (RpcResp::MessageChunk, body) = self
+                .rpc(
+                    peer,
+                    mgen,
+                    &RpcReq::MessageChunk {
+                        id: m.id,
+                        offset: bytes.len() as u32,
+                        len: len as u32,
+                    },
+                    RPC_TIMEOUT_DATA,
+                )
+                .await?
+            else {
+                return Err(Error::bad("unexpected message response"));
+            };
+            if body.len() != len {
+                return Err(Error::conflict("incomplete message body"));
+            }
+            bytes.extend_from_slice(&body);
+        }
+        self.run_blocking(move || m.verify_body(bytes, hash))
+            .await?
+    }
+
     async fn prepare_change(
         &self,
         peer: &str,
@@ -870,16 +664,10 @@ impl SyncEngine {
             }
             (Scope::Workspace, "message.append") => {
                 let message: dialogue::MessageRecord = decode(value)?;
-                let (message, ready) = self
-                    .record_query(peer, mgen, scope, Access::Pull, move |conn| {
-                        let ready = message.ready(conn)?;
-                        Ok((message, ready))
-                    })
-                    .await?;
-                if !ready {
+                let Some(message) = message.prepare(&self.db, peer, mgen).await? else {
                     return Ok(None);
-                }
-                let raw = self.fetch_message(peer, mgen, &message).await?;
+                };
+                let (message, raw) = self.fetch_message(peer, mgen, message).await?;
                 Change::Message(message, raw)
             }
             (Scope::Workspace, "inbox.upsert") => Change::Inbox(decode(value)?),
@@ -898,10 +686,11 @@ impl SyncEngine {
             }
             (Scope::Workspace, "blob.ref") => {
                 let r: metadata::Reference = decode(value)?;
-                let Some((r, b)) = r.prepare(self, peer, mgen).await? else {
+                let Some((r, proof)) = r.prepare(&self.db, mgen).await? else {
                     return Ok(None);
                 };
-                Change::Reference(r, b)
+                let bytes = self.verify_source_bytes(peer, mgen, proof).await?;
+                Change::Reference(r, bytes)
             }
             _ => {
                 let Some(row) = metadata::RowChange::decode(kind, value, scope)? else {
@@ -925,28 +714,6 @@ fn charge_content(budget: &mut Budget, kind: &str, value: &Value) {
         .unwrap_or(0)
         .min(blobs::MAX_BLOB_BYTES as u64);
     budget.bytes = budget.bytes.saturating_add(bytes as usize);
-}
-
-fn combine(parts: impl Iterator<Item = PrefixSummary>) -> Result<PrefixSummary> {
-    let mut count = 0u64;
-    let mut hash = [0; 32];
-    for (n, digest) in parts {
-        if !valid_summary((n, digest)) {
-            return Err(Error::bad("invalid record summary"));
-        }
-        count = count
-            .checked_add(n)
-            .filter(|n| *n <= i64::MAX as u64)
-            .ok_or_else(|| Error::bad("invalid record count"))?;
-        for (byte, other) in hash.iter_mut().zip(digest) {
-            *byte ^= other;
-        }
-    }
-    Ok((count, hash))
-}
-
-fn valid_summary((count, hash): PrefixSummary) -> bool {
-    count <= i64::MAX as u64 && (count != 0 || hash == [0; 32])
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {

@@ -1,7 +1,11 @@
-use super::{Access, Fingerprint, Leaf, Scope, catalog_scopes, config_records, dialogue, metadata};
+use crate::cluster::sync::{
+    config_records, dialogue,
+    index::{Access, Leaf, Scope, fingerprint},
+    metadata,
+};
 use crate::{
     Error, Result, blobs,
-    cluster::{gov, identity::assert_membership_gen, ledger::McpChange, records},
+    cluster::{gov, ledger::McpChange, records},
     id::{EntryId, RevisionId},
     store::{Db, DbTx},
 };
@@ -10,39 +14,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const DEPENDENCY_PENDING: &str = "record dependency pending";
-
-impl Scope {
-    pub(super) fn authorize(
-        self,
-        conn: &Connection,
-        peer: &str,
-        mgen: i64,
-        ceiling: &gov::LocalCapCeiling,
-        access: Access,
-    ) -> Result<()> {
-        assert_membership_gen(conn, mgen)?;
-        let (local, remote) = catalog_scopes(conn, peer, ceiling)?;
-        let allowed = match access {
-            Access::Pull => self.permits(&local, &remote),
-            Access::Serve => self.permits(&remote, &local),
-        };
-        if !allowed {
-            return Err(Error::forbidden("record outside authorized data scope"));
-        }
-        Ok(())
-    }
-}
-
-pub(super) fn fingerprint(
-    conn: &Connection,
-    scope: Scope,
-    key: &Fingerprint,
-) -> Result<Option<Fingerprint>> {
-    Ok(conn
-        .prepare_cached("SELECT state_hash FROM sync_digests WHERE scope=? AND path=?")?
-        .query_row((scope.name(), key), |r| r.get(0))
-        .optional()?)
-}
 
 fn excluded(conn: &Connection, scope: Scope, item_key: &str) -> Result<bool> {
     Ok(conn

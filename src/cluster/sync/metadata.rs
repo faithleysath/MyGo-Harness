@@ -1,14 +1,18 @@
-use super::*;
-use crate::principal::{BlobOwnerKind, BlobScope};
+use super::{blob_state::ScopedBlobRef, index::Scope};
 use crate::{
-    blobs,
-    id::{CommentId, LinkId, PlacementId, PlanId, RunId, SnapshotId},
-    store::DbTx,
+    Error, Result, blobs,
+    cluster::{
+        gov,
+        identity::assert_membership_gen,
+        records::{MergePolicy, Projection},
+    },
+    id::{BranchId, CommentId, LinkId, PlacementId, PlanId, RunId, SnapshotId},
+    principal::{BlobOwnerKind, BlobScope},
+    store::{Db, DbTx},
 };
-use rusqlite::types::Value as SqlValue;
+use rusqlite::{OptionalExtension, params, types::Value as SqlValue};
+use serde::Deserialize;
 use serde_json::Value;
-
-use crate::cluster::records::{MergePolicy, Projection};
 
 pub(super) struct RowChange {
     projection: &'static Projection,
@@ -16,7 +20,7 @@ pub(super) struct RowChange {
     row: Value,
 }
 impl RowChange {
-    pub fn decode(kind: &str, row: Value, scope: Scope) -> Result<Option<Self>> {
+    pub(super) fn decode(kind: &str, row: Value, scope: Scope) -> Result<Option<Self>> {
         let Some(projection) = crate::cluster::records::projection(scope.name(), kind) else {
             return Ok(None);
         };
@@ -71,7 +75,7 @@ impl RowChange {
             row,
         }))
     }
-    pub fn apply(
+    pub(super) fn apply(
         self,
         tx: &mut DbTx<'_>,
         writer: &str,
@@ -291,18 +295,12 @@ impl Reference {
         }
     }
 
-    pub async fn prepare(
-        self,
-        engine: &SyncEngine,
-        peer: &str,
-        mgen: i64,
-    ) -> Result<Option<(Self, blobs::PreparedBlob)>> {
+    pub(super) async fn prepare(self, db: &Db, mgen: i64) -> Result<Option<(Self, ScopedBlobRef)>> {
         if self.slot.len() > 255 || self.created_at < 0 {
             return Err(Error::bad("invalid workspace blob reference"));
         }
         let hash = blobs::hex_decode_32(&self.blob_hash)?;
-        let ready = engine
-            .db
+        let ready = db
             .call(move |s| {
                 assert_membership_gen(&s.conn, mgen)?;
                 Ok(self.owner_ready(&s.conn, &hash)?.then_some(self))
@@ -316,19 +314,15 @@ impl Reference {
             owner_id: reference.owner_id.clone(),
             slot: reference.slot.clone(),
         };
-        let bytes = engine
-            .verify_source_bytes(
-                peer,
-                mgen,
-                source,
-                BlobScope::Workspace,
-                hash,
-                reference.byte_len,
-            )
-            .await?;
-        Ok(Some((reference, bytes)))
+        let proof = ScopedBlobRef {
+            source,
+            scope: BlobScope::Workspace,
+            hash,
+            byte_len: reference.byte_len,
+        };
+        Ok(Some((reference, proof)))
     }
-    pub fn apply(self, tx: &mut DbTx<'_>, bytes: blobs::PreparedBlob) -> Result<bool> {
+    pub(super) fn apply(self, tx: &mut DbTx<'_>, bytes: blobs::PreparedBlob) -> Result<bool> {
         if !self.owner_ready(tx, bytes.hash())? {
             return Ok(false);
         }
