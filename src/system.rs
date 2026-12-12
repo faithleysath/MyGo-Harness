@@ -404,7 +404,7 @@ async fn start_update(
             .map_err(|e| Error::internal(e.to_string()))?;
         let dir = update::work_dir(&dest).map_err(|e| Error::internal(e.to_string()))?;
         let dest_for_probe = dest.clone();
-        let installed_ver = blocking_io(move || update::probe_installed_version(&dest_for_probe))
+        let installed_ver = blocking_io(move || update::probe_version(&dest_for_probe))
             .await
             .map_err(|e| Error::internal(e.to_string()))?;
 

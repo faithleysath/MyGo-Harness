@@ -17,6 +17,7 @@ use mygo_tools::{
     limits::{FRONT_WAIT, TOOL_RESULT_TEXT_BYTES},
     output::{Output, OutputBlob},
 };
+use mygo_trust::delegation::DelegationContext;
 use mygo_types::id::{BranchId, HistoryId, MessageId};
 use serde_json::{Value, json};
 use std::{
@@ -214,7 +215,7 @@ impl Task {
 
 #[derive(Clone)]
 pub struct Call {
-    pub delegation: Arc<crate::delegation::DelegationContext>,
+    pub delegation: Arc<DelegationContext>,
     pub bid: BranchId,
     pub id: MessageId,
     pub call: String,

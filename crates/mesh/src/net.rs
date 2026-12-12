@@ -26,9 +26,9 @@ use std::{
 };
 
 use iroh::{Endpoint, EndpointAddr, SecretKey, endpoint::Connection};
+use mygo_base::net_addr::is_global_ip;
 use mygo_netpath::{
     dns::DomainResolver,
-    is_global_ip,
     portmap::{PortMapLease, release_port_mapping},
     punch::Nat4DirectHub,
     relay::PeerRelayHub,

@@ -531,7 +531,7 @@ pub(crate) fn runtime(scope: Scope) -> io::Result<RuntimeInfo> {
 
 pub(crate) fn query_release_settings(
     scope: Scope,
-) -> io::Result<Option<crate::update::config::ReleaseSettings>> {
+) -> io::Result<Option<mygo_state::store::ReleaseSettings>> {
     let info = match runtime(scope) {
         Ok(info) => info,
         Err(e)

@@ -7,10 +7,7 @@ use serde_json::{Value, json};
 use crate::http::ApiResult;
 use crate::{App, Json, media};
 use mygo_mesh::{Inbound, MAX_GLOBAL_INFLIGHT_RPC};
-use mygo_state::{
-    cluster::identity::{current_arch, current_os},
-    store::RuntimeSnapshot,
-};
+use mygo_state::store::RuntimeSnapshot;
 
 static STARTED_AT_MS: OnceLock<i64> = OnceLock::new();
 
@@ -246,8 +243,8 @@ async fn runtime_snapshot(State(app): State<App>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({
         "node_id": node_id,
         "version": crate::VERSION,
-        "os": current_os(),
-        "arch": current_arch(),
+        "os": env::consts::OS,
+        "arch": env::consts::ARCH,
         "mode": mode,
         "process": process,
         "tokio": {

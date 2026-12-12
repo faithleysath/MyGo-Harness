@@ -1,4 +1,5 @@
 use super::*;
+use mygo_trust::delegation::DelegationContext;
 use mygo_types::{BlobOwnerKind, BlobScope};
 use rusqlite::params;
 
@@ -124,7 +125,7 @@ pub(super) fn input_authority(
     bid: BranchId,
     base: &source::Base,
     ceiling: &LocalCapCeiling,
-) -> Result<(crate::delegation::DelegationContext, BTreeSet<String>)> {
+) -> Result<(DelegationContext, BTreeSet<String>)> {
     let mut ctx = (*crate::delegation::current()?).clone();
     let mut contributors = BTreeSet::new();
     use crate::cluster::proofs::{self, Proof};

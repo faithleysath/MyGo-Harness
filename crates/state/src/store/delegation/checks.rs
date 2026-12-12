@@ -1,6 +1,5 @@
-use super::DelegationContext;
 use crate::{Error, Result, cluster::gov, store::Db};
-use mygo_trust::acl::LocalCapCeiling;
+use mygo_trust::{acl::LocalCapCeiling, delegation::DelegationContext};
 use rusqlite::Connection;
 
 pub(crate) fn remote(

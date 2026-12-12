@@ -4,8 +4,8 @@ use iroh::{
     endpoint::{Connection, LocalTransportAddr},
     unstable_net_report::NetReport,
 };
+use mygo_base::net_addr::is_global_ip;
 use mygo_netpath::{
-    is_global_ip,
     portmap::{PortMapLease, PortMapView},
     punch::{Nat4DirectHub, NatFilterLevel, is_nat4_addr},
     relay::format_peer_relay_addr,

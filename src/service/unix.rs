@@ -47,7 +47,7 @@ pub(crate) fn trigger_self_restart(scope: Scope) -> io::Result<()> {
 
 pub(crate) fn query_release_settings(
     scope: Scope,
-) -> io::Result<Option<crate::update::config::ReleaseSettings>> {
+) -> io::Result<Option<mygo_state::store::ReleaseSettings>> {
     let service = Service::new(scope)?;
     if service.config.try_exists()?
         && let Some(pid) = service.running_pid()?

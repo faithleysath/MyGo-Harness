@@ -5,7 +5,7 @@ use std::{
 };
 
 use mygo_base::utc;
-pub use mygo_tools::JsMemorySnapshot;
+use mygo_tools::JsMemorySnapshot;
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time::Instant};
 

@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Error, Result, blobs, store::DbTx};
+use crate::{Error, Result, blobs, mime_types::guess_mime, store::DbTx};
 use blobs::PreparedBlob;
 use projection::{Location, Node, child, children, is_dir, locate};
 
@@ -130,8 +130,6 @@ fn parent_path(path: &str) -> &str {
 pub fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
-
-pub(crate) use crate::mime_types::guess_mime;
 
 fn check_count(entries: usize) -> Result<()> {
     if entries > MAX_ENTRIES {

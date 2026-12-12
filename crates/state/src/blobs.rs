@@ -1,6 +1,6 @@
 use ::http::StatusCode;
 use bytes::Bytes;
-use mygo_trust::acl::DataScopes;
+use mygo_trust::{acl::DataScopes, delegation::OriginPrincipal};
 use mygo_types::{
     BlobOwnerKind, BlobScope, MAX_BLOB_BYTES, ResolvedBlobRef,
     id::{InboxId, MessageId, RevisionId, UploadId},
@@ -405,7 +405,7 @@ fn peer_scopes(conn: &Connection, principal: &str, permits: fn(&DataScopes) -> b
         return Err(Error::forbidden("blob outside delegated scope"));
     }
     let origin = delegated.as_ref().and_then(|ctx| match &ctx.origin {
-        crate::delegation::OriginPrincipal::RemoteNode { node_id } => Some(node_id.as_str()),
+        OriginPrincipal::RemoteNode { node_id } => Some(node_id.as_str()),
         _ => None,
     });
     let Some(peer) = origin.or_else(|| {

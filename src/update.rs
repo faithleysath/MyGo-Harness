@@ -5,7 +5,9 @@ pub(crate) mod release;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{Cli, install::Scope, service};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use config::{ReleaseSettings, release_sources};
+use config::release_sources;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use mygo_state::store::ReleaseSettings;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -164,11 +166,7 @@ fn update_lock(dir: &Path) -> io::Result<fs::File> {
     }
 }
 
-fn installed_version(path: &Path) -> io::Result<String> {
-    probe_version_with_timeout(path, Duration::from_secs(5))
-}
-
-fn probe_version_with_timeout(path: &Path, limit: Duration) -> io::Result<String> {
+pub(crate) fn probe_version(path: &Path) -> io::Result<String> {
     let mut command = Command::new(path);
     #[cfg(windows)]
     {
@@ -181,7 +179,7 @@ fn probe_version_with_timeout(path: &Path, limit: Duration) -> io::Result<String
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let deadline = Instant::now() + limit;
+    let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -241,7 +239,7 @@ fn version_matches(reported: &str, expected: &str) -> bool {
 }
 
 fn verify_staged_binary(path: &Path, expected_version: &str) -> io::Result<()> {
-    let reported = probe_version_with_timeout(path, Duration::from_secs(5)).map_err(|err| {
+    let reported = probe_version(path).map_err(|err| {
         io::Error::other(format!(
             "new binary self-check failed before install: {err}"
         ))
@@ -754,17 +752,13 @@ pub(crate) fn install_downloaded_binary(
 ) -> io::Result<()> {
     let dir = work_dir(dest)?;
     let _lock = update_lock(&dir)?;
-    if installed_version(dest)? != expected_current {
+    if probe_version(dest)? != expected_current {
         return Err(io::Error::other(
             "installed version changed during download; retry update",
         ));
     }
     install_extracted_binary(dest, &dir, new_version, file, keep_prev)?;
     Ok(())
-}
-
-pub(crate) fn probe_installed_version(dest: &Path) -> io::Result<String> {
-    installed_version(dest)
 }
 
 pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io::Result<bool> {
@@ -774,7 +768,7 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
     let dir = work_dir(&dest)?;
     let _lock = update_lock(&dir)?;
     let managed = service::is_installed(scope)?;
-    let current = installed_version(&dest)?;
+    let current = probe_version(&dest)?;
     let channel = override_value(channel, "MYGO_RELEASE_CHANNEL")?;
     let source = override_value(source, "MYGO_RELEASE_SOURCE")?;
     let (channel, source) = match (channel, source) {
@@ -802,7 +796,7 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         );
         return Ok(false);
     };
-    if installed_version(&dest)? != current {
+    if probe_version(&dest)? != current {
         return Err(io::Error::other(
             "installed version changed during download; retry update",
         ));

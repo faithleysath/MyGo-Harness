@@ -18,9 +18,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use mygo_mesh::SyncSummary;
 use mygo_state::{
     cluster::gov::{GovNodeRecord, encode_identity_export},
-    cluster::identity::{
-        ClusterSnapshot, LocalNode, SelfGovernanceSummary, current_arch, current_os,
-    },
+    cluster::identity::{ClusterSnapshot, LocalNode, SelfGovernanceSummary},
     cluster::presence::PeerWorkload,
 };
 use mygo_trust::acl::{AclPreset, LocalCapCeiling, NodeAcl, effective_remote_capabilities};
@@ -72,8 +70,8 @@ fn build_self_node_status(
         "eager_seed": local.eager_seed,
         "missing_blobs": gov_summary.missing_blobs,
         "missing_bytes": gov_summary.missing_bytes,
-        "os": current_os(),
-        "arch": current_arch(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
         "meta_seq": local.meta_seq,
         "addrs": app.cluster.net.endpoint_addrs(),
         "p2p_port": app.cluster.net.bound_p2p_port(),

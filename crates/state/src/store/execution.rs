@@ -2,6 +2,7 @@ use super::{Control, Db, DbTx, RunInput, Store, branch};
 use crate::{Error, Result, calls, graph::loop_guard, plans::Frozen};
 use mygo_model::Report;
 use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES;
+use mygo_trust::delegation::DelegationContext;
 use mygo_types::{
     BranchStatus,
     id::{BranchId, MessageId, RunId},
@@ -200,10 +201,7 @@ impl Db {
         .await
     }
 
-    pub async fn run_authority(
-        &self,
-        call_id: RunId,
-    ) -> Result<crate::delegation::DelegationContext> {
+    pub async fn run_authority(&self, call_id: RunId) -> Result<DelegationContext> {
         self.call(move |s| {
             crate::cluster::proofs::authority(
                 &s.conn,

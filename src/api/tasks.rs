@@ -44,7 +44,7 @@ async fn kill_task(
     State(app): State<App>,
     Path((bid, tid)): Path<(BranchId, String)>,
 ) -> ApiResult<Json<Value>> {
-    if !crate::delegation::current()?.can_exec_control {
+    if !mygo_state::store::delegation::current()?.can_exec_control {
         return Err(Error::forbidden("exec.control required").into());
     }
     Ok(Json(app.cluster.exec.kill_task(bid, tid).await?))

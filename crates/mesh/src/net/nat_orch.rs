@@ -3,8 +3,8 @@ use super::report::{conn_direct_rtt_ms, conn_ip_remote_addr, conn_selected_rtt_m
 use super::{CLUSTER_ALPN, ClusterNet, HANDSHAKE_TIMEOUT};
 use crate::{Error, Result};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
+use mygo_base::net_addr::is_global_ip;
 use mygo_netpath::{
-    is_global_ip,
     portmap::PortMapLease,
     punch::{PunchAnswer, PunchOffer},
     stun::{

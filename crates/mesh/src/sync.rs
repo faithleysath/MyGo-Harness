@@ -918,6 +918,7 @@ impl SyncEngine {
             }
             RpcReq::HasMcpServer { server_id } => {
                 let active = self
+                    .db
                     .check_oauth_peer(from_peer, conn_gen, server_id)
                     .await
                     .is_ok();
@@ -950,7 +951,8 @@ impl SyncEngine {
                 .await
                 {
                     Ok(res) => {
-                        self.check_oauth_peer(from_peer, conn_gen, server_id)
+                        self.db
+                            .check_oauth_peer(from_peer, conn_gen, server_id)
                             .await?;
                         Ok((
                             RpcResp::OAuthRefreshResult {
@@ -1328,14 +1330,10 @@ impl SyncEngine {
         let online = self.net.online_peer_ids();
         let mgen = self.net.membership_gen();
         stream::iter(online).map(|peer| async move {
-            self.check_oauth_peer(&peer,mgen,server_id).await.ok()?;
+            self.db.check_oauth_peer(&peer,mgen,server_id).await.ok()?;
             let reply=self.rpc(&peer,mgen,&RpcReq::HasMcpServer { server_id },RPC_TIMEOUT_SHORT).await.ok()?;
             matches!(reply,(RpcResp::McpServerPresence{active:true}, ref body) if body.is_empty()).then_some(peer)
         }).buffer_unordered(4).filter_map(std::future::ready).collect().await
-    }
-
-    async fn check_oauth_peer(&self, peer: &str, mgen: i64, id: McpServerId) -> Result<()> {
-        self.db.check_oauth_peer(peer, mgen, id).await
     }
 
     async fn send_oauth_refresh_rpc(
@@ -1348,7 +1346,7 @@ impl SyncEngine {
         hops_left: u8,
     ) -> Result<OAuthRefreshOutcome> {
         let (peer_id, mgen) = destination;
-        self.check_oauth_peer(peer_id, mgen, server_id).await?;
+        self.db.check_oauth_peer(peer_id, mgen, server_id).await?;
         match self
             .rpc(
                 peer_id,

@@ -60,7 +60,7 @@ pub async fn pause(
     Path(bid): Path<BranchId>,
     Query(q): Query<Pause>,
 ) -> ApiResult<Json<Branch>> {
-    if !crate::delegation::current()?.can_exec_control {
+    if !mygo_state::store::delegation::current()?.can_exec_control {
         return Err(Error::forbidden("exec.control required").into());
     }
     Ok(Json(

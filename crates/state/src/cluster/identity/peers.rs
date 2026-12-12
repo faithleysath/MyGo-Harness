@@ -1,6 +1,5 @@
 use super::{
-    MAX_CLUSTER_PEERS, current_arch, current_os, has_global_direct_ip, load_local_node,
-    sanitize_addrs, validate_peer_fields,
+    MAX_CLUSTER_PEERS, has_global_direct_ip, load_local_node, sanitize_addrs, validate_peer_fields,
 };
 use crate::{
     Error, Result,
@@ -350,8 +349,8 @@ impl Db {
                 id: local.node_id.clone(),
                 name: local.name,
                 description: local.description,
-                os: current_os().into(),
-                arch: current_arch().into(),
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
                 role: self_preset.as_str(),
                 exec_run: self_acl.exec.run,
                 capabilities: ceiling.allowed_provide.clone(),

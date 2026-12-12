@@ -3,8 +3,8 @@ use crate::{
     http::{ApiError, ApiResult},
 };
 use axum::{extract::Request, middleware::Next};
-pub(crate) use mygo_state::store::delegation::{current, scope};
-pub(crate) use mygo_trust::delegation::DelegationContext;
+use mygo_state::store::delegation::current;
+use mygo_trust::delegation::DelegationContext;
 
 pub fn direct(app: &App) -> DelegationContext {
     DelegationContext::direct(&app.cluster.local.node_id, &app.cluster.local.ceiling)

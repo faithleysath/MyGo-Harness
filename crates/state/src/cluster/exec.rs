@@ -6,12 +6,9 @@ use crate::{
         identity::{ResolvedNode, get_peer, resolve_node_target},
         ledger::{branch_complete, probe_heads},
     },
-    store::{
-        Db, branch,
-        delegation::{self, DelegationContext},
-    },
+    store::{Db, branch, delegation},
 };
-use mygo_trust::{acl::NodeAcl, identity::PeerInfo};
+use mygo_trust::{acl::NodeAcl, delegation::DelegationContext, identity::PeerInfo};
 use mygo_types::{
     BranchStatus,
     id::{BranchId, MessageId},

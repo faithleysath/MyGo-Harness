@@ -12,7 +12,7 @@ use iroh::{
     EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
 };
-use mygo_netpath::is_global_ip;
+use mygo_base::net_addr::is_global_ip;
 use mygo_state::cluster::net::BootstrapPath;
 use mygo_state::{
     cluster::gov::{

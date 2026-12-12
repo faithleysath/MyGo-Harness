@@ -1,8 +1,8 @@
 use super::ClusterNet;
 use super::report::{endpoint_udp_ports, summarize_net_report};
 use iroh::{Endpoint, EndpointAddr, unstable_net_report::NetReport};
+use mygo_base::net_addr::is_global_ip;
 use mygo_netpath::{
-    is_global_ip,
     portmap::{acquire_port_mapping, renew_port_mapping},
     punch::NatFilterLevel,
     stun::{

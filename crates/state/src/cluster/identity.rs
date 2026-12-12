@@ -101,14 +101,6 @@ impl LocalNode {
     }
 }
 
-pub fn current_os() -> &'static str {
-    std::env::consts::OS
-}
-
-pub fn current_arch() -> &'static str {
-    std::env::consts::ARCH
-}
-
 pub(crate) fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
     Ok(mygo_trust::identity::validate_peer_fields::<EndpointId>(
         peer,
@@ -400,8 +392,8 @@ pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
         name: local.name.clone(),
         description: local.description.clone(),
         domain: local.domain.clone(),
-        os: current_os().to_owned(),
-        arch: current_arch().to_owned(),
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
         meta_seq: local.meta_seq,
         addrs: sanitize_addrs(&encode_endpoint_addrs(addr)),
         addrs_ts: now,

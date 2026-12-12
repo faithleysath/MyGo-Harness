@@ -1,6 +1,7 @@
 use super::*;
 use crate::{cluster::gov, store::Db};
 use mygo_trust::acl::{LocalCapCeiling, effective_remote_capabilities};
+use mygo_trust::delegation::DelegationContext;
 use mygo_types::id::SnapshotId;
 
 #[derive(Deserialize)]
@@ -25,7 +26,7 @@ impl Db {
     pub async fn resolve_host_file_peer(
         &self,
         target: String,
-        ctx: crate::delegation::DelegationContext,
+        ctx: DelegationContext,
         ceiling: LocalCapCeiling,
     ) -> Result<Option<mygo_trust::identity::PeerInfo>> {
         self.call(move |s| {

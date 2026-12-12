@@ -16,6 +16,7 @@ pub use validation::filename;
 use crate::{
     Error, Result,
     blobs::{self, BlobSource, PreparedBlob},
+    mime_types::any_concrete_mime,
     store::{Db, DbTx},
 };
 
@@ -24,8 +25,6 @@ use crate::principal::LOCAL_PRINCIPAL;
 const MAX_PARTS: usize = 1024;
 pub const UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const SIGNATURE_BYTES: usize = 4096;
-
-pub(crate) use crate::mime_types::any_concrete_mime;
 
 pub fn attachment_mime(raw: &str) -> Result<mime::Mime> {
     let mime = any_concrete_mime(raw)?;

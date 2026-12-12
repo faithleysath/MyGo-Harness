@@ -1,7 +1,7 @@
 mod checks;
 use crate::{Error, Result};
 pub(crate) use checks::{check_origins, refresh, remote};
-pub(crate) use mygo_trust::delegation::{DelegationContext, OriginPrincipal};
+use mygo_trust::delegation::DelegationContext;
 use std::sync::Arc;
 
 tokio::task_local! { static ACTIVE: std::cell::RefCell<Arc<DelegationContext>>; }

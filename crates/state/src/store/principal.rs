@@ -1,5 +1,7 @@
-use super::delegation::{OriginPrincipal, current};
+use super::delegation::current;
 use crate::{Error, Result};
+use mygo_trust::delegation::OriginPrincipal;
+
 pub const LOCAL_PRINCIPAL: &str = "user";
 
 pub fn task_media(call: mygo_types::id::MessageId) -> String {

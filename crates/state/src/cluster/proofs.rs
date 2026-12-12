@@ -1,8 +1,7 @@
 use super::gov;
 use crate::{
     Error, Result,
-    store::DbTx,
-    store::delegation::{self, DelegationContext},
+    store::{DbTx, delegation},
 };
 use mygo_trust::proofs::{
     self, Field, add_field, parse_delegation, sign_envelope, verify_envelope,
@@ -10,6 +9,7 @@ use mygo_trust::proofs::{
 use mygo_trust::{
     acl::{LocalCapCeiling, NodeAcl, NodeSelector, NodeSelectorMode},
     crypto,
+    delegation::DelegationContext,
 };
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::Value;

@@ -53,7 +53,7 @@ pub(super) async fn handle_refresh_rpc(
     let (peer, conn_gen) = source;
     let lock = sync.mcp_lock(server_id);
     let _guard = lock.lock().await;
-    sync.check_oauth_peer(peer, conn_gen, server_id).await?;
+    sync.db.check_oauth_peer(peer, conn_gen, server_id).await?;
     if let Some(caller_wire) = caller_server {
         sync.merge_mcp_wire(peer, server_id, conn_gen, caller_wire, true)
             .await?;
