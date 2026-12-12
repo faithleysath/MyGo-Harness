@@ -70,8 +70,7 @@ tokio::task_local! {static START_INTENT:StartIntent;}
 ///
 /// 分支需要可用模型；没有待处理工作时返回当前分支。
 pub async fn start_branch(app: &App, bid: BranchId, node: Option<String>) -> Result<Branch> {
-    crate::delegation::current()?
-        .checked(app)
+    crate::delegation::checked_current(app)
         .await?
         .require_exec()?;
     if node.is_none() && app.exec.presence().known_peer_count() == 0 {
@@ -228,8 +227,7 @@ impl App {
         ticket: Option<HistoryId>,
         verify_standalone: bool,
     ) -> Result<Branch> {
-        crate::delegation::current()?
-            .checked(self)
+        crate::delegation::checked_current(self)
             .await?
             .require_exec()?;
         let automatic = ticket.is_some();

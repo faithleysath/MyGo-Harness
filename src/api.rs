@@ -104,9 +104,7 @@ pub fn bind_routes(app: &mut App) -> (Router, Arc<Router>) {
         .merge(crate::cluster::api::proxy_routes(app.clone()).layer(
             axum::middleware::from_fn_with_state(app.clone(), delegation::dispatch),
         ))
-        .layer(axum::Extension(
-            crate::delegation::DelegationContext::direct(app),
-        ));
+        .layer(axum::Extension(crate::delegation::direct(app)));
     (public, internal)
 }
 

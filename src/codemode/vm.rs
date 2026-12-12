@@ -239,7 +239,7 @@ impl Scope {
         let app = self.host.cap.app.clone();
         let task = self.jobs.borrow_mut().spawn_on(
             async move {
-                let result = match delegation.checked(&app).await {
+                let result = match crate::delegation::checked(&delegation, &app).await {
                     Ok(ctx) => crate::delegation::scope(std::sync::Arc::new(ctx), future).await,
                     Err(e) => Err(HostError::coded("EACCES", e.1)),
                 };

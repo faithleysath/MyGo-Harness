@@ -156,15 +156,11 @@ impl CapServer {
                 }
                 let mut restrictions = envelope.delegation;
                 restrictions.target_node_id = local.node_id.clone();
-                let authenticated = crate::delegation::DelegationContext::remote(
-                    &s.conn,
-                    &caller_id,
-                    &local.node_id,
-                    &ceiling,
-                )?;
+                let authenticated =
+                    crate::delegation::remote(&s.conn, &caller_id, &local.node_id, &ceiling)?;
                 restrictions.intersect(&authenticated)?;
                 restrictions.require_target(&local.node_id)?;
-                restrictions.refresh(&s.conn, &ceiling)?;
+                crate::delegation::refresh(&mut restrictions, &s.conn, &ceiling)?;
                 Ok(restrictions)
             })
             .await;

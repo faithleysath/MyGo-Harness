@@ -12,8 +12,7 @@ pub async fn dispatch(
     let ctx = req
         .extensions()
         .get::<DelegationContext>()
-        .ok_or_else(|| Error::forbidden("missing request delegation"))?
-        .checked(&app)
-        .await?;
+        .ok_or_else(|| Error::forbidden("missing request delegation"))?;
+    let ctx = crate::delegation::checked(ctx, &app).await?;
     Ok(scope(Arc::new(ctx), next.run(req)).await)
 }

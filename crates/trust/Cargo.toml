@@ -1,0 +1,28 @@
+[package]
+name = "mygo-trust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mygo-base.workspace = true
+mygo-tools.workspace = true
+mygo-types.workspace = true
+argon2.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+blake3.workspace = true
+fips205.workspace = true
+getrandom.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+
+[build-dependencies]
+mygo-build-tools.workspace = true
+
+[lints]
+workspace = true

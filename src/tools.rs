@@ -16,7 +16,7 @@ pub async fn execute(
     if hard.is_cancelled() {
         return Ok(());
     }
-    let ctx = call.delegation.checked(&app).await?;
+    let ctx = crate::delegation::checked(&call.delegation, &app).await?;
     crate::delegation::scope(std::sync::Arc::new(ctx), async {
         match Action::parse(name, arguments) {
             Ok(Action::Run(script)) => codemode::run(app, call, script, hard).await,

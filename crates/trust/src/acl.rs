@@ -1,7 +1,8 @@
-use super::MAX_SELECTOR_NODES;
-use crate::{Error, Result, cluster::crypto::is_valid_node_id};
+use crate::{Error, Result, crypto::is_valid_node_id};
 use mygo_tools::CapPrimitive;
 use serde::{Deserialize, Serialize};
+
+const MAX_SELECTOR_NODES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -197,7 +198,7 @@ impl NodeSelector {
         }
     }
 
-    pub(crate) fn intersect(&self, other: &Self) -> Self {
+    pub fn intersect(&self, other: &Self) -> Self {
         match (self.mode, other.mode) {
             (NodeSelectorMode::None, _) | (_, NodeSelectorMode::None) => Self::none(),
             (NodeSelectorMode::Any, _) => other.clone(),

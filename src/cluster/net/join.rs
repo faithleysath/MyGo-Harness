@@ -515,10 +515,7 @@ impl ClusterNet {
         let client_sig = self
             .sign_node_transcript(b"mygo-join-cli", cli_transcript)
             .await?;
-        let mac = ticket_mac(
-            &ticket.ticket_secret,
-            &ticket_mac_input(&ticket.ticket_id, &cli_transcript),
-        );
+        let mac = ticket_mac(&ticket.ticket_secret, &ticket.ticket_id, &cli_transcript);
         write_auth(
             send,
             &AuthMsg::JoinProve {
@@ -928,8 +925,12 @@ impl ClusterNet {
             &server_nonce,
             &client_nonce,
         );
-        let mac_input = ticket_mac_input(&ticket_id, &cli_transcript);
-        if !verify_ticket_mac(&expected_ticket_secret, &mac_input, &supplied_mac) {
+        if !verify_ticket_mac(
+            &expected_ticket_secret,
+            &ticket_id,
+            &cli_transcript,
+            &supplied_mac,
+        ) {
             return reject(send, "invalid enrollment ticket secret").await;
         }
         if Self::verify_transcript(
@@ -969,9 +970,9 @@ impl ClusterNet {
                     })
                 })
                 .await?;
-            let admit_ev = crate::cluster::crypto::run_crypto(move || {
+            let admit_ev = crate::cluster::run_crypto(move || {
                 let enroll_kp = MlDsaKeyPair::from_seed(&ticket.enroll_seed)?;
-                sign_gov_event_ticket(
+                Ok(sign_gov_event_ticket(
                     &enroll_kp,
                     ticket.auth_body_bytes,
                     ticket.admin_sig,
@@ -986,7 +987,7 @@ impl ClusterNet {
                         expires_at: ticket.node_expires_at,
                         ticket_id: Some(ticket.ticket_id),
                     },
-                )
+                )?)
             })
             .await?;
             let event_id = admit_ev.event_id.clone();
@@ -1073,12 +1074,4 @@ impl ClusterNet {
             }
         }
     }
-}
-
-fn ticket_mac_input(ticket_id: &str, transcript: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64 + ticket_id.len());
-    out.extend_from_slice(ticket_id.as_bytes());
-    out.push(0);
-    out.extend_from_slice(transcript);
-    out
 }

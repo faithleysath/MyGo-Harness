@@ -1,6 +1,12 @@
 use super::{crypto, gov};
-use crate::{Error, Result, delegation::DelegationContext, store::DbTx};
-use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+use crate::{
+    Error, Result,
+    delegation::{self, DelegationContext},
+    store::DbTx,
+};
+use mygo_trust::proofs::{
+    self, Field, add_field, parse_delegation, sign_envelope, verify_envelope,
+};
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::Value;
 
@@ -13,8 +19,6 @@ pub(crate) enum Proof {
 }
 
 pub(crate) const RUN_FIELDS: &str = "id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics";
-const DOMAIN: &[u8] = b"mygo/canonical-origin/v1";
-
 impl Proof {
     fn table(self) -> &'static str {
         match self {
@@ -52,12 +56,7 @@ impl Proof {
         }
     }
     fn transcript(self, cluster: &str) -> blake3::Hasher {
-        let mut hash = blake3::Hasher::new_derive_key("mygo/record-fields/v1");
-        for field in [cluster, self.table(), self.fields()] {
-            hash.update(&(field.len() as u64).to_le_bytes());
-            hash.update(field.as_bytes());
-        }
-        hash
+        proofs::transcript(cluster, self.table(), self.fields())
     }
     fn stored_digest(self, conn: &Connection, id: &str, cluster: &str) -> Result<blake3::Hash> {
         let sql = format!("SELECT {} FROM {} WHERE id=?", self.fields(), self.table());
@@ -77,7 +76,13 @@ impl Proof {
             .ok_or_else(|| Error::conflict("signed record is missing"))?;
         let mut hash = self.transcript(cluster);
         for i in 0..row.as_ref().column_count() {
-            add_field(&mut hash, row.get_ref(i)?)?;
+            let field = match row.get_ref(i)? {
+                ValueRef::Null => Field::Null,
+                ValueRef::Integer(n) => Field::Integer(n),
+                ValueRef::Text(s) => Field::Text(s),
+                _ => return Err(Error::bad("invalid signed record field type")),
+            };
+            add_field(&mut hash, field);
         }
         Ok(hash.finalize())
     }
@@ -89,8 +94,7 @@ impl Proof {
         key: &crypto::MlDsaKeyPair,
     ) -> Result<()> {
         let digest = self.stored_digest(conn, id, cluster)?;
-        let sig = key.sign(DOMAIN, digest.as_bytes())?;
-        let envelope = format!("{cluster}.{}", BASE64_URL_SAFE_NO_PAD.encode(sig.bytes));
+        let envelope = sign_envelope(key, cluster, digest)?;
         let sql = format!(
             "UPDATE {} SET {}=? WHERE id=? AND {}=(SELECT node_id FROM local_node WHERE id=1)",
             self.table(),
@@ -146,27 +150,8 @@ impl Proof {
         } else {
             self.stored_digest(conn, id, &cluster)?
         };
-        verify_envelope(&key, &cluster, envelope, digest)
+        Ok(verify_envelope(&key, &cluster, envelope, digest)?)
     }
-}
-
-fn add_field(hash: &mut blake3::Hasher, value: ValueRef<'_>) -> Result<()> {
-    match value {
-        ValueRef::Null => {
-            hash.update(&[0]);
-        }
-        ValueRef::Integer(n) => {
-            hash.update(&[1]);
-            hash.update(&n.to_le_bytes());
-        }
-        ValueRef::Text(s) => {
-            hash.update(&[2]);
-            hash.update(&(s.len() as u64).to_le_bytes());
-            hash.update(s);
-        }
-        _ => return Err(Error::bad("invalid signed record field type")),
-    }
-    Ok(())
 }
 
 fn signing_cluster(conn: &Connection) -> Result<String> {
@@ -233,35 +218,6 @@ fn verification_key(
         return Err(Error::forbidden("record author is not authorized"));
     }
     Ok((cluster, key))
-}
-
-fn verify_envelope(
-    key: &crypto::TaggedPubKey,
-    cluster: &str,
-    envelope: &str,
-    digest: blake3::Hash,
-) -> Result<()> {
-    let (bound, sig) = envelope
-        .split_once('.')
-        .ok_or_else(|| Error::forbidden("missing origin signature"))?;
-    if bound != cluster || sig.len() != crypto::ML_DSA_65_SIG_LEN * 4 / 3 {
-        return Err(Error::forbidden(
-            "invalid origin signature or cluster binding",
-        ));
-    }
-    let bytes = BASE64_URL_SAFE_NO_PAD
-        .decode(sig)
-        .map_err(|_| Error::forbidden("invalid origin signature"))?;
-    crypto::verify_tagged(
-        key,
-        DOMAIN,
-        digest.as_bytes(),
-        &crypto::TaggedSig {
-            alg: crypto::ALG_ML_DSA_65,
-            bytes,
-        },
-    )
-    .map_err(|_| Error::forbidden("invalid origin signature"))
 }
 
 /// Binding is part of the membership transaction. Never attest a replica or an unsigned row.
@@ -334,7 +290,7 @@ pub(crate) fn targets(
     } else {
         fixed(own.clone())
     };
-    if let Some(inherited) = &ctx.allowed_targets {
+    if let Some(inherited) = ctx.allowed_targets() {
         allowed = allowed.intersect(inherited);
     }
     if let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) {
@@ -353,32 +309,8 @@ pub(crate) fn targets(
     Ok(allowed)
 }
 
-fn parse_delegation(
-    metadata: &Value,
-    author: &str,
-) -> Result<(DelegationContext, gov::NodeSelector)> {
-    let ctx: DelegationContext = serde_json::from_value(metadata["context"].clone())
-        .map_err(|_| Error::forbidden("invalid signed delegation"))?;
-    let targets: gov::NodeSelector = serde_json::from_value(metadata["targets"].clone())
-        .map_err(|_| Error::forbidden("invalid signed execution targets"))?;
-    targets.validate()?;
-    if ctx.target_node_id != author
-        || metadata["principal"]
-            .as_str()
-            .is_none_or(|s| s.is_empty() || s.len() > 1024)
-        || (ctx.require_local_admin().is_err()
-            && (targets.mode != gov::NodeSelectorMode::Nodes
-                || targets.nodes.as_slice() != [author]))
-    {
-        return Err(Error::forbidden(
-            "delegation differs from its signing node or fixed target",
-        ));
-    }
-    Ok((ctx, targets))
-}
-
 pub(crate) fn check_delegation(conn: &Connection, metadata: &Value, author: &str) -> Result<()> {
-    parse_delegation(metadata, author)?.0.check_origins(conn)
+    delegation::check_origins(&parse_delegation(metadata, author)?.0, conn)
 }
 
 /// Derive a receiver-local authority from the original signed facts on every execution attempt.
@@ -406,13 +338,9 @@ pub(crate) fn effective_authority(
     let local: String = conn
         .prepare_cached("SELECT node_id FROM local_node WHERE id=1")?
         .query_row([], |r| r.get(0))?;
-    ctx.check_origins(conn)?;
+    delegation::check_origins(&ctx, conn)?;
     ctx.restrict_targets(&targets)?;
-    if ctx
-        .allowed_targets
-        .as_ref()
-        .is_none_or(|t| !t.matches(&local))
-    {
+    if ctx.allowed_targets().is_none_or(|t| !t.matches(&local)) {
         return Err(Error::forbidden(
             "signed input does not authorize this executor",
         ));
@@ -427,9 +355,9 @@ pub(crate) fn effective_authority(
             ));
         }
         ctx.target_node_id.clone_from(&local);
-        ctx.intersect(&DelegationContext::remote(conn, author, &local, ceiling)?)?;
+        ctx.intersect(&delegation::remote(conn, author, &local, ceiling)?)?;
     }
-    ctx.refresh(conn, ceiling)?;
+    delegation::refresh(&mut ctx, conn, ceiling)?;
     if !ctx.data_scopes.sessions_read || !ctx.data_scopes.sessions_write {
         return Err(Error::forbidden("execution requires workspace access"));
     }
@@ -451,15 +379,15 @@ fn verify_run_wire(conn: &Connection, row: &Value, ceiling: &gov::LocalCapCeilin
     let mut hash = Proof::Run.transcript(&cluster);
     for col in RUN_FIELDS.split(',') {
         let field = match &row[col] {
-            Value::Null => ValueRef::Null,
-            Value::String(s) => ValueRef::Text(s.as_bytes()),
-            Value::Number(n) => ValueRef::Integer(
+            Value::Null => Field::Null,
+            Value::String(s) => Field::Text(s.as_bytes()),
+            Value::Number(n) => Field::Integer(
                 n.as_i64()
                     .ok_or_else(|| Error::bad("invalid run counter"))?,
             ),
             _ => return Err(Error::bad("invalid run receipt field")),
         };
-        add_field(&mut hash, field)?;
+        add_field(&mut hash, field);
     }
     let digest = hash.finalize();
     verify_envelope(

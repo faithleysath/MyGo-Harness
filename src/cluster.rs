@@ -1,7 +1,6 @@
 use crate::principal::BlobOwnerKind;
 pub mod api;
 pub mod cap;
-pub mod crypto;
 pub mod exec;
 pub mod gov;
 pub mod identity;
@@ -22,6 +21,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+pub(crate) use mygo_trust::crypto;
+use mygo_trust::identity::validate_admin_label;
 use rusqlite::params;
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
@@ -32,9 +33,9 @@ use crate::{
     Error, Result,
     cluster::{
         crypto::{
-            MlDsaKeyPair, RootKeyPair, derive_admin_key_id, entropy_to_mnemonic,
-            generate_random_32, generate_ticket_id, is_valid_admin_key_id, is_valid_cluster_id,
-            is_valid_node_id, open_admin_seed_async, validate_admin_passphrase,
+            MlDsaKeyPair, RootKeyPair, create_admin_vault, generate_random_32, generate_ticket_id,
+            is_valid_admin_key_id, is_valid_cluster_id, is_valid_node_id,
+            validate_admin_passphrase,
         },
         gov::{
             AclPreset, AdminRequestExport, EnrollmentAuthBody, GovAction, LocalAdminVaultRecord,
@@ -323,15 +324,19 @@ pub struct Cluster {
     pub sync: Arc<sync::SyncEngine>,
 }
 
-fn validate_admin_label(label: Option<String>, fallback: &str) -> Result<String> {
-    let resolved = label
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback.to_owned());
-    if resolved.len() > 128 || resolved.contains('\0') {
-        return Err(Error::bad("invalid admin label"));
-    }
-    Ok(resolved)
+// Keep remote proofs and handshakes from filling Tokio's blocking pool. Hold the
+// permit in the job itself so a cancelled handshake cannot release it early.
+async fn run_crypto<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let slot = SLOTS.acquire().await.expect("crypto semaphore stays open");
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        job()
+    })
+    .await
+    .map_err(|e| Error::internal(format!("cluster crypto job failed: {e}")))?
 }
 
 fn positive_expires_at(secs: Option<i64>, field: &str) -> Result<Option<i64>> {
@@ -426,22 +431,11 @@ impl Cluster {
 
         let (cluster_id, root_pk, vault_rec, events, mnemonic) =
             tokio::task::spawn_blocking(move || -> Result<_> {
-                let entropy = generate_random_32()?;
-                let mnemonic = entropy_to_mnemonic(&entropy);
-                let root_kp = RootKeyPair::from_entropy(&entropy);
+                let (root_kp, mnemonic) = RootKeyPair::generate()?;
                 let root_pk = root_kp.public_key();
                 let cluster_id = root_kp.cluster_id();
-
-                let admin_seed = generate_random_32()?;
-                let admin_kp = MlDsaKeyPair::from_seed(&admin_seed)?;
-                let admin_pk = admin_kp.public_key();
-                let admin_key_id = derive_admin_key_id(&admin_pk)?;
-                let envelope = crypto::seal_admin_seed(
-                    &cluster_id,
-                    &admin_key_id,
-                    &admin_passphrase,
-                    &admin_seed,
-                )?;
+                let (admin_key_id, admin_pk, envelope) =
+                    create_admin_vault(&cluster_id, &admin_passphrase)?;
 
                 let ev1 = sign_gov_event_root(
                     &root_kp,
@@ -536,7 +530,7 @@ impl Cluster {
     ) -> Result<(
         identity::LocalNode,
         LocalAdminVaultRecord,
-        Zeroizing<[u8; 32]>,
+        crypto::UnlockedAdmin,
         u64,
     )> {
         let (local, vault, root_epoch) = self
@@ -564,14 +558,18 @@ impl Cluster {
                 Ok((local, vault, root_epoch))
             })
             .await?;
-        let admin_seed = open_admin_seed_async(
-            local.cluster_id.clone(),
-            vault.admin_key_id.clone(),
-            passphrase,
-            vault.vault_envelope.clone(),
-        )
-        .await?;
-        Ok((local, vault, admin_seed, root_epoch))
+        let (vault, admin) = tokio::task::spawn_blocking(move || {
+            let admin = crypto::unlock_admin(
+                &vault.cluster_id,
+                &vault.admin_key_id,
+                &passphrase,
+                &vault.vault_envelope,
+            )?;
+            Ok::<_, mygo_trust::Error>((vault, admin))
+        })
+        .await
+        .map_err(|e| Error::internal(format!("vault unlock task failed: {e}")))??;
+        Ok((local, vault, admin, root_epoch))
     }
 
     fn apply_replay_disconnects(&self, outcome: &gov::ReplayOutcome, extra_peer: Option<&str>) {
@@ -612,8 +610,8 @@ impl Cluster {
             .await?;
 
         let cid = local.cluster_id.clone();
-        let ev = tokio::task::spawn_blocking(move || -> Result<_> {
-            let admin_kp = MlDsaKeyPair::from_seed(&admin_seed)?;
+        let ev = tokio::task::spawn_blocking(move || {
+            let admin_kp = admin_seed.into_key_pair()?;
             sign_gov_event_admin(
                 &admin_kp,
                 cid,
@@ -771,8 +769,8 @@ impl Cluster {
             enroll_seed.clone(),
         );
 
-        let (auth_body_bytes, admin_sig) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let admin_kp = MlDsaKeyPair::from_seed(&admin_seed)?;
+        let (auth_body_bytes, admin_sig) = tokio::task::spawn_blocking(move || {
+            let admin_kp = admin_seed.into_key_pair()?;
             let enroll_kp = MlDsaKeyPair::from_seed(&enroll_seed_clone)?;
             sign_enrollment_auth(
                 &admin_kp,
@@ -1152,15 +1150,9 @@ impl Cluster {
 
         let cid = cluster_id.clone();
         let (admin_key_id, admin_pk, envelope) =
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let seed = generate_random_32()?;
-                let pk = MlDsaKeyPair::from_seed(&seed)?.public_key();
-                let id = derive_admin_key_id(&pk)?;
-                let envelope = crypto::seal_admin_seed(&cid, &id, &passphrase, &seed)?;
-                Ok((id, pk, envelope))
-            })
-            .await
-            .map_err(|e| Error::internal(e.to_string()))??;
+            tokio::task::spawn_blocking(move || create_admin_vault(&cid, &passphrase))
+                .await
+                .map_err(|e| Error::internal(e.to_string()))??;
         let now = crate::utc::now_ms();
         let (aid_db, cid_db, pk_db) = (admin_key_id.clone(), cluster_id.clone(), admin_pk.clone());
         self.db

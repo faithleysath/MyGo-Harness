@@ -66,6 +66,15 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl From<mygo_trust::Error> for Error {
+    fn from(err: mygo_trust::Error) -> Self {
+        match err {
+            mygo_trust::Error::BadRequest(msg) => Self::bad(msg),
+            mygo_trust::Error::Forbidden(msg) => Self::forbidden(msg),
+            mygo_trust::Error::Internal(msg) => Self::internal(msg),
+        }
+    }
+}
 impl From<getrandom::Error> for Error {
     fn from(_: getrandom::Error) -> Self {
         Self::internal("entropy unavailable")

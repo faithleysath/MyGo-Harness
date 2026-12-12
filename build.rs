@@ -230,11 +230,6 @@ fn embed_static_text() {
     println!("cargo::rerun-if-changed=CHANGELOG.md");
     let changelog = std::fs::read("CHANGELOG.md").expect("read CHANGELOG.md");
     write_lz4(&out_dir.join("CHANGELOG.md.lz4"), &changelog);
-
-    println!("cargo::rerun-if-changed=src/cluster/bip39_english.txt");
-    let bip39 =
-        std::fs::read("src/cluster/bip39_english.txt").expect("read src/cluster/bip39_english.txt");
-    write_lz4(&out_dir.join("bip39_english.txt.lz4"), &bip39);
 }
 
 fn main() {

@@ -1,20 +1,18 @@
 use super::acl::{AclPreset, NodeAcl};
 use super::{
-    ADMIN_REQ_PREFIX, GRANT_PREFIX, IDENTITY_PREFIX, MAX_LABEL_BYTES, MAX_WIRE_STR_BYTES,
-    SignedGovEvent, TICKET_PREFIX,
+    ADMIN_REQ_PREFIX, GRANT_PREFIX, IDENTITY_PREFIX, MAX_WIRE_STR_BYTES, SignedGovEvent,
+    TICKET_PREFIX,
 };
 use crate::{
     Error, Result,
     cluster::{
-        crypto::{
-            TaggedPubKey, derive_admin_key_id, derive_cluster_id, derive_node_id, is_valid_node_id,
-            is_valid_ticket_id,
-        },
+        crypto::{TaggedPubKey, derive_cluster_id, is_valid_node_id, is_valid_ticket_id},
         identity::{PeerInfo, sanitize_addrs, validate_node_domain, validate_peer_fields},
     },
 };
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use iroh::EndpointId;
+pub use mygo_trust::identity::{AdminRequestExport, NodeIdentityExport};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -56,7 +54,7 @@ pub struct TicketWire {
 
 impl TicketWire {
     pub fn cluster_id(&self) -> Result<String> {
-        derive_cluster_id(&self.root_pubkey)
+        Ok(derive_cluster_id(&self.root_pubkey)?)
     }
 
     pub fn issuer_endpoint_id(&self) -> Result<EndpointId> {
@@ -72,25 +70,6 @@ pub struct OfflineGrantWire {
     pub issuer_peer: PeerInfo,
     pub bootstrap_peers: Vec<PeerInfo>,
     pub gov_events: Vec<SignedGovEvent>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NodeIdentityExport {
-    pub node_id: String,
-    pub node_pq_pubkey: TaggedPubKey,
-    pub iroh_endpoint_id: String,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AdminRequestExport {
-    pub node_id: String,
-    pub node_pq_pubkey: TaggedPubKey,
-    pub iroh_endpoint_id: String,
-    pub name: String,
-    pub admin_key_id: String,
-    pub admin_pubkey: TaggedPubKey,
-    pub label: String,
 }
 
 fn encode_prefixed<T: Serialize>(prefix: &str, val: &T) -> Result<String> {
@@ -184,13 +163,7 @@ pub fn encode_identity_export(id: &NodeIdentityExport) -> Result<String> {
 
 pub fn decode_identity_export(s: &str) -> Result<NodeIdentityExport> {
     let id: NodeIdentityExport = decode_prefixed(IDENTITY_PREFIX, s)?;
-    id.node_pq_pubkey.validate_ml_dsa()?;
-    if derive_node_id(&id.node_pq_pubkey)? != id.node_id {
-        return Err(Error::bad("identity node_id does not match node_pq_pubkey"));
-    }
-    id.iroh_endpoint_id
-        .parse::<EndpointId>()
-        .map_err(|_| Error::bad("invalid iroh_endpoint_id in node identity"))?;
+    id.validate::<EndpointId>()?;
     Ok(id)
 }
 
@@ -200,23 +173,6 @@ pub fn encode_admin_request(req: &AdminRequestExport) -> Result<String> {
 
 pub fn decode_admin_request(s: &str) -> Result<AdminRequestExport> {
     let req: AdminRequestExport = decode_prefixed(ADMIN_REQ_PREFIX, s)?;
-    req.node_pq_pubkey.validate_ml_dsa()?;
-    req.admin_pubkey.validate_ml_dsa()?;
-    if derive_node_id(&req.node_pq_pubkey)? != req.node_id {
-        return Err(Error::bad(
-            "admin request node_id does not match node_pq_pubkey",
-        ));
-    }
-    if derive_admin_key_id(&req.admin_pubkey)? != req.admin_key_id {
-        return Err(Error::bad(
-            "admin request admin_key_id does not match admin_pubkey",
-        ));
-    }
-    req.iroh_endpoint_id
-        .parse::<EndpointId>()
-        .map_err(|_| Error::bad("invalid iroh_endpoint_id in admin request"))?;
-    if req.label.len() > MAX_LABEL_BYTES || req.label.contains('\0') {
-        return Err(Error::bad("invalid admin request label"));
-    }
+    req.validate::<EndpointId>()?;
     Ok(req)
 }

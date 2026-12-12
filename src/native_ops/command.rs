@@ -201,9 +201,7 @@ async fn finalize_vfs_mount(
             );
         }
     } else if sync_back {
-        let ctx = crate::delegation::current()
-            .map_err(|e| e.to_string())?
-            .checked(app)
+        let ctx = crate::delegation::checked_current(app)
             .await
             .map_err(|e| e.to_string())?;
         if !ctx.data_scopes.sessions_write {

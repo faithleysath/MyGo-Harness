@@ -231,7 +231,7 @@ pub fn generate_random_32() -> Result<Zeroizing<[u8; 32]>> {
 fn wordlist() -> &'static [String] {
     static WORDS: OnceLock<Vec<String>> = OnceLock::new();
     WORDS.get_or_init(|| {
-        let raw = crate::decompress_asset_str(WORDLIST_LZ4);
+        let raw = mygo_base::decompress_asset_str(WORDLIST_LZ4);
         let words: Vec<String> = raw
             .lines()
             .map(str::trim)
@@ -246,7 +246,7 @@ fn wordlist() -> &'static [String] {
     })
 }
 
-pub fn entropy_to_mnemonic(entropy: &[u8; 32]) -> Zeroizing<String> {
+fn entropy_to_mnemonic(entropy: &[u8; 32]) -> Zeroizing<String> {
     let words = wordlist();
     let checksum = digest(&SHA256, entropy);
     let mut data = Zeroizing::new([0u8; 33]);
@@ -274,7 +274,7 @@ pub fn entropy_to_mnemonic(entropy: &[u8; 32]) -> Zeroizing<String> {
     phrase
 }
 
-pub fn mnemonic_to_entropy(phrase: &str) -> Result<Zeroizing<[u8; 32]>> {
+fn mnemonic_to_entropy(phrase: &str) -> Result<Zeroizing<[u8; 32]>> {
     let words = wordlist();
     let tokens: Vec<String> = phrase
         .split_whitespace()
@@ -322,7 +322,13 @@ pub struct RootKeyPair {
 }
 
 impl RootKeyPair {
-    pub fn from_entropy(entropy: &[u8; 32]) -> Self {
+    pub fn generate() -> Result<(Self, Zeroizing<String>)> {
+        let entropy = generate_random_32()?;
+        let mnemonic = entropy_to_mnemonic(&entropy);
+        Ok((Self::from_entropy(&entropy), mnemonic))
+    }
+
+    fn from_entropy(entropy: &[u8; 32]) -> Self {
         let mut xof = blake3::Hasher::new_derive_key("mygo/cluster/root/slh-dsa-sha2-128s/v1")
             .update(entropy)
             .finalize_xof();
@@ -351,7 +357,7 @@ impl RootKeyPair {
         derive_cluster_id(&self.public_key()).expect("derived SLH-DSA root key is valid")
     }
 
-    pub fn sign(&self, domain: &[u8], msg: &[u8]) -> Result<TaggedSig> {
+    pub(crate) fn sign(&self, domain: &[u8], msg: &[u8]) -> Result<TaggedSig> {
         let payload = framed_message(domain, msg);
         let mut rng = OsGetrandomRng;
         let sig = self
@@ -363,21 +369,6 @@ impl RootKeyPair {
             bytes: sig.to_vec(),
         })
     }
-}
-
-// Keep remote proofs and handshakes from filling Tokio's blocking pool. Hold the
-// permit in the job itself so a cancelled handshake cannot release it early.
-pub(super) async fn run_crypto<T: Send + 'static>(
-    job: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let slot = SLOTS.acquire().await.expect("crypto semaphore stays open");
-    tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        job()
-    })
-    .await
-    .map_err(|e| Error::internal(format!("cluster crypto job failed: {e}")))?
 }
 
 pub struct MlDsaKeyPair {
@@ -398,7 +389,11 @@ impl MlDsaKeyPair {
         }
     }
 
-    pub fn sign(&self, domain: &[u8], msg: &[u8]) -> Result<TaggedSig> {
+    pub fn sign_transcript(&self, domain: &[u8], transcript: &[u8; 32]) -> Result<TaggedSig> {
+        self.sign(domain, transcript)
+    }
+
+    pub(crate) fn sign(&self, domain: &[u8], msg: &[u8]) -> Result<TaggedSig> {
         let payload = framed_message(domain, msg);
         let mut sig = vec![0u8; ML_DSA_65_SIG_LEN];
         let written = self
@@ -482,7 +477,18 @@ pub fn validate_admin_passphrase(passphrase: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn seal_admin_seed(
+pub fn create_admin_vault(
+    cluster_id: &str,
+    passphrase: &str,
+) -> Result<(String, TaggedPubKey, Vec<u8>)> {
+    let seed = generate_random_32()?;
+    let pk = MlDsaKeyPair::from_seed(&seed)?.public_key();
+    let id = derive_admin_key_id(&pk)?;
+    let envelope = seal_admin_seed(cluster_id, &id, passphrase, &seed)?;
+    Ok((id, pk, envelope))
+}
+
+fn seal_admin_seed(
     cluster_id: &str,
     admin_key_id: &str,
     passphrase: &str,
@@ -529,12 +535,21 @@ pub fn seal_admin_seed(
         .map_err(|e| Error::internal(format!("vault encode failed: {e}")))
 }
 
-pub fn open_admin_seed(
+// Keep the seed zeroizing and opaque until the signing job consumes it.
+pub struct UnlockedAdmin(Zeroizing<[u8; 32]>);
+
+impl UnlockedAdmin {
+    pub fn into_key_pair(self) -> Result<MlDsaKeyPair> {
+        MlDsaKeyPair::from_seed(&self.0)
+    }
+}
+
+pub fn unlock_admin(
     cluster_id: &str,
     admin_key_id: &str,
     passphrase: &str,
     envelope_bytes: &[u8],
-) -> Result<Zeroizing<[u8; 32]>> {
+) -> Result<UnlockedAdmin> {
     if passphrase.is_empty() || passphrase.len() > MAX_PASSPHRASE_BYTES {
         return Err(Error::forbidden("invalid admin passphrase"));
     }
@@ -582,32 +597,26 @@ pub fn open_admin_seed(
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(plaintext);
     buf.zeroize();
-    Ok(seed)
+    Ok(UnlockedAdmin(seed))
 }
 
-pub fn ticket_mac(ticket_secret: &[u8; 32], transcript: &[u8]) -> [u8; 32] {
+pub fn ticket_mac(ticket_secret: &[u8; 32], ticket_id: &str, transcript: &[u8; 32]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(ticket_secret);
     hasher.update(b"mygo/join-ticket/v1\0");
+    hasher.update(ticket_id.as_bytes());
+    hasher.update(&[0]);
     hasher.update(transcript);
     *hasher.finalize().as_bytes()
 }
 
-pub fn verify_ticket_mac(ticket_secret: &[u8; 32], transcript: &[u8], mac: &[u8; 32]) -> bool {
-    let expected = ticket_mac(ticket_secret, transcript);
+pub fn verify_ticket_mac(
+    ticket_secret: &[u8; 32],
+    ticket_id: &str,
+    transcript: &[u8; 32],
+    mac: &[u8; 32],
+) -> bool {
+    let expected = ticket_mac(ticket_secret, ticket_id, transcript);
     bool::from(expected.ct_eq(mac))
-}
-
-pub async fn open_admin_seed_async(
-    cluster_id: String,
-    admin_key_id: String,
-    passphrase: Zeroizing<String>,
-    envelope_bytes: Vec<u8>,
-) -> Result<Zeroizing<[u8; 32]>> {
-    tokio::task::spawn_blocking(move || {
-        open_admin_seed(&cluster_id, &admin_key_id, &passphrase, &envelope_bytes)
-    })
-    .await
-    .map_err(|e| Error::internal(format!("vault unlock task failed: {e}")))?
 }
 
 #[allow(

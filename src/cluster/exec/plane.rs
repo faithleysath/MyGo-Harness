@@ -665,7 +665,7 @@ impl ExecPlane {
                             format!("target node '{}' is offline", peer.name),
                         ));
                     }
-                    let ctx = crate::delegation::current()?.checked(app).await?;
+                    let ctx = crate::delegation::checked_current(app).await?;
                     if ctx.is_remote() {
                         return Err(Error::forbidden("multi-hop execution is forbidden"));
                     }

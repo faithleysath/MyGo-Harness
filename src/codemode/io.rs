@@ -211,7 +211,7 @@ async fn dispatch_local(
     }
     let ctx = crate::delegation::current().map_err(|e| HostError::coded("EACCES", e.1))?;
     ctx.require_cap(cap)
-        .map_err(|e| HostError::coded("EACCES", e.1))?;
+        .map_err(|e| HostError::coded("EACCES", e.to_string()))?;
     if cap == CapPrimitive::Proc {
         crate::delegation::require_proc_spawn(&host.app)
             .await

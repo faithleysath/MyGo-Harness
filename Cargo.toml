@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/base", "crates/types", "crates/tools", "crates/events",
-    "crates/netpath", "crates/build-tools",
+    "crates/netpath", "crates/trust", "crates/build-tools",
 ]
 default-members = ["."]
 resolver = "3"
@@ -16,6 +16,7 @@ publish = false
 mygo-base = { path = "crates/base", default-features = false }
 mygo-build-tools = { path = "crates/build-tools" }
 mygo-netpath = { path = "crates/netpath" }
+mygo-trust = { path = "crates/trust" }
 mygo-types = { path = "crates/types" }
 mygo-tools = { path = "crates/tools" }
 mygo-events = { path = "crates/events" }
@@ -70,12 +71,11 @@ mygo-netpath.workspace = true
 mygo-types = { workspace = true, features = ["sqlite"] }
 mygo-tools.workspace = true
 mygo-events.workspace = true
-argon2.workspace = true
+mygo-trust.workspace = true
 aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
-fips205.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true

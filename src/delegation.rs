@@ -1,45 +1,11 @@
 use crate::{
     App, Error, Result,
-    cluster::gov::{self, CapPrimitive, CapPrimitives, DataScopes, LocalCapCeiling},
-    id::BranchId,
+    cluster::gov::{self, CapPrimitive, LocalCapCeiling},
 };
 use axum::{extract::Request, middleware::Next};
+pub use mygo_trust::delegation::{ActorKind, DelegationContext, OriginPrincipal};
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum OriginPrincipal {
-    LocalAdmin,
-    RemoteNode { node_id: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum ActorKind {
-    Direct,
-    Codemode {
-        branch_id: Option<BranchId>,
-        run_id: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DelegationContext {
-    pub origin: OriginPrincipal,
-    pub actor: ActorKind,
-    pub target_node_id: String,
-    pub effective_caps: CapPrimitives,
-    pub data_scopes: DataScopes,
-    pub can_exec_control: bool,
-    pub can_exec_run: bool,
-    pub direct_admin: bool,
-    pub recursion_depth: u8,
-    pub deadline_ms: Option<i64>,
-    #[serde(default)]
-    additional_origins: Vec<String>,
-    #[serde(default)]
-    pub(crate) allowed_targets: Option<gov::NodeSelector>,
-}
 
 tokio::task_local! { static ACTIVE: std::cell::RefCell<Arc<DelegationContext>>; }
 
@@ -59,225 +25,92 @@ pub fn restrict_worker(ctx: DelegationContext) -> Result<()> {
         .map_err(|_| Error::forbidden("missing run delegation"))?
 }
 
-impl DelegationContext {
-    pub fn direct(app: &App) -> Self {
-        let acl = app
-            .cluster
-            .local
-            .ceiling
-            .apply_to_self_acl(&gov::NodeAcl::full_member());
-        Self {
-            origin: OriginPrincipal::LocalAdmin,
-            actor: ActorKind::Direct,
-            target_node_id: app.cluster.local.node_id.clone(),
-            effective_caps: acl.cap.provide_primitives,
-            data_scopes: acl.data,
-            can_exec_control: acl.exec.control,
-            can_exec_run: acl.exec.run,
-            direct_admin: true,
-            allowed_targets: None,
-            recursion_depth: 0,
-            deadline_ms: None,
-            additional_origins: Vec::new(),
+pub fn direct(app: &App) -> DelegationContext {
+    DelegationContext::direct(&app.cluster.local.node_id, &app.cluster.local.ceiling)
+}
+
+pub fn remote(
+    conn: &Connection,
+    caller: &str,
+    target: &str,
+    ceiling: &LocalCapCeiling,
+) -> Result<DelegationContext> {
+    let caller_acl = gov::load_gov_node(conn, caller)?
+        .filter(|n| n.is_active())
+        .ok_or_else(|| Error::forbidden("caller is not an active cluster member"))?
+        .acl;
+    let target_acl = gov::self_effective_acl(conn, ceiling)?;
+    Ok(DelegationContext::remote(
+        caller,
+        target,
+        &caller_acl,
+        &target_acl,
+        ceiling,
+    ))
+}
+
+pub(crate) fn check_origins(ctx: &DelegationContext, conn: &Connection) -> Result<()> {
+    ctx.validate_chain()?;
+    for id in ctx.origins() {
+        if !gov::load_gov_node(conn, id)?
+            .is_some_and(|n| n.is_active() && n.acl.data.sessions_read && n.acl.data.sessions_write)
+        {
+            return Err(Error::forbidden(
+                "delegating origin lacks workspace authority",
+            ));
         }
     }
-    pub fn remote(
-        conn: &Connection,
-        caller: &str,
-        target: &str,
-        ceiling: &LocalCapCeiling,
-    ) -> Result<Self> {
-        let caller_acl = gov::load_gov_node(conn, caller)?
-            .filter(|n| n.is_active())
-            .ok_or_else(|| Error::forbidden("caller is not an active cluster member"))?
-            .acl;
-        let target_acl = gov::self_effective_acl(conn, ceiling)?;
-        Ok(Self {
-            origin: OriginPrincipal::RemoteNode {
-                node_id: caller.to_owned(),
-            },
-            actor: ActorKind::Direct,
-            target_node_id: target.to_owned(),
-            effective_caps: gov::effective_remote_capabilities(
-                &caller_acl,
-                &target_acl,
-                caller,
-                target,
-                ceiling,
-            ),
-            data_scopes: caller_acl.data.intersect(&target_acl.data),
-            can_exec_control: caller_acl.exec.control,
-            can_exec_run: target_acl.exec.run,
-            direct_admin: false,
-            allowed_targets: None,
-            recursion_depth: 0,
-            deadline_ms: None,
-            additional_origins: Vec::new(),
-        })
-    }
-    pub fn narrow(
-        &self,
-        actor: ActorKind,
-        caps: &CapPrimitives,
-        deadline_ms: Option<i64>,
-    ) -> Result<Self> {
-        if self.recursion_depth >= 4 {
-            return Err(Error::bad("delegation recursion depth limit exceeded"));
-        }
-        let mut next = self.clone();
-        next.actor = actor;
-        next.effective_caps = self.effective_caps.intersect(caps);
-        next.direct_admin = false;
-        next.recursion_depth += 1;
-        next.deadline_ms = self.deadline_ms.into_iter().chain(deadline_ms).min();
-        Ok(next)
-    }
-    pub fn intersect(&mut self, other: &Self) -> Result<()> {
-        if self.target_node_id != other.target_node_id {
-            return Err(Error::forbidden("delegation target mismatch"));
-        }
-        if let Some(targets) = &other.allowed_targets {
-            self.restrict_targets(targets)?;
-        }
-        if let OriginPrincipal::RemoteNode { node_id } = &other.origin {
-            if !self.is_remote() {
-                self.origin = other.origin.clone();
-            } else if self.origin != other.origin && !self.additional_origins.contains(node_id) {
-                self.additional_origins.push(node_id.clone());
-            }
-        }
-        for node in &other.additional_origins {
-            if !self.additional_origins.contains(node) {
-                self.additional_origins.push(node.clone());
-            }
-        }
-        if self.additional_origins.len() > 32 {
-            return Err(Error::bad("too many delegation contributors"));
-        }
-        self.effective_caps = self.effective_caps.intersect(&other.effective_caps);
-        self.data_scopes = self.data_scopes.intersect(&other.data_scopes);
-        self.can_exec_control &= other.can_exec_control;
-        self.can_exec_run &= other.can_exec_run;
-        self.direct_admin &= other.direct_admin;
-        self.deadline_ms = self.deadline_ms.into_iter().chain(other.deadline_ms).min();
-        self.recursion_depth = self.recursion_depth.max(other.recursion_depth);
-        Ok(())
-    }
-    pub(crate) fn restrict_targets(&mut self, targets: &gov::NodeSelector) -> Result<()> {
+    if let Some(targets) = ctx.allowed_targets() {
         targets.validate()?;
-        self.allowed_targets = Some(match self.allowed_targets.take() {
-            None => targets.clone(),
-            Some(current) => current.intersect(targets),
-        });
-        Ok(())
     }
-    pub(crate) fn check_origins(&self, conn: &Connection) -> Result<()> {
-        let origin = match &self.origin {
-            OriginPrincipal::LocalAdmin => None,
-            OriginPrincipal::RemoteNode { node_id } => Some(node_id),
-        };
-        if self.recursion_depth > 4 || self.additional_origins.len() > 32 {
-            return Err(Error::forbidden("invalid signed delegation chain"));
-        }
-        for id in origin.into_iter().chain(&self.additional_origins) {
-            if !gov::load_gov_node(conn, id)?.is_some_and(|n| {
-                n.is_active() && n.acl.data.sessions_read && n.acl.data.sessions_write
-            }) {
-                return Err(Error::forbidden(
-                    "delegating origin lacks workspace authority",
-                ));
-            }
-        }
-        if let Some(targets) = &self.allowed_targets {
-            targets.validate()?;
-        }
-        Ok(())
+    Ok(())
+}
+
+pub fn refresh(
+    ctx: &mut DelegationContext,
+    conn: &Connection,
+    ceiling: &LocalCapCeiling,
+) -> Result<()> {
+    if ctx.deadline_ms.is_some_and(|d| d <= crate::utc::now_ms()) {
+        return Err(Error::forbidden("delegation expired"));
     }
-    pub fn is_remote(&self) -> bool {
-        matches!(self.origin, OriginPrincipal::RemoteNode { .. })
+    let mut caps = ctx.effective_caps.clone();
+    let mut scopes = ctx.data_scopes.clone();
+    let mut control = ctx.can_exec_control;
+    let mut run = ctx.can_exec_run;
+    for node_id in ctx.origins() {
+        let current = remote(conn, node_id, &ctx.target_node_id, ceiling)?;
+        caps = caps.intersect(&current.effective_caps);
+        scopes = scopes.intersect(&current.data_scopes);
+        control &= current.can_exec_control;
+        run &= current.can_exec_run;
     }
-    pub fn require_local_admin(&self) -> Result<()> {
-        if self.direct_admin
-            && self.origin == OriginPrincipal::LocalAdmin
-            && self.actor == ActorKind::Direct
-        {
-            Ok(())
-        } else {
-            Err(Error::forbidden("direct local administrator required"))
-        }
+    let local = gov::self_effective_acl(conn, ceiling)?;
+    ctx.effective_caps = caps.intersect(&local.cap.provide_primitives);
+    ctx.data_scopes = scopes.intersect(&local.data);
+    ctx.can_exec_run = run && local.exec.run;
+    ctx.can_exec_control =
+        control && ((ctx.is_remote() && !ceiling.worker_mode) || local.exec.control);
+    Ok(())
+}
+
+pub async fn checked_current(app: &App) -> Result<DelegationContext> {
+    checked(current()?.as_ref(), app).await
+}
+
+pub async fn checked(context: &DelegationContext, app: &App) -> Result<DelegationContext> {
+    context.require_target(&app.cluster.local.node_id)?;
+    let mut ctx = context.clone();
+    let ceiling = app.cluster.local.ceiling.clone();
+    if ctx.try_local_fast_path(&ceiling) {
+        return Ok(ctx);
     }
-    pub fn require_cap(&self, prim: CapPrimitive) -> Result<()> {
-        if self.effective_caps.allows(prim) {
-            Ok(())
-        } else {
-            Err(Error::forbidden(format!(
-                "{} capability denied",
-                prim.as_str()
-            )))
-        }
-    }
-    pub fn require_exec(&self) -> Result<()> {
-        if self.can_exec_control && self.can_exec_run {
-            Ok(())
-        } else {
-            Err(Error::forbidden("execution denied by node ACL"))
-        }
-    }
-    pub fn refresh(&mut self, conn: &Connection, ceiling: &LocalCapCeiling) -> Result<()> {
-        if self.deadline_ms.is_some_and(|d| d <= crate::utc::now_ms()) {
-            return Err(Error::forbidden("delegation expired"));
-        }
-        let origin = match &self.origin {
-            OriginPrincipal::RemoteNode { node_id } => Some(node_id),
-            _ => None,
-        };
-        for node_id in origin.into_iter().chain(&self.additional_origins) {
-            let current = Self::remote(conn, node_id, &self.target_node_id, ceiling)?;
-            self.effective_caps = self.effective_caps.intersect(&current.effective_caps);
-            self.data_scopes = self.data_scopes.intersect(&current.data_scopes);
-            self.can_exec_control &= current.can_exec_control;
-            self.can_exec_run &= current.can_exec_run;
-        }
-        let local = gov::self_effective_acl(conn, ceiling)?;
-        self.effective_caps = self.effective_caps.intersect(&local.cap.provide_primitives);
-        self.data_scopes = self.data_scopes.intersect(&local.data);
-        self.can_exec_run &= local.exec.run;
-        if !self.is_remote() || ceiling.worker_mode {
-            self.can_exec_control &= local.exec.control;
-        }
-        Ok(())
-    }
-    pub(crate) fn require_target(&self, node_id: &str) -> Result<()> {
-        if self.target_node_id != node_id
-            || self
-                .allowed_targets
-                .as_ref()
-                .is_some_and(|s| !s.matches(&self.target_node_id))
-        {
-            return Err(Error::forbidden("delegation target mismatch"));
-        }
-        Ok(())
-    }
-    pub async fn checked(&self, app: &App) -> Result<Self> {
-        self.require_target(&app.cluster.local.node_id)?;
-        let mut ctx = self.clone();
-        let ceiling = app.cluster.local.ceiling.clone();
-        if !ctx.is_remote()
-            && ctx.allowed_targets.is_none()
-            && ctx.additional_origins.is_empty()
-            && ctx.deadline_ms.is_none_or(|d| d > crate::utc::now_ms())
-            && !ceiling.worker_mode
-        {
-            ctx.effective_caps = ctx.effective_caps.intersect(&ceiling.allowed_provide);
-            return Ok(ctx);
-        }
-        app.db
-            .call(move |s| {
-                ctx.refresh(&s.conn, &ceiling)?;
-                Ok(ctx)
-            })
-            .await
-    }
+    app.db
+        .call(move |s| {
+            refresh(&mut ctx, &s.conn, &ceiling)?;
+            Ok(ctx)
+        })
+        .await
 }
 
 pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
@@ -312,10 +145,9 @@ impl<S: Sync> axum::extract::FromRequestParts<S> for DirectAdmin {
 }
 
 pub async fn require_proc_spawn(app: &App) -> Result<()> {
-    current()?
-        .checked(app)
+    Ok(checked_current(app)
         .await?
-        .require_cap(CapPrimitive::Proc)
+        .require_cap(CapPrimitive::Proc)?)
 }
 
 #[derive(Clone, Copy)]

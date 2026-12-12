@@ -379,8 +379,7 @@ pub async fn reap_idle(db: Db, stop: CancellationToken) {
 }
 
 async fn require_endpoint(app: &App, endpoint: &config::Endpoint) -> Result<()> {
-    crate::delegation::current()?
-        .checked(app)
+    crate::delegation::checked_current(app)
         .await?
         .require_cap(crate::cluster::gov::CapPrimitive::Mcp)?;
     if matches!(endpoint.transport, config::Transport::Stdio(_)) {

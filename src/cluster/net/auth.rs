@@ -213,7 +213,7 @@ impl ClusterNet {
         transcript: [u8; 32],
     ) -> Result<TaggedSig> {
         let key = self.db.node_key.clone();
-        crate::cluster::crypto::run_crypto(move || key.sign(label, &transcript)).await
+        crate::cluster::run_crypto(move || Ok(key.sign_transcript(label, &transcript)?)).await
     }
 
     pub(super) async fn verify_transcript(
@@ -222,8 +222,7 @@ impl ClusterNet {
         transcript: [u8; 32],
         sig: TaggedSig,
     ) -> Result<()> {
-        crate::cluster::crypto::run_crypto(move || verify_tagged(&key, label, &transcript, &sig))
-            .await
+        crate::cluster::run_crypto(move || Ok(verify_tagged(&key, label, &transcript, &sig)?)).await
     }
 
     async fn load_local_with_proof(

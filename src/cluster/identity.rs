@@ -7,31 +7,27 @@ pub use peers::{
 mod membership;
 pub use membership::{apply_init_cluster, apply_join_cluster, apply_leave, collect_occupied_names};
 
-use std::{
-    collections::HashSet,
-    fs,
-    net::{IpAddr, SocketAddr},
-};
+use std::{collections::HashSet, fs, net::SocketAddr};
 
 use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use mygo_netpath::is_global_ip;
+use mygo_trust::identity::MAX_ADDRS_PER_PEER;
+pub use mygo_trust::identity::{
+    PeerInfo, validate_node_description, validate_node_domain, validate_node_name,
+};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
     cluster::{
-        crypto::{
-            ALG_ML_DSA_65, MlDsaKeyPair, TaggedPubKey, derive_node_id, generate_random_32,
-            is_valid_node_id,
-        },
+        crypto::{ALG_ML_DSA_65, MlDsaKeyPair, TaggedPubKey, derive_node_id, generate_random_32},
         gov::{AclPreset, NodeAcl},
     },
 };
 
 pub const MAX_CLUSTER_PEERS: usize = 256;
 pub const MAX_PEX_PEERS: usize = 64;
-const MAX_ADDRS_PER_PEER: usize = 16;
 const MAX_LOCAL_PUBLIC_ADDRS: usize = 4;
 const MAX_ENTITY_NAME_BYTES: usize = 128;
 const MAX_NODE_TAG_BYTES: usize = 48;
@@ -83,7 +79,7 @@ pub struct JoinOutcome {
 
 #[derive(Clone)]
 pub struct LocalNode {
-    pub iroh_secret_key: [u8; 32],
+    iroh_secret_key: [u8; 32],
     pub iroh_endpoint_id: String,
     pub node_pq_pubkey: TaggedPubKey,
     pub node_id: String,
@@ -107,25 +103,6 @@ impl LocalNode {
     pub fn iroh_secret_key_obj(&self) -> SecretKey {
         SecretKey::from_bytes(&self.iroh_secret_key)
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PeerInfo {
-    pub node_id: String,
-    #[serde(default)]
-    pub iroh_endpoint_id: String,
-    pub name: String,
-    pub description: String,
-    #[serde(default)]
-    pub domain: String,
-    pub os: String,
-    pub arch: String,
-    pub meta_seq: i64,
-    pub addrs: Vec<String>,
-    #[serde(default)]
-    pub addrs_ts: i64,
-    #[serde(default)]
-    pub last_seen_at: i64,
 }
 
 pub fn current_os() -> &'static str {
@@ -154,99 +131,10 @@ fn default_node_name() -> String {
         .unwrap_or_else(|| "mygo-node".to_owned())
 }
 
-pub fn validate_node_name(name: &str) -> Result<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed != name || trimmed.len() > 128 || trimmed.contains('\0') {
-        return Err(Error::bad(
-            "node name must be 1..=128 bytes without leading/trailing spaces or NUL",
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
-pub fn validate_node_description(description: &str) -> Result<String> {
-    if description.len() > 1024 || description.contains('\0') {
-        return Err(Error::bad(
-            "node description must be at most 1024 bytes without NUL",
-        ));
-    }
-    Ok(description.to_owned())
-}
-
-pub fn validate_node_domain(raw: &str) -> Result<String> {
-    let trimmed = raw.trim().trim_end_matches('.');
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if trimmed.len() > 253 || !trimmed.is_ascii() || trimmed.contains('\0') {
-        return Err(Error::bad(
-            "node domain must be a valid ASCII hostname up to 253 bytes",
-        ));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.parse::<IpAddr>().is_ok()
-        || lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.contains("://")
-        || lower.contains('/')
-        || lower.contains(':')
-    {
-        return Err(Error::bad(
-            "node domain must be a DNS hostname without scheme, port, or IP literal",
-        ));
-    }
-    let labels: Vec<&str> = lower.split('.').collect();
-    if labels.len() < 2 {
-        return Err(Error::bad("node domain must contain at least two labels"));
-    }
-    for (idx, label) in labels.iter().enumerate() {
-        if label.is_empty() || label.len() > 63 {
-            return Err(Error::bad("invalid DNS label length in node domain"));
-        }
-        let body = if idx < labels.len() - 1 {
-            label.strip_prefix('_').unwrap_or(label)
-        } else {
-            label
-        };
-        if body.is_empty()
-            || body.starts_with('-')
-            || body.ends_with('-')
-            || !body
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err(Error::bad("invalid character in node domain"));
-        }
-    }
-    Ok(lower)
-}
-
 pub fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
-    validate_node_name(&peer.name)?;
-    validate_node_description(&peer.description)?;
-    if !peer.domain.is_empty() {
-        let normalized = validate_node_domain(&peer.domain)?;
-        if normalized != peer.domain {
-            return Err(Error::bad("peer domain must be normalized lowercase"));
-        }
-    }
-    if !is_valid_node_id(&peer.node_id) {
-        return Err(Error::bad("invalid peer node_id"));
-    }
-    if !peer.iroh_endpoint_id.is_empty() && peer.iroh_endpoint_id.parse::<EndpointId>().is_err() {
-        return Err(Error::bad("invalid peer iroh_endpoint_id"));
-    }
-    if peer.os.len() > 64
-        || peer.os.contains('\0')
-        || peer.arch.len() > 64
-        || peer.arch.contains('\0')
-    {
-        return Err(Error::bad("invalid peer os/arch metadata"));
-    }
-    if peer.meta_seq < 0 || peer.addrs.len() > MAX_ADDRS_PER_PEER * 4 {
-        return Err(Error::bad("invalid peer metadata sequence or address list"));
-    }
-    Ok(())
+    Ok(mygo_trust::identity::validate_peer_fields::<EndpointId>(
+        peer,
+    )?)
 }
 
 pub fn ensure_local_node(conn: &Connection) -> Result<()> {

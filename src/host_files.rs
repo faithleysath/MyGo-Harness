@@ -36,7 +36,7 @@ pub async fn read_host_node_file(app: &App, target: &str, path: &str) -> Result<
             "host file read capacity exhausted".into(),
         )
     };
-    let ctx = crate::delegation::current()?.checked(app).await?;
+    let ctx = crate::delegation::checked_current(app).await?;
     ctx.require_cap(crate::cluster::gov::CapPrimitive::Fs)?;
     let _slot = SLOTS.try_acquire().map_err(busy)?;
     let target = target.trim();

@@ -1734,13 +1734,11 @@ dependencies = [
 name = "mygo-harness"
 version = "0.2.1"
 dependencies = [
- "argon2",
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "blake3",
  "find-msvc-tools",
- "fips205",
  "form_urlencoded",
  "futures-util",
  "getrandom 0.4.3",
@@ -1752,6 +1750,7 @@ dependencies = [
  "mygo-events",
  "mygo-netpath",
  "mygo-tools",
+ "mygo-trust",
  "mygo-types",
  "postcard",
  "reqwest",
@@ -1797,6 +1796,27 @@ dependencies = [
  "mygo-types",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mygo-trust"
+version = "0.2.1"
+dependencies = [
+ "argon2",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "blake3",
+ "fips205",
+ "getrandom 0.4.3",
+ "mygo-base",
+ "mygo-build-tools",
+ "mygo-tools",
+ "mygo-types",
+ "postcard",
+ "serde",
+ "serde_json",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

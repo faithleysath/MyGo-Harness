@@ -130,12 +130,8 @@ impl ExecServer {
                     .filter(crate::cluster::gov::GovNodeRecord::is_active)
                     .ok_or_else(|| Error::forbidden("peer is not active in governance"))?;
                 let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
-                let ctx = crate::delegation::DelegationContext::remote(
-                    &s.conn,
-                    &caller_id,
-                    &s.local_node_id,
-                    &ceiling,
-                )?;
+                let ctx =
+                    crate::delegation::remote(&s.conn, &caller_id, &s.local_node_id, &ceiling)?;
                 Ok((peer_gov.acl, self_acl, ctx))
             })
             .await;
@@ -231,7 +227,7 @@ impl ExecServer {
                         }
                         delegation.target_node_id = target;
                         delegation.intersect(crate::delegation::current()?.as_ref())?;
-                        let delegation = delegation.checked(&self.app).await?;
+                        let delegation = crate::delegation::checked(&delegation, &self.app).await?;
                         delegation.require_exec()?;
                         self.app.cluster.sync.catch_up(&from_peer).await?;
                         let principal = peer_media_principal(&from_peer).0;
@@ -326,7 +322,7 @@ impl ExecServer {
                     let res = async {
                         delegation.target_node_id = self.app.cluster.local.node_id.clone();
                         delegation.intersect(crate::delegation::current()?.as_ref())?;
-                        let ctx = delegation.checked(&self.app).await?;
+                        let ctx = crate::delegation::checked(&delegation, &self.app).await?;
                         if !ctx.data_scopes.sessions_write {
                             return Err(Error::forbidden("patch requires sessions_write"));
                         }
