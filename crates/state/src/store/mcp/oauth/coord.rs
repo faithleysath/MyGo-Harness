@@ -297,7 +297,7 @@ impl Db {
         self.write(
             move |conn| {
                 assert_membership_gen(conn, mgen)?;
-                let now_secs = crate::utc::now_secs();
+                let now_secs = mygo_base::utc::now_secs();
                 if pr.is_stale_or_orphaned(conn, now_secs)? {
                     pr.clear_if_current(conn, server_id, &gen_q)?;
                     Ok(true)

@@ -818,7 +818,7 @@ impl ClusterNet {
                     membership_gen: mgen,
                     conn: conn.clone(),
                     is_outbound,
-                    connected_since: crate::utc::now_ms(),
+                    connected_since: mygo_base::utc::now_ms(),
                 },
             )
         };

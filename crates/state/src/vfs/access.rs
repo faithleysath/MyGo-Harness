@@ -1,5 +1,7 @@
 use super::*;
-use crate::{cluster::gov, id::SnapshotId, store::Db};
+use crate::{cluster::gov, store::Db};
+use mygo_trust::acl::{LocalCapCeiling, effective_remote_capabilities};
+use mygo_types::id::SnapshotId;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,7 +26,7 @@ impl Db {
         &self,
         target: String,
         ctx: crate::delegation::DelegationContext,
-        ceiling: gov::LocalCapCeiling,
+        ceiling: LocalCapCeiling,
     ) -> Result<Option<mygo_trust::identity::PeerInfo>> {
         self.call(move |s| {
             let local = crate::cluster::identity::load_local_node(&s.conn)?;
@@ -66,12 +68,12 @@ impl Db {
                 return Err(Error::forbidden("target node is revoked or expired"));
             }
             let self_acl = gov::self_effective_acl(&s.conn, &ceiling)?;
-            let eff = gov::effective_remote_capabilities(
+            let eff = effective_remote_capabilities(
                 &self_acl,
                 &target_gov.acl,
                 &local.node_id,
                 &peer.node_id,
-                &gov::LocalCapCeiling::default(),
+                &LocalCapCeiling::default(),
             );
             if !eff.fs {
                 return Err(Error::forbidden(

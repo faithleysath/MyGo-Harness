@@ -11,7 +11,7 @@ pub(super) async fn load(db: &Db, pid: PlanId) -> Result<Frozen> {
         let (hash,state,expires,version,owner,model,protocol,fp)=s.conn.prepare_cached(
             "SELECT segments_blob_hash,state,expires_at,renderer_version,branch_id,model_id,protocol,deps_fingerprint FROM input_plans WHERE id=?",
         )?.query_row([pid],|r|Ok((r.get::<_,[u8;32]>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,i64>(3)?,r.get::<_,BranchId>(4)?,r.get::<_,ModelId>(5)?,r.get::<_,Protocol>(6)?,r.get::<_,String>(7)?)))?;
-        if state=="expired" || (state=="staged" && expires.is_some_and(|t|t<=crate::utc::now_ms())){return Err(Error::conflict("staged plan expired"));}
+        if state=="expired" || (state=="staged" && expires.is_some_and(|t|t<=mygo_base::utc::now_ms())){return Err(Error::conflict("staged plan expired"));}
         if version!=VERSION {return Err(Error::conflict("unsupported frozen plan renderer version"));}
         let root=blobs::lookup_ref(&s.conn,BlobOwnerKind::Plan,pid.as_str(),"segments")?.ok_or_else(||Error::conflict("plan segment root is missing"))?;
         if root.hash!=hash || root.byte_len<0 || root.byte_len as usize>MAX_DOCUMENT_BYTES{return Err(Error::conflict("invalid plan segment root"));}
@@ -78,7 +78,7 @@ pub(super) fn insert_plan(
     let hash = blobs::store_prepared(tx, blob)?;
     tx.prepare_cached("INSERT INTO input_plans(id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,deps_fingerprint,est_input_tokens,state,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![frozen.id,bid,d.base.head,json!(d.base.inbox),d.settings.model_id,d.settings.protocol,VERSION,hash.as_slice(),d.fingerprint,d.wire.est_tokens() as i64,if expires.is_some(){"staged"}else{"committed"},expires,now])?;
     tx.stage_graph();
-    let root = blobs::ResolvedBlobRef {
+    let root = mygo_types::ResolvedBlobRef {
         hash,
         byte_len: blob.len() as i64,
         mime_type: "application/json".into(),
@@ -169,7 +169,7 @@ pub(crate) fn begin_attempt(
     ceiling: &LocalCapCeiling,
     principal: &str,
 ) -> Result<(RunInput, Vec<MessageId>)> {
-    let now = crate::utc::now_ms();
+    let now = mygo_base::utc::now_ms();
     let id = frozen.id;
     let doc = &frozen.doc;
     let existing = if frozen.state.is_some() {
@@ -318,7 +318,7 @@ fn open(
     expected_head: Option<MessageId>,
     delegation: &Value,
 ) -> Result<RunInput> {
-    let now = crate::utc::now_ms();
+    let now = mygo_base::utc::now_ms();
     let (endpoint, model) = source::transport_fingerprints(tx, d.settings.model_id)?;
     if endpoint != d.settings.endpoint_fingerprint || model != d.settings.model_fingerprint {
         return Err(Error::conflict(

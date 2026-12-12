@@ -5,9 +5,10 @@ pub mod comments;
 mod references;
 mod render;
 
+use mygo_types::id::EntryId;
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{Error, Result, id::EntryId, vfs::entry_heads};
+use crate::{Error, Result, vfs::entry_heads};
 
 pub(crate) use render::{
     ReferenceBatch, RenderedResource, ResourceDependency, dependencies_changed,

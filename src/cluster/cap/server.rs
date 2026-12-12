@@ -8,15 +8,18 @@ use super::wire::{sleep_deadline, write_chunked_frames};
 use crate::{
     App,
     cluster::net::{FrameReadErr as ReadFrameErr, PermittedBytes},
-    id::{BranchId, MessageId},
-    native_ops::{
-        self as ops, HostError, Reply, files,
-        live::{CommandPreview, RemoteCommandProgress},
-    },
+    native_ops as ops,
 };
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_host::{
+    files,
+    http::{BoxUploadStream, collect_http_body, execute_http_prepared},
+    live::{CommandPreview, RemoteCommandProgress},
+};
+use mygo_tools::{HostError, Reply};
+use mygo_types::id::{BranchId, MessageId};
 use serde_json::Value;
 use std::{io, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, mpsc};
@@ -322,11 +325,11 @@ impl CapServer {
                 _ = call_cancel.cancelled() => Err("cancelled".into()),
                 res = async {
                     let prep = if method == "http.request" {
-                        ops::execute_http_prepared(&self.app.native.client, &args, None, data_vec, false).await?
+                        execute_http_prepared(&self.app.native.client, &args, None, data_vec, false).await?
                     } else {
                         ops::execute_mygo_prepared(&self.app, crate::cluster::peer_media_principal(&from_peer), &args, None, data_vec, false).await?
                     };
-                    ops::collect_http_body(&method, prep).await
+                    collect_http_body(&method, prep).await
                 } => res,
             }
         } else {
@@ -743,7 +746,7 @@ impl CapServer {
             return;
         }
         let (data_vec, _data_permit) = unzip_permitted(data);
-        let upload: Option<(ops::BoxUploadStream, Option<CancellationToken>)> = if has_upload {
+        let upload: Option<(BoxUploadStream, Option<CancellationToken>)> = if has_upload {
             let (tx, rx) = mpsc::channel::<std::result::Result<PermittedBytes, io::Error>>(2);
             let upload_cancel = call_cancel.clone();
             let stopped = send.stopped();
@@ -828,7 +831,7 @@ impl CapServer {
             _ = call_cancel.cancelled() => Err(HostError::from("cancelled")),
             res = async {
                 if method == "http.request" {
-                    ops::execute_http_prepared(
+                    execute_http_prepared(
                         &self.app.native.client,
                         &args,
                         upload,
@@ -861,7 +864,7 @@ impl CapServer {
             let collected = tokio::select! {
                 biased;
                 _ = call_cancel.cancelled() => Err(HostError::from("cancelled")),
-                res = ops::collect_http_body(&method, prep) => res,
+                res = collect_http_body(&method, prep) => res,
             };
             Self::send_reply(&mut send, collected).await;
             return;

@@ -1,4 +1,5 @@
-use crate::{Result, cluster::gov};
+use crate::Result;
+use mygo_trust::acl::DataScopes;
 use rusqlite::{Connection, params};
 use std::sync::LazyLock;
 
@@ -57,7 +58,7 @@ pub(in crate::cluster) const PENDING_REVISIONS: &str = "SELECT p.* FROM pending_
 
 pub(in crate::cluster) fn missing_blob_counts(
     conn: &Connection,
-    scopes: &gov::DataScopes,
+    scopes: &DataScopes,
 ) -> Result<(i64, i64)> {
     if !scopes.sessions_read {
         return Ok((0, 0));
@@ -72,7 +73,7 @@ pub(in crate::cluster) fn missing_blob_counts(
         )
     });
     Ok(conn.prepare_cached(&SQL)?.query_row(
-        params![crate::utc::now_ms(), true, scopes.sessions_read, true],
+        params![mygo_base::utc::now_ms(), true, scopes.sessions_read, true],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
 }

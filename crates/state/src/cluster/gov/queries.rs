@@ -1,14 +1,13 @@
-use super::acl::{
-    AclPreset, CapPrimitives, CapScopes, DataScopes, ExecScopes, LocalCapCeiling, NodeAcl,
-    NodeSelector,
+use super::{GovAdminRecord, GovDelta, GovNodeRecord, MAX_GOV_EVENTS_PER_PAGE, MAX_GOV_PAGE_BYTES};
+use crate::{Error, Result};
+use mygo_trust::{
+    acl::{
+        AclPreset, CapPrimitives, CapScopes, DataScopes, ExecScopes, LocalCapCeiling, NodeAcl,
+        NodeSelector,
+    },
+    crypto::{TaggedPubKey, TaggedSig},
+    gov::{GovAction, GovEventBody, SignedGovEvent, decode_gov_body},
 };
-use super::{
-    GovAction, GovAdminRecord, GovDelta, GovNodeRecord, MAX_GOV_EVENTS_PER_PAGE,
-    MAX_GOV_PAGE_BYTES, SignedGovEvent,
-};
-use super::{GovEventBody, decode_gov_body};
-use crate::cluster::crypto::TaggedSig;
-use crate::{Error, Result, cluster::crypto::TaggedPubKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(crate) fn next_gov_rev(conn: &Connection) -> Result<i64> {
@@ -158,7 +157,7 @@ pub(crate) fn admission_proof(
             && (row.get::<_, bool>(6)?
                 || row
                     .get::<_, Option<i64>>(7)?
-                    .is_some_and(|t| t <= crate::utc::now_ms()))
+                    .is_some_and(|t| t <= mygo_base::utc::now_ms()))
         {
             return Err(Error::forbidden(
                 "admission proof subject is revoked or expired",

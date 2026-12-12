@@ -1,14 +1,12 @@
 use crate::http::ApiResult;
-use crate::{
-    App, Error, Query, Result,
-    id::{BranchId, HistoryId},
-};
+use crate::{App, Error, Query, Result};
 use axum::{
     extract::{Path, State},
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
 use mygo_state::store;
+use mygo_types::id::{BranchId, HistoryId};
 use serde::Deserialize;
 
 use crate::branches::{check_limit, default_limit};

@@ -1,16 +1,18 @@
 use super::{
-    MAX_CLUSTER_PEERS, PeerInfo, current_arch, current_os, has_global_direct_ip, load_local_node,
+    MAX_CLUSTER_PEERS, current_arch, current_os, has_global_direct_ip, load_local_node,
     sanitize_addrs, validate_peer_fields,
 };
 use crate::{
     Error, Result,
-    cluster::{
-        crypto::is_valid_node_id,
-        gov::{self, AclPreset, LocalCapCeiling},
-    },
+    cluster::gov,
     store::{Db, DbTx},
 };
 use mygo_base::net_addr::is_global_ip;
+use mygo_trust::{
+    acl::{AclPreset, CapPrimitives, LocalCapCeiling, effective_remote_capabilities},
+    crypto::is_valid_node_id,
+    identity::PeerInfo,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashMap, net::SocketAddr};
 
@@ -317,7 +319,7 @@ pub struct ClusterNode {
     arch: String,
     role: &'static str,
     exec_run: bool,
-    capabilities: gov::CapPrimitives,
+    capabilities: CapPrimitives,
 }
 
 impl Db {
@@ -363,7 +365,7 @@ impl Db {
                     continue;
                 }
 
-                let caps = gov::effective_remote_capabilities(
+                let caps = effective_remote_capabilities(
                     &self_acl,
                     &g.acl,
                     &local.node_id,

@@ -1,9 +1,7 @@
+use mygo_types::id::{MessageId, ProviderId};
 use serde_json::Value;
 
-use crate::{
-    Error, Result,
-    id::{MessageId, ProviderId},
-};
+use crate::{Error, Result};
 use mygo_tools::limits::TOOL_RESULT_TEXT_BYTES;
 
 pub(crate) fn replay_message<'a>(

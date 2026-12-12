@@ -1,13 +1,10 @@
 use super::mcp_state::catalog_scopes;
 use crate::{
     Error, Result,
-    cluster::{
-        gov::{self, DataScopes},
-        identity::assert_membership_gen,
-        records,
-    },
+    cluster::{identity::assert_membership_gen, records},
     store::Db,
 };
+use mygo_trust::acl::{DataScopes, LocalCapCeiling};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -99,7 +96,7 @@ impl Scope {
         conn: &Connection,
         peer: &str,
         mgen: i64,
-        ceiling: &gov::LocalCapCeiling,
+        ceiling: &LocalCapCeiling,
         access: Access,
     ) -> Result<()> {
         assert_membership_gen(conn, mgen)?;

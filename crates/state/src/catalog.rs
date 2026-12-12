@@ -1,10 +1,10 @@
 mod validation;
 use crate::{
     Error, Result,
-    id::{Id, ModelId, Prefix, ProviderId},
     store::{Db, DbTx},
 };
 use mygo_types::Protocol;
+use mygo_types::id::{Id, ModelId, Prefix, ProviderId};
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -56,7 +56,7 @@ async fn set_archived<K: Prefix>(
 ) -> Result<()> {
     db.write(
         move |tx| {
-            let timestamp = archive.then(crate::utc::now_ms);
+            let timestamp = archive.then(mygo_base::utc::now_ms);
             let ts = tx.tick_hlc()?;
 
             let clash_sql = match table {
@@ -239,7 +239,7 @@ fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) 
             .prepare_cached("SELECT id FROM branches WHERE model_id=? AND deleted=0 ORDER BY id")?;
         let mut brows = branches.query([model_id])?;
         while let Some(brow) = brows.next()? {
-            let bid: crate::id::BranchId = brow.get(0)?;
+            let bid: mygo_types::id::BranchId = brow.get(0)?;
             if crate::cluster::ledger::branch_complete(conn, bid)? {
                 validation::check_branch(conn, bid, &modalities)?;
             }
@@ -535,7 +535,7 @@ impl Model {
         )?;
         let mut rows = branches.query([id])?;
         while let Some(row) = rows.next()? {
-            let bid: crate::id::BranchId = row.get(0)?;
+            let bid: mygo_types::id::BranchId = row.get(0)?;
             if fewer_efforts
                 && let Some(e) = row.get::<_, Option<String>>(1)?
                 && !self.reasoning_efforts.contains(&e)

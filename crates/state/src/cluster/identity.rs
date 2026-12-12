@@ -14,20 +14,18 @@ use std::{collections::HashSet, net::SocketAddr};
 
 use super::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use mygo_base::net_addr::is_global_ip;
-use mygo_trust::identity::MAX_ADDRS_PER_PEER;
-pub(crate) use mygo_trust::identity::{
-    PeerInfo, validate_node_description, validate_node_domain, validate_node_name,
+use mygo_trust::{
+    acl::{AclPreset, NodeAcl},
+    crypto::{ALG_ML_DSA_65, MlDsaKeyPair, TaggedPubKey, derive_node_id, generate_random_32},
+    identity::{
+        MAX_ADDRS_PER_PEER, PeerInfo, validate_node_description, validate_node_domain,
+        validate_node_name,
+    },
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Error, Result,
-    cluster::{
-        crypto::{ALG_ML_DSA_65, MlDsaKeyPair, TaggedPubKey, derive_node_id, generate_random_32},
-        gov::{AclPreset, NodeAcl},
-    },
-};
+use crate::{Error, Result};
 
 pub const MAX_CLUSTER_PEERS: usize = 256;
 pub const MAX_PEX_PEERS: usize = 64;
@@ -395,7 +393,7 @@ pub fn extract_known_ports(addrs: &[String]) -> Vec<u16> {
 }
 
 pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
-    let now = crate::utc::now_ms();
+    let now = mygo_base::utc::now_ms();
     PeerInfo {
         node_id: local.node_id.clone(),
         iroh_endpoint_id: local.iroh_endpoint_id.clone(),

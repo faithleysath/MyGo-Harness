@@ -1,3 +1,4 @@
+use mygo_types::id::{BranchId, HistoryId, InboxId, MessageId};
 use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -5,10 +6,7 @@ use serde_json::value::RawValue;
 use tokio_util::bytes::Bytes;
 
 use super::Db;
-use crate::{
-    Error, Result,
-    id::{BranchId, HistoryId, InboxId, MessageId},
-};
+use crate::{Error, Result};
 
 const PAGE_LIMIT: usize = 200;
 const SEARCH_ROWS: usize = 4096;
@@ -461,12 +459,12 @@ impl Db {
         launch: Option<
             impl FnOnce() -> (tokio_util::sync::CancellationToken, Option<String>) + Send + 'static,
         >,
-    ) -> Result<crate::events::BranchEventStream> {
+    ) -> Result<mygo_events::BranchEventStream> {
         self.call(move |s| {
             let info = super::branch(&s.conn, bid)?;
             let payload = serde_json::to_string(&s.branch_view(info))
                 .map_err(|e| Error::internal(e.to_string()))?;
-            Ok(crate::events::BranchEventStream::listen(
+            Ok(mygo_events::BranchEventStream::listen(
                 &s.streams, bid, payload, upstream, launch,
             ))
         })

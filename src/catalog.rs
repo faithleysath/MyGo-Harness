@@ -1,8 +1,5 @@
 use crate::http::ApiResult;
-use crate::{
-    App, Json, Query,
-    id::{ModelId, ProviderId},
-};
+use crate::{App, Json, Query};
 use axum::{
     Router,
     extract::{Path, State},
@@ -11,6 +8,7 @@ use axum::{
 };
 use mygo_state::catalog;
 use mygo_state::catalog::{ModelInfo, ProviderInfo};
+use mygo_types::id::{ModelId, ProviderId};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 

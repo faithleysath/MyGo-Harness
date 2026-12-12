@@ -371,7 +371,7 @@ impl ClusterNet {
     }
 
     pub fn register_active_ticket(&self, ticket: ActiveTicket) -> Result<()> {
-        let now = crate::utc::now_ms();
+        let now = mygo_base::utc::now_ms();
         let mut map = self.active_tickets.lock().unwrap();
         map.retain(|_, t| t.ticket_expires_at > now);
         if map.len() >= MAX_ACTIVE_TICKETS {
@@ -382,7 +382,7 @@ impl ClusterNet {
     }
 
     pub fn active_ticket_count(&self) -> usize {
-        let now = crate::utc::now_ms();
+        let now = mygo_base::utc::now_ms();
         let mut map = self.active_tickets.lock().unwrap();
         map.retain(|_, t| t.ticket_expires_at > now);
         map.len()

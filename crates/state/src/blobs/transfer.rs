@@ -1,6 +1,7 @@
-use super::{MAX_BLOB_BYTES, PreparedBlob, TransferBudget, prepare_chunks};
+use super::{PreparedBlob, TransferBudget, prepare_chunks};
 use crate::{Error, Result};
 use bytes::Bytes;
+use mygo_types::MAX_BLOB_BYTES;
 
 /// Hold large transfers outside the heap until all scoped chunks arrive. The private
 /// temporary file disappears on cancellation, digest mismatch, or successful sealing.

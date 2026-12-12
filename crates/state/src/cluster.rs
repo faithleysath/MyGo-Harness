@@ -11,4 +11,3 @@ pub mod sync;
 
 use iroh_base::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 pub use ledger::ClusterSignal;
-pub(crate) use mygo_trust::crypto;

@@ -1,11 +1,12 @@
-use super::{Branch, BranchStatus, Control, Db, branch};
-use crate::{
-    Error, Result,
-    id::{BranchId, HistoryId, MessageId, RunId},
-    plans::Frozen,
-};
+use super::{Control, Db, branch};
+use crate::{Error, Result, plans::Frozen};
 use ::http::StatusCode;
+use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES;
 use mygo_types::Protocol;
+use mygo_types::{
+    Branch, BranchStatus,
+    id::{BranchId, HistoryId, MessageId, RunId},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::{
@@ -17,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunAnchor {
     head: Option<MessageId>,
-    pending: Vec<crate::id::InboxId>,
+    pending: Vec<mygo_types::id::InboxId>,
     selection: String,
     destination: String,
 }
@@ -40,9 +41,9 @@ impl RunAnchor {
 
 pub struct RunInput {
     pub protocol: Protocol,
-    pub provider_id: crate::id::ProviderId,
+    pub provider_id: mygo_types::id::ProviderId,
     pub call_id: RunId,
-    pub plan_id: crate::id::PlanId,
+    pub plan_id: mygo_types::id::PlanId,
     pub model: String,
     pub base_url: String,
     pub api_key: Option<String>,
@@ -156,14 +157,11 @@ impl Db {
                     && branch(&s.conn, bid)?.status == BranchStatus::Idle
                     && super::has_pending(&s.conn, bid, &s.ceiling)?
                 {
-                    let msg = mygo_base::truncate_utf8(
-                        &e.to_string(),
-                        crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
-                    );
+                    let msg = mygo_base::truncate_utf8(&e.to_string(), MAX_ERROR_SUMMARY_BYTES);
                     if can_sync_pause {
                         s.status(bid, "paused", &msg)?;
                     } else if s.presence.remote_owner(bid).is_none() {
-                        let now = crate::utc::now_ms();
+                        let now = mygo_base::utc::now_ms();
                         let _ = s.transaction(|tx| tx.set_branch_local_status(bid, "paused", &msg));
                         s.refresh_local_presence_with(bid, BranchStatus::Paused, &msg, now);
                         s.notify_status(bid, "paused", &msg, now);
@@ -233,7 +231,7 @@ impl Db {
                     ));
                 }
                 let unfinished = super::needs_model(conn, bid)?;
-                let now = crate::utc::now_ms();
+                let now = mygo_base::utc::now_ms();
                 if !unfinished && !super::has_pending(conn, bid, conn.ceiling)? {
                     if let Some(plan) = &prepared {
                         plan.verify_for_start(conn, bid, conn.ceiling)?;

@@ -1,3 +1,4 @@
+use mygo_host::proc_cage::SERVICE_ENV;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -64,7 +65,7 @@ use crate::install::{self, Key, Scope, wide};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "MyGo Harness";
-use crate::proc_cage::SERVICE_ENV;
+
 const LOG: &str = "mygo.log";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DETACHED_PROCESS: u32 = 0x00000008;
@@ -672,7 +673,7 @@ fn start(scope: Scope) -> io::Result<()> {
         Command::new(binary)
             .args(["daemon", "--foreground", "--listen", "127.0.0.1:0"])
             .env(SERVICE_ENV, std::process::id().to_string())
-            .env(crate::proc_cage::DAEMON_LOG_ENV, LOG)
+            .env(mygo_host::proc_cage::DAEMON_LOG_ENV, LOG)
             .current_dir(&dir)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())

@@ -1,8 +1,6 @@
 use super::{DbTx, stage_tool_result};
-use crate::{
-    Error, Result, graph,
-    id::{BranchId, InboxId, MessageId, RunId},
-};
+use crate::{Error, Result, graph};
+use mygo_types::id::{BranchId, InboxId, MessageId, RunId};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 

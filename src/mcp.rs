@@ -1,6 +1,6 @@
 mod oauth;
 use crate::http::ApiResult;
-use crate::{App, Json, id::McpServerId};
+use crate::{App, Json};
 use axum::{
     Router,
     extract::{Path, State},
@@ -8,6 +8,7 @@ use axum::{
     routing::get,
 };
 use mygo_state::store::mcp::config::McpServerInfo;
+use mygo_types::id::McpServerId;
 use serde_json::{Map, Value};
 
 type Fields = Json<Map<String, Value>>;

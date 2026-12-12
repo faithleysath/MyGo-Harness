@@ -1,11 +1,9 @@
-use crate::{
-    cluster::net::{
-        FrameReadErr as ReadFrameErr, PermittedBytes, read_json_frame, write_json_frame,
-    },
-    native_ops::{BODY_LIMIT, HostError},
+use crate::cluster::net::{
+    FrameReadErr as ReadFrameErr, PermittedBytes, read_json_frame, write_json_frame,
 };
 use axum::body::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_tools::{HostError, limits::BODY_LIMIT};
 use mygo_trust::identity::PeerInfo;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -14,7 +12,7 @@ use tokio::sync::Semaphore;
 
 pub(super) const CAP_RESP_HEADER_MAX: usize = 4 * 1024 * 1024;
 pub(super) const CAP_RESP_BODY_MAX: usize = 16 * 1024 * 1024;
-pub(super) const CAP_CHUNK_MAX: usize = crate::native_ops::streams::CHUNK;
+pub(super) const CAP_CHUNK_MAX: usize = mygo_host::streams::CHUNK;
 const CAP_BYTE_UNIT: usize = 64 * 1024;
 pub(super) const MAX_CAP_BYTE_PERMITS: usize = 1024; // 64 MiB global cap byte budget
 pub(super) const MAX_GLOBAL_INBOUND_CAP: usize = 128;

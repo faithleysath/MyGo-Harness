@@ -5,9 +5,10 @@ use crate::{
         identity::assert_membership_gen,
         ledger::{McpChange, McpServerWire, merge_mcp_server_wire},
     },
-    id::McpServerId,
     store::{Db, Store},
 };
+use mygo_trust::acl::{DataScopes, LocalCapCeiling};
+use mygo_types::id::McpServerId;
 use serde_json::json;
 
 impl Db {
@@ -57,7 +58,7 @@ fn authorize_oauth_peer(
     peer: &str,
     mgen: i64,
     id: McpServerId,
-    ceiling: &gov::LocalCapCeiling,
+    ceiling: &LocalCapCeiling,
 ) -> Result<()> {
     assert_membership_gen(conn, mgen)?;
     let (local, remote) = catalog_scopes(conn, peer, ceiling)?;
@@ -70,8 +71,8 @@ fn authorize_oauth_peer(
 pub(super) fn catalog_scopes(
     conn: &rusqlite::Connection,
     peer: &str,
-    ceiling: &gov::LocalCapCeiling,
-) -> Result<(gov::DataScopes, gov::DataScopes)> {
+    ceiling: &LocalCapCeiling,
+) -> Result<(DataScopes, DataScopes)> {
     let local = gov::self_effective_acl(conn, ceiling)?.data;
     let remote = gov::active_peer(conn, peer)?.acl.data;
     Ok((local, remote))

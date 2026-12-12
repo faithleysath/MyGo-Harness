@@ -267,9 +267,7 @@ impl Projection {
                 ValueRef::Text(_) => {
                     fields.serialize_entry(name, value.as_str().map_err(rusqlite::Error::from)?)
                 }
-                ValueRef::Blob(hash) => {
-                    fields.serialize_entry(name, &crate::blobs::hex_encode(hash))
-                }
+                ValueRef::Blob(hash) => fields.serialize_entry(name, &mygo_base::hex_encode(hash)),
             }
             .map_err(encode_error)?;
         }

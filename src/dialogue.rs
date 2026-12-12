@@ -10,16 +10,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use mygo_types::id::{BranchId, EntryId, InboxId, MessageId};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::http::ApiResult;
-use crate::{
-    App, Error, Json, Result,
-    cluster::exec::WriterTarget,
-    id::{BranchId, EntryId, InboxId, MessageId},
-    principal::MediaPrincipal,
-};
+use crate::{App, Error, Json, Result, cluster::exec::WriterTarget, principal::MediaPrincipal};
 use mygo_state::{
     graph,
     store::{self, TurnInput, TurnReceipt},
@@ -159,7 +155,7 @@ async fn enqueue(
     let (created, id) = if app.exec.presence().known_peer_count() > 0
         && let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, false).await?
     {
-        if principal != crate::principal::LOCAL_PRINCIPAL {
+        if principal != mygo_state::store::principal::LOCAL_PRINCIPAL {
             return Err(Error::forbidden(
                 "delegated input cannot be forwarded to another execution node",
             )

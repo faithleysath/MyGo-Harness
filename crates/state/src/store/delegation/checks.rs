@@ -45,7 +45,10 @@ pub(crate) fn refresh(
     conn: &Connection,
     ceiling: &LocalCapCeiling,
 ) -> Result<()> {
-    if ctx.deadline_ms.is_some_and(|d| d <= crate::utc::now_ms()) {
+    if ctx
+        .deadline_ms
+        .is_some_and(|d| d <= mygo_base::utc::now_ms())
+    {
         return Err(Error::forbidden("delegation expired"));
     }
     let mut caps = ctx.effective_caps.clone();

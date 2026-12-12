@@ -1,7 +1,9 @@
-use super::{
-    Branch, BranchId, BranchStatus, Db, HistoryId, MessageId, PendingWake, Store, branch, tasks,
-};
+use super::{Db, PendingWake, Store, branch, tasks};
 use crate::{Error, Result};
+use mygo_types::{
+    Branch, BranchStatus,
+    id::{BranchId, HistoryId, MessageId},
+};
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;

@@ -4,15 +4,12 @@ mod history;
 pub(crate) mod loop_guard;
 mod validation;
 
+use mygo_types::id::{BranchId, InboxId, MessageId, RunId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    Error, Result,
-    id::{BranchId, InboxId, MessageId, RunId},
-    store::DbTx,
-};
+use crate::{Error, Result, store::DbTx};
 
 pub use history::Change;
 pub(crate) use history::validate_transition;
@@ -282,7 +279,7 @@ fn replace_head(
     tx.prepare_cached(
         "UPDATE branches SET updated_at=max(updated_at,?2) WHERE id=?1 AND deleted=0",
     )?
-    .execute((bid, crate::utc::now_ms()))?;
+    .execute((bid, mygo_base::utc::now_ms()))?;
     tx.stage_graph();
     Ok(())
 }
@@ -339,7 +336,7 @@ pub(crate) fn append_prepared(
         observations,
         origins,
         msg.send_to_llm,
-        crate::utc::now_ms(),
+        mygo_base::utc::now_ms(),
         msg.inbox_id,
         tx.node_id,
     ])?;

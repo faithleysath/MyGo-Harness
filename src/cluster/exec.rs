@@ -1,3 +1,4 @@
+use mygo_types::id::{BranchId, EntryId, InboxId, McpServerId, MessageId};
 use std::{sync::Arc, time::Duration};
 
 use iroh::endpoint::{RecvStream, SendStream};
@@ -8,7 +9,6 @@ use tokio::sync::Semaphore;
 use crate::{
     Error, Result,
     cluster::net::{FrameReadErr as ReadExecErr, read_json_frame, write_json_frame},
-    id::{BranchId, EntryId, InboxId, McpServerId, MessageId},
 };
 use mygo_types::{Branch, BranchStatus};
 

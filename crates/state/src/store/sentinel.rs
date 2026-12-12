@@ -68,7 +68,7 @@ pub(super) fn write_mark_file(db_path: &Path, db_epoch: &str, mark: i64) -> io::
     let payload = serde_json::to_vec(&WalMarkFile {
         db_epoch: db_epoch.to_owned(),
         mark,
-        updated_at: crate::utc::now_ms(),
+        updated_at: mygo_base::utc::now_ms(),
     })
     .map_err(io::Error::other)?;
 

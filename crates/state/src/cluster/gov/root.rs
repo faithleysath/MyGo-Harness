@@ -1,13 +1,11 @@
-use super::{
-    self as gov, AclPreset, GovAction, NodeAcl, ReplayOutcome, RootNodeOverride, VerifiedEvents,
-    load_gov_node, max_root_seq,
+use super::{self as gov, ReplayOutcome, VerifiedEvents, load_gov_node, max_root_seq};
+use crate::{Error, Result, cluster::identity, store::Db};
+use mygo_trust::{
+    acl::{AclPreset, NodeAcl},
+    crypto::TaggedPubKey,
+    gov::{GovAction, RootNodeOverride},
+    identity::AdminRequestExport,
 };
-use crate::{
-    Error, Result,
-    cluster::{crypto::TaggedPubKey, identity},
-    store::Db,
-};
-use mygo_trust::identity::AdminRequestExport;
 use rusqlite::params;
 
 pub enum RootChange {

@@ -456,7 +456,7 @@ pub(crate) async fn check(
                 return Ok(UpdateCheck {
                     current_version: current.to_owned(),
                     channel: channel.to_owned(),
-                    checked_at: crate::utc::now_ms(),
+                    checked_at: mygo_base::utc::now_ms(),
                     update_available,
                     latest,
                     releases: summaries,

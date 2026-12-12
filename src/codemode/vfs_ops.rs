@@ -1,8 +1,8 @@
-use super::{Host, HostError, Reply};
-use crate::id::{EntryId, RevisionId, SnapshotId};
+use super::Host;
 use mygo_state::store::tasks::TaskWrite;
 use mygo_state::vfs;
-use mygo_tools::limits::BODY_LIMIT;
+use mygo_tools::{HostError, Reply, limits::BODY_LIMIT};
+use mygo_types::id::{EntryId, RevisionId, SnapshotId};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -236,17 +236,21 @@ async fn dispatch(
                         app,
                         None,
                         id,
-                        crate::principal::LOCAL_PRINCIPAL,
+                        mygo_state::store::principal::LOCAL_PRINCIPAL,
                     )
                     .await
                     .map_err(api_error)?,
                 );
             }
             let path = req_str(&args, "destPath")?;
-            let count =
-                crate::vfs::io::fork_snapshot(app, id, path, crate::principal::LOCAL_PRINCIPAL)
-                    .await
-                    .map_err(api_error)?;
+            let count = crate::vfs::io::fork_snapshot(
+                app,
+                id,
+                path,
+                mygo_state::store::principal::LOCAL_PRINCIPAL,
+            )
+            .await
+            .map_err(api_error)?;
             Ok(Reply::value(
                 json!({"snapshot_id":id,"dest_path":path,"count":count}),
             ))

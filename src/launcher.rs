@@ -1,4 +1,5 @@
 use crate::{install, service, update};
+use mygo_host::proc_cage::RESTART_ENV;
 use std::{
     env, io,
     mem::size_of,
@@ -40,7 +41,7 @@ use windows_sys::Win32::{
 const CLASS: &str = "MyGOHarness.Launcher.Window";
 const MUTEX: &str = "Local\\MyGOHarness.Launcher";
 const UPDATE_MESSAGE: &str = "MyGOHarness.Launcher.BinaryUpdated";
-use crate::proc_cage::RESTART_ENV;
+
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const WORK_MESSAGE: u32 = WM_APP + 2;
 const OPEN: usize = 1;

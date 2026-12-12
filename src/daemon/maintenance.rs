@@ -9,7 +9,7 @@ pub async fn reap_orphan_blobs(db: Db, stopping: tokio_util::sync::CancellationT
             _ = stopping.cancelled() => return,
             _ = tokio::time::sleep(delay) => (),
         }
-        let cutoff = crate::utc::now_ms() - UPLOAD_TTL_MS;
+        let cutoff = mygo_base::utc::now_ms() - UPLOAD_TTL_MS;
         for _ in 0..16 {
             if stopping.is_cancelled() {
                 return;

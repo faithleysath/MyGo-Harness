@@ -10,13 +10,17 @@ use super::wire::{
 use super::wire::{sleep_deadline, write_chunked_frames};
 use crate::{
     cluster::net::{FrameReadErr as ReadFrameErr, PermittedBytes},
-    native_ops::{
-        self as ops, CapabilityContext, HostError, Reply, streams::Resource as StreamResource,
-    },
+    native_ops::CapabilityContext,
 };
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_host::{
+    http::{http_timeout_message, http_validate_error},
+    streams::Resource as StreamResource,
+    timeout,
+};
+use mygo_tools::{HostError, Reply};
 use mygo_trust::identity::PeerInfo;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -34,12 +38,12 @@ pub(super) async fn execute_remote_http_stream(
         None => false,
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| ops::http_validate_error(op, "stream must be a boolean"))?,
+            .ok_or_else(|| http_validate_error(op, "stream must be a boolean"))?,
     };
-    let duration = ops::timeout(args).map_err(|e| ops::http_validate_error(op, &e))?;
+    let duration = timeout(args).map_err(|e| http_validate_error(op, &e))?;
     let deadline_at = duration.map(|d| tokio::time::Instant::now() + d);
-    let wait_deadline = deadline_at.map(|at| (at, ops::http_timeout_message(op, "send", args)));
-    let body_deadline = deadline_at.map(|at| (at, ops::http_timeout_message(op, "body", args)));
+    let wait_deadline = deadline_at.map(|at| (at, http_timeout_message(op, "send", args)));
+    let body_deadline = deadline_at.map(|at| (at, http_timeout_message(op, "body", args)));
 
     let upload_id = args
         .as_object_mut()
@@ -47,10 +51,7 @@ pub(super) async fn execute_remote_http_stream(
         .filter(|v| !v.is_null());
     let has_upload = upload_id.is_some();
     if has_upload && data.is_some() {
-        return Err(ops::http_validate_error(
-            op,
-            "cannot pass both upload and body",
-        ));
+        return Err(http_validate_error(op, "cannot pass both upload and body"));
     }
     if data.as_ref().is_some_and(|b| b.len() > CAP_REQ_BODY_MAX) {
         return Err("host data exceeds 8 MiB".into());
@@ -235,7 +236,7 @@ fn decode_remote_http_reply(
     frame: std::result::Result<(CapServerMsg, PermittedBytes), ReadFrameErr>,
     maybe_send: Option<SendStream>,
     mut recv: RecvStream,
-    slot: Option<crate::native_ops::streams::Reservation<'_>>,
+    slot: Option<mygo_host::streams::Reservation<'_>>,
     stream_deadline: Option<(tokio::time::Instant, String)>,
     budget: &Arc<Semaphore>,
     op: &str,
@@ -294,7 +295,7 @@ async fn finish_remote_http_wait(
     host: &CapabilityContext,
     peer: &PeerInfo,
     op: &str,
-    slot: Option<crate::native_ops::streams::Reservation<'_>>,
+    slot: Option<mygo_host::streams::Reservation<'_>>,
     wait_deadline: Option<(tokio::time::Instant, String)>,
     body_deadline: Option<(tokio::time::Instant, String)>,
     peer_cancel: &CancellationToken,

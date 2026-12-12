@@ -1,6 +1,7 @@
 use crate::http::ApiResult;
-use crate::{App, Json, id::BranchId};
+use crate::{App, Json};
 use axum::extract::{Path, State};
+use mygo_types::id::BranchId;
 use serde_json::Value;
 
 pub(crate) async fn branch_diagnostics(

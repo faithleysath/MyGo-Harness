@@ -1,4 +1,7 @@
 mod maintenance;
+use mygo_base::utc;
+use mygo_events::Hub;
+use mygo_host::proc_cage::{DAEMON_CHILD_ENV as CHILD_ENV, DAEMON_LOG_ENV as LOG_ENV};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -8,8 +11,7 @@ use std::{
 };
 
 use crate::daemon_log::{LOG, LogMessage, LogSender, open_log, start_log};
-use crate::proc_cage::DAEMON_CHILD_ENV as CHILD_ENV;
-pub(crate) use crate::proc_cage::DAEMON_LOG_ENV as LOG_ENV;
+
 #[derive(Serialize, Deserialize)]
 pub struct Ready {
     pub listen: SocketAddr,
@@ -125,7 +127,7 @@ use crate::service;
 use crate::socket;
 use crate::{
     DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, DaemonOptions, api, catalog, cluster, codemode, docs,
-    events, observability, system, update, utc, webui,
+    observability, system, update, webui,
 };
 use mygo_state::{store, store::Db};
 use std::{fmt, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
@@ -221,12 +223,12 @@ pub(crate) struct App {
     pub(crate) cluster: Arc<cluster::Cluster>,
     pub(crate) exec: Arc<cluster::exec::ExecPlane>,
     pub(crate) codemode: Arc<codemode::Engine>,
-    pub(crate) native: Arc<crate::native_ops::Environment>,
+    pub(crate) native: Arc<mygo_host::Environment>,
     pub(crate) client: reqwest::Client,
     pub(crate) mcp: Arc<mygo_mcp::Mcp>,
     pub(crate) discovery: Arc<catalog::Discovery>,
     pub(crate) system: Arc<system::SystemState>,
-    pub(crate) streams: events::Hub,
+    pub(crate) streams: Hub,
     pub(crate) stopping: CancellationToken,
     pub(crate) workers: TaskTracker,
 }
@@ -389,7 +391,7 @@ async fn start_daemon_components(
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
         };
-        let streams = events::Hub::new().map_err(crate::Error::from)?;
+        let streams = Hub::new().map_err(crate::Error::from)?;
         let signal = Arc::new(mygo_state::cluster::ClusterSignal::new());
         let presence = mygo_state::cluster::presence::PresenceState::new();
         let (db, identity) = Db::open(
@@ -431,7 +433,7 @@ async fn start_daemon_components(
             workers.clone(),
         );
         cluster.net.attach_exec_plane(Arc::downgrade(&exec));
-        let native = Arc::new(crate::native_ops::Environment::new(make_client()?));
+        let native = Arc::new(mygo_host::Environment::new(make_client()?));
         let mcp = mygo_mcp::Mcp::new(
             db.clone(),
             client.clone(),

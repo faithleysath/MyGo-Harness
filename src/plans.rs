@@ -1,8 +1,5 @@
 use crate::http::ApiResult;
-use crate::{
-    App, Error, Result,
-    id::{BranchId, PlanId, RunId},
-};
+use crate::{App, Error, Result};
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -12,6 +9,7 @@ use axum::{
     routing::{get, post},
 };
 use mygo_state::plans;
+use mygo_types::id::{BranchId, PlanId, RunId};
 use serde::Deserialize;
 
 static XRAY_RESPONSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);

@@ -1,3 +1,7 @@
+use mygo_types::{
+    ResolvedBlobRef,
+    id::{EntryId, RevisionId},
+};
 use std::fmt::Write as _;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -10,8 +14,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    blobs::{self, BlobSource, ResolvedBlobRef},
-    id::{EntryId, RevisionId},
+    blobs::{self, BlobSource},
     principal::LOCAL_PRINCIPAL,
     vfs,
 };
@@ -247,7 +250,7 @@ fn byte_source(
     };
     let dependency = ResourceDependency::RevisionBytes {
         target_id: id,
-        hash: reference.as_ref().map(|r| blobs::hex_encode(&r.hash)),
+        hash: reference.as_ref().map(|r| mygo_base::hex_encode(&r.hash)),
         local_present,
     };
     Ok((reference, dependency))

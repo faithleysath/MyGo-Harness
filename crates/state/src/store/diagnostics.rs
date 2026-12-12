@@ -1,9 +1,9 @@
 use crate::{
     Result,
-    id::{BranchId, InboxId, MessageId, PlanId, ProviderId, RunId},
     store::{self, branch},
 };
 use mygo_types::Protocol;
+use mygo_types::id::{BranchId, InboxId, MessageId, PlanId, ProviderId, RunId};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

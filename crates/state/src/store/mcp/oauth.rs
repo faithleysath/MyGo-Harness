@@ -1,10 +1,11 @@
 mod account;
 mod coord;
 mod login;
-use crate::{Error, Result, id::McpServerId, store::Db};
+use crate::{Error, Result, store::Db};
 pub use account::{Account, Authorization, needs_refresh};
 pub use coord::{Precheck, ReconciledOAuth, RefreshCoordination, RefreshPlan};
 pub use login::{Grant, LoginStart, PendingLogin, Status};
+use mygo_types::id::McpServerId;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -289,7 +290,7 @@ pub(super) fn guard_grant_copy(
         return Ok(None);
     };
     if let Some(raw) = pending_raw {
-        let now_secs = crate::utc::now_secs();
+        let now_secs = mygo_base::utc::now_secs();
         let clear = match serde_json::from_str::<PendingRefreshState>(&raw) {
             Ok(pr) => pr.is_stale_or_orphaned(conn, now_secs)?,
             Err(_) => true,

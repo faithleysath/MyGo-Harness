@@ -1,12 +1,12 @@
-use crate::{
-    App, Error, Result,
-    id::{BranchId, SnapshotId},
-    principal::BlobOwnerKind,
-};
+use crate::{App, Error, Result};
 use axum::body::Bytes;
 use mygo_state::vfs::{
     VfsEntryInfo, current_revision,
     snapshot::{self, Destination, VfsSnapshotView},
+};
+use mygo_types::{
+    BlobOwnerKind,
+    id::{BranchId, SnapshotId},
 };
 
 pub(super) async fn hydrate(app: &App, entry: &VfsEntryInfo, hash: [u8; 32]) -> Result<()> {
@@ -30,7 +30,7 @@ pub async fn ensure_and_read_file(
 ) -> Result<(VfsEntryInfo, Bytes)> {
     let (mut e, hash) = app
         .db
-        .get_readable_file(path, crate::principal::LOCAL_PRINCIPAL)
+        .get_readable_file(path, mygo_state::store::principal::LOCAL_PRINCIPAL)
         .await?;
     if e.byte_len < 0 || e.byte_len as u64 > max_bytes as u64 {
         return Err(Error::bad("VFS file exceeds the requested byte budget"));
@@ -55,7 +55,7 @@ pub async fn create_snapshot(
         raw,
         branch_id,
         label,
-        crate::principal::LOCAL_PRINCIPAL,
+        mygo_state::store::principal::LOCAL_PRINCIPAL,
     )
     .await
 }

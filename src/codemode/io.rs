@@ -1,8 +1,8 @@
-use super::{Host, HostError, Reply};
-use crate::native_ops::{self, string};
-use crate::native_ops::{CapabilityContext, live::McpGuard};
+use super::Host;
+use crate::native_ops::{self, CapabilityContext};
+use mygo_host::{http::is_read_method, live::McpGuard, string};
 use mygo_state::cluster::identity::ResolvedNode;
-use mygo_tools::CapPrimitive;
+use mygo_tools::{CapPrimitive, HostError, Reply};
 use serde_json::Value;
 use std::time::Duration;
 pub async fn execute(
@@ -16,7 +16,7 @@ pub async fn execute(
     }
     if host.is_trigger() {
         let allowed = match op {
-            "http.request" | "mygo.request" => native_ops::is_read_method(op, &args)?,
+            "http.request" | "mygo.request" => is_read_method(op, &args)?,
             "fs.read" | "fs.stat" | "fs.realpath" | "fs.readDir" | "task.list" | "task.status"
             | "mcp.servers" | "cluster.nodes" | "stream.next" | "sleep" => true,
             _ => mygo_tools::is_vfs_read(op),
@@ -114,7 +114,7 @@ async fn execute_orchestration(
             match op {
                 "task.list" | "task.status" => {
                     let id = match op {
-                        "task.status" => Some(crate::id::MessageId::from_task_id(string(args, "id")?)?),
+                        "task.status" => Some(mygo_types::id::MessageId::from_task_id(string(args, "id")?)?),
                         _ => None,
                     };
                     let mut last = host.last_task_query.lock().await;
@@ -137,11 +137,11 @@ async fn execute_orchestration(
                     }
                 }
                 "task.kill" => {
-                    let id = crate::id::MessageId::from_task_id(string(args, "id")?)?;
+                    let id = mygo_types::id::MessageId::from_task_id(string(args, "id")?)?;
                     super::kill_from_host(host, id).await.map(Reply::value)
                 }
                 "task.renew" => {
-                    let id = crate::id::MessageId::from_task_id(string(args, "id")?)?;
+                    let id = mygo_types::id::MessageId::from_task_id(string(args, "id")?)?;
                     let raw = args
                         .get("durationSeconds")
                         .and_then(Value::as_u64)

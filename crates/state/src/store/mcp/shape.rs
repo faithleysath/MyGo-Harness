@@ -1,4 +1,4 @@
-use crate::id::McpServerId;
+use mygo_types::id::McpServerId;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

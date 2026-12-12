@@ -1,14 +1,14 @@
 use crate::http::ApiResult;
-use crate::{
-    App, Error, Json, Result,
-    id::{EntryId, RevisionId},
-    principal::{BlobOwnerKind, MediaPrincipal},
-};
+use crate::{App, Error, Json, Result, principal::MediaPrincipal};
 use axum::{
     body::Bytes,
     extract::{Path, State},
 };
 use mygo_state::vfs::{WrittenFile, prepare_file};
+use mygo_types::{
+    BlobOwnerKind,
+    id::{EntryId, RevisionId},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 

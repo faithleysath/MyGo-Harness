@@ -3,9 +3,9 @@ use super::{
 };
 use crate::{
     Result,
-    id::BranchId,
     store::{Db, Store, pending_reason},
 };
+use mygo_types::id::BranchId;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};

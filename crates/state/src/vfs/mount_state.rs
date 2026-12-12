@@ -214,7 +214,7 @@ impl MountWriteback {
             .write(
                 move |tx| {
                     blobs::store_prepared(tx.conn, &b)?;
-                    let expires = crate::utc::now_ms() + 86_400_000;
+                    let expires = mygo_base::utc::now_ms() + 86_400_000;
                     blobs::insert_ref(
                         tx,
                         BlobOwnerKind::InFlight,

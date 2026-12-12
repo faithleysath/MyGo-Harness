@@ -126,7 +126,7 @@ pub(super) struct Delta {
 }
 
 fn changed(conn: &Connection, obs: &Observation) -> Result<bool> {
-    let id: crate::id::EntryId = obs.target_id.parse().map_err(Error::bad)?;
+    let id: mygo_types::id::EntryId = obs.target_id.parse().map_err(Error::bad)?;
     let live = conn
         .prepare_cached("SELECT 1 FROM entries WHERE id=? AND deleted=0")?
         .exists([id])?;

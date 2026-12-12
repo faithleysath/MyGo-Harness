@@ -1,9 +1,5 @@
+use crate::App;
 use crate::http::ApiResult;
-use crate::{
-    App,
-    events::{BranchEventStream, NextBranchNotice, Notice, text_frame},
-    id::{BranchId, MessageId},
-};
 use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
@@ -11,6 +7,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{Stream, StreamExt};
+use mygo_events::{BranchEventStream, NextBranchNotice, Notice, text_frame};
+use mygo_types::id::{BranchId, MessageId};
 use serde_json::json;
 use std::{
     collections::{HashSet, VecDeque},

@@ -1,11 +1,11 @@
-use super::{BranchStatus, Control, Db, DbTx, RunInput, Store, branch};
-use crate::{
-    Error, Result, calls,
-    graph::loop_guard,
-    id::{BranchId, MessageId, RunId},
-    plans::Frozen,
-};
+use super::{Control, Db, DbTx, RunInput, Store, branch};
+use crate::{Error, Result, calls, graph::loop_guard, plans::Frozen};
 use mygo_model::Report;
+use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES;
+use mygo_types::{
+    BranchStatus,
+    id::{BranchId, MessageId, RunId},
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -161,7 +161,7 @@ impl Db {
                 if super::needs_model(tx, bid)? || super::has_pending(tx, bid, tx.ceiling)? {
                     return Ok(None);
                 }
-                let now = crate::utc::now_ms();
+                let now = mygo_base::utc::now_ms();
                 tx.set_branch_durable_status(bid, "idle", "", now)?;
                 Ok(Some(now))
             },
@@ -228,10 +228,7 @@ impl Db {
             CallOutcome::Cancelled => ("cancelled", Some("request cancelled locally".into())),
             CallOutcome::Error(message) => (
                 "error",
-                Some(mygo_base::truncate_utf8(
-                    message,
-                    calls::MAX_STORED_ERROR_SUMMARY_BYTES,
-                )),
+                Some(mygo_base::truncate_utf8(message, MAX_ERROR_SUMMARY_BYTES)),
             ),
         };
         self.call(move |s| {
@@ -399,7 +396,7 @@ fn persist_step_state(
     state: &str,
     err_override: &str,
 ) -> Result<i64> {
-    let now = crate::utc::now_ms();
+    let now = mygo_base::utc::now_ms();
     if matches!(state, "idle" | "paused") {
         let status_ts = conn.tick_hlc()?;
         conn.prepare_cached(
@@ -456,7 +453,7 @@ fn pause_failed_run(s: &mut Store, bid: BranchId, control: &Control, problem: Er
     if problem.is_forbidden() && !control.soft.is_cancelled() {
         s.transaction(|tx| tx.set_branch_local_status(bid, "paused", reason))?;
         s.refresh_local_presence(bid);
-        s.notify_status(bid, "paused", reason, crate::utc::now_ms());
+        s.notify_status(bid, "paused", reason, mygo_base::utc::now_ms());
         return Ok(());
     }
     s.status(bid, "paused", reason)

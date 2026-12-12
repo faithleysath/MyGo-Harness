@@ -5,10 +5,11 @@ use crate::cluster::sync::{
 };
 use crate::{
     Error, Result, blobs,
-    cluster::{gov, ledger::McpChange, records},
-    id::{EntryId, RevisionId},
+    cluster::{ledger::McpChange, records},
     store::{Db, DbTx},
 };
+use mygo_trust::acl::LocalCapCeiling;
+use mygo_types::id::{EntryId, RevisionId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -166,7 +167,7 @@ impl Revision {
             .map_err(|_| Error::bad("invalid revision parents"))?;
         if p.len() > 64
             || p.contains(&self.id)
-            || !(0..=blobs::MAX_BLOB_BYTES as i64).contains(&self.byte_len)
+            || !(0..=mygo_types::MAX_BLOB_BYTES as i64).contains(&self.byte_len)
             || self.payload_json.len() > 65536
             || self.author_principal.len() > 1024
             || self.mime_type.len() > 255
@@ -187,17 +188,12 @@ pub enum Change {
     Head(dialogue::HeadChange, bool),
     Message(dialogue::MessageRecord, String),
     Inbox(dialogue::InboxRecord),
-    Settled(crate::id::MessageId),
+    Settled(mygo_types::id::MessageId),
     Entry(Entry),
     Revision(Revision, Option<[u8; 32]>),
 }
 impl Change {
-    fn apply(
-        self,
-        tx: &mut DbTx<'_>,
-        writer: &str,
-        ceiling: &gov::LocalCapCeiling,
-    ) -> Result<bool> {
+    fn apply(self, tx: &mut DbTx<'_>, writer: &str, ceiling: &LocalCapCeiling) -> Result<bool> {
         match self {
             Self::Metadata(r) => return r.apply(tx, writer, ceiling),
             Self::Reference(r, b) => return r.apply(tx, b),

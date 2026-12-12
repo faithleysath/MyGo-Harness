@@ -3,11 +3,7 @@ mod merge;
 pub(crate) mod mount;
 pub(crate) mod skills_routes;
 use crate::http::ApiResult;
-use crate::{
-    App, Error, Json, Query, Result,
-    id::{BranchId, EntryId, RevisionId, SnapshotId},
-    principal::{BlobOwnerKind, MediaPrincipal},
-};
+use crate::{App, Error, Json, Query, Result, principal::MediaPrincipal};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
@@ -24,6 +20,10 @@ use mygo_state::vfs::{
     access::{ListQuery, PreviewSource},
     command, current_revision, join, merge_parents, normalize_path, prepare_file, snapshot,
     validate_name,
+};
+use mygo_types::{
+    BlobOwnerKind,
+    id::{BranchId, EntryId, RevisionId, SnapshotId},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};

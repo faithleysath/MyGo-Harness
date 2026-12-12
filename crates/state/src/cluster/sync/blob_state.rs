@@ -2,9 +2,12 @@ use super::{MAX_CHUNK_BYTES, index::Scope, mcp_state::catalog_scopes};
 use crate::{
     Error, Result, blobs,
     cluster::{gov, identity::assert_membership_gen},
-    id::{BranchId, RevisionId},
-    principal::{BlobOwnerKind, BlobScope},
     store::Db,
+};
+use mygo_trust::acl::DataScopes;
+use mygo_types::{
+    BlobOwnerKind, BlobScope,
+    id::{BranchId, RevisionId},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -21,7 +24,7 @@ pub struct ScopedBlobRef {
 use crate::cluster::records::{LIVE_REFS, PENDING_REVISIONS};
 
 impl ScopedBlobRef {
-    pub fn authorize(&self, holder: &gov::DataScopes, reader: &gov::DataScopes) -> Result<()> {
+    pub fn authorize(&self, holder: &DataScopes, reader: &DataScopes) -> Result<()> {
         let allowed = match self.scope.as_str() {
             "workspace" => Scope::Workspace.permits(reader, holder),
             _ => false,
@@ -48,7 +51,7 @@ impl ScopedBlobRef {
             )
         });
         let found = conn.prepare_cached(&SQL)?.exists(params![
-            crate::utc::now_ms(),
+            mygo_base::utc::now_ms(),
             published,
             true,
             false,
@@ -94,7 +97,7 @@ impl Default for SeedScan {
 impl SeedScan {
     // Page the underlying keys even when every candidate is present, private or unavailable.
     // Advancing past failures lets another online writer satisfy later sources in this pass.
-    fn page(&mut self, conn: &Connection, scopes: &gov::DataScopes) -> Result<Vec<SeedItem>> {
+    fn page(&mut self, conn: &Connection, scopes: &DataScopes) -> Result<Vec<SeedItem>> {
         const SCAN: usize = 64;
         const FETCH: usize = 2;
         let mut work = Vec::with_capacity(2 * FETCH);
@@ -105,7 +108,7 @@ impl SeedScan {
             )?;
             let mut rows = stmt.query(params![after, FETCH as i64])?;
             while let Some(r) = rows.next()? {
-                let id: crate::id::RevisionId = r.get(0)?;
+                let id: mygo_types::id::RevisionId = r.get(0)?;
                 work.push((blobs::BlobSource::revision(id), r.get(1)?));
                 if work.len() == FETCH {
                     self.revision = Some(id.to_string());
@@ -190,7 +193,7 @@ impl MissingBlob {
                     "SELECT source_node_id,byte_len FROM ({PENDING_REVISIONS}) WHERE revision_id=?4 AND blob_hash=?5"
                 ));
                 let pending = s.conn.prepare_cached(&SQL)?.query_row(
-                    params![crate::utc::now_ms(), true, true, source.owner_id, hash],
+                    params![mygo_base::utc::now_ms(), true, true, source.owner_id, hash],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
                 ).optional()?;
                 if let Some((writer, byte_len)) = pending {
@@ -203,7 +206,7 @@ impl MissingBlob {
             let (scope, byte_len) = s.conn.prepare_cached(
                 "SELECT scope,byte_len FROM blob_refs WHERE owner_kind=?1 AND owner_id=?2 AND slot=?3 AND blob_hash=?4
                  AND (expires_at IS NULL OR expires_at>?5)",
-            )?.query_row(params![source.owner_kind, source.owner_id, source.slot, hash, crate::utc::now_ms()],
+            )?.query_row(params![source.owner_kind, source.owner_id, source.slot, hash, mygo_base::utc::now_ms()],
                           |r| Ok((r.get::<_, BlobScope>(0)?, r.get::<_, i64>(1)?))).optional()?
                 .ok_or_else(|| Error::forbidden("blob source unavailable"))?;
             let present = blobs::blob_present(&s.conn, &hash, Some(byte_len))?;
@@ -237,11 +240,11 @@ impl MissingBlob {
                     "SELECT mime_type,filename FROM ({PENDING_REVISIONS}) WHERE revision_id=?4 AND blob_hash=?5 AND byte_len=?6"
                 ));
                 let (mime_type, filename) = tx.prepare_cached(&SQL)?.query_row(
-                    params![crate::utc::now_ms(), true, true, proof.source.owner_id, hash, proof.byte_len],
+                    params![mygo_base::utc::now_ms(), true, true, proof.source.owner_id, hash, proof.byte_len],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 ).optional()?.ok_or_else(|| Error::conflict("pending revision changed during transfer"))?;
                 blobs::store_prepared(tx, &bytes)?;
-                let keepalive = blobs::ResolvedBlobRef { hash, byte_len: proof.byte_len, mime_type, filename };
+                let keepalive = mygo_types::ResolvedBlobRef { hash, byte_len: proof.byte_len, mime_type, filename };
                 blobs::put_ref(tx, BlobOwnerKind::Revision, &proof.source.owner_id, "", &keepalive, BlobScope::Workspace)?;
                 tx.execute("DELETE FROM pending_revision_bytes WHERE revision_id=?1", [&proof.source.owner_id])?;
             } else {

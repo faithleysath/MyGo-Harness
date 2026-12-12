@@ -1,12 +1,11 @@
 use crate::{
     Error, Result,
-    blobs::{self, BlobSource, ResolvedBlobRef},
-    id::PlanId,
-    principal::BlobOwnerKind,
+    blobs::{self, BlobSource},
     store::Db,
 };
 use bytes::Bytes;
 use mygo_model::wire::{MediaRef, Wire};
+use mygo_types::{BlobOwnerKind, ResolvedBlobRef, id::PlanId};
 use rusqlite::Connection;
 use std::sync::Arc;
 use tokio::sync::SemaphorePermit;

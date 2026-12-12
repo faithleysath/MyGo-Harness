@@ -1,6 +1,7 @@
-use super::{Branch, BranchStatus, Db, DbTx, Enqueued, branch};
-use crate::{
-    Error, Result, graph,
+use super::{Db, DbTx, Enqueued, branch};
+use crate::{Error, Result, graph};
+use mygo_types::{
+    Branch, BranchStatus,
     id::{BranchId, EntryId, HistoryId, InboxId, MessageId},
 };
 use rusqlite::{Connection, OptionalExtension};

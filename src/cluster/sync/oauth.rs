@@ -1,10 +1,11 @@
-use crate::{Error, Result, cluster::sync::SyncEngine, id::McpServerId};
+use crate::{Error, Result, cluster::sync::SyncEngine};
 use mygo_mcp::oauth::{OAuthRefreshOutcome, OAuthRefreshStatus, refresh_shared};
 use mygo_state::store::mcp::oauth::RefreshCoordination;
 use mygo_state::{
     cluster::ledger::McpServerWire,
     store::mcp::oauth::{PendingRefreshState, ReconciledOAuth, RefreshPlan},
 };
+use mygo_types::id::McpServerId;
 
 fn into_coordination(result: ReconciledOAuth) -> RefreshCoordination {
     match result {
@@ -179,7 +180,7 @@ pub(in crate::cluster) async fn coordinate_refresh(
         let pending = PendingRefreshState {
             coordinator: chosen,
             fp: current_fp,
-            created_at: crate::utc::now_secs(),
+            created_at: mygo_base::utc::now_secs(),
         };
         let gate = sync.db.mcp_refresh_gate(generation).await?;
         let _claim_guard = gate.lock_owned().await;

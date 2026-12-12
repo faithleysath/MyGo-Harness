@@ -5,10 +5,11 @@ use super::wire::{
     CAP_CHUNK_MAX, CAP_RESP_HEADER_MAX, CapClientMsg, CapReq, CapServerMsg, client_byte_budget,
     read_cap_frame, read_next_server_msg, write_cap_frame,
 };
-use crate::{App, cluster::net::FrameReadErr as ReadFrameErr, native_ops::HostError};
+use crate::{App, cluster::net::FrameReadErr as ReadFrameErr};
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use iroh::endpoint::SendStream;
+use mygo_tools::HostError;
 use mygo_trust::identity::PeerInfo;
 use serde_json::{Map, Value, json};
 use std::{io, sync::Arc, time::Duration};

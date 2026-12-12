@@ -1,7 +1,5 @@
-use crate::{
-    Error, Result,
-    id::{BranchId, MessageId, RunId},
-};
+use crate::{Error, Result};
+use mygo_types::id::{BranchId, MessageId, RunId};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};

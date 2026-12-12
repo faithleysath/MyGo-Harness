@@ -1,4 +1,8 @@
 use mygo_tools::ToolPairs;
+use mygo_types::{
+    BranchStatus,
+    id::{BranchId, MessageId, RunId},
+};
 use std::collections::HashSet;
 
 use rusqlite::{Connection, params};
@@ -11,8 +15,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    id::{BranchId, MessageId, RunId},
-    store::{BranchStatus, Db, DbTx, branch},
+    store::{Db, DbTx, branch},
 };
 
 const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
@@ -336,7 +339,7 @@ impl Db {
                 branch(tx, bid)?;
                 match target_kind.as_str() {
                     "entry" => {
-                        let id: crate::id::EntryId = target_id.parse().map_err(Error::bad)?;
+                        let id: mygo_types::id::EntryId = target_id.parse().map_err(Error::bad)?;
                         if !tx.prepare_cached("SELECT 1 FROM entries WHERE id=? AND deleted=0")?.exists([id])?
                             && !tx.prepare_cached(
                                 "SELECT 1 FROM branch_observations WHERE branch_id=?1 AND target_kind='entry' AND target_id=?2",

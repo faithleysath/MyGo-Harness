@@ -1,8 +1,5 @@
 use crate::http::ApiResult;
-use crate::{
-    App, Json, Result,
-    principal::{BlobOwnerKind, MediaPrincipal},
-};
+use crate::{App, Json, Result, principal::MediaPrincipal};
 use axum::{
     Router,
     extract::{Path, State},
@@ -10,10 +7,11 @@ use axum::{
     routing::{get, put},
 };
 use mygo_state::vfs::skills::{CreateSkill, PutFiles, SkillSummary};
+use mygo_types::BlobOwnerKind;
 use serde_json::{Value, json};
 
 pub async fn ensure_skills_md_blobs(app: &App) -> Result<()> {
-    ensure_for(app, crate::principal::LOCAL_PRINCIPAL).await
+    ensure_for(app, mygo_state::store::principal::LOCAL_PRINCIPAL).await
 }
 
 async fn ensure_for(app: &App, principal: &str) -> Result<()> {

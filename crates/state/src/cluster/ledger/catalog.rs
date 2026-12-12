@@ -1,14 +1,11 @@
 use super::{
     McpChange, McpOAuthGrantWire, McpServerWire, ModelWire, ProviderWire, lww_take, lww_take_pair,
 };
+use mygo_types::id::{self, McpServerId, ModelId, ProviderId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::{
-    Result,
-    id::{self, McpServerId, ModelId, ProviderId},
-    store::DbTx,
-};
+use crate::{Result, store::DbTx};
 
 pub(crate) fn auth_config_fingerprint(transport: &str, config_json: &str) -> String {
     let val = serde_json::from_str::<Value>(config_json).unwrap_or(Value::Null);

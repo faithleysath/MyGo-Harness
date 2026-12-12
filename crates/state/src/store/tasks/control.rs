@@ -5,9 +5,12 @@ use super::{
 };
 use crate::{
     Error, Result,
+    store::{Db, Store, WakeDispatch, branch},
+};
+use mygo_base::utc;
+use mygo_types::{
+    BranchStatus,
     id::{BranchId, MessageId},
-    store::{BranchStatus, Db, Store, WakeDispatch, branch},
-    utc,
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};

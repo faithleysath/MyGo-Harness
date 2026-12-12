@@ -1,8 +1,6 @@
-use super::{
-    CapabilityContext,
-    live::{CommandGuard, CommandPreview},
-};
+use super::CapabilityContext;
 use mygo_host::Command;
+use mygo_host::live::{CommandGuard, CommandPreview};
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
@@ -190,7 +188,7 @@ pub(super) async fn command_local(
     prepared
         .execute(
             &host.app,
-            crate::principal::task_media(host.origin),
+            mygo_state::store::principal::task_media(host.origin),
             stdin,
             host.cancel.clone(),
             &CommandPreview::Local(&guard),

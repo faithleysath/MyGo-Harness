@@ -1,3 +1,4 @@
+use mygo_events::{Hub, Notice};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
@@ -5,10 +6,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::broadcast;
 
-use crate::{
-    Result,
-    events::{Hub, Notice},
-};
+use crate::Result;
 
 pub(crate) fn commit_cursor(conn: &Connection) -> Result<i64> {
     Ok(conn

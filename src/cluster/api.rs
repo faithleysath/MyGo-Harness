@@ -1,3 +1,4 @@
+use mygo_types::id::BranchId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
@@ -12,7 +13,7 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::http::ApiResult;
-use crate::{App, Error, Json, Result, cluster::sync::SyncSummary, id::BranchId};
+use crate::{App, Error, Json, Result, cluster::sync::SyncSummary};
 use mygo_state::{
     cluster::gov::{GovNodeRecord, encode_identity_export},
     cluster::identity::{
@@ -112,7 +113,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
     };
     let cluster_id = local.cluster_id.clone();
     let self_id = local.node_id.clone();
-    let now_ms = crate::utc::now_ms();
+    let now_ms = mygo_base::utc::now_ms();
     let active_admin_nodes: HashSet<&str> = admins
         .iter()
         .filter(|a| !a.revoked && a.expires_at.is_none_or(|exp| now_ms < exp))
@@ -465,7 +466,7 @@ fn resolve_expires_at(
 ) -> Result<Option<i64>> {
     match expires_in_secs {
         Some(secs) if secs <= 0 => Err(Error::bad("expires_in_secs must be positive")),
-        Some(secs) => Ok(Some(crate::utc::now_ms() + secs * 1000)),
+        Some(secs) => Ok(Some(mygo_base::utc::now_ms() + secs * 1000)),
         None => Ok(expires_at),
     }
 }

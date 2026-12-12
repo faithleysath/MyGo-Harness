@@ -1,4 +1,3 @@
-use crate::principal::BlobOwnerKind;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -8,12 +7,13 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::StreamExt;
+use mygo_types::{BlobOwnerKind, id::RevisionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::http::ApiResult;
-use crate::{App, Error, Json, Query, Result, id::RevisionId};
+use crate::{App, Error, Json, Query, Result};
 use mygo_state::blobs::{self, BlobSource};
 use mygo_state::mime_types::any_concrete_mime;
 use mygo_tools::limits::MAX_ATTACHMENT_BYTES;
@@ -280,7 +280,7 @@ struct Save {
     base_revision: Option<RevisionId>,
 }
 
-pub(crate) fn source_id<K: crate::id::Prefix>(id: &str) -> Result<crate::id::Id<K>> {
+pub(crate) fn source_id<K: mygo_types::id::Prefix>(id: &str) -> Result<mygo_types::id::Id<K>> {
     if blobs::hex_decode_32(id).is_ok() {
         return Err(Error::forbidden(
             "a digest does not grant access to a media source",

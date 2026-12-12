@@ -1,11 +1,12 @@
 use crate::http::ApiResult;
-use crate::{App, Json, Query, id::RunId};
+use crate::{App, Json, Query};
 use axum::{
     Router,
     extract::{Path, State},
     routing::get,
 };
 use mygo_state::calls;
+use mygo_types::id::RunId;
 use serde_json::Value;
 
 pub fn routes() -> Router<App> {

@@ -1,4 +1,4 @@
-use crate::{App, Error, Json, Result, http::ApiResult, id::McpServerId};
+use crate::{App, Error, Json, Result, http::ApiResult};
 use axum::{
     Router,
     extract::{Path, State},
@@ -7,6 +7,7 @@ use axum::{
 };
 use mygo_mcp::oauth::{self, CallbackListener, Login};
 use mygo_state::store::mcp::oauth::{LOGIN_TTL, Status};
+use mygo_types::id::McpServerId;
 use serde::Deserialize;
 use std::time::Duration;
 

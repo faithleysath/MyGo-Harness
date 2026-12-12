@@ -69,7 +69,7 @@ impl HlcClock {
         if self.wall_ms == 0 {
             return 0;
         }
-        let now = crate::utc::now_ms();
+        let now = mygo_base::utc::now_ms();
         (self.wall_ms as i64).saturating_sub(now)
     }
 
@@ -77,7 +77,7 @@ impl HlcClock {
         if !valid_hlc_node_part(node_id) {
             return Err(Error::bad("invalid local node_id for HLC"));
         }
-        let raw_now = u64::try_from(crate::utc::now_ms().max(0)).unwrap_or(0);
+        let raw_now = u64::try_from(mygo_base::utc::now_ms().max(0)).unwrap_or(0);
         if raw_now >= MAX_HLC_WALL_MS {
             return Err(Error::internal("system clock exceeds HLC upper bound"));
         }

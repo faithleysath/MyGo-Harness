@@ -1,10 +1,11 @@
 use crate::http::ApiResult;
-use crate::{App, Error, Json, Query, id::BranchId};
+use crate::{App, Error, Json, Query};
 use axum::{
     Router,
     extract::{Path, State},
     routing::get,
 };
+use mygo_types::id::BranchId;
 use serde::Deserialize;
 use serde_json::Value;
 pub(super) fn routes() -> Router<App> {

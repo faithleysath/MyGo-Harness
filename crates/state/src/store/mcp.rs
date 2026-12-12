@@ -3,10 +3,8 @@ pub mod oauth;
 pub mod shape;
 
 use super::Db;
-use crate::{
-    Error, Result,
-    id::{BranchId, McpServerId},
-};
+use crate::{Error, Result};
+use mygo_types::id::{BranchId, McpServerId};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},

@@ -1,3 +1,5 @@
+use mygo_events::Hub;
+use mygo_types::id::{BranchId, EntryId, InboxId, McpServerId, MessageId};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -19,11 +21,11 @@ use super::{
 };
 use crate::{
     App, Error, Result,
-    cluster::WeakMap,
-    cluster::net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
-    cluster::sync::SyncEngine,
-    events::Hub,
-    id::{BranchId, EntryId, InboxId, McpServerId, MessageId},
+    cluster::{
+        WeakMap,
+        net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
+        sync::SyncEngine,
+    },
 };
 use mygo_state::cluster::{
     exec::GatePurpose,
@@ -680,7 +682,7 @@ impl ExecPlane {
         &self,
         app: &App,
         bid: BranchId,
-        ticket: crate::id::HistoryId,
+        ticket: mygo_types::id::HistoryId,
     ) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
             match app.start_wake_checked(bid, ticket, true).await {

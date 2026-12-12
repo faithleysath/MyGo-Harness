@@ -1,6 +1,7 @@
-use super::{Branch, BranchStatus, Db, branch};
-use crate::{
-    Error, Result,
+use super::{Db, branch};
+use crate::{Error, Result};
+use mygo_types::{
+    Branch, BranchStatus,
     id::{BranchId, EntryId, MessageId, ModelId},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -131,7 +132,7 @@ impl Db {
                     (None, None) => None,
                 };
                 let id = BranchId::new()?;
-                let now = crate::utc::now_ms();
+                let now = mygo_base::utc::now_ms();
                 let ts = tx.tick_hlc()?;
                 tx.prepare_cached(
                     "INSERT INTO branches(id,directory_id,directory_ts,title,title_ts,created_at,updated_at,
@@ -224,7 +225,7 @@ impl Db {
                     let end = super::max_context_position(tx, bid)?;
                     crate::catalog::check_call_input(tx, bid, &modalities, end, head)?;
                 }
-                let now = crate::utc::now_ms();
+                let now = mygo_base::utc::now_ms();
                 let ts = tx.tick_hlc()?;
                 tx.prepare_cached(
                     "UPDATE branches SET model_id=?2, reasoning_effort=?3, cache_ttl=?4,

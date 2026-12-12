@@ -1,9 +1,11 @@
 use crate::{
     Error, Result,
-    cluster::gov::CapPrimitive,
-    store::Db,
-    store::delegation::{self, DelegationContext},
+    store::{
+        Db,
+        delegation::{self, DelegationContext},
+    },
 };
+use mygo_tools::CapPrimitive;
 
 impl Db {
     pub async fn authorize_capability(

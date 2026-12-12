@@ -2,7 +2,6 @@ use crate::http::ApiResult;
 use crate::{
     App, Error, Json, Query, Result,
     cluster::exec::{DeleteGateGuard, WriterTarget},
-    id::BranchId,
 };
 use axum::{
     Router,
@@ -11,6 +10,7 @@ use axum::{
     routing::get,
 };
 use mygo_types::Branch;
+use mygo_types::id::BranchId;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 

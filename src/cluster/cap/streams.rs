@@ -2,15 +2,11 @@ use super::wire::{
     CAP_CHUNK_MAX, CAP_ERROR_PEEK_TIMEOUT, CAP_RESP_HEADER_MAX, CapClientMsg, CapServerMsg,
     read_cap_frame, write_cap_frame,
 };
-use crate::{
-    cluster::net::{FrameReadErr as ReadFrameErr, PermittedBytes},
-    native_ops::{
-        HostError, Reply,
-        streams::{BoxFuture, ByteReader, ByteWriter, DirReader},
-    },
-};
+use crate::cluster::net::{FrameReadErr as ReadFrameErr, PermittedBytes};
 use axum::body::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_host::streams::{BoxFuture, ByteReader, ByteWriter, DirReader};
+use mygo_tools::{HostError, Reply};
 use serde_json::Value;
 use std::{borrow::Cow, sync::Arc};
 use tokio::sync::Semaphore;

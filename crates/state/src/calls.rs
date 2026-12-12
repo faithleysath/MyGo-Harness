@@ -1,17 +1,16 @@
 mod output;
 use crate::{
     Error, Result,
-    id::{BranchId, ModelId, PlanId, RunId},
     store::{Db, DbTx},
 };
 use mygo_base::truncate_utf8;
-use mygo_model::{Report, pricing};
+use mygo_model::{Report, pricing, retry::MAX_ERROR_SUMMARY_BYTES};
+use mygo_types::id::{BranchId, ModelId, PlanId, RunId};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 const MAX_STORED_RAW_USAGE_BYTES: usize = 64 * 1024;
-pub(crate) use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES as MAX_STORED_ERROR_SUMMARY_BYTES;
 const MAX_STORED_RESPONSE_ID_BYTES: usize = 1024;
 const MAX_STORED_METRICS_BYTES: usize = 4 * 1024;
 
@@ -67,10 +66,10 @@ pub(crate) fn finish(
             full_usage,
         );
         let stored_usage = full_usage.and_then(|v| bounded_json(v, MAX_STORED_RAW_USAGE_BYTES));
-        let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
+        let stored_reason = reason.map(|r| truncate_utf8(r, MAX_ERROR_SUMMARY_BYTES));
         let stored_response_id = report.response_id.as_deref().filter(|s| s.len() <= MAX_STORED_RESPONSE_ID_BYTES);
         if let Some(ended_at) = report.stream_ended_at {
-            let commit_ms = (crate::utc::now_ms() - ended_at).max(0);
+            let commit_ms = (mygo_base::utc::now_ms() - ended_at).max(0);
             let obj = report
                 .metrics
                 .get_or_insert_with(|| serde_json::json!({}));

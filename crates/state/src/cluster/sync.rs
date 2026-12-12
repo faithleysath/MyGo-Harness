@@ -6,6 +6,11 @@ mod mcp_state;
 pub mod metadata;
 pub mod reconcile;
 
+use mygo_trust::{
+    acl::{DataScopes, NodeAcl},
+    identity::PeerInfo,
+};
+use mygo_types::id::BranchId;
 use std::net::SocketAddr;
 
 use self::mcp_state::catalog_scopes;
@@ -13,13 +18,12 @@ use crate::{
     Error, Result,
     cluster::{
         EndpointAddr,
-        gov::{self, DataScopes, NodeAcl, active_peer},
+        gov::{self, active_peer},
         identity::{
-            MAX_PEX_PEERS, PeerInfo, assert_membership_gen, list_peers, load_local_node,
+            MAX_PEX_PEERS, assert_membership_gen, list_peers, load_local_node,
             sample_peers_for_pex, self_peer_info, upsert_peer_if_gen, upsert_peer_if_gen_with_live,
         },
     },
-    id::BranchId,
     store::Db,
 };
 
@@ -145,7 +149,7 @@ fn apply_pex_peers(
     live_direct: Option<SocketAddr>,
     mgen: i64,
 ) -> Result<bool> {
-    let now = crate::utc::now_ms();
+    let now = mygo_base::utc::now_ms();
     let mut changed =
         upsert_peer_if_gen_with_live(tx, local_node_id, self_info, now, true, live_direct, mgen)?;
     for p in peers {

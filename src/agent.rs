@@ -1,16 +1,14 @@
 mod execution;
 
 use crate::http::ApiResult;
-use crate::{
-    App, Error, Json, Query, Result,
-    id::{BranchId, HistoryId},
-};
+use crate::{App, Error, Json, Query, Result};
 use axum::{
     body::Bytes,
     extract::{Path, State},
 };
 use mygo_state::store::{RunAnchor, StartRun, WakeDispatch};
 use mygo_types::Branch;
+use mygo_types::id::{BranchId, HistoryId};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -20,7 +18,7 @@ struct StartRunBody {
     #[serde(default)]
     node: Option<String>,
     #[serde(default)]
-    plan_id: Option<crate::id::PlanId>,
+    plan_id: Option<mygo_types::id::PlanId>,
     #[serde(default)]
     preview_fingerprint: Option<String>,
 }

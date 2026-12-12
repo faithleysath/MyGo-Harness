@@ -1,16 +1,14 @@
 use super::peers::upsert_peer;
 use super::{
     EntryRename, JoinOutcome, JoinRenames, LocalNode, MAX_ENTITY_NAME_BYTES, MAX_NODE_TAG_BYTES,
-    NameRename, NamedEntry, OccupiedNames, PeerInfo, load_local_node, validate_peer_fields,
+    NameRename, NamedEntry, OccupiedNames, load_local_node, validate_peer_fields,
 };
 use crate::{
     Error, Result,
-    cluster::{
-        crypto::TaggedPubKey,
-        gov::{self, DataScopes, LocalAdminVaultRecord, VerifiedEvents},
-    },
+    cluster::gov::{self, LocalAdminVaultRecord, VerifiedEvents},
     store::{Db, DbTx},
 };
+use mygo_trust::{acl::DataScopes, crypto::TaggedPubKey, identity::PeerInfo};
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 
@@ -418,7 +416,7 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(bool, i64
         JoinRenames::default()
     };
 
-    let now = crate::utc::now_ms();
+    let now = mygo_base::utc::now_ms();
     upsert_peer(tx, &local.node_id, &issuer_peer, now, true)?;
     for bp in &bootstrap_peers {
         if bp.node_id != local.node_id

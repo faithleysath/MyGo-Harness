@@ -2,13 +2,15 @@ use super::{blob_state::ScopedBlobRef, index::Scope};
 use crate::{
     Error, Result, blobs,
     cluster::{
-        gov,
         identity::assert_membership_gen,
         records::{MergePolicy, Projection},
     },
-    id::{BranchId, CommentId, LinkId, PlacementId, PlanId, RunId, SnapshotId},
-    principal::{BlobOwnerKind, BlobScope},
     store::{Db, DbTx},
+};
+use mygo_trust::acl::LocalCapCeiling;
+use mygo_types::{
+    BlobOwnerKind, BlobScope,
+    id::{BranchId, CommentId, LinkId, PlacementId, PlanId, RunId, SnapshotId},
 };
 use rusqlite::{OptionalExtension, params, types::Value as SqlValue};
 use serde::Deserialize;
@@ -79,7 +81,7 @@ impl RowChange {
         self,
         tx: &mut DbTx<'_>,
         writer: &str,
-        ceiling: &gov::LocalCapCeiling,
+        ceiling: &LocalCapCeiling,
     ) -> Result<bool> {
         if self.policy == MergePolicy::SignedRun
             && !crate::cluster::proofs::accept_run(tx, &self.row, ceiling)?
@@ -219,7 +221,7 @@ impl Reference {
             "inbox_part" => {
                 let id = self
                     .owner_id
-                    .parse::<crate::id::InboxId>()
+                    .parse::<mygo_types::id::InboxId>()
                     .map_err(Error::bad)?;
                 if index(&self.slot).is_none() {
                     return Err(Error::bad("invalid inbox part index"));
@@ -230,7 +232,7 @@ impl Reference {
             "message_part" => {
                 let id = self
                     .owner_id
-                    .parse::<crate::id::MessageId>()
+                    .parse::<mygo_types::id::MessageId>()
                     .map_err(Error::bad)?;
                 if index(&self.slot).is_none() {
                     return Err(Error::bad("invalid message part index"));
@@ -258,7 +260,7 @@ impl Reference {
                     let revision = self
                         .slot
                         .strip_prefix("entry:")
-                        .and_then(|s| s.parse::<crate::id::RevisionId>().ok())
+                        .and_then(|s| s.parse::<mygo_types::id::RevisionId>().ok())
                         .ok_or_else(|| Error::bad("invalid snapshot blob slot"))?;
                     conn.prepare_cached(
                         "SELECT r.blob_hash IS ?3 AND r.byte_len=?4 FROM snapshots s
@@ -282,7 +284,7 @@ impl Reference {
                 conn.prepare_cached(
                     "SELECT ?3<>'segments' OR segments_blob_hash=?4 FROM input_plans WHERE id=?1 AND
                        (state='committed' OR (state='staged' AND expires_at>?2))",
-                )?.query_row(params![id, crate::utc::now_ms(), self.slot, hash], |r| r.get(0)).optional()?
+                )?.query_row(params![id, mygo_base::utc::now_ms(), self.slot, hash], |r| r.get(0)).optional()?
             }
             _ => return Err(Error::bad("unknown workspace blob owner")),
         };
@@ -327,7 +329,7 @@ impl Reference {
             return Ok(false);
         }
         let hash = blobs::store_prepared(tx, &bytes)?;
-        let reference = blobs::ResolvedBlobRef {
+        let reference = mygo_types::ResolvedBlobRef {
             hash,
             byte_len: self.byte_len,
             mime_type: self.mime_type,

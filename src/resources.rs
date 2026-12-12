@@ -1,9 +1,5 @@
 use crate::http::ApiResult;
-use crate::{
-    App, Json, Query,
-    id::{CommentId, EntryId, LinkId, PlacementId},
-    principal::MediaPrincipal,
-};
+use crate::{App, Json, Query, principal::MediaPrincipal};
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Path, State},
@@ -17,6 +13,7 @@ use mygo_state::resources::{
     },
     comments::{Comment, CommentPatch, ListQuery, NewComment},
 };
+use mygo_types::id::{CommentId, EntryId, LinkId, PlacementId};
 use serde_json::Value;
 
 pub(crate) fn routes() -> Router<App> {

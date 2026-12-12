@@ -1,17 +1,12 @@
 use super::{Call, Engine, Host, HostInput, Outcome, TaskPermit, VmSlot};
-use crate::{
-    App, Result,
-    id::MessageId,
-    native_ops::{
-        HostError,
-        live::{LiveState, ProgressFingerprint},
-    },
-};
+use crate::{App, Result};
+use mygo_host::live::{LiveState, ProgressFingerprint};
 use mygo_state::store::{
     Db, WakeDispatch,
     tasks::{TaskLaunch, TaskProgress},
 };
-use mygo_tools::Script;
+use mygo_tools::{HostError, Script};
+use mygo_types::id::MessageId;
 use serde_json::Value;
 use std::{
     sync::{Arc, Mutex},

@@ -1,4 +1,4 @@
-use super::{crypto, gov};
+use super::gov;
 use crate::{
     Error, Result,
     store::DbTx,
@@ -6,6 +6,10 @@ use crate::{
 };
 use mygo_trust::proofs::{
     self, Field, add_field, parse_delegation, sign_envelope, verify_envelope,
+};
+use mygo_trust::{
+    acl::{LocalCapCeiling, NodeAcl, NodeSelector, NodeSelectorMode},
+    crypto,
 };
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::Value;
@@ -124,7 +128,7 @@ impl Proof {
         self,
         conn: &Connection,
         id: &str,
-        ceiling: &gov::LocalCapCeiling,
+        ceiling: &LocalCapCeiling,
     ) -> Result<String> {
         let sql = format!(
             "SELECT {},{} FROM {} WHERE id=?",
@@ -146,7 +150,7 @@ impl Proof {
         id: &str,
         author: &str,
         envelope: &str,
-        ceiling: &gov::LocalCapCeiling,
+        ceiling: &LocalCapCeiling,
     ) -> Result<()> {
         let (cluster, key) = verification_key(conn, author, self, id, ceiling)?;
         let digest = if self == Proof::Withdrawal {
@@ -167,7 +171,7 @@ fn signing_cluster(conn: &Connection) -> Result<String> {
 
 /// Finalizing an already issued local attempt must work after a ceiling change or restart.
 /// Preserve its signed cluster binding; only the explicit membership transaction can change it.
-pub(crate) fn local_run_binding(tx: &DbTx<'_>, id: crate::id::RunId) -> Result<String> {
+pub(crate) fn local_run_binding(tx: &DbTx<'_>, id: mygo_types::id::RunId) -> Result<String> {
     let (envelope, key): (String, crypto::TaggedPubKey) = tx.prepare_cached("SELECT r.origin_sig,n.node_pq_alg,n.node_pq_pubkey FROM runs r JOIN local_node n ON n.id=1 AND n.node_id=r.origin_node_id WHERE r.id=? AND r.replica_writer=''")?.query_row([id], |r| Ok((r.get(0)?, crypto::TaggedPubKey { alg:r.get(1)?, bytes:r.get(2)? })))?;
     let (bound, _) = envelope
         .split_once('.')
@@ -189,7 +193,7 @@ fn verification_key(
     author: &str,
     proof: Proof,
     id: &str,
-    ceiling: &gov::LocalCapCeiling,
+    ceiling: &LocalCapCeiling,
 ) -> Result<(String, crypto::TaggedPubKey)> {
     let (cluster, local): (String, String) = conn
         .prepare_cached("SELECT cluster_id,node_id FROM local_node WHERE id=1")?
@@ -203,7 +207,7 @@ fn verification_key(
                     bytes: r.get(1)?,
                 })
             })?;
-        (key, ceiling.apply_to_self_acl(&gov::NodeAcl::full_member()))
+        (key, ceiling.apply_to_self_acl(&NodeAcl::full_member()))
     } else {
         let node = gov::load_gov_node(conn, author)?
             .filter(|n| n.is_active() && !cluster.is_empty())
@@ -274,18 +278,18 @@ pub(crate) fn targets(
     tx: &DbTx<'_>,
     ctx: &DelegationContext,
     target: Option<&str>,
-) -> Result<gov::NodeSelector> {
+) -> Result<NodeSelector> {
     use super::identity::{ResolvedNode, resolve_node_target};
     let own = &ctx.target_node_id;
-    let fixed = |node: String| gov::NodeSelector {
-        mode: gov::NodeSelectorMode::Nodes,
+    let fixed = |node: String| NodeSelector {
+        mode: NodeSelectorMode::Nodes,
         nodes: vec![node],
     };
     let direct = ctx.require_local_admin().is_ok();
     let mut allowed = if direct {
         let mut selector = gov::self_effective_acl(tx, tx.ceiling)?.cap.invoke_targets;
         if !selector.matches(own) {
-            if selector.mode == gov::NodeSelectorMode::None {
+            if selector.mode == NodeSelectorMode::None {
                 selector = fixed(own.clone());
             } else {
                 selector.nodes.push(own.clone());
@@ -324,7 +328,7 @@ pub(crate) fn authority(
     conn: &Connection,
     kind: Proof,
     id: &str,
-    ceiling: &gov::LocalCapCeiling,
+    ceiling: &LocalCapCeiling,
 ) -> Result<(DelegationContext, String)> {
     let author = kind.verify(conn, id, ceiling)?;
     let sql = format!("SELECT delegation_json FROM {} WHERE id=?", kind.table());
@@ -337,7 +341,7 @@ pub(crate) fn effective_authority(
     conn: &Connection,
     metadata: &Value,
     author: &str,
-    ceiling: &gov::LocalCapCeiling,
+    ceiling: &LocalCapCeiling,
 ) -> Result<DelegationContext> {
     let (mut ctx, targets) = parse_delegation(metadata, author)?;
     let local: String = conn
@@ -370,7 +374,7 @@ pub(crate) fn effective_authority(
     Ok(ctx)
 }
 
-fn verify_run_wire(conn: &Connection, row: &Value, ceiling: &gov::LocalCapCeiling) -> Result<()> {
+fn verify_run_wire(conn: &Connection, row: &Value, ceiling: &LocalCapCeiling) -> Result<()> {
     let author = row["origin_node_id"]
         .as_str()
         .ok_or_else(|| Error::bad("missing run author"))?;
@@ -415,17 +419,17 @@ fn verify_run_wire(conn: &Connection, row: &Value, ceiling: &gov::LocalCapCeilin
         || row["cache_saved_nano_usd"].as_i64().is_none_or(|n| n < 0)
         || !row["branch_id"]
             .as_str()
-            .is_some_and(|s| s.parse::<crate::id::BranchId>().is_ok())
+            .is_some_and(|s| s.parse::<mygo_types::id::BranchId>().is_ok())
         || !row["plan_id"]
             .as_str()
-            .is_some_and(|s| s.parse::<crate::id::PlanId>().is_ok())
+            .is_some_and(|s| s.parse::<mygo_types::id::PlanId>().is_ok())
         || !row["model_id"]
             .as_str()
-            .is_some_and(|s| s.parse::<crate::id::ModelId>().is_ok())
+            .is_some_and(|s| s.parse::<mygo_types::id::ModelId>().is_ok())
         || !(row["input_head_message_id"].is_null()
             || row["input_head_message_id"]
                 .as_str()
-                .is_some_and(|s| s.parse::<crate::id::MessageId>().is_ok()))
+                .is_some_and(|s| s.parse::<mygo_types::id::MessageId>().is_ok()))
     {
         return Err(Error::bad("invalid signed run identity or outcome"));
     }
@@ -459,7 +463,7 @@ fn verify_run_wire(conn: &Connection, row: &Value, ceiling: &gov::LocalCapCeilin
 pub(crate) fn accept_run(
     tx: &DbTx<'_>,
     incoming: &Value,
-    ceiling: &gov::LocalCapCeiling,
+    ceiling: &LocalCapCeiling,
 ) -> Result<bool> {
     verify_run_wire(tx, incoming, ceiling)?;
     let id = incoming["id"]

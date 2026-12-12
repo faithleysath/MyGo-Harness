@@ -58,7 +58,7 @@ pub fn openapi_route() -> Router {
         get(|| async {
             (
                 [(header::CONTENT_TYPE, "application/json")],
-                crate::decompress_asset(OPENAPI_LZ4),
+                mygo_base::decompress_asset(OPENAPI_LZ4),
             )
         }),
     )

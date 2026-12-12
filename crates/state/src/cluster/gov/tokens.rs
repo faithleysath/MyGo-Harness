@@ -1,18 +1,16 @@
-use super::acl::{AclPreset, NodeAcl};
-use super::{
-    ADMIN_REQ_PREFIX, GRANT_PREFIX, IDENTITY_PREFIX, MAX_WIRE_STR_BYTES, SignedGovEvent,
-    TICKET_PREFIX,
-};
+use super::{ADMIN_REQ_PREFIX, GRANT_PREFIX, IDENTITY_PREFIX, MAX_WIRE_STR_BYTES, TICKET_PREFIX};
 use crate::cluster::EndpointId;
 use crate::{
     Error, Result,
-    cluster::{
-        crypto::{TaggedPubKey, derive_cluster_id, is_valid_node_id, is_valid_ticket_id},
-        identity::{PeerInfo, sanitize_addrs, validate_node_domain, validate_peer_fields},
-    },
+    cluster::identity::{sanitize_addrs, validate_peer_fields},
 };
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
-pub(crate) use mygo_trust::identity::{AdminRequestExport, NodeIdentityExport};
+use mygo_trust::{
+    acl::{AclPreset, NodeAcl},
+    crypto::{TaggedPubKey, derive_cluster_id, is_valid_node_id, is_valid_ticket_id},
+    gov::SignedGovEvent,
+    identity::{AdminRequestExport, NodeIdentityExport, PeerInfo, validate_node_domain},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 

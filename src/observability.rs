@@ -1,3 +1,4 @@
+use mygo_events::HubStats;
 use std::{env, fs, path::Path, sync::OnceLock};
 
 use axum::{Router, extract::State, routing::get};
@@ -5,8 +6,9 @@ use serde_json::{Value, json};
 
 use crate::http::ApiResult;
 use crate::{
-    App, Json, cluster::cap::CapServer, cluster::exec::ExecServer,
-    cluster::net::MAX_GLOBAL_INFLIGHT_RPC, codemode, events::HubStats, media,
+    App, Json,
+    cluster::{cap::CapServer, exec::ExecServer, net::MAX_GLOBAL_INFLIGHT_RPC},
+    media,
 };
 use mygo_state::{
     cluster::identity::{current_arch, current_os},
@@ -16,11 +18,11 @@ use mygo_state::{
 static STARTED_AT_MS: OnceLock<i64> = OnceLock::new();
 
 pub fn mark_started() {
-    let _ = STARTED_AT_MS.set(crate::utc::now_ms());
+    let _ = STARTED_AT_MS.set(mygo_base::utc::now_ms());
 }
 
 fn started_at_ms() -> i64 {
-    *STARTED_AT_MS.get_or_init(crate::utc::now_ms)
+    *STARTED_AT_MS.get_or_init(mygo_base::utc::now_ms)
 }
 
 pub fn routes() -> Router<App> {
@@ -170,7 +172,7 @@ fn sqlite_file_sizes(db_path: &Path) -> (u64, u64, u64) {
 async fn runtime_snapshot(State(app): State<App>) -> ApiResult<Json<Value>> {
     let mode = app.system.mode().await;
     let started_at = started_at_ms();
-    let uptime_ms = (crate::utc::now_ms() - started_at).max(0);
+    let uptime_ms = (mygo_base::utc::now_ms() - started_at).max(0);
     let path = app.db.db_path().to_owned();
     let ((rss_bytes, footprint_bytes, open_fds), (db_bytes, wal_bytes, shm_bytes)) =
         tokio::task::spawn_blocking(move || (os_process_stats(), sqlite_file_sizes(&path)))
@@ -183,7 +185,7 @@ async fn runtime_snapshot(State(app): State<App>) -> ApiResult<Json<Value>> {
         0.0
     };
     let writer = app.db.writer_stats();
-    let (io_used, io_limit) = codemode::io_slots_stats();
+    let (io_used, io_limit) = mygo_sandbox::io_slots_stats();
     let (up_inflight, up_limit, up_bytes_used, up_bytes_limit) = media::upload_pool_stats();
     let hub: HubStats = app.streams.stats();
     let js_threads = app.codemode.js_threads();

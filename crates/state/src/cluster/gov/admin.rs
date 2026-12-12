@@ -1,15 +1,16 @@
 use super::{
-    self as gov, GovAction, LocalAdminVaultRecord, OfflineGrantWire, ReplayOutcome, VerifiedEvents,
+    self as gov, LocalAdminVaultRecord, OfflineGrantWire, ReplayOutcome, VerifiedEvents,
     allocate_local_admin_seq, encode_offline_grant, load_gov_node, max_root_seq,
 };
 use crate::{
     Error, Result,
     cluster::{
         EndpointAddr,
-        identity::{self, LocalNode, PeerInfo},
+        identity::{self, LocalNode},
     },
     store::{Db, DbTx, Store},
 };
+use mygo_trust::{gov::GovAction, identity::PeerInfo};
 use rusqlite::{OptionalExtension, params};
 
 pub struct LockedAdmin {
@@ -93,7 +94,8 @@ impl Db {
             let active = gov::list_gov_admins(&s.conn)?.into_iter().any(|a| {
                 a.admin_key_id == vault.admin_key_id
                     && !a.revoked
-                    && a.expires_at.is_none_or(|exp| crate::utc::now_ms() < exp)
+                    && a.expires_at
+                        .is_none_or(|exp| mygo_base::utc::now_ms() < exp)
             });
             if !active {
                 return Err(Error::forbidden(

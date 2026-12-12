@@ -1,8 +1,8 @@
 use crate::{
     Error, Result,
-    id::{BranchId, MessageId, RunId},
     store::{self, Db},
 };
+use mygo_types::id::{BranchId, MessageId, RunId};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 

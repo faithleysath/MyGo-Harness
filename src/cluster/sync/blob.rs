@@ -2,12 +2,13 @@ use super::{
     MAX_ATTACHMENT_PROBES, MAX_CHUNK_CONCURRENCY, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_TIMEOUT_DATA,
     RPC_TIMEOUT_SHORT, RpcReq, RpcResp, SyncEngine, ordered_chunks,
 };
-use crate::{Error, Result, id::BranchId, principal::BlobOwnerKind};
+use crate::{Error, Result};
 use futures_util::{StreamExt, stream};
 use mygo_state::blobs;
 use mygo_state::cluster::sync::blob_state::{
     BRANCH_BLOB_PAGE, MissingBlob, ScopedBlobRef, SeedScan,
 };
+use mygo_types::{BlobOwnerKind, id::BranchId};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -173,7 +174,7 @@ impl SyncEngine {
 
     pub(crate) async fn hydrate_pending_revision(
         &self,
-        rev: crate::id::RevisionId,
+        rev: mygo_types::id::RevisionId,
         principal: String,
     ) -> Result<()> {
         let hash = self.db.pending_revision_hash(rev, principal).await?;

@@ -1,14 +1,15 @@
-use super::{LocalNode, PeerInfo, list_peers, load_local_node, update_self_meta};
+use super::{LocalNode, list_peers, load_local_node, update_self_meta};
 use crate::{
     Error, Result,
     cluster::{
-        gov::{
-            self, AclPreset, GovAdminRecord, GovNodeRecord, LocalCapCeiling, NodeAcl,
-            NodeIdentityExport,
-        },
+        gov::{self, GovAdminRecord, GovNodeRecord},
         records,
     },
     store::Db,
+};
+use mygo_trust::{
+    acl::{AclPreset, LocalCapCeiling, NodeAcl, effective_remote_capabilities},
+    identity::{NodeIdentityExport, PeerInfo},
 };
 use rusqlite::OptionalExtension;
 
@@ -31,7 +32,7 @@ fn load_self_gov_summary(
     admins: &[GovAdminRecord],
     self_gov: Option<&GovNodeRecord>,
 ) -> Result<SelfGovernanceSummary> {
-    let now_ms = crate::utc::now_ms();
+    let now_ms = mygo_base::utc::now_ms();
     let local_admin_key_id: Option<String> = if local.is_clustered() {
         conn.prepare_cached(
             "SELECT admin_key_id FROM local_admin_vault WHERE cluster_id=?1 LIMIT 1",
@@ -211,7 +212,7 @@ impl Db {
                 return Err(Error::forbidden("target node is revoked or expired"));
             }
             let self_acl = gov::self_effective_acl(&s.conn, &s.ceiling)?;
-            let eff = gov::effective_remote_capabilities(
+            let eff = effective_remote_capabilities(
                 &self_acl,
                 &target_gov.acl,
                 &local.node_id,

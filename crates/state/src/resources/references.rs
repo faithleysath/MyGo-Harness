@@ -1,6 +1,7 @@
+use mygo_types::id::EntryId;
 use rusqlite::Connection;
 
-use crate::{Error, Result, id::EntryId, vfs};
+use crate::{Error, Result, vfs};
 
 const MAX_REFERENCES: usize = 32;
 

@@ -1,11 +1,11 @@
 use crate::{
     App, Error, Result,
-    id::{BranchId, MessageId},
     model::{self, Failure},
 };
 use mygo_state::store::{
     CallOutcome, CommitStep, Control, DeferredReport, RunInput, StartedRun, StepOutcome,
 };
+use mygo_types::id::{BranchId, MessageId};
 use serde_json::json;
 use std::time::Duration;
 
@@ -69,7 +69,7 @@ impl App {
         bid: BranchId,
         control: &Control,
         first: Option<RunInput>,
-        retry_plan: Option<crate::id::PlanId>,
+        retry_plan: Option<mygo_types::id::PlanId>,
         principal: &str,
     ) -> Result<Option<RunInput>> {
         let run_gen = control.run_gen;
@@ -146,7 +146,7 @@ impl App {
                 )))
             }
         });
-        let finished_at = crate::utc::now_ms();
+        let finished_at = mygo_base::utc::now_ms();
         let attempt_elapsed_ms =
             i64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let last_http_status = output.report.http_status;
@@ -215,11 +215,11 @@ impl App {
 struct RetryState {
     retries: u32,
     history: Vec<mygo_model::RetryRecord>,
-    plan: Option<crate::id::PlanId>,
+    plan: Option<mygo_types::id::PlanId>,
 }
 struct StreamStep {
     result: std::result::Result<(), Failure>,
-    plan_id: crate::id::PlanId,
+    plan_id: mygo_types::id::PlanId,
     input_head: Option<MessageId>,
     elapsed_ms: i64,
     http_status: Option<u16>,

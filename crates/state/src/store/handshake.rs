@@ -1,5 +1,5 @@
-use crate::{Result, cluster::crypto::TaggedSig};
-use mygo_trust::crypto::MlDsaKeyPair;
+use crate::Result;
+use mygo_trust::crypto::{MlDsaKeyPair, TaggedSig};
 use std::sync::Arc;
 
 // The network can select a handshake role, never a free-form signing domain.

@@ -1,4 +1,7 @@
-use crate::principal::{BlobOwnerKind, BlobScope};
+use mygo_types::{
+    BlobOwnerKind, BlobScope, ResolvedBlobRef,
+    id::{EntryId, RevisionId},
+};
 use std::collections::HashSet;
 
 use bytes::Bytes;
@@ -6,12 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{
-    Error, Result, blobs,
-    id::{EntryId, RevisionId},
-    store::DbTx,
-};
-use blobs::{PreparedBlob, ResolvedBlobRef};
+use crate::{Error, Result, blobs, store::DbTx};
+use blobs::PreparedBlob;
 use projection::{Location, Node, child, children, is_dir, locate};
 
 pub mod access;
@@ -38,7 +37,7 @@ pub(crate) fn is_skills_path(path: &str) -> bool {
     path == "/skills" || is_skill_descendant(path)
 }
 
-pub const MAX_VFS_FILE_BYTES: usize = blobs::MAX_BLOB_BYTES;
+pub const MAX_VFS_FILE_BYTES: usize = mygo_types::MAX_BLOB_BYTES;
 pub const MAX_PATH: usize = 4096;
 pub const MAX_ENTRIES: usize = 4096;
 pub const MAX_TREE_BYTES: usize = 128 * 1024 * 1024;
@@ -180,7 +179,7 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
         out.revision_id = Some(rev);
         out.heads.push(rev);
         let hash: Option<[u8; 32]> = r.get(7)?;
-        out.content_hash = hash.as_ref().map(|h| blobs::hex_encode(h));
+        out.content_hash = hash.as_ref().map(|h| mygo_base::hex_encode(h));
         out.byte_len = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
         if let Some(m) = r.get::<_, Option<String>>(9)? {
             out.mime_type = m;
@@ -326,7 +325,7 @@ fn insert_entry(
     }
     let id = EntryId::new()?;
     let ts = tx.tick_hlc()?;
-    let now = crate::utc::now_ms();
+    let now = mygo_base::utc::now_ms();
     tx.prepare_cached("INSERT INTO entries(id,parent_id,name,place_ts,kind,mime_type,meta_json,meta_ts,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?4,?8,?8)")?.execute(params![id,parent.id(),name,ts,kind,mime,meta,now])?;
     tx.stage_graph();
     Ok(id)
@@ -423,7 +422,7 @@ fn append_file_revision(
         mime: &blob.mime_type,
         payload: &payload.to_string(),
         author: principal,
-        created_at: crate::utc::now_ms(),
+        created_at: mygo_base::utc::now_ms(),
     }
     .append(tx)?;
     blobs::put_ref(
@@ -697,7 +696,7 @@ pub(crate) fn remove(tx: &mut DbTx<'_>, raw: &str, recursive: bool) -> Result<us
 fn retire_entries(tx: &mut DbTx<'_>, targets: &[EntryId]) -> Result<usize> {
     let ts = tx.tick_hlc()?;
     let count=tx.prepare_cached("UPDATE entries SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3) WHERE id IN (SELECT value FROM json_each(?1)) AND deleted=0")?
-        .execute(params![json!(targets),ts,crate::utc::now_ms()])?;
+        .execute(params![json!(targets),ts,mygo_base::utc::now_ms()])?;
     tx.stage_graph();
     Ok(count)
 }
@@ -723,7 +722,7 @@ pub(crate) fn move_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize
     let to = normalize_path(to)?;
     let (id, parent, name) = destination(tx, &from, &to)?;
     let ts = tx.tick_hlc()?;
-    let count=tx.prepare_cached("UPDATE entries SET parent_id=?1,name=?2,place_ts=?3,updated_at=max(updated_at,?4) WHERE id=?5 AND deleted=0")?.execute(params![parent.id(),name,ts,crate::utc::now_ms(),id])?;
+    let count=tx.prepare_cached("UPDATE entries SET parent_id=?1,name=?2,place_ts=?3,updated_at=max(updated_at,?4) WHERE id=?5 AND deleted=0")?.execute(params![parent.id(),name,ts,mygo_base::utc::now_ms(),id])?;
     tx.stage_graph();
     Ok(count)
 }

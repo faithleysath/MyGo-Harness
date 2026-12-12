@@ -5,6 +5,7 @@ use mygo_model::{
         parse_retry_after, should_retry_http, transient, upstream_error, upstream_error_with_retry,
     },
 };
+use mygo_types::id::{BranchId, MessageId, RunId};
 use retry::{HEADER_WAIT, UPLOAD_IDLE, read_error_detail, send_error};
 mod telemetry;
 use telemetry::{CallTelemetry, StreamTiming, extract_upstream_headers, http_version_str};
@@ -15,11 +16,7 @@ use output::Turn;
 mod replay;
 mod responses;
 
-use crate::{
-    App, Error, Result,
-    id::{BranchId, MessageId, RunId},
-    tools,
-};
+use crate::{App, Error, Result, tools};
 use futures_util::{StreamExt, TryStreamExt};
 use mygo_events::SseLines;
 use mygo_types::Protocol;
@@ -84,7 +81,7 @@ impl From<StreamError> for Failure {
 }
 
 struct DeltaBatcher<'a> {
-    streams: &'a crate::events::Hub,
+    streams: &'a mygo_events::Hub,
     bid: BranchId,
     call_id: RunId,
     key: Option<(u32, &'static str)>,
@@ -95,7 +92,7 @@ struct DeltaBatcher<'a> {
 
 impl<'a> DeltaBatcher<'a> {
     fn new(
-        streams: &'a crate::events::Hub,
+        streams: &'a mygo_events::Hub,
         bid: BranchId,
         call_id: RunId,
         send_start: std::time::Instant,
@@ -271,7 +268,7 @@ impl App {
             let header = |name: &str| res.headers().get(name).and_then(|v| v.to_str().ok());
             let (is_transient, custom_kind) = should_retry_http(status.as_u16(), header);
             let retry_after = is_transient
-                .then(|| parse_retry_after(header, crate::utc::now_ms()))
+                .then(|| parse_retry_after(header, mygo_base::utc::now_ms()))
                 .flatten();
             let detail = read_error_detail(res).await;
             telemetry.write_to(&mut out.report, None);

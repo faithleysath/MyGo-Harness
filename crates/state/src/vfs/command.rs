@@ -81,7 +81,7 @@ impl FileCommand {
         principal: &str,
     ) -> Result<FileCommit> {
         blobs::require_workspace_write(tx, principal)?;
-        let hash = blobs::hex_encode(bytes.hash());
+        let hash = mygo_base::hex_encode(bytes.hash());
         let fingerprint = self.command_id.as_ref().map(|_| {
             // An accompanying path is only a hint for an ID-bound edit. A rename cannot change its identity.
             let path = self.path.as_ref().filter(|_| self.entry_id.is_none());
@@ -151,7 +151,7 @@ impl FileCommand {
             // Single-head receipts reconstruct the file view from the retry. A partial merge
             // also pins the bounded head preview and its MIME at this cursor.
             tx.prepare_cached("INSERT INTO file_command_receipts(principal,command_id,request_hash,entry_id,parent_id,path,revision_id,place_ts,updated_at,meta_json,commit_cursor,unresolved_json,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?
-                .execute(params![principal,command,digest,receipt.entry_id,receipt.parent_id,receipt.path,receipt.revision_id,receipt.place_ts,receipt.updated_at,receipt.meta.as_ref().map(Value::to_string),receipt.cursor,unresolved.as_ref().map(|u| json!(u)),crate::utc::now_ms()])?;
+                .execute(params![principal,command,digest,receipt.entry_id,receipt.parent_id,receipt.path,receipt.revision_id,receipt.place_ts,receipt.updated_at,receipt.meta.as_ref().map(Value::to_string),receipt.cursor,unresolved.as_ref().map(|u| json!(u)),mygo_base::utc::now_ms()])?;
         }
         Ok(receipt.result(&self, hash, bytes.len(), unresolved, true))
     }

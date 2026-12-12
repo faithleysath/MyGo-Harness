@@ -1,3 +1,4 @@
+use mygo_types::{BranchStatus, id::BranchId};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -9,8 +10,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
-
-use crate::{id::BranchId, store::BranchStatus};
 
 const CLAIM_TTL: Duration = Duration::from_secs(10);
 const MAX_PRESENCE_BRANCHES_PER_NODE: usize = 256;

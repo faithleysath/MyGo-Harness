@@ -4,15 +4,12 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use mygo_types::id::{BranchId, InboxId};
 use serde::Deserialize;
 
 use crate::branches::{check_limit, default_limit};
 use crate::http::ApiResult;
-use crate::{
-    App, Query,
-    cluster::exec::WriterTarget,
-    id::{BranchId, InboxId},
-};
+use crate::{App, Query, cluster::exec::WriterTarget};
 use mygo_state::store::InboxStatus;
 
 #[derive(Deserialize)]

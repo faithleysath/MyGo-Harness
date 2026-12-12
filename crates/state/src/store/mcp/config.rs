@@ -1,7 +1,8 @@
 use super::oauth;
-use crate::{Error, Result, id::McpServerId, store::Db};
+use crate::{Error, Result, store::Db};
 use ::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use mygo_tools::StdioConfig;
+use mygo_types::id::McpServerId;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};

@@ -1,3 +1,5 @@
+use mygo_events::Hub;
+use mygo_types::id::{BranchId, McpServerId};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -13,13 +15,13 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     Error, Result,
-    cluster::WeakMap,
-    cluster::net::{
-        ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
-        RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
+    cluster::{
+        WeakMap,
+        net::{
+            ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
+            RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
+        },
     },
-    events::Hub,
-    id::{BranchId, McpServerId},
 };
 use mygo_mcp::oauth::{OAuthRefreshOutcome, OAuthRefreshStatus};
 use mygo_state::{
@@ -82,7 +84,7 @@ enum RpcReq {
         leaves: Vec<Leaf>,
     },
     MessageChunk {
-        id: crate::id::MessageId,
+        id: mygo_types::id::MessageId,
         offset: u32,
         len: u32,
     },
@@ -286,7 +288,7 @@ impl SyncEngine {
         if map.len() >= 256 && !map.contains_key(peer_id) {
             return;
         }
-        let now = crate::utc::now_ms();
+        let now = mygo_base::utc::now_ms();
         map.insert(
             peer_id.to_owned(),
             PeerSyncStats {

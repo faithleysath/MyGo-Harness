@@ -1,8 +1,11 @@
-use crate::principal::{BlobOwnerKind, BlobScope};
 mod reader;
 mod stream;
 mod validation;
 use mygo_model::input::media_kind;
+use mygo_types::{
+    BlobOwnerKind, BlobScope, ResolvedBlobRef,
+    id::{EntryId, InboxId, MessageId, RevisionId, UploadId},
+};
 pub(crate) use reader::MediaBlob;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -12,8 +15,7 @@ pub use validation::filename;
 
 use crate::{
     Error, Result,
-    blobs::{self, BlobSource, PreparedBlob, ResolvedBlobRef},
-    id::{EntryId, InboxId, MessageId, RevisionId, UploadId},
+    blobs::{self, BlobSource, PreparedBlob},
     store::{Db, DbTx},
 };
 
@@ -108,7 +110,7 @@ fn new_upload(
         filename: validation::filename(filename, mime),
     };
     let id = UploadId::new()?;
-    let expires = crate::utc::now_ms() + UPLOAD_TTL_MS;
+    let expires = mygo_base::utc::now_ms() + UPLOAD_TTL_MS;
     blobs::insert_ref(
         tx,
         BlobOwnerKind::TempUpload,
@@ -374,7 +376,7 @@ fn bind_parts(tx: &mut DbTx<'_>, owner: Owner, content: &mut Value, principal: &
         if source.owner_kind == BlobOwnerKind::TempUpload {
             uploads.insert(source.owner_id);
         }
-        *part = json!({"type":kind,"source":pin,"blob_hash":blobs::hex_encode(&r.hash),"byte_len":r.byte_len,"mime_type":r.mime_type,"filename":r.filename});
+        *part = json!({"type":kind,"source":pin,"blob_hash":mygo_base::hex_encode(&r.hash),"byte_len":r.byte_len,"mime_type":r.mime_type,"filename":r.filename});
     }
     // An upload may appear in several slots of one message. Consume it after all pins exist.
     for id in uploads {

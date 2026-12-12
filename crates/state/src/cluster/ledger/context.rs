@@ -1,10 +1,7 @@
+use mygo_types::id::{BranchId, MessageId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{
-    Error, Result,
-    id::{BranchId, MessageId},
-    store::DbTx,
-};
+use crate::{Error, Result, store::DbTx};
 
 /// Only the projection produced for a single, present head is eligible for execution.
 pub(crate) fn branch_complete(conn: &Connection, bid: BranchId) -> Result<bool> {
@@ -46,7 +43,7 @@ pub(crate) fn tombstone_branch(tx: &mut DbTx<'_>, bid: BranchId) -> Result<bool>
             "UPDATE branches SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3),
                            local_status=NULL,local_error='' WHERE id=?1 AND deleted=0",
         )?
-        .execute(params![bid, ts, crate::utc::now_ms()])?;
+        .execute(params![bid, ts, mygo_base::utc::now_ms()])?;
         tx.stage_graph();
     }
     Ok(deleted.is_some())

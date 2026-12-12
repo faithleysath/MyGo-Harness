@@ -1,8 +1,6 @@
 use super::{Db, branch};
-use crate::{
-    Error, Result,
-    id::{BranchId, InboxId},
-};
+use crate::{Error, Result};
+use mygo_types::id::{BranchId, InboxId};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 

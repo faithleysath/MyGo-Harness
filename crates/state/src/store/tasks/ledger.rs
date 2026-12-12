@@ -1,16 +1,19 @@
-use crate::principal::BlobOwnerKind;
+use crate::store::principal::task_media;
+use mygo_types::{
+    BlobOwnerKind,
+    id::{BranchId, EntryId, HistoryId, InboxId, MessageId, RevisionId},
+};
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{Call, media_principal};
+use super::Call;
 use mygo_tools::output::Part;
 type Parts<'a> = mygo_tools::output::Parts<'a, crate::blobs::PreparedBlob>;
 use crate::{
     Error, Result,
     graph::{self, Observation},
-    id::{BranchId, EntryId, HistoryId, InboxId, MessageId, RevisionId},
     media, resources,
     store::{self, DbTx, Enqueued},
     vfs,
@@ -202,7 +205,7 @@ pub(super) fn event(
         if event == Event::Completed { invalidate(tx, bid, origin)?; }
         let payload = json!({"event":kind,"task_id":task_id,"sequence":sequence,"notify":notify,"content":content,"origin_node_id":tx.node_id});
         let key = (event == Event::Completed).then(|| completion_key(origin));
-        let saved = store::enqueue_input_as(tx, bid, "codemode_event", &payload, reads, key.as_deref(), &media_principal(origin))?;
+        let saved = store::enqueue_input_as(tx, bid, "codemode_event", &payload, reads, key.as_deref(), &task_media(origin))?;
         let (Enqueued::Created(id) | Enqueued::Existing(id)) = saved;
         Ok(HistoryId::Inbox(id))
     })
@@ -350,7 +353,7 @@ pub(super) fn materialize(
             "codemode output requires a delivery transaction",
         ));
     }
-    let principal = media_principal(origin);
+    let principal = task_media(origin);
     let limit = if parts.has_text_file() { 1024 } else { limit };
     tx.savepoint("codemode_parts", |tx| {
         let mut content = Vec::new();
@@ -477,7 +480,12 @@ pub(in crate::store) fn recover(tx: &mut DbTx<'_>) -> Result<()> {
             let summary = json!({"id":origin.task_id(),"status":"interrupted","error":"Daemon restarted; result unknown."});
             let content = json!([{"type":"text","text":summary.to_string()}]);
             event(tx, bid, origin, Event::Completed, &content, true, &[])?;
-            tx.set_branch_durable_status(bid, "paused", "daemon restarted", crate::utc::now_ms())?;
+            tx.set_branch_durable_status(
+                bid,
+                "paused",
+                "daemon restarted",
+                mygo_base::utc::now_ms(),
+            )?;
         }
     }
     loop {
@@ -492,7 +500,7 @@ pub(in crate::store) fn recover(tx: &mut DbTx<'_>) -> Result<()> {
                 bid,
                 "paused",
                 "daemon restarted with pending codemode events",
-                crate::utc::now_ms(),
+                mygo_base::utc::now_ms(),
             )?;
         }
     }

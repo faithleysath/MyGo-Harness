@@ -1,11 +1,11 @@
-use crate::principal::{BlobOwnerKind, BlobScope};
+use mygo_types::{
+    BlobOwnerKind, BlobScope,
+    id::{BranchId, SnapshotId},
+};
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
-use crate::{
-    id::{BranchId, SnapshotId},
-    store::Db,
-};
+use crate::store::Db;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SnapshotEntry {
@@ -168,7 +168,7 @@ pub async fn create_as(
             return Err(Error::not_found("snapshot branch missing"));
         }
         let id = SnapshotId::new()?;
-        let now = crate::utc::now_ms();
+        let now = mygo_base::utc::now_ms();
         let count = entries.iter().filter(|e| e.kind == "file").count();
         let hash = blobs::store_prepared(tx.conn, &prepared)?;
         tx.prepare_cached("INSERT INTO snapshots(id, root_entry_id, root_path_hint, root_kind, branch_id, label, manifest_blob_hash, file_count, created_at) VALUES(?,?,?,?,?,?,?,?,?)")?
@@ -446,7 +446,7 @@ pub(super) fn apply(
         let Some(id) = loc.id() else { continue };
         if old.as_ref().is_some_and(|o| o.meta_json != e.meta_json) {
             let ts = tx.tick_hlc()?;
-            tx.prepare_cached("UPDATE entries SET meta_json=?1,meta_ts=?2,updated_at=max(updated_at,?3) WHERE id=?4")?.execute(params![e.meta_json,ts,crate::utc::now_ms(),id])?;
+            tx.prepare_cached("UPDATE entries SET meta_json=?1,meta_ts=?2,updated_at=max(updated_at,?3) WHERE id=?4")?.execute(params![e.meta_json,ts,mygo_base::utc::now_ms(),id])?;
             tx.stage_graph();
         }
         if e.kind != "dir" {

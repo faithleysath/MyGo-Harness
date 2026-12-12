@@ -46,6 +46,12 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+impl From<mygo_tools::PairError> for Error {
+    fn from(error: mygo_tools::PairError) -> Self {
+        Self::Conflict(error.to_string())
+    }
+}
+
 fn request_prefix(bid: BranchId, settings: &input::Settings) -> Result<Vec<u8>> {
     match settings.protocol {
         Protocol::OpenaiResponses => responses::prefix(bid, settings),

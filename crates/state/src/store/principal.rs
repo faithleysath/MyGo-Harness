@@ -1,9 +1,8 @@
 use super::delegation::{OriginPrincipal, current};
 use crate::{Error, Result};
 pub const LOCAL_PRINCIPAL: &str = "user";
-pub(crate) use mygo_types::{BlobOwnerKind, BlobScope};
 
-pub fn task_media(call: crate::id::MessageId) -> String {
+pub fn task_media(call: mygo_types::id::MessageId) -> String {
     format!("codemode:{call}")
 }
 

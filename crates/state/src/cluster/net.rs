@@ -3,12 +3,12 @@ use crate::{
     cluster::{
         gov,
         identity::{
-            self, PeerInfo, assert_membership_gen, list_peers, load_local_node,
-            upsert_peer_if_gen_with_live,
+            self, assert_membership_gen, list_peers, load_local_node, upsert_peer_if_gen_with_live,
         },
     },
     store::Db,
 };
+use mygo_trust::identity::PeerInfo;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -91,7 +91,7 @@ impl Db {
                 if !identity::is_peer_active_in_gov(tx.conn, &remote_peer.node_id)? {
                     return Err(Error::bad("peer revoked"));
                 }
-                let now = crate::utc::now_ms();
+                let now = mygo_base::utc::now_ms();
                 upsert_peer_if_gen_with_live(
                     tx,
                     &local.node_id,

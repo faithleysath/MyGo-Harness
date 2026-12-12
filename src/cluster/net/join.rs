@@ -847,7 +847,7 @@ impl ClusterNet {
             return reject(send, "invalid joining peer identity").await;
         }
 
-        let now_ms = crate::utc::now_ms();
+        let now_ms = mygo_base::utc::now_ms();
         let ticket_preview = {
             let mut map = self.active_tickets.lock().unwrap();
             map.retain(|_, t| t.ticket_expires_at > now_ms);
@@ -948,7 +948,7 @@ impl ClusterNet {
         }
 
         let consumed = {
-            let now = crate::utc::now_ms();
+            let now = mygo_base::utc::now_ms();
             let mut map = self.active_tickets.lock().unwrap();
             map.remove(&ticket_id)
                 .filter(|t| t.ticket_expires_at > now && t.membership_gen == mgen)

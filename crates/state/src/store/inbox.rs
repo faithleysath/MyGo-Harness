@@ -1,3 +1,5 @@
+use mygo_trust::acl::LocalCapCeiling;
+use mygo_types::id::{BranchId, InboxId, MessageId, ModelId, RunId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -6,7 +8,6 @@ use crate::{
     Error, Result,
     cluster::proofs::{self, Proof},
     graph::{self, NewMessage, Observation},
-    id::{BranchId, InboxId, MessageId, ModelId, RunId},
     media,
 };
 
@@ -33,7 +34,7 @@ pub(crate) fn pending_ids(conn: &Connection, bid: BranchId) -> Result<Vec<InboxI
 pub(crate) fn eligible_ids(
     conn: &Connection,
     bid: BranchId,
-    ceiling: &crate::cluster::gov::LocalCapCeiling,
+    ceiling: &LocalCapCeiling,
 ) -> Result<Vec<InboxId>> {
     pending_batch(conn, bid, Some(ceiling), PENDING_LIMIT).map(|batch| batch.0)
 }
@@ -41,7 +42,7 @@ pub(crate) fn eligible_ids(
 fn pending_batch(
     conn: &Connection,
     bid: BranchId,
-    ceiling: Option<&crate::cluster::gov::LocalCapCeiling>,
+    ceiling: Option<&LocalCapCeiling>,
     limit: usize,
 ) -> Result<(Vec<InboxId>, Option<&'static str>)> {
     let mut stmt = conn.prepare_cached(pending_sql!(
@@ -98,7 +99,7 @@ fn pending_batch(
 pub(crate) fn has_pending(
     conn: &Connection,
     bid: BranchId,
-    ceiling: &crate::cluster::gov::LocalCapCeiling,
+    ceiling: &LocalCapCeiling,
 ) -> Result<bool> {
     Ok(!pending_batch(conn, bid, Some(ceiling), 1)?.0.is_empty())
 }
@@ -106,7 +107,7 @@ pub(crate) fn has_pending(
 pub(crate) fn pending_reason(
     conn: &Connection,
     bid: BranchId,
-    ceiling: &crate::cluster::gov::LocalCapCeiling,
+    ceiling: &LocalCapCeiling,
 ) -> Result<Option<&'static str>> {
     Ok(pending_batch(conn, bid, Some(ceiling), PENDING_LIMIT)?.1)
 }
@@ -378,7 +379,7 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     {
         return Err(Error::bad("inbox delegation exceeds storage budget"));
     }
-    let now = crate::utc::now_ms();
+    let now = mygo_base::utc::now_ms();
     // Preserve FIFO if the wall clock steps backwards. Locally allocated IDs break ties.
     tx.prepare_cached(
         "INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id,terminal_reserved)

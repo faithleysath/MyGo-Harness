@@ -11,17 +11,17 @@ use super::wire::{
     CapReq, CapServerMsg, client_byte_budget, read_cap_frame, read_next_server_msg,
     write_cap_frame, write_request,
 };
-use crate::{
-    App,
-    cluster::net::FrameReadErr as ReadFrameErr,
-    native_ops::{
-        self as ops, CapabilityContext, HostError, Reply, files,
-        live::{CommandGuard, McpGuard, Stream},
-        streams::Resource as StreamResource,
-    },
-};
+use crate::{App, cluster::net::FrameReadErr as ReadFrameErr, native_ops::CapabilityContext};
 use axum::body::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
+use mygo_host::{
+    command_output, files,
+    http::{http_timeout_message, http_validate_error},
+    live::{CommandGuard, McpGuard, Stream},
+    streams::Resource as StreamResource,
+    timeout,
+};
+use mygo_tools::{HostError, Reply};
 use mygo_trust::identity::PeerInfo;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -143,12 +143,12 @@ async fn execute_remote_simple_call(
         return Err("host data exceeds 8 MiB".into());
     }
     let http_deadline = match op {
-        "http.request" | "mygo.request" => ops::timeout(&args)
-            .map_err(|e| ops::http_validate_error(op, &e))?
+        "http.request" | "mygo.request" => timeout(&args)
+            .map_err(|e| http_validate_error(op, &e))?
             .map(|d| {
                 (
                     tokio::time::Instant::now() + d,
-                    ops::http_timeout_message(op, "send", &args),
+                    http_timeout_message(op, "send", &args),
                 )
             }),
         _ => None,
@@ -411,7 +411,7 @@ async fn execute_remote_proc(
                         let stdout = String::from_utf8_lossy(&bytes[..stdout_len]).into_owned();
                         let stderr =
                             String::from_utf8_lossy(&bytes[stdout_len..expected_total]).into_owned();
-                        let mut out_val = ops::command_output(
+                        let mut out_val = command_output(
                             exit_code, signal, timed_out, stdout, stderr, truncated,
                         );
                         if let Some(report)=vfs_sync {out_val["vfs_sync"]=report;}

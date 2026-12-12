@@ -203,7 +203,7 @@ impl CallTelemetry {
         if let Some(t) = timing {
             report.ttft_ms = t.ttft_ms;
         }
-        report.stream_ended_at = Some(crate::utc::now_ms());
+        report.stream_ended_at = Some(mygo_base::utc::now_ms());
 
         let mut m = Map::new();
         m.insert("protocol".into(), json!(self.protocol.as_str()));

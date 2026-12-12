@@ -1,19 +1,16 @@
-use crate::principal::{BlobOwnerKind, BlobScope};
 use ::http::StatusCode;
 use bytes::Bytes;
+use mygo_trust::acl::DataScopes;
+use mygo_types::{
+    BlobOwnerKind, BlobScope, MAX_BLOB_BYTES, ResolvedBlobRef,
+    id::{InboxId, MessageId, RevisionId, UploadId},
+};
 use rusqlite::{Connection, OptionalExtension, blob::ZeroBlob, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::{
-    Error, Result,
-    cluster::gov,
-    id::{InboxId, MessageId, RevisionId, UploadId},
-    store::DbTx,
-};
+use crate::{Error, Result, cluster::gov, store::DbTx};
 
-pub(crate) use mygo_base::hex_encode;
-pub(crate) use mygo_types::{MAX_BLOB_BYTES, ResolvedBlobRef};
 const BLOCK_BYTES: usize = 64 * 1024;
 const MAX_PREPARED_BYTES: usize = 3 * MAX_BLOB_BYTES;
 static PREPARED_BYTES: Semaphore = Semaphore::const_new(MAX_PREPARED_BYTES);
@@ -211,7 +208,7 @@ pub(crate) fn store_prepared(conn: &Connection, blob: &PreparedBlob) -> Result<[
                 &blob.hash,
                 blob.len as i64,
                 ZeroBlob(blob.len as u64),
-                crate::utc::now_ms()
+                mygo_base::utc::now_ms()
             ])?;
         if !blob.is_empty() {
             let mut out = conn.blob_open(rusqlite::MAIN_DB, "blobs", "data", rowid, false)?;
@@ -396,11 +393,7 @@ pub(crate) fn lookup_ref(
 
 /// The QUIC capability guard checks the runtime ceiling before creating a peer principal.
 /// Re-read durable governance for both endpoints inside the same database job as every grant/read.
-fn peer_scopes(
-    conn: &Connection,
-    principal: &str,
-    permits: fn(&gov::DataScopes) -> bool,
-) -> Result<()> {
+fn peer_scopes(conn: &Connection, principal: &str, permits: fn(&DataScopes) -> bool) -> Result<()> {
     if principal.is_empty() || principal.len() > 1024 || principal.chars().any(char::is_control) {
         return Err(Error::forbidden("invalid caller principal"));
     }
@@ -493,7 +486,7 @@ pub(crate) fn resolve_source(
             let id = source.owner_id.parse::<UploadId>().map_err(Error::bad)?;
             conn.prepare_cached("SELECT 1 FROM blob_refs WHERE owner_kind='temp_upload' AND owner_id=?1
                 AND slot='' AND scope='local' AND created_by=?2 AND created_by<>'' AND expires_at>?3")?
-                .exists((id, principal, crate::utc::now_ms()))?
+                .exists((id, principal, mygo_base::utc::now_ms()))?
         }
         BlobOwnerKind::InboxPart
         | BlobOwnerKind::InFlight
@@ -573,7 +566,7 @@ pub(crate) fn insert_ref(
     }
     let changed = tx.prepare_cached("INSERT INTO blob_refs(owner_kind,owner_id,slot,blob_hash,byte_len,mime_type,filename,scope,expires_at,created_by,created_at)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(owner_kind,owner_id,slot) DO NOTHING")?
-        .execute(params![kind, owner, slot, &blob.hash, blob.byte_len, &blob.mime_type, &blob.filename, scope, expires, creator, source_created_at.unwrap_or_else(crate::utc::now_ms)])?;
+        .execute(params![kind, owner, slot, &blob.hash, blob.byte_len, &blob.mime_type, &blob.filename, scope, expires, creator, source_created_at.unwrap_or_else(mygo_base::utc::now_ms)])?;
     if changed == 0 && !tx.prepare_cached("SELECT 1 FROM blob_refs WHERE owner_kind=?1 AND owner_id=?2 AND slot=?3 AND blob_hash=?4
         AND byte_len=?5 AND mime_type=?6 AND filename=?7 AND scope=?8 AND expires_at IS ?9 AND created_by=?10 AND (?11 IS NULL OR created_at=?11)")?
         .exists(params![kind,owner,slot,&blob.hash,blob.byte_len,&blob.mime_type,&blob.filename,scope,expires,creator,source_created_at])? {
@@ -588,7 +581,7 @@ pub(crate) fn insert_ref(
 
 pub(crate) fn has_missing_blobs(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_revision_bytes) OR EXISTS(SELECT 1 FROM missing_blob_refs WHERE expires_at IS NULL) OR EXISTS(SELECT 1 FROM missing_blob_refs WHERE expires_at>?1)")?
-        .query_row([crate::utc::now_ms()], |row| row.get(0))
+        .query_row([mygo_base::utc::now_ms()], |row| row.get(0))
 }
 
 /// Advance through a bounded page, including live blobs, so a long prefix of retained history
@@ -603,7 +596,7 @@ pub(crate) fn gc_batch(
     let expired = tx.prepare_cached("DELETE FROM blob_refs WHERE (owner_kind,owner_id,slot) IN (
         SELECT owner_kind,owner_id,slot FROM blob_refs WHERE expires_at IS NOT NULL AND expires_at<=?1
         AND owner_kind IN ('temp_upload','in_flight') ORDER BY expires_at LIMIT ?2)")?
-        .execute(params![crate::utc::now_ms(), limit as i64])?;
+        .execute(params![mygo_base::utc::now_ms(), limit as i64])?;
     let candidates = tx.prepare_cached("SELECT b.created_at,b.rowid,b.byte_len,NOT EXISTS(SELECT 1 FROM blob_refs r WHERE r.blob_hash=b.content_hash)
         FROM blobs b WHERE (b.created_at,b.rowid)>(?1,?2) AND b.created_at<=?3 ORDER BY b.created_at,b.rowid LIMIT ?4")?
         .query_map(params![cursor.0,cursor.1,cutoff,limit as i64], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?)))?

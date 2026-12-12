@@ -219,7 +219,7 @@ pub(super) fn print_status(st: &Value) {
             if let Some(at) = sync["last_sync_at"].as_i64() {
                 println!(
                     "    Last reconciliation {} ({} ms), {}",
-                    crate::utc::format_rfc3339_ms(at),
+                    mygo_base::utc::format_rfc3339_ms(at),
                     sync["last_sync_duration_ms"].as_u64().unwrap_or(0),
                     sync["last_sync_error"].as_str().unwrap_or("OK"),
                 );

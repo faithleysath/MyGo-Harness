@@ -1,8 +1,6 @@
-use crate::{
-    Error, Result,
-    id::{BranchId, MessageId},
-};
+use crate::{Error, Result};
 use mygo_model::input::require;
+use mygo_types::id::{BranchId, MessageId};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 // The append/inbox validators already checked every row's payload and typed media sources.

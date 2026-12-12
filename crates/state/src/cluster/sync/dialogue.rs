@@ -10,9 +10,10 @@ use crate::{
         identity::assert_membership_gen,
         proofs::{self, Proof},
     },
-    id::{BranchId, InboxId, MessageId, ModelId},
     store::{Db, DbTx},
 };
+use mygo_trust::acl::{LocalCapCeiling, NodeSelector};
+use mygo_types::id::{BranchId, InboxId, MessageId, ModelId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -81,7 +82,7 @@ pub struct MessageRecord {
     branch_origin_id: BranchId,
     kind: String,
     turn_id: Option<MessageId>,
-    run_id: Option<crate::id::RunId>,
+    run_id: Option<mygo_types::id::RunId>,
     inbox_id: Option<InboxId>,
     origin_node_id: String,
     origin_sig: String,
@@ -150,11 +151,11 @@ impl MessageRecord {
         self,
         tx: &mut DbTx<'_>,
         raw: String,
-        ceiling: &gov::LocalCapCeiling,
+        ceiling: &LocalCapCeiling,
     ) -> Result<bool> {
         tx.savepoint("signed_message", |tx| self.merge(tx, raw, ceiling))
     }
-    fn merge(self, tx: &mut DbTx<'_>, raw: String, ceiling: &gov::LocalCapCeiling) -> Result<bool> {
+    fn merge(self, tx: &mut DbTx<'_>, raw: String, ceiling: &LocalCapCeiling) -> Result<bool> {
         if self.id != self.payload_source
             || self.payload_bytes != raw.len()
             || self.payload_bytes > 8 * 1024 * 1024
@@ -231,12 +232,12 @@ impl MessageRecord {
         tx: &DbTx<'_>,
         inbox: InboxId,
         raw: &str,
-        ceiling: &gov::LocalCapCeiling,
+        ceiling: &LocalCapCeiling,
     ) -> Result<()> {
         let author = Proof::Inbox.verify(tx, inbox.as_str(), ceiling)?;
         let (bid, kind, mut payload, obs, metadata): (BranchId,String,Value,String,Value) = tx.prepare_cached("SELECT branch_id,kind,payload_json,observations_json,delegation_json FROM inbox WHERE id=?")?.query_row([inbox], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         proofs::check_delegation(tx, &metadata, &author)?;
-        let targets: gov::NodeSelector = serde_json::from_value(metadata["targets"].clone())
+        let targets: NodeSelector = serde_json::from_value(metadata["targets"].clone())
             .map_err(|_| Error::forbidden("invalid consumed input targets"))?;
         if author != self.origin_node_id {
             let issuer = gov::load_gov_node(tx, &author)?.filter(gov::GovNodeRecord::is_active);
@@ -397,11 +398,11 @@ impl InboxRecord {
         self,
         tx: &mut DbTx<'_>,
         _peer: &str,
-        ceiling: &gov::LocalCapCeiling,
+        ceiling: &LocalCapCeiling,
     ) -> Result<bool> {
         tx.savepoint("signed_inbox", |tx| self.merge(tx, ceiling))
     }
-    fn merge(self, tx: &mut DbTx<'_>, ceiling: &gov::LocalCapCeiling) -> Result<bool> {
+    fn merge(self, tx: &mut DbTx<'_>, ceiling: &LocalCapCeiling) -> Result<bool> {
         if !tx
             .prepare_cached("SELECT 1 FROM branches WHERE id=?")?
             .exists([self.branch_id])?
@@ -465,14 +466,14 @@ impl InboxRecord {
                     .and_then(|s| MessageId::from_task_id(s).ok())
             }
             .ok_or_else(|| Error::bad("invalid signed tool identity"))?;
-            let issuing: Option<(String, String, crate::id::RunId, Value)> = tx.prepare_cached("SELECT m.origin_node_id,json_extract(m.payload_json,'$.call_id'),r.id,r.delegation_json FROM messages m JOIN runs r ON r.id=m.run_id AND r.origin_node_id=m.origin_node_id WHERE m.id=? AND m.branch_origin_id=? AND m.kind='tool_call'")?.query_row((call,self.branch_id), |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            let issuing: Option<(String, String, mygo_types::id::RunId, Value)> = tx.prepare_cached("SELECT m.origin_node_id,json_extract(m.payload_json,'$.call_id'),r.id,r.delegation_json FROM messages m JOIN runs r ON r.id=m.run_id AND r.origin_node_id=m.origin_node_id WHERE m.id=? AND m.branch_origin_id=? AND m.kind='tool_call'")?.query_row((call,self.branch_id), |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             let Some((executor, wire_call, run, issuing)) = issuing else {
                 return Ok(false);
             };
             Proof::Run.verify(tx, run.as_str(), ceiling)?;
-            let allowed: gov::NodeSelector = serde_json::from_value(issuing["targets"].clone())
+            let allowed: NodeSelector = serde_json::from_value(issuing["targets"].clone())
                 .map_err(|_| Error::forbidden("invalid issuing run targets"))?;
-            let requested: gov::NodeSelector = serde_json::from_value(metadata["targets"].clone())
+            let requested: NodeSelector = serde_json::from_value(metadata["targets"].clone())
                 .map_err(|_| Error::forbidden("invalid receipt targets"))?;
             if executor != self.origin_node_id
                 || metadata["context"] != issuing["context"]
@@ -516,7 +517,7 @@ impl InboxRecord {
                         .is_none_or(|s| crate::blobs::hex_decode_32(s).is_err())
                     || p["byte_len"]
                         .as_i64()
-                        .is_none_or(|n| !(0..=crate::blobs::MAX_BLOB_BYTES as i64).contains(&n))
+                        .is_none_or(|n| !(0..=mygo_types::MAX_BLOB_BYTES as i64).contains(&n))
                     || !p["filename"].is_string()
                     || !p["mime_type"].is_string()
                 {

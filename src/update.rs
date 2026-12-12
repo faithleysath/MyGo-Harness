@@ -538,7 +538,7 @@ pub(crate) fn begin_pending_update(data_dir: &Path) -> io::Result<Option<Pending
             return Ok(None);
         }
     };
-    let now = crate::utc::now_ms();
+    let now = mygo_base::utc::now_ms();
     if now.saturating_sub(pending.created_at) > PENDING_UPDATE_TTL_MS
         || !version_matches(crate::VERSION, &pending.to_version)
     {

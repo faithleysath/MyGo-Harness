@@ -2,9 +2,9 @@ use super::index::Scope;
 use crate::{
     Error, Result,
     cluster::ledger::{self, ProviderWire, *},
-    id::ProviderId,
     store::DbTx,
 };
+use mygo_types::id::ProviderId;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};

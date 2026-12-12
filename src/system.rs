@@ -95,7 +95,7 @@ impl SystemState {
             target_version,
             message,
             error,
-            updated_at: crate::utc::now_ms(),
+            updated_at: mygo_base::utc::now_ms(),
         };
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
         app.streams
@@ -216,7 +216,8 @@ fn parse_changelog(text: &str) -> Vec<ChangelogEntry> {
 
 fn embedded_changelog_entries() -> &'static [ChangelogEntry] {
     static ENTRIES: OnceLock<Vec<ChangelogEntry>> = OnceLock::new();
-    ENTRIES.get_or_init(|| parse_changelog(&crate::decompress_asset_str(EMBEDDED_CHANGELOG_LZ4)))
+    ENTRIES
+        .get_or_init(|| parse_changelog(&mygo_base::decompress_asset_str(EMBEDDED_CHANGELOG_LZ4)))
 }
 
 #[derive(Serialize)]
@@ -505,7 +506,7 @@ async fn start_update(
                         dest: dest.clone(),
                         prev: prev.clone(),
                         attempts: 0,
-                        created_at: crate::utc::now_ms(),
+                        created_at: mygo_base::utc::now_ms(),
                     };
                     let dir_w = data_dir.clone();
                     if let Err(err) =

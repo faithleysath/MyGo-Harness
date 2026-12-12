@@ -1,3 +1,4 @@
+use mygo_types::id::{BranchId, EntryId, LinkId, MessageId, PlacementId};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -5,7 +6,6 @@ use serde_json::{Value, json};
 use super::{directory_key, ensure_directory, entry_heads, next_cursor, page_limit};
 use crate::{
     Error, Result, blobs,
-    id::{BranchId, EntryId, LinkId, MessageId, PlacementId},
     store::{Db, DbTx},
     vfs,
 };

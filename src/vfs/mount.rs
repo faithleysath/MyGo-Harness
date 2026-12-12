@@ -1,4 +1,4 @@
-use crate::{App, Error, Result, principal::BlobOwnerKind};
+use crate::{App, Error, Result};
 use axum::body::Bytes;
 use mygo_state::blobs;
 use mygo_state::vfs::{
@@ -7,6 +7,7 @@ use mygo_state::vfs::{
     mount_state::{MountWriteback, SLICE, Scan, host_name},
     normalize_path,
 };
+use mygo_types::BlobOwnerKind;
 use std::{fs::File, io::Read, path::Path};
 use tokio::{
     io::AsyncWriteExt,

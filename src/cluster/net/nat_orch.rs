@@ -32,7 +32,7 @@ impl ClusterNet {
                 _ = tick.tick() => {}
             }
             let current_gen = self.membership_gen();
-            let now_ms = crate::utc::now_ms();
+            let now_ms = mygo_base::utc::now_ms();
             let candidates: Vec<(String, EndpointId, f64, u16)> = {
                 let peers = self.peers.lock().unwrap();
                 let mut out = Vec::new();

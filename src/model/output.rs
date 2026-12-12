@@ -1,9 +1,6 @@
 use super::{DeltaBatcher, Input, Output, Protocol, has_answer};
-use crate::{
-    App, Error, Result,
-    id::{BranchId, MessageId},
-    tools,
-};
+use crate::{App, Error, Result, tools};
+use mygo_types::id::{BranchId, MessageId};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 

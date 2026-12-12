@@ -1,13 +1,11 @@
-use super::acl::{AclPreset, NodeAcl};
+use super::ReplayOutcome;
 use super::queries::load_cluster_root_binding;
 use super::queries::stored_gov_body;
-use super::{
-    GovAction, ReplayOutcome, RootNodeOverride, SignerAuthority, decode_enrollment_auth_body,
-};
-use crate::{
-    Error, Result,
-    cluster::{crypto::TaggedPubKey, ledger::hlc_wall_ms},
-    store::DbTx,
+use crate::{Error, Result, cluster::ledger::hlc_wall_ms, store::DbTx};
+use mygo_trust::{
+    acl::{AclPreset, NodeAcl},
+    crypto::TaggedPubKey,
+    gov::{GovAction, RootNodeOverride, SignerAuthority, decode_enrollment_auth_body},
 };
 use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -641,7 +639,7 @@ pub(super) fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
     }
 
     let mut outcome = ReplayOutcome::default();
-    let now_ms = crate::utc::now_ms();
+    let now_ms = mygo_base::utc::now_ms();
     for n in nodes.values() {
         let active_now = !n.revoked && n.expires_at.is_none_or(|exp| now_ms < exp);
         if n.node_id == self_node_id {

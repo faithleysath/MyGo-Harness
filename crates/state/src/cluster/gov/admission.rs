@@ -1,12 +1,13 @@
-use super::{self as gov, DataScopes, SignedGovEvent, VerifiedEvents};
+use super::{self as gov, VerifiedEvents};
 use crate::{
     Error, Result,
     cluster::identity::{
-        LocalNode, OccupiedNames, PeerInfo, collect_occupied_names, load_local_node,
+        LocalNode, OccupiedNames, collect_occupied_names, load_local_node,
         upsert_peer_if_gen_with_live,
     },
     store::Db,
 };
+use mygo_trust::{acl::DataScopes, gov::SignedGovEvent, identity::PeerInfo};
 use std::net::SocketAddr;
 
 pub struct TicketAdmission {
@@ -121,7 +122,7 @@ impl Db {
                     recipient.catalog_read && issuer.catalog_read && issuer.catalog_write,
                     recipient.secrets_read && issuer.secrets_read && issuer.secrets_write,
                 )?;
-                let now = crate::utc::now_ms();
+                let now = mygo_base::utc::now_ms();
                 upsert_peer_if_gen_with_live(
                     tx,
                     &cur.node_id,

@@ -1,12 +1,12 @@
 use crate::{
     blobs::PreparedBlob,
     graph::Observation,
-    id::{EntryId, MessageId, RevisionId},
     resources,
     store::{Db, DbTx, Store},
     vfs,
 };
 use mygo_tools::HostError;
+use mygo_types::id::{EntryId, MessageId, RevisionId};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -156,7 +156,7 @@ impl Db {
             observations,
             cancel,
         } = request;
-        let principal = super::media_principal(origin);
+        let principal = crate::store::principal::task_media(origin);
         self.write(
             move |tx| {
                 if cancel.is_cancelled() {

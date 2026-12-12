@@ -559,19 +559,9 @@ pub fn compile(
         .cloned();
     let mut pairs = mygo_tools::ToolPairs::<&str>::default();
     for row in rows.iter().filter(|r| r.send) {
-        pairs
-            .visit(&row.kind, row.payload["call_id"].as_str())
-            .map_err(|_| {
-                Error::conflict(match row.kind.as_str() {
-                    "tool_call" => "invalid or duplicate tool call in model input",
-                    "tool_result" => "tool result without its matching call",
-                    _ => "incomplete tool group in model input",
-                })
-            })?;
+        pairs.visit(&row.kind, row.payload["call_id"].as_str())?;
     }
-    pairs
-        .finish()
-        .map_err(|_| Error::conflict("unanswered tool call in model input"))?;
+    pairs.finish()?;
     let (mut wire, mut messages, start) = if let Some(hit) = cached {
         (hit.wire.clone(), hit.messages.clone(), history_len)
     } else {

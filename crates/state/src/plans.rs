@@ -8,11 +8,11 @@ pub use replay::ReplayFrame;
 use crate::{
     Error, Result, blobs,
     graph::Observation,
-    id::{BranchId, InboxId, MessageId, ModelId, PlanId, ProviderId, RunId},
     store::{Db, DbTx, RunInput},
 };
 use mygo_trust::acl::LocalCapCeiling;
 use mygo_types::Protocol;
+use mygo_types::id::{BranchId, InboxId, MessageId, ModelId, PlanId, ProviderId, RunId};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -436,7 +436,7 @@ pub async fn stage(db: &Db, bid: BranchId, preview_fingerprint: Option<String>) 
             .write(
                 move |tx| {
                     let media = frozen.doc.verify(tx, tx.skill_cache, bid, tx.ceiling)?;
-                    let now = crate::utc::now_ms();
+                    let now = mygo_base::utc::now_ms();
                     storage::insert_plan(tx, bid, &frozen, &media, Some(now + TTL), now)?;
                     Ok(now + TTL)
                 },

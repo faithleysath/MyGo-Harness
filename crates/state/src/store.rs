@@ -54,20 +54,21 @@ use std::{
     time::Instant,
 };
 
-pub(crate) use mygo_types::{Branch, BranchStatus};
+use mygo_events::Hub;
+use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES;
+use mygo_trust::{acl::LocalCapCeiling, crypto::MlDsaKeyPair};
+use mygo_types::{
+    Branch, BranchStatus,
+    id::{BranchId, HistoryId, MessageId},
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{
-    cluster::{
-        ClusterSignal,
-        crypto::MlDsaKeyPair,
-        ledger::HlcClock,
-        presence::{BranchOccupancy, PresenceState},
-    },
-    events::Hub,
-    id::{BranchId, HistoryId, MessageId},
+use crate::cluster::{
+    ClusterSignal,
+    ledger::HlcClock,
+    presence::{BranchOccupancy, PresenceState},
 };
 
 // Explicit write context passed to every mutation on the dedicated SQLite thread.
@@ -76,7 +77,7 @@ pub(crate) struct DbTx<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) node_key: &'a MlDsaKeyPair,
     pub node_id: &'a str,
-    pub(crate) ceiling: &'a crate::cluster::gov::LocalCapCeiling,
+    pub(crate) ceiling: &'a LocalCapCeiling,
     pub hlc: &'a mut HlcClock,
     pub staged: &'a mut CommitSignals,
     pub(crate) skill_cache: &'a crate::vfs::SkillCache,
@@ -337,7 +338,7 @@ pub(crate) struct Store {
     db_path: PathBuf,
     last_marked_changes: u64,
     pub local_node_id: String,
-    pub(crate) ceiling: crate::cluster::gov::LocalCapCeiling,
+    pub(crate) ceiling: LocalCapCeiling,
     node_key: Arc<MlDsaKeyPair>,
     pub hlc: HlcClock,
     pub(crate) skill_cache: crate::vfs::SkillCache,
@@ -357,7 +358,7 @@ impl Db {
         streams: Hub,
         sync_tx: Arc<ClusterSignal>,
         presence: Arc<PresenceState>,
-        ceiling: crate::cluster::gov::LocalCapCeiling,
+        ceiling: LocalCapCeiling,
         default_node_name: fn() -> String,
     ) -> Result<(Self, NetworkIdentity)> {
         let mut options = OpenOptions::new();
@@ -392,7 +393,7 @@ impl Db {
         let tx = conn.transaction()?;
         let before = tx.total_changes();
         if is_fresh {
-            let schema = crate::decompress_asset_str(include_bytes!(concat!(
+            let schema = mygo_base::decompress_asset_str(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/schema.sql.lz4"
             )));
@@ -440,9 +441,9 @@ impl Db {
                 staged: &mut startup_staged,
                 skill_cache: &skill_cache,
             };
-            let now = crate::utc::now_ms();
+            let now = mygo_base::utc::now_ms();
             loop {
-                let running = db_tx.prepare_cached("SELECT id FROM runs WHERE origin_node_id=? AND replica_writer='' AND outcome='running' LIMIT 32")?.query_map([&local_node_id], |r|r.get::<_,crate::id::RunId>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let running = db_tx.prepare_cached("SELECT id FROM runs WHERE origin_node_id=? AND replica_writer='' AND outcome='running' LIMIT 32")?.query_map([&local_node_id], |r|r.get::<_,mygo_types::id::RunId>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 if running.is_empty() {
                     break;
                 }
@@ -991,10 +992,9 @@ impl Store {
     }
 
     pub(crate) fn status(&mut self, bid: BranchId, state: &str, reason: &str) -> Result<()> {
-        let reason_bounded =
-            mygo_base::truncate_utf8(reason, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES);
+        let reason_bounded = mygo_base::truncate_utf8(reason, MAX_ERROR_SUMMARY_BYTES);
         let reason = reason_bounded.as_str();
-        let now = crate::utc::now_ms();
+        let now = mygo_base::utc::now_ms();
         self.transaction(|tx| {
             if matches!(state, "idle" | "paused") {
                 tx.set_branch_durable_status(bid, state, reason, now)?;
@@ -1314,7 +1314,7 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
     for sql in QUERIES {
         let max_id: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;
         if let Some(id) = max_id {
-            crate::id::observe_id_str(&id)
+            mygo_types::id::observe_id_str(&id)
                 .map_err(|_| Error::internal(format!("invalid TypeID in database: {id}")))?;
         }
     }

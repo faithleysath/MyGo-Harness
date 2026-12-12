@@ -1,16 +1,16 @@
+use super::ReplayOutcome;
 use super::queries::next_gov_rev;
 use super::replay::replay_governance;
-use super::{ReplayOutcome, SignedGovEvent};
 use crate::cluster::EndpointId;
 use crate::{
     Error, Result,
-    cluster::{
-        crypto::{TaggedPubKey, derive_cluster_id, is_valid_cluster_id},
-        ledger::hlc_wall_ms,
-    },
+    cluster::ledger::hlc_wall_ms,
     store::{Db, DbTx},
 };
-use mygo_trust::gov::{ParsedEvent, verify_signatures};
+use mygo_trust::{
+    crypto::{TaggedPubKey, derive_cluster_id, is_valid_cluster_id},
+    gov::{ParsedEvent, SignedGovEvent, verify_signatures},
+};
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 
