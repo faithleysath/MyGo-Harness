@@ -2,6 +2,7 @@ use crate::principal::{BlobOwnerKind, BlobScope};
 mod routes;
 mod stream;
 mod validation;
+use mygo_model::input::media_kind;
 pub(crate) use routes::{download_source, routes, source_id, upload_pool_stats};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -77,25 +78,8 @@ pub fn save_prepared_upload(
     new_upload(tx, blob, mime, filename, principal).map(|(id, _, _)| id)
 }
 
-pub(crate) fn require(modalities: &Value, kind: &str) -> Result<()> {
-    if modalities
-        .as_array()
-        .is_some_and(|allowed| allowed.iter().any(|v| v == kind))
-    {
-        Ok(())
-    } else {
-        Err(Error::bad(format!("model does not support {kind} input")))
-    }
-}
-
-pub(crate) fn at_part(index: usize, error: Error) -> Error {
+fn at_part(index: usize, error: Error) -> Error {
     Error::new(error.0, format!("content[{index}]: {error}"))
-}
-
-pub(crate) fn media_kind(part: &Value) -> Option<&str> {
-    part.get("type")?
-        .as_str()
-        .filter(|kind| matches!(*kind, "image" | "audio" | "video" | "file"))
 }
 
 fn source_object(raw: &Value) -> Result<BlobSource> {

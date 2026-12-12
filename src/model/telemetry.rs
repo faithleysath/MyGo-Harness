@@ -1,5 +1,5 @@
 use super::Protocol;
-use crate::calls::Report;
+use mygo_model::Report;
 
 use serde_json::{Map, Value, json};
 use std::sync::{
@@ -179,7 +179,7 @@ pub(super) fn extract_upstream_headers(headers: &reqwest::header::HeaderMap) -> 
 pub(super) struct CallTelemetry {
     pub(super) protocol: Protocol,
     pub(super) build_ms: i64,
-    pub(super) body_stats: Arc<crate::model::wire::RequestBodyStats>,
+    pub(super) body_stats: Arc<super::replay::RequestBodyStats>,
     pub(super) response_bytes: Arc<AtomicU64>,
     pub(super) ttfb_ms: Option<i64>,
     pub(super) http_version: Option<&'static str>,
@@ -214,7 +214,7 @@ impl CallTelemetry {
         }
         let upload_ms = if self.body_stats.streamed.load(Ordering::Relaxed) {
             let done = self.body_stats.body_done_ms.load(Ordering::Relaxed);
-            if done != crate::model::wire::RequestBodyStats::UNSET_MS {
+            if done != super::replay::RequestBodyStats::UNSET_MS {
                 let raw = i64::try_from(done)
                     .unwrap_or(i64::MAX)
                     .saturating_sub(self.build_ms)

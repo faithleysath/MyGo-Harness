@@ -1,7 +1,6 @@
 use crate::{
     App, Error, Json, Query, Result,
     id::{Id, ModelId, Prefix, ProviderId},
-    pricing,
     store::DbTx,
 };
 use axum::{
@@ -289,7 +288,7 @@ fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) 
         ) {
             return Err(Error::conflict(format!("model {model_id}: {reason}")));
         }
-        if crate::media::require(&modalities, "text").is_ok() {
+        if mygo_model::input::require(&modalities, "text").is_ok() {
             continue;
         }
         let mut branches = conn
@@ -611,7 +610,8 @@ impl Model {
         {
             return Err(Error::bad("expected distinct cache_ttls from 5m, 1h"));
         }
-        pricing::validate(self.pricing.as_ref().unwrap_or(&Value::Null))
+        mygo_model::pricing::validate(self.pricing.as_ref().unwrap_or(&Value::Null))
+            .map_err(Into::into)
     }
 
     fn check_update(&self, conn: &Connection, id: ModelId, old: &Self) -> Result<()> {

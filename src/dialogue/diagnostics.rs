@@ -107,7 +107,7 @@ fn context_breakdown(
         let refs: i64 = r.get(6)?;
         if let Some((protocol, provider, key)) = model
             && let Some(identity) = r.get::<_, Option<Value>>(7)?
-            && !crate::model::wire::reasoning_replayable(*protocol, *provider, key, &identity)
+            && !mygo_model::wire::reasoning_replayable(*protocol, *provider, key, &identity)
         {
             skipped_count += 1;
             skipped_bytes += size;

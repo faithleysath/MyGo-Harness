@@ -2,34 +2,26 @@ use super::{
     messages::{Messages, input_label, wire_call_id},
     parts::parts,
 };
-use crate::principal::BlobOwnerKind;
 use crate::{
     Error, Result,
-    blobs::{self, ResolvedBlobRef},
-    id::{PlanId, ProviderId},
-    model::input::{Settings, SourceRow},
-    store::Db,
+    input::{Settings, SourceRow},
 };
-use axum::body::Bytes;
-use futures_util::{StreamExt, TryStreamExt};
-use mygo_types::Protocol;
-use rusqlite::Connection;
+use mygo_types::{
+    Protocol, ResolvedBlobRef,
+    id::{BranchId, MessageId, ProviderId},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{self, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::Instant,
+    sync::Arc,
 };
 
 #[derive(Default)]
-pub(crate) struct MediaInputs(BTreeMap<String, MediaInput>);
+pub struct MediaInputs(BTreeMap<String, MediaInput>);
 
-pub(crate) struct MediaInput {
+pub struct MediaInput {
     pub reference: ResolvedBlobRef,
     pub available: bool,
     pub vfs_path: Option<String>,
@@ -39,34 +31,24 @@ impl MediaInputs {
     fn key(part: &Value) -> String {
         part.get("source").unwrap_or(part).to_string()
     }
-    pub fn resolve(&self, part: &Value) -> Result<&MediaInput> {
+    pub(super) fn resolve(&self, part: &Value) -> Result<&MediaInput> {
         self.0
             .get(&Self::key(part))
             .ok_or_else(|| Error::conflict("media source was not pinned"))
     }
-    pub fn capture_part(&mut self, conn: &Connection, part: &Value) -> Result<()> {
+    pub fn capture_part<E: From<Error>>(
+        &mut self,
+        part: &Value,
+        resolve: impl FnOnce() -> std::result::Result<MediaInput, E>,
+    ) -> std::result::Result<(), E> {
         let key = Self::key(part);
         if self.0.contains_key(&key) {
             return Ok(());
         }
-        if self.0.len() >= crate::model::input::MAX_MEDIA {
-            return Err(Error::bad("too many media sources in model input"));
+        if self.0.len() >= crate::input::MAX_MEDIA {
+            return Err(Error::bad("too many media sources in model input").into());
         }
-        let reference = crate::media::resolve_replay_part(conn, part)?;
-        let available = blobs::blob_present(conn, &reference.hash, Some(reference.byte_len))?;
-        let vfs_path = part
-            .get("vfs_path")
-            .and_then(Value::as_str)
-            .filter(|p| crate::vfs::stat(conn, p).ok().flatten().is_some())
-            .map(str::to_owned);
-        self.0.insert(
-            key,
-            MediaInput {
-                reference,
-                available,
-                vfs_path,
-            },
-        );
+        self.0.insert(key, resolve()?);
         Ok(())
     }
     pub fn root(&self, media: &MediaRef) -> Result<&ResolvedBlobRef> {
@@ -107,7 +89,7 @@ impl Page {
         }
     }
 }
-pub(crate) fn reasoning_replayable(
+pub fn reasoning_replayable(
     target: Protocol,
     provider_id: ProviderId,
     model_key: &str,
@@ -270,7 +252,7 @@ impl Page {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct MediaRef {
+pub struct MediaRef {
     pub blob_hash: String,
     pub byte_len: i64,
     pub mime_type: String,
@@ -279,7 +261,7 @@ pub(crate) struct MediaRef {
 impl From<&ResolvedBlobRef> for MediaRef {
     fn from(value: &ResolvedBlobRef) -> Self {
         Self {
-            blob_hash: blobs::hex_encode(&value.hash),
+            blob_hash: mygo_base::hex_encode(&value.hash),
             byte_len: value.byte_len,
             mime_type: value.mime_type.clone(),
             filename: value.filename.clone(),
@@ -287,12 +269,12 @@ impl From<&ResolvedBlobRef> for MediaRef {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Insertion {
+pub struct Insertion {
     pub offset: usize,
     pub media: usize,
 }
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Segment {
+pub struct Segment {
     pub source: String,
     pub kind: String,
     pub origin: Option<String>,
@@ -306,24 +288,24 @@ pub(crate) struct Segment {
     pub wire: String,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
-pub(crate) struct Wire {
+pub struct Wire {
     pub segments: Vec<Segment>,
     pub media: Vec<MediaRef>,
     pub wire_bytes: usize,
 }
 impl Wire {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let invalid = || Error::conflict("invalid frozen protocol segments");
-        if self.segments.len() > crate::model::input::MAX_ROWS * 2 + 1024
-            || self.media.len() > crate::model::input::MAX_MEDIA
+        if self.segments.len() > crate::input::MAX_ROWS * 2 + 1024
+            || self.media.len() > crate::input::MAX_MEDIA
         {
             return Err(invalid());
         }
         for m in &self.media {
             if m.blob_hash.len() != 64
-                || blobs::hex_decode_32(&m.blob_hash).is_err()
+                || mygo_base::hex_decode_32(&m.blob_hash).is_err()
                 || m.byte_len < 0
-                || m.byte_len as usize > blobs::MAX_BLOB_BYTES
+                || m.byte_len as usize > mygo_types::MAX_BLOB_BYTES
                 || m.filename.len() > 1024
                 || m.mime_type.len() > 255
             {
@@ -335,8 +317,8 @@ impl Wire {
         let mut insertions = 0usize;
         for s in &self.segments {
             literals = literals.checked_add(s.wire.len()).ok_or_else(invalid)?;
-            if literals > crate::model::input::MAX_INPUT_BYTES + 4096
-                || s.media_sources.len() > crate::model::input::MAX_MEDIA
+            if literals > crate::input::MAX_INPUT_BYTES + 4096
+                || s.media_sources.len() > crate::input::MAX_MEDIA
                 || s.media_sources.iter().any(|&n| n >= self.media.len())
             {
                 return Err(invalid());
@@ -373,20 +355,20 @@ impl Wire {
         if let Some(i) = self.media.iter().position(|m| *m == reference) {
             return Ok(i);
         }
-        if self.media.len() >= crate::model::input::MAX_MEDIA {
+        if self.media.len() >= crate::input::MAX_MEDIA {
             return Err(Error::bad("too many media references in model input"));
         }
         self.media.push(reference);
         Ok(self.media.len() - 1)
     }
-    pub(crate) fn est_tokens(&self) -> usize {
+    pub fn est_tokens(&self) -> usize {
         self.segments
             .iter()
             .map(|s| s.wire.len())
             .sum::<usize>()
             .div_ceil(4)
     }
-    pub(crate) fn common_prefix(&self, other: &Self) -> Result<usize> {
+    pub fn common_prefix(&self, other: &Self) -> Result<usize> {
         self.validate()?;
         other.validate()?;
         // A byte is only proven when its literal value or immutable media source matches.
@@ -547,12 +529,12 @@ fn cache_prefix(key: [u8; 32], wire: &Wire, messages: &Messages) {
     cache.push_back(entry);
 }
 
-pub(crate) fn compile(
+pub fn compile(
     settings: &Settings,
-    bid: crate::id::BranchId,
+    bid: BranchId,
     rows: &[SourceRow],
     media: &MediaInputs,
-    head: Option<crate::id::MessageId>,
+    head: Option<MessageId>,
     history_len: usize,
 ) -> Result<Wire> {
     let protocol = settings.protocol;
@@ -575,34 +557,27 @@ pub(crate) fn compile(
         .iter()
         .find(|p| p.key == key)
         .cloned();
-    let mut open = std::collections::HashSet::new();
+    let mut pairs = mygo_tools::ToolPairs::<&str>::default();
     for row in rows.iter().filter(|r| r.send) {
-        let name = row.payload["call_id"].as_str().unwrap_or("");
-        match row.kind.as_str() {
-            "tool_call" if name.is_empty() || open.len() >= 1024 || !open.insert(name) => {
-                return Err(Error::conflict(
-                    "invalid or duplicate tool call in model input",
-                ));
-            }
-            "tool_result" if !open.remove(name) => {
-                return Err(Error::conflict("tool result without its matching call"));
-            }
-            "tool_call" | "tool_result" | "assistant" | "reasoning" => (),
-            _ if !open.is_empty() => {
-                return Err(Error::conflict("incomplete tool group in model input"));
-            }
-            _ => (),
-        }
+        pairs
+            .visit(&row.kind, row.payload["call_id"].as_str())
+            .map_err(|_| {
+                Error::conflict(match row.kind.as_str() {
+                    "tool_call" => "invalid or duplicate tool call in model input",
+                    "tool_result" => "tool result without its matching call",
+                    _ => "incomplete tool group in model input",
+                })
+            })?;
     }
-    if !open.is_empty() {
-        return Err(Error::conflict("unanswered tool call in model input"));
-    }
+    pairs
+        .finish()
+        .map_err(|_| Error::conflict("unanswered tool call in model input"))?;
     let (mut wire, mut messages, start) = if let Some(hit) = cached {
         (hit.wire.clone(), hit.messages.clone(), history_len)
     } else {
         let mut wire = Wire::default();
         let mut page = Page::new();
-        page.json = crate::model::request_prefix(bid, settings)?;
+        page.json = crate::request_prefix(bid, settings)?;
         wire.add(
             &SourceRow::label("system", "model_configuration"),
             media,
@@ -701,7 +676,7 @@ pub(crate) fn compile(
         if i + 1 == history_len && deferred.is_empty() {
             cache_prefix(key, &wire, &messages);
         }
-        if encoded_text > crate::model::input::MAX_INPUT_BYTES {
+        if encoded_text > crate::input::MAX_INPUT_BYTES {
             return Err(Error::bad(
                 "compiled model text exceeds the plan byte budget",
             ));
@@ -718,118 +693,4 @@ pub(crate) fn compile(
         false,
     )?;
     Ok(wire)
-}
-
-pub(crate) struct RequestBodyStats {
-    pub request_bytes: AtomicU64,
-    pub request_media_bytes: AtomicU64,
-    pub body_done_ms: AtomicU64,
-    pub streamed: AtomicBool,
-}
-impl RequestBodyStats {
-    pub const UNSET_MS: u64 = u64::MAX;
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            request_bytes: AtomicU64::new(0),
-            request_media_bytes: AtomicU64::new(0),
-            body_done_ms: AtomicU64::new(Self::UNSET_MS),
-            streamed: AtomicBool::new(true),
-        })
-    }
-}
-struct Literal {
-    wire: Arc<Wire>,
-    idx: usize,
-}
-impl AsRef<[u8]> for Literal {
-    fn as_ref(&self) -> &[u8] {
-        self.wire.segments[self.idx].wire.as_bytes()
-    }
-}
-
-pub(crate) fn replay(
-    db: Db,
-    pid: PlanId,
-    wire: Arc<Wire>,
-    stats: Arc<RequestBodyStats>,
-) -> Result<reqwest::Body> {
-    wire.validate()?;
-    use futures_util::stream;
-    let origin = Instant::now();
-    enum Frame {
-        Text(Bytes),
-        Media(usize),
-    }
-    let mut frames = Vec::new();
-    for (idx, s) in wire.segments.iter().enumerate() {
-        let bytes = Bytes::from_owner(Literal {
-            wire: wire.clone(),
-            idx,
-        });
-        let mut at = 0;
-        for insert in &s.insertions {
-            if insert.offset > at {
-                frames.push(Frame::Text(bytes.slice(at..insert.offset)));
-            }
-            frames.push(Frame::Media(insert.media));
-            at = insert.offset;
-        }
-        if at < bytes.len() {
-            frames.push(Frame::Text(bytes.slice(at..)));
-        }
-    }
-    let done = stats.clone();
-    let frame_stream = stream::iter(frames)
-        .then(move |f| {
-            let db = db.clone();
-            let wire = wire.clone();
-            let stats = stats.clone();
-            async move {
-                match f {
-                    Frame::Text(text) => Ok::<_, Error>(futures_util::future::Either::Left(
-                        stream::once(async move {
-                            stats
-                                .request_bytes
-                                .fetch_add(text.len() as u64, Ordering::Relaxed);
-                            Ok::<_, Error>(text)
-                        }),
-                    )),
-                    Frame::Media(idx) => {
-                        let blob = db
-                            .call(move |s| {
-                                let r = blobs::lookup_ref(
-                                    &s.conn,
-                                    BlobOwnerKind::Plan,
-                                    pid.as_str(),
-                                    &format!("media:{idx}"),
-                                )?
-                                .ok_or_else(|| Error::conflict("frozen plan media root missing"))?;
-                                if MediaRef::from(&r) != wire.media[idx] {
-                                    return Err(Error::conflict("frozen plan media root changed"));
-                                }
-                                crate::media::MediaBlob::from_resolved(&s.conn, r)
-                            })
-                            .await?;
-                        Ok(futures_util::future::Either::Right(
-                            blob.encoded_chunks(db).inspect_ok(move |b| {
-                                stats
-                                    .request_bytes
-                                    .fetch_add(b.len() as u64, Ordering::Relaxed);
-                                stats
-                                    .request_media_bytes
-                                    .fetch_add(b.len() as u64, Ordering::Relaxed);
-                            }),
-                        ))
-                    }
-                }
-            }
-        })
-        .try_flatten();
-    Ok(reqwest::Body::wrap_stream(frame_stream.chain(
-        stream::once(async move {
-            done.body_done_ms
-                .store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
-            Ok(Bytes::new())
-        }),
-    )))
 }

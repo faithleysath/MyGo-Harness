@@ -1,15 +1,15 @@
-use super::Protocol;
-use crate::{
-    Error, Result,
+use crate::{Error, Result};
+use mygo_types::{
+    Protocol,
     id::{ModelId, ProviderId, RunId},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-pub(crate) const MAX_ROWS: usize = 16_384;
-pub(crate) const MAX_MEDIA: usize = 256;
-pub(crate) const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_ROWS: usize = 16_384;
+pub const MAX_MEDIA: usize = 256;
+pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Serialize, Deserialize, Clone)]
-pub(crate) struct Settings {
+pub struct Settings {
     pub model_id: ModelId,
     pub provider_id: ProviderId,
     pub endpoint_fingerprint: String,
@@ -25,7 +25,7 @@ pub(crate) struct Settings {
     pub prev_cache_end: Option<i64>,
 }
 #[derive(Clone)]
-pub(crate) struct SourceRow {
+pub struct SourceRow {
     pub id: String,
     pub kind: String,
     pub origin: Option<String>,
@@ -35,7 +35,7 @@ pub(crate) struct SourceRow {
     pub send: bool,
 }
 impl SourceRow {
-    pub fn label(kind: &str, source: &str) -> Self {
+    pub(crate) fn label(kind: &str, source: &str) -> Self {
         Self {
             id: source.into(),
             kind: kind.into(),
@@ -46,7 +46,7 @@ impl SourceRow {
             send: true,
         }
     }
-    pub(crate) fn resource_delta(payload: Value) -> Result<Self> {
+    pub fn resource_delta(payload: Value) -> Result<Self> {
         let byte_len = serde_json::to_vec(&payload)
             .map_err(|e| Error::conflict(format!("invalid frozen input: {e}")))?
             .len()
@@ -68,11 +68,23 @@ impl SourceRow {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|p| {
-                matches!(
-                    p["type"].as_str(),
-                    Some("image" | "audio" | "video" | "file")
-                )
-            })
+            .filter(|p| media_kind(p).is_some())
     }
+}
+
+pub fn require(modalities: &Value, kind: &str) -> Result<()> {
+    if modalities
+        .as_array()
+        .is_some_and(|allowed| allowed.iter().any(|v| v == kind))
+    {
+        Ok(())
+    } else {
+        Err(Error::bad(format!("model does not support {kind} input")))
+    }
+}
+
+pub fn media_kind(part: &Value) -> Option<&str> {
+    part.get("type")?
+        .as_str()
+        .filter(|kind| matches!(*kind, "image" | "audio" | "video" | "file"))
 }

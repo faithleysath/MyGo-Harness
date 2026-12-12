@@ -1,5 +1,13 @@
 pub const MAX_BLOB_BYTES: usize = 50 * 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ResolvedBlobRef {
+    pub hash: [u8; 32],
+    pub byte_len: i64,
+    pub mime_type: String,
+    pub filename: String,
+}
+
 // Blob handles use the same string identifiers in JSON, binary cluster frames and SQLite.
 macro_rules! blob_identifier {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {

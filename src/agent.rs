@@ -477,7 +477,7 @@ fn finalize_run_state(
 
 async fn finish_fallback_report(
     db: &store::Db,
-    report: Option<Arc<Mutex<calls::Report>>>,
+    report: Option<Arc<Mutex<mygo_model::Report>>>,
     call_id: crate::id::RunId,
     finished_at: i64,
 ) {
@@ -485,7 +485,8 @@ async fn finish_fallback_report(
         let _ = db
             .call(move |s| {
                 s.transaction(|tx| {
-                    report.lock().unwrap().finish(
+                    calls::finish(
+                        &mut report.lock().unwrap(),
                         tx,
                         call_id,
                         "error",

@@ -97,7 +97,7 @@ impl From<mygo_tools::PairError> for Error {
 }
 
 pub(super) fn check_tool_pairs(conn: &Connection, ids: &[MessageId]) -> Result<()> {
-    let mut pairs = ToolPairs::default();
+    let mut pairs = ToolPairs::<String>::default();
     let mut stmt = conn.prepare_cached("SELECT CASE WHEN kind='merge_import' THEN json_extract(payload_json,'$.kind') ELSE kind END,
         CASE WHEN kind='merge_import' THEN json_extract(payload_json,'$.payload.call_id') WHEN kind IN ('tool_call','tool_result') THEN json_extract(payload_json,'$.call_id') END,
         send_to_llm FROM messages WHERE id=?")?;
@@ -156,7 +156,7 @@ pub(crate) fn validate_transition(
     if next.is_some() {
         return Err(Error::bad("tool interaction exceeds the message limit"));
     }
-    let mut pairs = ToolPairs::default();
+    let mut pairs = ToolPairs::<&str>::default();
     for (previous, call) in tail.iter().rev() {
         pairs.visit(previous, call.as_deref())?;
     }
@@ -273,7 +273,7 @@ pub fn merge(
     let mut head = target;
     let mut appended = 0;
     let mut remaining = MAX_IMPORT_BYTES;
-    let mut imported_tools = ToolPairs::default();
+    let mut imported_tools = ToolPairs::<String>::default();
     for id in source {
         if included.contains(&id) {
             continue;

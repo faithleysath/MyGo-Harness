@@ -1,7 +1,6 @@
 use crate::{
     App, Error, Json, Query, Result,
     id::{BranchId, ModelId, PlanId, RunId},
-    pricing,
     store::DbTx,
 };
 use axum::{
@@ -10,12 +9,13 @@ use axum::{
     routing::get,
 };
 use mygo_base::truncate_utf8;
+use mygo_model::{Report, pricing};
 use rusqlite::{OptionalExtension, Row, params};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub const MAX_STORED_RAW_USAGE_BYTES: usize = 64 * 1024;
-pub const MAX_STORED_ERROR_SUMMARY_BYTES: usize = 8 * 1024;
+pub use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES as MAX_STORED_ERROR_SUMMARY_BYTES;
 pub const MAX_STORED_RESPONSE_ID_BYTES: usize = 1024;
 pub const MAX_STORED_METRICS_BYTES: usize = 4 * 1024;
 
@@ -44,124 +44,80 @@ fn bounded_json(value: &Value, limit: usize) -> Option<String> {
     String::from_utf8(buffer.bytes).ok()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RetryRecord {
-    pub attempt: u32,
-    pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub http_status: Option<u16>,
-    pub elapsed_ms: i64,
-    pub backoff_ms: i64,
-}
-
-#[derive(Clone, Default)]
-pub struct Report {
-    pub protocol: mygo_types::Protocol,
-    pub cache_ttl: Option<String>,
-    pub response_id: Option<String>,
-    pub http_status: Option<u16>,
-    pub usage: Option<Value>,
-    pub request_bytes: Option<i64>,
-    pub response_bytes: Option<i64>,
-    pub ttfb_ms: Option<i64>,
-    pub ttft_ms: Option<i64>,
-    pub retry_count: i64,
-    pub metrics: Option<Value>,
-    pub stream_ended_at: Option<i64>,
-}
-
-impl Report {
-    pub fn attach_retries(&mut self, retries: &[RetryRecord]) {
-        self.retry_count = i64::try_from(retries.len()).unwrap_or(i64::MAX);
-        if retries.is_empty() {
-            return;
-        }
-        let total_ms: i64 = retries.iter().fold(0i64, |acc, r| {
-            acc.saturating_add(r.elapsed_ms)
-                .saturating_add(r.backoff_ms)
-        });
-        let obj = self.metrics.get_or_insert_with(|| serde_json::json!({}));
-        if let Some(map) = obj.as_object_mut() {
-            map.insert("retry_total_ms".into(), serde_json::json!(total_ms));
-            map.insert("retries".into(), serde_json::json!(retries));
-        }
-    }
-
-    pub fn finish(
-        &mut self,
-        tx: &mut DbTx<'_>,
-        id: RunId,
-        status: &str,
-        reason: Option<&str>,
-        at: i64,
-    ) -> Result<()> {
-        tx.savepoint("finish_call", |tx| {
-            let Some(snapshot) = tx
-                .prepare_cached(
-                    "SELECT pricing_snapshot FROM runs WHERE id=? AND outcome='running' AND replica_writer='' AND origin_node_id=(SELECT node_id FROM local_node WHERE id=1)",
-                )?
-                .query_row([id], |r| r.get::<_, Option<Value>>(0))
-                .optional()?
-            else {
-                return Ok(());
-            };
-            let bound = crate::cluster::proofs::local_run_binding(tx,id)?;
-            let full_usage = self.usage.as_ref().filter(|v| v.is_object());
-            let bill = pricing::settle(
-                self.protocol,
-                self.cache_ttl.as_deref(),
-                snapshot,
-                full_usage,
-            );
-            let stored_usage = full_usage.and_then(|v| bounded_json(v, MAX_STORED_RAW_USAGE_BYTES));
-            let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
-            let stored_response_id = self.response_id.as_deref().filter(|s| s.len() <= MAX_STORED_RESPONSE_ID_BYTES);
-            if let Some(ended_at) = self.stream_ended_at {
-                let commit_ms = (crate::utc::now_ms() - ended_at).max(0);
-                let obj = self
-                    .metrics
-                    .get_or_insert_with(|| serde_json::json!({}));
-                if let Some(map) = obj.as_object_mut() {
-                    map.insert("commit_ms".into(), serde_json::json!(commit_ms));
-                }
+pub(crate) fn finish(
+    report: &mut Report,
+    tx: &mut DbTx<'_>,
+    id: RunId,
+    status: &str,
+    reason: Option<&str>,
+    at: i64,
+) -> Result<()> {
+    tx.savepoint("finish_call", |tx| {
+        let Some(snapshot) = tx
+            .prepare_cached(
+                "SELECT pricing_snapshot FROM runs WHERE id=? AND outcome='running' AND replica_writer='' AND origin_node_id=(SELECT node_id FROM local_node WHERE id=1)",
+            )?
+            .query_row([id], |r| r.get::<_, Option<Value>>(0))
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let bound = crate::cluster::proofs::local_run_binding(tx, id)?;
+        let full_usage = report.usage.as_ref().filter(|v| v.is_object());
+        let bill = pricing::settle(
+            report.protocol,
+            report.cache_ttl.as_deref(),
+            snapshot,
+            full_usage,
+        );
+        let stored_usage = full_usage.and_then(|v| bounded_json(v, MAX_STORED_RAW_USAGE_BYTES));
+        let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
+        let stored_response_id = report.response_id.as_deref().filter(|s| s.len() <= MAX_STORED_RESPONSE_ID_BYTES);
+        if let Some(ended_at) = report.stream_ended_at {
+            let commit_ms = (crate::utc::now_ms() - ended_at).max(0);
+            let obj = report
+                .metrics
+                .get_or_insert_with(|| serde_json::json!({}));
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("commit_ms".into(), serde_json::json!(commit_ms));
             }
-            let stored_metrics = self.metrics.as_ref().filter(|v| v.is_object())
-                .and_then(|v| bounded_json(v, MAX_STORED_METRICS_BYTES));
-            tx.prepare_cached(
-                "UPDATE runs SET finished_at=?, outcome=?, error_summary=?, upstream_response_id=?,
+        }
+        let stored_metrics = report.metrics.as_ref().filter(|v| v.is_object())
+            .and_then(|v| bounded_json(v, MAX_STORED_METRICS_BYTES));
+        tx.prepare_cached(
+            "UPDATE runs SET finished_at=?, outcome=?, error_summary=?, upstream_response_id=?,
                  http_status=?, raw_usage=?, input_uncached_tokens=?, cache_read_tokens=?, cache_write_tokens=?,
                  cache_write_1h_tokens=?, output_tokens=?, cost_nano_usd=?, pricing_snapshot=?, cache_saved_nano_usd=?,
                  request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, retry_count=?, metrics=? WHERE id=? AND outcome='running'",
-            )?
-            .execute(params![
-                at,
-                status,
-                stored_reason,
-                stored_response_id,
-                self.http_status,
-                stored_usage,
-                bill.input_uncached_tokens,
-                bill.cache_read_tokens,
-                bill.cache_write_tokens,
-                bill.cache_write_1h_tokens,
-                bill.output_tokens,
-                bill.cost_nano_usd,
-                bill.snapshot,
-                pricing::cache_saved_nano_usd(bill.snapshot.as_ref(), bill.cache_read_tokens).unwrap_or(0),
-                self.request_bytes.filter(|v| *v >= 0),
-                self.response_bytes.filter(|v| *v >= 0),
-                self.ttfb_ms.filter(|v| *v >= 0),
-                self.ttft_ms.filter(|v| *v >= 0),
-                bill.reasoning_tokens,
-                self.retry_count.max(0),
-                stored_metrics,
-                id
-            ])?;
-            crate::cluster::proofs::Proof::Run.sign_bound(tx, id.as_str(), Some(&bound))?;
-            tx.stage_graph();
-            Ok(())
-        })
-    }
+        )?
+        .execute(params![
+            at,
+            status,
+            stored_reason,
+            stored_response_id,
+            report.http_status,
+            stored_usage,
+            bill.input_uncached_tokens,
+            bill.cache_read_tokens,
+            bill.cache_write_tokens,
+            bill.cache_write_1h_tokens,
+            bill.output_tokens,
+            bill.cost_nano_usd,
+            bill.snapshot,
+            pricing::cache_saved_nano_usd(bill.snapshot.as_ref(), bill.cache_read_tokens).unwrap_or(0),
+            report.request_bytes.filter(|v| *v >= 0),
+            report.response_bytes.filter(|v| *v >= 0),
+            report.ttfb_ms.filter(|v| *v >= 0),
+            report.ttft_ms.filter(|v| *v >= 0),
+            bill.reasoning_tokens,
+            report.retry_count.max(0),
+            stored_metrics,
+            id
+        ])?;
+        crate::cluster::proofs::Proof::Run.sign_bound(tx, id.as_str(), Some(&bound))?;
+        tx.stage_graph();
+        Ok(())
+    })
 }
 
 pub fn routes() -> Router<App> {

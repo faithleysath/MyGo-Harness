@@ -1,5 +1,5 @@
 use super::*;
-use crate::{cluster::gov::LocalCapCeiling, graph::Observation, model::wire::MediaInputs};
+use crate::{cluster::gov::LocalCapCeiling, graph::Observation};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -68,7 +68,7 @@ pub(super) fn baseline(
     ))?;
     let previous:Option<(PlanId,Option<i64>)>=conn.prepare_cached("SELECT plan_id,input_end_position FROM runs WHERE branch_id=? AND outcome='ok' ORDER BY id DESC LIMIT 1")?.query_row([bid],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let prev_cache_end = previous.and_then(|p| p.1).filter(|p| *p > 0 && *p <= end);
-    let system_prompt = crate::model::INSTRUCTIONS.to_owned();
+    let system_prompt = mygo_model::INSTRUCTIONS.to_owned();
     let system_sources =
         vec![json!({"source":"builtin","offset":0,"byte_len":system_prompt.len()})];
     let mut sub=conn.prepare_cached("SELECT target_kind,target_id,muted FROM branch_subscriptions WHERE branch_id=? ORDER BY target_kind,target_id LIMIT ?")?;
@@ -446,7 +446,20 @@ pub(super) fn pending(conn: &Connection, bid: BranchId, ids: &[InboxId]) -> Resu
 pub(super) fn media_inputs(conn: &Connection, parts: &[Value]) -> Result<MediaInputs> {
     let mut media = MediaInputs::default();
     for p in parts {
-        media.capture_part(conn, p)?;
+        media.capture_part(p, || -> Result<_> {
+            let reference = crate::media::resolve_replay_part(conn, p)?;
+            let available = blobs::blob_present(conn, &reference.hash, Some(reference.byte_len))?;
+            let vfs_path = p
+                .get("vfs_path")
+                .and_then(Value::as_str)
+                .filter(|p| crate::vfs::stat(conn, p).ok().flatten().is_some())
+                .map(str::to_owned);
+            Ok(wire::MediaInput {
+                reference,
+                available,
+                vfs_path,
+            })
+        })?;
     }
     Ok(media)
 }

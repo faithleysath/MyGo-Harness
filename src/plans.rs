@@ -8,7 +8,6 @@ use crate::{
     graph::Observation,
     id::{BranchId, InboxId, MessageId, ModelId, PlanId, ProviderId, RunId},
     model,
-    model::wire::{self, MediaInputs, Wire},
     store::DbTx,
 };
 use axum::{
@@ -25,7 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 
-use crate::model::input::{MAX_INPUT_BYTES, MAX_MEDIA, MAX_ROWS, Settings, SourceRow};
+use mygo_model::input::{MAX_INPUT_BYTES, MAX_MEDIA, MAX_ROWS, Settings, SourceRow};
+use mygo_model::wire::{self, MediaInputs, Wire};
 const MAX_DOCUMENT_BYTES: usize = 40 * 1024 * 1024;
 const VERSION: i64 = 1;
 const TTL: i64 = 15 * 60 * 1000;

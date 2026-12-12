@@ -13,7 +13,7 @@ use crate::{
 };
 
 pub(crate) use mygo_base::hex_encode;
-pub(crate) use mygo_types::MAX_BLOB_BYTES;
+pub(crate) use mygo_types::{MAX_BLOB_BYTES, ResolvedBlobRef};
 const BLOCK_BYTES: usize = 64 * 1024;
 const MAX_PREPARED_BYTES: usize = 3 * MAX_BLOB_BYTES;
 static PREPARED_BYTES: Semaphore = Semaphore::const_new(MAX_PREPARED_BYTES);
@@ -378,14 +378,6 @@ impl BlobSource {
             .filter(|n| n.to_string() == self.slot)
             .ok_or_else(|| Error::bad("invalid part index"))
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ResolvedBlobRef {
-    pub hash: [u8; 32],
-    pub byte_len: i64,
-    pub mime_type: String,
-    pub filename: String,
 }
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResolvedBlobRef> {

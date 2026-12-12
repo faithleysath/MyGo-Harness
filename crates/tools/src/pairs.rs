@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt};
+use std::{borrow::Borrow, collections::HashSet, fmt, hash::Hash};
 
 #[derive(Debug)]
 pub struct PairError(&'static str);
@@ -11,10 +11,14 @@ impl fmt::Display for PairError {
 impl std::error::Error for PairError {}
 
 #[derive(Default)]
-pub struct ToolPairs(HashSet<String>);
+pub struct ToolPairs<T = String>(HashSet<T>);
 
-impl ToolPairs {
-    pub fn visit(&mut self, kind: &str, call: Option<&str>) -> Result<(), PairError> {
+impl<T: Borrow<str> + Eq + Hash> ToolPairs<T> {
+    // Streaming readers own IDs, while a frozen input can borrow them from its rows.
+    pub fn visit<'a>(&mut self, kind: &str, call: Option<&'a str>) -> Result<(), PairError>
+    where
+        T: From<&'a str>,
+    {
         match kind {
             "tool_call" => {
                 let call = call
@@ -23,7 +27,7 @@ impl ToolPairs {
                 if self.0.len() == 1024 {
                     return Err(PairError("parallel tool interaction exceeds 1024 calls"));
                 }
-                if !self.0.insert(call.to_owned()) {
+                if !self.0.insert(call.into()) {
                     return Err(PairError("duplicate open tool call"));
                 }
             }

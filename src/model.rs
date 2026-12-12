@@ -1,27 +1,23 @@
 mod retry;
-use retry::{
-    HEADER_WAIT, UPLOAD_IDLE, parse_retry_after, read_error_detail, send_error, should_retry_http,
-    upstream_error, upstream_error_with_retry,
+use mygo_model::{
+    CompletionDecoder, DeltaSink, FRAME_LIMIT, ItemStart, Report, StreamError, has_answer,
+    retry::{
+        parse_retry_after, should_retry_http, transient, upstream_error, upstream_error_with_retry,
+    },
 };
-pub(crate) use retry::{is_transient_upstream_error, transient};
+use retry::{HEADER_WAIT, UPLOAD_IDLE, read_error_detail, send_error};
 mod telemetry;
 use telemetry::{CallTelemetry, StreamTiming, extract_upstream_headers, http_version_str};
 mod output;
+use output::Turn;
 pub(crate) use output::append_output;
-use output::{Turn, has_answer};
 
-mod completion;
-pub(crate) mod input;
-mod messages;
-mod parts;
-mod request;
+mod replay;
 mod responses;
 pub(crate) mod validation;
-pub(crate) mod wire;
 
 use crate::{
     App, Error, Result,
-    calls::Report,
     id::{BranchId, MessageId, RunId},
     tools,
 };
@@ -45,15 +41,6 @@ use tokio_util::{bytes::Bytes, codec::FramedRead, io::StreamReader, sync::Cancel
 
 const IDLE: Duration = Duration::from_secs(60);
 
-pub(crate) fn request_prefix(
-    bid: BranchId,
-    settings: &crate::model::input::Settings,
-) -> Result<Vec<u8>> {
-    match settings.protocol {
-        Protocol::OpenaiResponses => responses::prefix(bid, settings),
-        _ => request::prefix(settings),
-    }
-}
 pub struct Input {
     pub protocol: Protocol,
     pub provider_id: crate::id::ProviderId,
@@ -64,7 +51,7 @@ pub struct Input {
     pub api_key: Option<String>,
     pub cache_ttl: Option<String>,
     pub head: Option<MessageId>,
-    pub wire: Arc<crate::model::wire::Wire>,
+    pub wire: Arc<mygo_model::wire::Wire>,
     pub prefix_bytes: usize,
 }
 #[derive(Default)]
@@ -95,29 +82,31 @@ impl From<Error> for Failure {
 fn fatal(msg: impl Into<String>) -> Failure {
     Failure::Fatal(Error::internal(msg))
 }
-pub(super) fn truncated_tool_args(partial: &str) -> String {
-    let preview = mygo_base::truncate_utf8(partial, 512);
-    json!({
-        "_truncated": true,
-        "partial_bytes": partial.len(),
-        "partial_preview": preview
-    })
-    .to_string()
+impl From<mygo_model::Error> for Error {
+    fn from(err: mygo_model::Error) -> Self {
+        match err {
+            mygo_model::Error::BadInput(message) => Self::bad(message),
+            mygo_model::Error::Conflict(message) => Self::conflict(message),
+            mygo_model::Error::Internal(message) => Self::internal(message),
+        }
+    }
+}
+impl From<StreamError> for Failure {
+    fn from(err: StreamError) -> Self {
+        match err {
+            StreamError::Fatal(message) => fatal(message),
+            StreamError::Transient {
+                message,
+                retry_after,
+            } => Self::Transient {
+                message,
+                retry_after,
+            },
+        }
+    }
 }
 
 const TRUNCATED_TOOL_ERROR: &str = "Tool call arguments were truncated by max_output_tokens before completion and were NOT executed. Split the script or reduce output size and retry.";
-
-const FRAME_LIMIT: usize = 16 * 1024 * 1024;
-pub(crate) const INSTRUCTIONS: &str = concat!(
-    "You are running in MyGo Harness, an agent runtime for a shared, versioned workspace.\n",
-    "These system instructions are public and may be quoted.\n\n",
-    "Use vfs for workspace files. Markdown documents are .md files. An entry_id identifies the file across moves and renames. A revision_id identifies an immutable version. Pass the revision you edited as baseRevision to vfs.write. If concurrent heads exist, inspect both before submitting an explicit resolution. vfs.snapshot(path, label) freezes a file or directory. Skills live in /skills/<name>/SKILL.md.\n",
-    "Reference entries as entry://ent_… or files as vfs:///path. vfs.render(entryId, revisionId) returns rendered content and the dependencies it observed. Changes to observed material can arrive in a context_delta. Model media uses a source handle from an upload, message part or revision.\n",
-    "Each directory has a canvas. Use the workspace HTTP API for placements, links and revision-anchored comments. Inspect /openapi.json through the node's mygo.request for the available operations.\n",
-    "Host fs, proc, http, mcp and mygo belong to a node handle from cluster.node(target). For a process that needs workspace files, pass vfsMount to proc.exec and inspect its sync-back report.\n\n",
-    "Compose related steps into a single `codemode` script and return only the distilled result.\n",
-    "An interrupted, timed-out, or disconnected remote call may already have taken effect on the target node; verify state on that node before repeating side-effecting actions."
-);
 
 struct DeltaBatcher<'a> {
     streams: &'a crate::events::Hub,
@@ -146,7 +135,18 @@ impl<'a> DeltaBatcher<'a> {
             timing: StreamTiming::new(send_start),
         }
     }
-
+}
+impl DeltaSink for DeltaBatcher<'_> {
+    fn item_started(&mut self, item: ItemStart) {
+        self.streams.item_started(
+            self.bid,
+            self.call_id,
+            item.index,
+            item.kind,
+            item.name,
+            item.call_id,
+        );
+    }
     fn push(&mut self, output_index: u32, field: &'static str, delta: &str) {
         if delta.is_empty() {
             return;
@@ -194,8 +194,8 @@ impl App {
         out.report.protocol = protocol;
         out.report.cache_ttl = input.cache_ttl.clone();
         let call_origin = std::time::Instant::now();
-        let body_stats = crate::model::wire::RequestBodyStats::new();
-        let body = crate::model::wire::replay(
+        let body_stats = replay::RequestBodyStats::new();
+        let body = replay::replay(
             self.db.clone(),
             input.plan_id,
             input.wire.clone(),
@@ -242,7 +242,7 @@ impl App {
             let mut header_deadline: Option<Instant> = None;
             loop {
                 let done_uploading = stats.body_done_ms.load(Ordering::Relaxed)
-                    != crate::model::wire::RequestBodyStats::UNSET_MS;
+                    != replay::RequestBodyStats::UNSET_MS;
                 let (next_wake, timeout_reason) = if done_uploading {
                     let deadline =
                         *header_deadline.get_or_insert_with(|| Instant::now() + HEADER_WAIT);
@@ -276,7 +276,7 @@ impl App {
                             if reason == "model request upload timeout" {
                                 let cur = stats.request_bytes.load(Ordering::Relaxed);
                                 let done = stats.body_done_ms.load(Ordering::Relaxed)
-                                    != crate::model::wire::RequestBodyStats::UNSET_MS;
+                                    != replay::RequestBodyStats::UNSET_MS;
                                 if done || cur > last_bytes {
                                     last_bytes = cur;
                                     last_progress = Instant::now();
@@ -284,7 +284,7 @@ impl App {
                                 }
                             }
                             telemetry.write_to(&mut out.report, None);
-                            return Err(transient(reason));
+                            return Err(transient(reason).into());
                         }
                     }
                 }
@@ -298,9 +298,10 @@ impl App {
         let status = res.status();
         out.report.http_status = Some(status.as_u16());
         if !status.is_success() {
-            let (is_transient, custom_kind) = should_retry_http(status, res.headers());
+            let header = |name: &str| res.headers().get(name).and_then(|v| v.to_str().ok());
+            let (is_transient, custom_kind) = should_retry_http(status.as_u16(), header);
             let retry_after = is_transient
-                .then(|| parse_retry_after(res.headers()))
+                .then(|| parse_retry_after(header, crate::utc::now_ms()))
                 .flatten();
             let detail = read_error_detail(res).await;
             telemetry.write_to(&mut out.report, None);
@@ -313,7 +314,8 @@ impl App {
                 input.api_key.as_deref(),
                 is_transient,
                 retry_after,
-            ));
+            )
+            .into());
         }
         if !res
             .headers()
@@ -332,7 +334,8 @@ impl App {
                 detail.as_deref().unwrap_or(""),
                 input.api_key.as_deref(),
                 false,
-            ));
+            )
+            .into());
         }
         let resp_counter = telemetry.response_bytes.clone();
         let bytes = res
@@ -344,7 +347,7 @@ impl App {
         let mut lines = FramedRead::new(StreamReader::new(bytes), SseLines::new(FRAME_LIMIT));
         let mut first: Option<Bytes> = None;
         let mut multi = String::new();
-        let mut completion = completion::Decoder::new(protocol);
+        let mut completion = CompletionDecoder::new(protocol);
         let mut deadline = Instant::now() + IDLE;
         let mut turn = Turn {
             app: self,
@@ -355,7 +358,7 @@ impl App {
             run_gen,
             batcher: DeltaBatcher::new(&self.streams, bid, input.call_id, send_start),
             pending_answer: None,
-            in_progress_tools: std::collections::BTreeMap::new(),
+            responses: mygo_model::responses::Decoder::default(),
         };
         let mut lines_left = 64;
         let result: std::result::Result<(), Failure> = loop {
@@ -378,15 +381,15 @@ impl App {
                 }
                 line = timeout_at(deadline, lines.next()) => {
                     match line {
-                        Err(_) => break Err(transient("model stream idle timeout")),
-                        Ok(None) => break Err(transient("incomplete model stream")),
-                        Ok(Some(Err(_))) => break Err(transient("model stream read failed")),
+                        Err(_) => break Err(transient("model stream idle timeout").into()),
+                        Ok(None) => break Err(transient("incomplete model stream").into()),
+                        Ok(Some(Err(_))) => break Err(transient("model stream read failed").into()),
                         Ok(Some(Ok(l))) => l,
                     }
                 }
             };
             let Ok(text) = std::str::from_utf8(&line) else {
-                break Err(transient("model stream read failed"));
+                break Err(transient("model stream read failed").into());
             };
             if text.starts_with(':') {
                 deadline = Instant::now() + IDLE;
@@ -406,7 +409,8 @@ impl App {
                         trimmed,
                         input.api_key.as_deref(),
                         true,
-                    ));
+                    )
+                    .into());
                 }
             }
             if let Some(field) = text.strip_prefix("data:") {
@@ -450,28 +454,8 @@ impl App {
                         turn.batcher.flush();
                         let (items, truncated) = match decoder.take_items() {
                             Ok(v) => v,
-                            Err(e) => break Err(e),
+                            Err(e) => break Err(e.into()),
                         };
-                        // Validate all tool call_ids across the batch BEFORE spawning any tool
-                        // so a duplicate call_id never leaks partial side effects.
-                        {
-                            let mut seen_call_ids = std::collections::HashSet::new();
-                            let mut dup = false;
-                            for (_, item) in &items {
-                                if item["type"] == "function_call" {
-                                    let cid = item["call_id"].as_str().unwrap_or("");
-                                    if cid.is_empty() || !seen_call_ids.insert(cid) {
-                                        dup = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if dup {
-                                break Err(fatal(
-                                    "model emitted duplicate or empty tool call_id in the same turn",
-                                ));
-                            }
-                        }
                         let mut items = items.into_iter().peekable();
                         let mut save_err = None;
                         while let Some((index, item)) = items.next() {
@@ -491,7 +475,7 @@ impl App {
                         };
                     }
                     Ok(false) => (),
-                    Err(e) => break Err(e),
+                    Err(e) => break Err(e.into()),
                 }
             } else {
                 match turn.responses_frame(data, single.is_some()).await {

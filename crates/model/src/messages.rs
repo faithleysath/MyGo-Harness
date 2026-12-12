@@ -1,5 +1,5 @@
-use crate::media::at_part;
 use mygo_types::Protocol;
+use mygo_types::id::{ProviderId, RunId};
 use serde_json::{Value, value::RawValue};
 use std::borrow::Cow;
 
@@ -8,10 +8,16 @@ use super::{
     parts::{parts, text},
     wire::{MediaInputs, Page},
 };
-use crate::{
-    Error, Result,
-    id::{ProviderId, RunId},
-};
+use crate::{Error, Result};
+
+fn at_part(index: usize, error: Error) -> Error {
+    let message = format!("content[{index}]: {error}");
+    match error {
+        Error::BadInput(_) => Error::bad(message),
+        Error::Conflict(_) => Error::conflict(message),
+        Error::Internal(_) => Error::internal(message),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Open {

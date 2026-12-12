@@ -1,14 +1,26 @@
 //! Chat and Messages send deltas without a final copy of each output item.
 //! Keep bounded drafts until the protocol confirms the turn, so a truncated
 //! tool call can never run. Responses supplies complete items itself.
-use super::{DeltaBatcher, Failure, Protocol, fatal, upstream_error};
-use crate::calls::Report;
+use super::{Protocol, Report, StreamError, fatal, upstream_error};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-type Result<T> = std::result::Result<T, Failure>;
+type Result<T> = std::result::Result<T, StreamError>;
 
-pub(super) struct Decoder {
+pub struct ItemStart {
+    pub index: u32,
+    pub kind: String,
+    pub name: Option<String>,
+    pub call_id: Option<String>,
+}
+
+pub trait DeltaSink {
+    fn flush(&mut self);
+    fn item_started(&mut self, item: ItemStart);
+    fn push(&mut self, index: u32, field: &'static str, delta: &str);
+}
+
+pub struct Decoder {
     state: State,
     drafts: Drafts,
 }
@@ -57,7 +69,7 @@ impl Drafts {
         Ok(())
     }
 
-    fn start(&mut self, kind: Kind, sink: &mut DeltaBatcher<'_>) -> Result<usize> {
+    fn start(&mut self, kind: Kind, sink: &mut dyn DeltaSink) -> Result<usize> {
         let index = self.blocks.len();
         if index >= 1024 {
             return Err(fatal("too many model output blocks"));
@@ -71,8 +83,12 @@ impl Drafts {
             }
         };
         sink.flush();
-        sink.streams
-            .item_started(sink.bid, sink.call_id, index as u32, tag.into(), name, id);
+        sink.item_started(ItemStart {
+            index: index as u32,
+            kind: tag.into(),
+            name,
+            call_id: id,
+        });
         self.blocks.push(Block {
             kind,
             content: String::new(),
@@ -80,7 +96,7 @@ impl Drafts {
         Ok(index)
     }
 
-    fn append(&mut self, index: usize, text: &str, sink: &mut DeltaBatcher<'_>) -> Result<()> {
+    fn append(&mut self, index: usize, text: &str, sink: &mut dyn DeltaSink) -> Result<()> {
         self.charge(text.len())?;
         let block = &mut self.blocks[index];
         block.content.push_str(text);
@@ -246,7 +262,7 @@ struct MessageDelta<'a> {
 }
 
 impl Decoder {
-    pub(super) fn new(protocol: Protocol) -> Option<Self> {
+    pub fn new(protocol: Protocol) -> Option<Self> {
         let state = match protocol {
             Protocol::OpenaiResponses => return None,
             Protocol::OpenaiChat => State::Chat(Chat::default()),
@@ -258,7 +274,7 @@ impl Decoder {
         })
     }
 
-    pub(super) fn take_items(&mut self) -> Result<(Vec<(usize, Value)>, bool)> {
+    pub fn take_items(&mut self) -> Result<(Vec<(usize, Value)>, bool)> {
         let (protocol, truncated, limit_error) = match &self.state {
             State::Chat(chat) => (
                 Protocol::OpenaiChat,
@@ -293,7 +309,7 @@ impl Decoder {
         // A Chat choice is one assistant message. Persist reasoning, text and tools
         // in replay order even when the upstream interleaves their first deltas.
         // Keep the original draft index so the corresponding UI item is cleared.
-        let ordered = match &self.state {
+        let ordered: Vec<_> = match &self.state {
             State::Chat(chat) => [chat.thinking, chat.text, chat.refusal]
                 .into_iter()
                 .flatten()
@@ -306,13 +322,25 @@ impl Decoder {
                 .filter_map(|(i, opt)| opt.map(|val| (i, val)))
                 .collect(),
         };
+        // Validate the whole batch before the caller can start any tools.
+        let mut seen = std::collections::HashSet::new();
+        for (_, item) in &ordered {
+            if item["type"] == "function_call" {
+                let id = item["call_id"].as_str().unwrap_or("");
+                if id.is_empty() || !seen.insert(id) {
+                    return Err(fatal(
+                        "model emitted duplicate or empty tool call_id in the same turn",
+                    ));
+                }
+            }
+        }
         Ok((ordered, truncated))
     }
 
-    pub(super) fn frame(
+    pub fn frame(
         &mut self,
         data: &str,
-        sink: &mut DeltaBatcher<'_>,
+        sink: &mut dyn DeltaSink,
         report: &mut Report,
         key: Option<&str>,
     ) -> Result<bool> {
@@ -424,7 +452,7 @@ impl Chat {
         name_fragment: &str,
         args: Option<&str>,
         drafts: &mut Drafts,
-        sink: &mut DeltaBatcher<'_>,
+        sink: &mut dyn DeltaSink,
     ) -> Result<()> {
         let slot = match self.tools.entry(wire_index) {
             std::collections::btree_map::Entry::Vacant(slot) => *slot.insert(drafts.start(
@@ -458,7 +486,7 @@ impl Chat {
         text: Option<&str>,
         refusal: Option<&str>,
         drafts: &mut Drafts,
-        sink: &mut DeltaBatcher<'_>,
+        sink: &mut dyn DeltaSink,
     ) -> Result<()> {
         for (slot, fragment, kind) in [
             (
@@ -485,7 +513,7 @@ impl Chat {
         &mut self,
         event: &mut Value,
         drafts: &mut Drafts,
-        sink: &mut DeltaBatcher<'_>,
+        sink: &mut dyn DeltaSink,
         report: &mut Report,
     ) -> Result<()> {
         if report.response_id.is_none() {
@@ -569,7 +597,7 @@ impl Messages {
         &mut self,
         b: &Value,
         drafts: &mut Drafts,
-        sink: &mut DeltaBatcher<'_>,
+        sink: &mut dyn DeltaSink,
     ) -> Result<()> {
         let (kind, initial) = match b["type"].as_str() {
             Some("text") => (Kind::Text, b["text"].as_str()),
@@ -609,7 +637,7 @@ impl Messages {
         slot: usize,
         delta: MessageDelta<'_>,
         drafts: &mut Drafts,
-        sink: &mut DeltaBatcher<'_>,
+        sink: &mut dyn DeltaSink,
     ) -> Result<()> {
         let text = match (&drafts.blocks[slot].kind, delta.kind) {
             (Kind::Text, "text_delta") => delta.text,
@@ -635,7 +663,7 @@ impl Messages {
         &mut self,
         event: &mut Value,
         drafts: &mut Drafts,
-        sink: &mut DeltaBatcher<'_>,
+        sink: &mut dyn DeltaSink,
         report: &mut Report,
     ) -> Result<bool> {
         let index = event["index"]

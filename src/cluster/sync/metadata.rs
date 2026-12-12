@@ -271,7 +271,7 @@ impl Reference {
                         .slot
                         .strip_prefix("media:")
                         .and_then(index)
-                        .is_some_and(|i| i < crate::model::input::MAX_MEDIA)
+                        .is_some_and(|i| i < mygo_model::input::MAX_MEDIA)
                 {
                     return Err(Error::bad("invalid plan blob slot"));
                 }

@@ -334,7 +334,9 @@ fn open(
         ));
     }
     let (url,key,book):(String,Option<String>,_)=tx.prepare_cached("SELECT p.base_url,p.api_key,m.pricing FROM llm_providers p JOIN llm_models m ON m.provider_id=p.id WHERE p.id=? AND m.id=? AND p.protocol=? AND m.model_key=? AND m.archived_at IS NULL AND p.archived_at IS NULL")?.query_row(params![d.settings.provider_id,d.settings.model_id,d.settings.protocol,d.settings.model],|r|Ok((r.get(0)?,r.get(1)?,crate::pricing::compiled_book(r,2)?))).optional()?.ok_or_else(||Error::conflict("frozen plan provider or model is unavailable"))?;
-    let pricing = book.as_ref().and_then(|b| crate::pricing::snapshot(b, now));
+    let pricing = book
+        .as_ref()
+        .and_then(|b| mygo_model::pricing::snapshot(b, now));
     let head = crate::graph::single_head(tx, bid)?;
     if head != expected_head {
         return Err(Error::conflict(

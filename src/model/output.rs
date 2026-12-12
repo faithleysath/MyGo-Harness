@@ -1,4 +1,4 @@
-use super::{DeltaBatcher, Input, Output, Protocol, TRUNCATED_TOOL_ERROR};
+use super::{DeltaBatcher, Input, Output, Protocol, TRUNCATED_TOOL_ERROR, has_answer};
 use crate::{
     App, Error, Result,
     id::{BranchId, MessageId, RunId},
@@ -17,7 +17,7 @@ pub(super) struct Turn<'a> {
     pub(super) run_gen: u64,
     pub(super) batcher: DeltaBatcher<'a>,
     pub(super) pending_answer: Option<(u32, Value)>,
-    pub(super) in_progress_tools: std::collections::BTreeMap<u32, (String, String, String)>,
+    pub(super) responses: mygo_model::responses::Decoder,
 }
 
 impl Turn<'_> {
@@ -62,16 +62,6 @@ impl Turn<'_> {
             .finish_item(self.bid, self.input.call_id, index);
         Ok(())
     }
-}
-
-pub(super) fn has_answer(item: &Value) -> bool {
-    item["type"] == "message"
-        && item["role"] == "assistant"
-        && item["content"].as_array().is_some_and(|parts| {
-            parts
-                .iter()
-                .any(|p| matches!(p["type"].as_str(), Some("output_text" | "refusal")))
-        })
 }
 
 impl App {

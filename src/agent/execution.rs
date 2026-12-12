@@ -169,7 +169,7 @@ impl App {
         bid: BranchId,
         control: &Control,
         input: model::Input,
-        prior_retries: &[calls::RetryRecord],
+        prior_retries: &[mygo_model::RetryRecord],
     ) -> Result<StreamStep> {
         let run_gen = control.run_gen;
         let call_id = input.call_id;
@@ -241,7 +241,14 @@ impl App {
             self.db
                 .call(move |s| {
                     s.transaction(|tx| {
-                        report.finish(tx, call_id, status, reason.as_deref(), finished_at)
+                        calls::finish(
+                            &mut report,
+                            tx,
+                            call_id,
+                            status,
+                            reason.as_deref(),
+                            finished_at,
+                        )
                     })
                 })
                 .await?;
@@ -346,7 +353,7 @@ impl App {
                             step_head = next_head;
                         }
                         if let Some(report) = final_report {
-                            report.lock().unwrap().finish(conn, call_id, "ok", None, finished_at)?;
+                            calls::finish(&mut report.lock().unwrap(), conn, call_id, "ok", None, finished_at)?;
                         }
                         if let Some(item) = output.final_item {
                             let (id, next_head) = model::append_output(
@@ -436,12 +443,12 @@ impl App {
 #[derive(Default)]
 struct RetryState {
     retries: u32,
-    history: Vec<calls::RetryRecord>,
+    history: Vec<mygo_model::RetryRecord>,
     plan: Option<crate::id::PlanId>,
 }
 struct StepCommit {
     output: model::Output,
-    final_report: Option<Arc<Mutex<calls::Report>>>,
+    final_report: Option<Arc<Mutex<mygo_model::Report>>>,
     finished_at: i64,
 }
 struct StreamStep {
@@ -466,25 +473,20 @@ impl RetryState {
             Err(Failure::Transient {
                 message: reason,
                 retry_after,
-            }) if self.retries < 3 && !output.tools && output.current_head == step.input_head => {
+            }) if self.retries < mygo_model::retry::MAX_RETRIES
+                && !output.tools
+                && output.current_head == step.input_head =>
+            {
                 self.plan = Some(step.plan_id);
                 self.retries += 1;
-                let base_ms = 1000u64 << (self.retries - 1); // 1s, 2s, 4s
                 let mut rand_bytes = [0u8; 4];
                 let _ = getrandom::fill(&mut rand_bytes);
-                let rand_val = u32::from_le_bytes(rand_bytes) as u64;
-                let backoff_ms = match retry_after {
-                    Some(ra) => {
-                        let ra_ms = (ra.as_millis() as u64).min(60_000);
-                        let jitter = rand_val % 250;
-                        ra_ms.max(base_ms).saturating_add(jitter).min(60_000) as i64
-                    }
-                    None => {
-                        let jitter = rand_val % (base_ms / 2).max(1);
-                        base_ms.saturating_add(jitter) as i64
-                    }
-                };
-                self.history.push(calls::RetryRecord {
+                let backoff_ms = mygo_model::retry::backoff_ms(
+                    self.retries,
+                    retry_after,
+                    u32::from_le_bytes(rand_bytes),
+                );
+                self.history.push(mygo_model::RetryRecord {
                     attempt: self.retries,
                     reason: mygo_base::truncate_utf8(&reason, 256),
                     http_status: step.http_status,

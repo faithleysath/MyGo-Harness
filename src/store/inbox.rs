@@ -51,7 +51,7 @@ fn pending_batch(
     let mut rows = stmt.query([bid])?;
     let mut ids = Vec::new();
     let mut reason = None;
-    let mut remaining = crate::model::input::MAX_INPUT_BYTES as i64;
+    let mut remaining = mygo_model::input::MAX_INPUT_BYTES as i64;
     while let Some(row) = rows.next()? {
         if let Some(ceiling) = ceiling {
             if !row.get::<_, bool>(5)? {
@@ -309,7 +309,7 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
                     return Err(Error::conflict("branch inbox is full"));
                 }
                 let (modalities, _, _, _) = crate::catalog::available_capabilities(tx, model)?;
-                media::require(&modalities, "text")?;
+                mygo_model::input::require(&modalities, "text")?;
             }
             false
         }
