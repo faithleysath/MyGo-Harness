@@ -1,5 +1,4 @@
 use super::*;
-use crate::{cluster::gov::LocalCapCeiling, graph::Observation};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -265,7 +264,7 @@ pub(super) fn resources(
                 content.resource(&rendered)?;
                 observation
             }
-            Err(e) if e.0 == StatusCode::NOT_FOUND => {
+            Err(e) if e.is_not_found() => {
                 let text = format!("<context_delta entry_id=\"{id}\" status=\"deleted\"/>");
                 content.extend([json!({"type":"text","text":text})])?;
                 Observation {

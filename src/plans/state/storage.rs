@@ -1,13 +1,13 @@
 use super::*;
-use crate::principal::{BlobOwnerKind, BlobScope};
+use mygo_types::{BlobOwnerKind, BlobScope};
 use rusqlite::params;
 
-pub(super) async fn load(app: &App, pid: PlanId) -> Result<Frozen> {
+pub(super) async fn load(db: &Db, pid: PlanId) -> Result<Frozen> {
     let _permit = DOCUMENT_READERS
         .acquire()
         .await
         .map_err(|_| Error::internal("plan reader stopped"))?;
-    let (hash,state,bytes,owner,model,protocol,fp)=app.db.call(move|s|{
+    let (hash,state,bytes,owner,model,protocol,fp)=db.call(move|s|{
         let (hash,state,expires,version,owner,model,protocol,fp)=s.conn.prepare_cached(
             "SELECT segments_blob_hash,state,expires_at,renderer_version,branch_id,model_id,protocol,deps_fingerprint FROM input_plans WHERE id=?",
         )?.query_row([pid],|r|Ok((r.get::<_,[u8;32]>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,i64>(3)?,r.get::<_,BranchId>(4)?,r.get::<_,ModelId>(5)?,r.get::<_,Protocol>(6)?,r.get::<_,String>(7)?)))?;
@@ -20,8 +20,7 @@ pub(super) async fn load(app: &App, pid: PlanId) -> Result<Frozen> {
     let mut buf = Vec::with_capacity(bytes);
     while buf.len() < bytes {
         let offset = buf.len();
-        let chunk = app
-            .db
+        let chunk = db
             .call(move |s| {
                 blobs::read_slice(&s.conn, &hash, offset, (bytes - offset).min(256 * 1024))
             })
@@ -248,21 +247,19 @@ pub(crate) fn begin_attempt(
 }
 
 pub(crate) async fn retry(
-    app: &App,
+    db: &Db,
     bid: BranchId,
     pid: PlanId,
     generation: u64,
 ) -> Result<RunInput> {
-    let frozen = load(app, pid).await?;
-    let ceiling = app.cluster.local.ceiling.clone();
-    app.db
-        .write_for_run(
-            bid,
-            generation,
-            move |tx| retry_with(tx, bid, pid, &frozen.doc, "automatic_retry", &ceiling),
-            |_, v| Ok(v),
-        )
-        .await
+    let frozen = load(db, pid).await?;
+    db.write_for_run(
+        bid,
+        generation,
+        move |tx| retry_with(tx, bid, pid, &frozen.doc, "automatic_retry", tx.ceiling),
+        |_, v| Ok(v),
+    )
+    .await
 }
 fn retry_with(
     tx: &mut DbTx<'_>,

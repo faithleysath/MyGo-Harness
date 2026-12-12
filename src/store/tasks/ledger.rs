@@ -10,9 +10,9 @@ type Parts<'a> = mygo_tools::output::Parts<'a, crate::blobs::PreparedBlob>;
 use crate::{
     Error, Result,
     graph::{self, Observation},
-    id::{BranchId, EntryId, HistoryId, InboxId, MessageId, RevisionId, RunId},
+    id::{BranchId, EntryId, HistoryId, InboxId, MessageId, RevisionId},
     media, resources,
-    store::{self, Db, DbTx, Enqueued},
+    store::{self, DbTx, Enqueued},
     vfs,
 };
 
@@ -497,118 +497,4 @@ pub(in crate::store) fn recover(tx: &mut DbTx<'_>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-const TRUNCATED_TOOL_ERROR: &str = "Tool call arguments were truncated by max_output_tokens before completion and were NOT executed. Split the script or reduce output size and retry.";
-
-fn call_id(item: &Value) -> Result<&str> {
-    item["call_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::internal("missing call_id"))
-}
-
-impl Db {
-    pub(crate) async fn record_tool_call(
-        &self,
-        bid: BranchId,
-        run_gen: u64,
-        llm_call_id: RunId,
-        expected_head: Option<MessageId>,
-        item: Value,
-    ) -> Result<Option<MessageId>> {
-        self.write_for_run(
-            bid,
-            run_gen,
-            move |conn| {
-                store::check_head_commit(conn, bid, Some(expected_head))?;
-                let sql = "SELECT payload_json FROM messages WHERE run_id=? AND kind='tool_call'
-                           AND json_extract(payload_json,'$.call_id')=? LIMIT 1";
-                let existing: Option<Value> = conn
-                    .query_row(sql, (llm_call_id, call_id(&item)?), |r| r.get(0))
-                    .optional()?;
-                if let Some(saved) = existing {
-                    if saved["name"] != item["name"] || saved["arguments"] != item["arguments"] {
-                        return Err(Error::internal(
-                            "model reused call_id for a different tool call",
-                        ));
-                    }
-                    return Ok(None);
-                }
-                let (id, _) = store::add_context_item_at(
-                    conn,
-                    bid,
-                    "tool_call",
-                    &item,
-                    llm_call_id,
-                    Some(expected_head),
-                )?;
-                Ok(Some(id))
-            },
-            move |s, id| {
-                if let Some(id) = id {
-                    s.item_saved(bid, id)?;
-                }
-                Ok(id)
-            },
-        )
-        .await
-    }
-    pub(crate) async fn settle_truncated_tool(
-        &self,
-        bid: BranchId,
-        run_gen: u64,
-        llm_call_id: RunId,
-        expected_head: Option<MessageId>,
-        item: Value,
-    ) -> Result<Option<MessageId>> {
-        let call = call_id(&item)?.to_owned();
-        self.write_for_run(
-            bid,
-            run_gen,
-            move |conn| {
-                store::check_head_commit(conn, bid, Some(expected_head))?;
-                let existing: Option<MessageId> = conn
-                    .query_row(
-                        "SELECT id FROM messages WHERE run_id=? AND kind='tool_call'
-                             AND json_extract(payload_json,'$.call_id')=? LIMIT 1",
-                        (llm_call_id, &call),
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let (call_item_id, created_call) = if let Some(id) = existing {
-                    (id, false)
-                } else {
-                    let (id, _) = store::add_context_item_at(
-                        conn,
-                        bid,
-                        "tool_call",
-                        &item,
-                        llm_call_id,
-                        Some(expected_head),
-                    )?;
-                    (id, true)
-                };
-                let err_output = Value::String(
-                    json!({"status": "error", "error": TRUNCATED_TOOL_ERROR}).to_string(),
-                );
-                let origin = Call {
-                    delegation: crate::delegation::current()?,
-                    bid,
-                    id: call_item_id,
-                    call,
-                };
-                let out_id = origin.save(conn, &err_output, false, &[])?;
-                Ok((call_item_id, created_call, out_id))
-            },
-            move |s, (id, created, out_id)| {
-                if created {
-                    s.item_saved(bid, id)?;
-                }
-                s.item_saved(bid, out_id)?;
-                Ok(if created { Some(id) } else { expected_head })
-            },
-        )
-        .await
-    }
 }

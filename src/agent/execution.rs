@@ -77,7 +77,7 @@ impl App {
             if control.soft.is_cancelled() {
                 return Err(Error::conflict("paused"));
             }
-            crate::plans::retry(self, bid, pid, run_gen).await?
+            crate::plans::retry(&self.db, bid, pid, run_gen).await?
         } else {
             let needed = self.db.needs_run_input(bid, control).await?;
             if !needed {
@@ -90,7 +90,7 @@ impl App {
             let direct = crate::plans::Selection::default();
             let mut round = 0;
             loop {
-                let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=crate::plans::prepare(self,bid,&direct)=>res};
+                let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=crate::plans::prepare(&self.db,bid,&direct)=>res};
                 let started = match frozen {
                     Ok(frozen) => {
                         self.db

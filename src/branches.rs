@@ -176,7 +176,7 @@ async fn create_branch(
                 if head.is_some() {
                     crate::graph::set_head(tx, id, head)?;
                     let end = store::max_context_position(tx, id)?;
-                    crate::model::validation::check_call_input(tx, id, &modalities, end, head)?;
+                    crate::catalog::check_call_input(tx, id, &modalities, end, head)?;
                 }
                 tx.stage_graph();
                 let created = branch(tx, id)?;
@@ -335,7 +335,7 @@ impl LocalBranchSettings for App {
 
                     let head = crate::graph::single_head(tx, bid)?;
                     let end = store::max_context_position(tx, bid)?;
-                    crate::model::validation::check_call_input(tx, bid, &modalities, end, head)?;
+                    crate::catalog::check_call_input(tx, bid, &modalities, end, head)?;
                 }
                 let now = crate::utc::now_ms();
                 let ts = tx.tick_hlc()?;

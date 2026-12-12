@@ -1,13 +1,7 @@
-//! The immutable, credential-free program that produces one upstream request body.
-mod source;
-mod storage;
-
+mod state;
 use crate::{
-    App, Error, Result, blobs,
-    cluster::gov::LocalCapCeiling,
-    graph::Observation,
-    id::{BranchId, InboxId, MessageId, ModelId, PlanId, ProviderId, RunId},
-    store::{DbTx, RunInput},
+    App, Error, Result,
+    id::{BranchId, PlanId, RunId},
 };
 use axum::{
     Router,
@@ -17,18 +11,12 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use mygo_types::Protocol;
-use rusqlite::{Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use serde::Deserialize;
+pub(crate) use state::{
+    Frozen, ReplayFrame, Selection, begin_attempt, drift_details, expire_staged, is_drift, prepare,
+    retry,
+};
 
-use mygo_model::input::{MAX_INPUT_BYTES, MAX_MEDIA, MAX_ROWS, Settings, SourceRow};
-use mygo_model::wire::{self, MediaInputs, Wire};
-const MAX_DOCUMENT_BYTES: usize = 40 * 1024 * 1024;
-const VERSION: i64 = 1;
-const TTL: i64 = 15 * 60 * 1000;
-static DOCUMENT_READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 static XRAY_RESPONSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 struct XrayBody {
     bytes: Vec<u8>,
@@ -47,380 +35,6 @@ fn xray_slot() -> Result<tokio::sync::SemaphorePermit<'static>> {
         )
     })
 }
-static COMPILERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
-fn invalid_json(e: serde_json::Error) -> Error {
-    Error::conflict(format!("invalid frozen input: {e}"))
-}
-fn digest(value: &impl Serialize) -> Result<String> {
-    Ok(
-        blake3::hash(&serde_json::to_vec(value).map_err(invalid_json)?)
-            .to_hex()
-            .to_string(),
-    )
-}
-fn drift(what: &str) -> Error {
-    Error::conflict(format!(
-        "input dependencies changed: {what}; refresh the preview"
-    ))
-}
-pub(crate) fn is_drift(e: &Error) -> bool {
-    e.0 == StatusCode::CONFLICT && e.1.starts_with("input dependencies changed:")
-}
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| Error::internal(e.to_string()))?
-}
-
-#[derive(Serialize, Deserialize)]
-struct Document {
-    branch_id: BranchId,
-    base: source::Base,
-    settings: Settings,
-    dependencies: Vec<Observation>,
-    delta: Option<source::Delta>,
-    media_sources: Vec<Value>,
-    fingerprint: String,
-    local_prefix_bytes: usize,
-    #[serde(with = "shared_wire")]
-    wire: Arc<Wire>,
-}
-mod shared_wire {
-    use super::*;
-    pub(super) fn serialize<S: serde::Serializer>(
-        obj: &Arc<Wire>,
-        s: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        obj.as_ref().serialize(s)
-    }
-    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
-        d: D,
-    ) -> std::result::Result<Arc<Wire>, D::Error> {
-        Wire::deserialize(d).map(Arc::new)
-    }
-}
-
-const COMPONENTS: [&str; 7] = [
-    "branch head",
-    "inbox",
-    "model configuration",
-    "subscriptions",
-    "resources and skills",
-    "media",
-    "cache prefix",
-];
-fn fingerprint(
-    base: &source::Base,
-    witness: &[Observation],
-    media: &MediaInputs,
-) -> Result<String> {
-    Ok([
-        digest(&(VERSION, base.head, base.end))?,
-        digest(&base.inbox)?,
-        base.model_stamp.clone(),
-        base.subscriptions_stamp.clone(),
-        digest(&(&base.skills_stamp, witness))?,
-        media.fingerprint(),
-        digest(&base.previous)?,
-    ]
-    .join("."))
-}
-fn check(expected: &str, actual: &str) -> Result<()> {
-    if expected == actual {
-        return Ok(());
-    }
-    let a: Vec<_> = expected.split('.').collect();
-    let b: Vec<_> = actual.split('.').collect();
-    if a.len() != COMPONENTS.len()
-        || a.iter()
-            .any(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(Error::bad("invalid preview_fingerprint"));
-    }
-    let diff: Vec<_> = COMPONENTS
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| (a.get(i) != b.get(i)).then_some(*c))
-        .collect();
-    Err(Error::conflict_details(
-        &format!("input dependencies changed: {}", diff.join(", ")),
-        serde_json::Map::from_iter([
-            ("previous_fingerprint".into(), json!(expected)),
-            ("current_fingerprint".into(), json!(actual)),
-            ("changed_dependencies".into(), json!(diff)),
-        ]),
-    ))
-}
-impl Document {
-    fn verify(
-        &self,
-        conn: &Connection,
-        cache: &crate::vfs::SkillCache,
-        bid: BranchId,
-        ceiling: &LocalCapCeiling,
-    ) -> Result<MediaInputs> {
-        if self.branch_id != bid {
-            return Err(Error::not_found("plan not found for this branch"));
-        }
-        let current = source::baseline(conn, cache, bid, ceiling)?;
-        if current.base.head != self.base.head || current.base.end != self.base.end {
-            return Err(drift("branch head"));
-        }
-        if current.base.inbox != self.base.inbox {
-            return Err(drift("inbox"));
-        }
-        if !source::witnesses_current(conn, &self.dependencies)? {
-            return Err(drift("resource revisions, links or comments"));
-        }
-        let media = source::media_inputs(conn, &self.media_sources).map_err(|err| {
-            if matches!(
-                err.0,
-                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::CONFLICT
-            ) {
-                drift("media source")
-            } else {
-                err
-            }
-        })?;
-        check(
-            &self.fingerprint,
-            &fingerprint(&current.base, &self.dependencies, &media)?,
-        )?;
-        Ok(media)
-    }
-}
-
-pub(crate) struct Frozen {
-    pub id: PlanId,
-    doc: Arc<Document>,
-    blob: Option<blobs::PreparedBlob>,
-    state: Option<String>,
-}
-
-struct Captured {
-    baseline: source::Baseline,
-    materials: source::Materials,
-    rows: Vec<SourceRow>,
-    media: MediaInputs,
-    parts: Vec<Value>,
-    fingerprint: String,
-}
-impl Frozen {
-    pub(crate) fn fingerprint(&self) -> &str {
-        &self.doc.fingerprint
-    }
-    pub(crate) fn verify_for_start(
-        &self,
-        conn: &crate::store::DbTx<'_>,
-        bid: BranchId,
-        ceiling: &LocalCapCeiling,
-    ) -> Result<()> {
-        self.doc
-            .verify(conn, conn.skill_cache, bid, ceiling)
-            .map(drop)
-    }
-}
-async fn capture_row_media(
-    app: &App,
-    build_rows: impl FnOnce() -> Result<Vec<SourceRow>> + Send + 'static,
-) -> Result<(Vec<SourceRow>, Vec<Value>, MediaInputs)> {
-    let (rows, parts) = blocking(move || {
-        let rows = build_rows()?;
-        let mut seen = BTreeSet::new();
-        let mut parts = Vec::new();
-        let mut input_bytes = 0usize;
-        for row in &rows {
-            input_bytes = input_bytes.saturating_add(row.byte_len.max(128));
-            if input_bytes > MAX_INPUT_BYTES {
-                return Err(Error::bad("model input exceeds plan byte budget"));
-            }
-            for part in row.media_parts() {
-                let key = part.to_string();
-                if key.len() > 8192 {
-                    return Err(Error::bad("media source exceeds metadata budget"));
-                }
-                if seen.insert(key) {
-                    if seen.len() > MAX_MEDIA {
-                        return Err(Error::bad("too many input media sources"));
-                    }
-                    parts.push(part.clone());
-                }
-            }
-        }
-        Ok((rows, parts))
-    })
-    .await?;
-    let (parts, media) = app
-        .db
-        .call(move |s| {
-            let media = source::media_inputs(&s.conn, &parts)?;
-            Ok((parts, media))
-        })
-        .await?;
-    Ok((rows, parts, media))
-}
-
-async fn capture(app: &App, bid: BranchId) -> Result<Captured> {
-    let ceiling = app.cluster.local.ceiling.clone();
-    let (baseline, materials, pending) = app
-        .db
-        .call(move |s| {
-            let base = source::baseline(&s.conn, &s.skill_cache, bid, &ceiling)?;
-            let materials = source::resources(&s.conn, bid, &base)?;
-            let pending = source::pending(&s.conn, bid, &base.base.inbox)?;
-            Ok((base, materials, pending))
-        })
-        .await?;
-    let history = source::history(&app.db, bid, &baseline.base).await?;
-    let delta = materials.delta.as_ref().map(|d| d.payload.clone());
-    let (rows, parts, media) = capture_row_media(app, move || {
-        let mut rows = Arc::try_unwrap(history).unwrap_or_else(|h| (*h).clone());
-        rows.extend(pending);
-        if let Some(payload) = delta {
-            rows.push(SourceRow::resource_delta(payload)?);
-        }
-        Ok(rows)
-    })
-    .await?;
-    let fingerprint = fingerprint(&baseline.base, &materials.witnesses, &media)?;
-    Ok(Captured {
-        baseline,
-        materials,
-        rows,
-        media,
-        parts,
-        fingerprint,
-    })
-}
-
-// Reconstruct the actual current draft after a rejected transaction. No encoder or hook is
-// needed to identify exactly which components changed, including a replacement inbox's media.
-pub(crate) async fn drift_details(app: &App, bid: BranchId, prior: &str, err: Error) -> Error {
-    if !is_drift(&err) {
-        return err;
-    }
-    let Ok(_permit) = COMPILERS.acquire().await else {
-        return err;
-    };
-    match capture(app, bid).await {
-        Ok(current) => check(prior, &current.fingerprint).err().unwrap_or(err),
-        Err(_) => Error::conflict_details(
-            &err.1,
-            serde_json::Map::from_iter([
-                ("previous_fingerprint".into(), json!(prior)),
-                ("current_fingerprint".into(), Value::Null),
-                ("changed_dependencies".into(), json!(["source unavailable"])),
-            ]),
-        ),
-    }
-}
-async fn compile(
-    app: &App,
-    bid: BranchId,
-    preview: bool,
-    expected: Option<&str>,
-) -> Result<Frozen> {
-    let Captured {
-        baseline: base,
-        materials,
-        rows,
-        parts,
-        media,
-        fingerprint: preview_fp,
-    } = capture(app, bid).await?;
-    if let Some(expected) = expected {
-        check(expected, &preview_fp)?;
-    }
-    let source::Materials {
-        witnesses: witness,
-        delta,
-        ..
-    } = materials;
-    let fp = fingerprint(&base.base, &witness, &media)?;
-    let prev = if let Some(pid) = base.base.previous {
-        Some(storage::load(app, pid).await?.doc)
-    } else {
-        None
-    };
-    let id = PlanId::new()?;
-    let doc = blocking(move || {
-        let wire = wire::compile(
-            &base.settings,
-            bid,
-            &rows,
-            &media,
-            base.base.head,
-            base.base.end as usize,
-        )?;
-        wire.validate()?;
-        let prefix = match prev {
-            Some(old) => wire.common_prefix(&old.wire)?,
-            None => 0,
-        };
-        Ok(Arc::new(Document {
-            branch_id: bid,
-            base: base.base,
-            settings: base.settings,
-            delta,
-            dependencies: witness,
-            media_sources: parts,
-            fingerprint: fp,
-            local_prefix_bytes: prefix,
-            wire: Arc::new(wire),
-        }))
-    })
-    .await?;
-    let blob = if preview {
-        None
-    } else {
-        let doc = doc.clone();
-        let bytes = blocking(move || {
-            let bytes = serde_json::to_vec(&*doc).map_err(invalid_json)?;
-            if bytes.len() > MAX_DOCUMENT_BYTES {
-                return Err(Error::bad("frozen plan exceeds manifest budget"));
-            }
-            Ok(Bytes::from(bytes))
-        })
-        .await?;
-        Some(blobs::prepare(bytes).await?)
-    };
-    Ok(Frozen {
-        id,
-        doc,
-        blob,
-        state: None,
-    })
-}
-
-pub(crate) async fn prepare(app: &App, bid: BranchId, selection: &Selection) -> Result<Frozen> {
-    if let Some(pid) = selection.plan_id {
-        let frozen = storage::load(app, pid).await?;
-        if frozen.state.as_deref() == Some("expired") {
-            return Err(Error::conflict("staged plan expired"));
-        }
-        return Ok(frozen);
-    }
-    let _permit = COMPILERS
-        .acquire()
-        .await
-        .map_err(|_| Error::internal("plan compiler stopped"))?;
-    compile(app, bid, false, selection.preview_fingerprint.as_deref()).await
-}
-
-#[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Selection {
-    pub plan_id: Option<PlanId>,
-    pub preview_fingerprint: Option<String>,
-}
-impl Selection {
-    pub fn reviewed(&self) -> bool {
-        self.plan_id.is_some() || self.preview_fingerprint.is_some()
-    }
-}
-
-pub(crate) use storage::{begin_attempt, expire_staged, retry};
 
 pub(crate) fn routes() -> Router<App> {
     Router::new()
@@ -435,33 +49,11 @@ async fn preview(
     Path(bid): Path<BranchId>,
     principal: crate::principal::MediaPrincipal,
 ) -> Result<Response> {
-    app.db
-        .call(move |s| blobs::require_workspace_read(&s.conn, &principal.0))
-        .await?;
+    state::require_read(&app.db, principal.0).await?;
     let slot = xray_slot()?;
-    let _permit = COMPILERS
-        .acquire()
-        .await
-        .map_err(|_| Error::internal("plan compiler stopped"))?;
-    for _ in 0..3 {
-        let frozen = match compile(&app, bid, true, None).await {
-            Err(e) if is_drift(&e) => continue,
-            x => x?,
-        };
-        let doc = frozen.doc.clone();
-        let ceiling = app.cluster.local.ceiling.clone();
-        match app
-            .db
-            .call(move |s| doc.verify(&s.conn, &s.skill_cache, bid, &ceiling).map(drop))
-            .await
-        {
-            Err(e) if is_drift(&e) => continue,
-            x => x?,
-        };
-        return view(frozen.doc, None, bid, None, None, StatusCode::OK, slot).await;
-    }
-    Err(drift("branch changed during preview"))
+    response(state::preview(&app.db, bid).await?, StatusCode::OK, slot)
 }
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StageBody {
@@ -473,143 +65,54 @@ async fn stage(
     principal: crate::principal::MediaPrincipal,
     body: Bytes,
 ) -> Result<Response> {
-    app.db
-        .call(move |s| blobs::require_workspace_write(&s.conn, &principal.0))
-        .await?;
+    app.db.require_workspace_write(principal.0).await?;
     let slot = xray_slot()?;
     let req: StageBody = if body.is_empty() {
         Default::default()
     } else {
         serde_json::from_slice(&body).map_err(|e| Error::bad(e.to_string()))?
     };
-    let selection = Selection {
-        plan_id: None,
-        preview_fingerprint: req.preview_fingerprint,
-    };
-    for _ in 0..3 {
-        let frozen = match prepare(&app, bid, &selection).await {
-            Err(e) if is_drift(&e) && !selection.reviewed() => continue,
-            x => x?,
-        };
-        let id = frozen.id;
-        let doc = frozen.doc.clone();
-        let ceiling = app.cluster.local.ceiling.clone();
-        let result = app
-            .db
-            .write(
-                move |tx| {
-                    let media = frozen.doc.verify(tx, tx.skill_cache, bid, &ceiling)?;
-                    let now = crate::utc::now_ms();
-                    storage::insert_plan(tx, bid, &frozen, &media, Some(now + TTL), now)?;
-                    Ok(now + TTL)
-                },
-                |_, t| Ok(t),
-            )
-            .await;
-        match result {
-            Err(e) if is_drift(&e) && !selection.reviewed() => continue,
-            Err(e) if is_drift(&e) => {
-                return Err(drift_details(&app, bid, &doc.fingerprint, e).await);
-            }
-            x => {
-                return view(
-                    doc,
-                    Some((id, "staged".into())),
-                    bid,
-                    Some(x?),
-                    None,
-                    StatusCode::CREATED,
-                    slot,
-                )
-                .await;
-            }
-        }
-    }
-    Err(drift("branch changed during freeze"))
+    response(
+        state::stage(&app.db, bid, req.preview_fingerprint).await?,
+        StatusCode::CREATED,
+        slot,
+    )
 }
+
 async fn get_plan(
     State(app): State<App>,
     Path(pid): Path<PlanId>,
     principal: crate::principal::MediaPrincipal,
 ) -> Result<Response> {
-    app.db
-        .call(move |s| blobs::require_workspace_read(&s.conn, &principal.0))
-        .await?;
-    historical(&app, pid, None).await
+    state::require_read(&app.db, principal.0).await?;
+    let slot = xray_slot()?;
+    response(
+        state::historical(&app.db, pid, None).await?,
+        StatusCode::OK,
+        slot,
+    )
 }
+
 async fn run_plan(
     State(app): State<App>,
     Path(rid): Path<RunId>,
     principal: crate::principal::MediaPrincipal,
 ) -> Result<Response> {
-    app.db
-        .call(move |s| blobs::require_workspace_read(&s.conn, &principal.0))
-        .await?;
-    let pid = app
-        .db
-        .call(move |s| {
-            Ok(s.conn
-                .prepare_cached("SELECT plan_id FROM runs WHERE id=?")?
-                .query_row([rid], |r| r.get(0))?)
-        })
-        .await?;
-    historical(&app, pid, Some(rid)).await
-}
-async fn historical(app: &App, pid: PlanId, rid: Option<RunId>) -> Result<Response> {
+    state::require_read(&app.db, principal.0).await?;
+    let pid = state::run_plan(&app.db, rid).await?;
     let slot = xray_slot()?;
-    let frozen = storage::load(app, pid).await?;
-    let (bid,expires,receipt)=app.db.call(move|s|{
-        let (bid,expires):(BranchId,Option<i64>)=s.conn.prepare_cached("SELECT branch_id,expires_at FROM input_plans WHERE id=?")?.query_row([pid],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let mut st=s.conn.prepare_cached("SELECT id,attempt_no,outcome,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,input_uncached_tokens FROM runs WHERE plan_id=?1 AND (?2 IS NULL OR id=?2) ORDER BY attempt_no DESC LIMIT 1")?;
-        let receipt=st.query_row((pid,rid),|r|Ok(json!({"run_id":r.get::<_,RunId>(0)?,"attempt_no":r.get::<_,i64>(1)?,"outcome":r.get::<_,String>(2)?,"cache_read_tokens":r.get::<_,Option<i64>>(3)?,"cache_write_tokens":r.get::<_,Option<i64>>(4)?,"cache_write_1h_tokens":r.get::<_,Option<i64>>(5)?,"input_uncached_tokens":r.get::<_,Option<i64>>(6)?}))).optional()?;Ok((bid,expires,receipt))
-    }).await?;
-    view(
-        frozen.doc,
-        Some((pid, frozen.state.unwrap_or_default())),
-        bid,
-        expires,
-        receipt,
+    response(
+        state::historical(&app.db, pid, Some(rid)).await?,
         StatusCode::OK,
         slot,
     )
-    .await
 }
-async fn view(
-    doc: Arc<Document>,
-    plan: Option<(PlanId, String)>,
-    bid: BranchId,
-    expires: Option<i64>,
-    receipt: Option<Value>,
+
+fn response(
+    bytes: Vec<u8>,
     status: StatusCode,
     slot: tokio::sync::SemaphorePermit<'static>,
 ) -> Result<Response> {
-    #[derive(Serialize)]
-    struct View<'a> {
-        plan_id: Option<PlanId>,
-        state: &'a str,
-        branch_id: BranchId,
-        head_message_id: Option<MessageId>,
-        inbox_ids: &'a [InboxId],
-        model_id: ModelId,
-        protocol: Protocol,
-        renderer_version: i64,
-        preview_fingerprint: &'a str,
-        expires_at: Option<i64>,
-        est_input_tokens: usize,
-        wire_bytes: usize,
-        segments: &'a [wire::Segment],
-        media: &'a [wire::MediaRef],
-        dependencies: &'a [Observation],
-        system_sources: &'a [Value],
-        local_prefix: Value,
-        protocol_breakpoints: Vec<usize>,
-        upstream_receipt: Option<Value>,
-    }
-    let bytes=blocking(move||{
-        let breakpoints=doc.wire.segments.iter().enumerate().filter_map(|(i,s)|s.cache_breakpoint.then_some(i)).collect();
-        let v=View {plan_id:plan.as_ref().map(|p|p.0),state:plan.as_ref().map_or("preview",|p|p.1.as_str()),branch_id:bid,head_message_id:doc.base.head,inbox_ids:&doc.base.inbox,model_id:doc.settings.model_id,protocol:doc.settings.protocol,renderer_version:VERSION,preview_fingerprint:&doc.fingerprint,expires_at:expires,est_input_tokens:doc.wire.est_tokens(),wire_bytes:doc.wire.wire_bytes,segments:&doc.wire.segments,media:&doc.wire.media,dependencies:&doc.dependencies,system_sources:&doc.settings.system_sources,local_prefix:json!({"plan_id":doc.base.previous,"proven_bytes":doc.local_prefix_bytes}),protocol_breakpoints:breakpoints,upstream_receipt:receipt};
-        serde_json::to_vec(&v).map_err(invalid_json)
-    }).await?;
     Ok(Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")

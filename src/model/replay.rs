@@ -1,7 +1,10 @@
-use crate::{Error, Result, id::PlanId, store::Db};
+use crate::{
+    Error, Result,
+    plans::ReplayFrame as Frame,
+    store::{Db, RunInput},
+};
 use axum::body::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
-use mygo_model::wire::Wire;
 use std::{
     sync::{
         Arc,
@@ -27,52 +30,21 @@ impl RequestBodyStats {
         })
     }
 }
-struct Literal {
-    wire: Arc<Wire>,
-    idx: usize,
-}
-impl AsRef<[u8]> for Literal {
-    fn as_ref(&self) -> &[u8] {
-        self.wire.segments[self.idx].wire.as_bytes()
-    }
-}
 
 pub(crate) fn replay(
     db: Db,
-    pid: PlanId,
-    wire: Arc<Wire>,
+    input: &RunInput,
     stats: Arc<RequestBodyStats>,
 ) -> Result<reqwest::Body> {
-    wire.validate()?;
     use futures_util::stream;
+    let replay = input.replay()?;
     let origin = Instant::now();
-    enum Frame {
-        Text(Bytes),
-        Media(usize),
-    }
-    let mut frames = Vec::new();
-    for (idx, s) in wire.segments.iter().enumerate() {
-        let bytes = Bytes::from_owner(Literal {
-            wire: wire.clone(),
-            idx,
-        });
-        let mut at = 0;
-        for insert in &s.insertions {
-            if insert.offset > at {
-                frames.push(Frame::Text(bytes.slice(at..insert.offset)));
-            }
-            frames.push(Frame::Media(insert.media));
-            at = insert.offset;
-        }
-        if at < bytes.len() {
-            frames.push(Frame::Text(bytes.slice(at..)));
-        }
-    }
+    let frames = replay.frames();
     let done = stats.clone();
     let frame_stream = stream::iter(frames)
         .then(move |f| {
             let db = db.clone();
-            let wire = wire.clone();
+            let replay = replay.clone();
             let stats = stats.clone();
             async move {
                 match f {
@@ -85,7 +57,7 @@ pub(crate) fn replay(
                         }),
                     )),
                     Frame::Media(idx) => {
-                        let blob = db.open_plan_media(pid, idx, wire).await?;
+                        let blob = replay.media(&db, idx).await?;
                         Ok(futures_util::future::Either::Right(
                             blob.encoded_chunks(db).inspect_ok(move |b| {
                                 stats

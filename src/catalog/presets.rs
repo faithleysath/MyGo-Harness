@@ -1,4 +1,4 @@
-use super::supports_modality;
+use super::state::supports_modality;
 use crate::{Error, Result};
 use axum::body::Bytes;
 use mygo_types::Protocol;

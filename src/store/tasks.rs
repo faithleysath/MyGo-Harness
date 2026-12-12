@@ -221,7 +221,7 @@ pub(crate) struct Call {
     pub call: String,
 }
 impl Call {
-    fn save(
+    pub(crate) fn save(
         &self,
         tx: &mut crate::store::DbTx<'_>,
         output: &Value,

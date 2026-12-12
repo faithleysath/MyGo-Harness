@@ -1,6 +1,6 @@
 use super::{
-    Provider,
     presets::{Directory, PresetModel},
+    state::{self, Provider},
 };
 use crate::{App, Error, Query, Result, id::ProviderId};
 use axum::{
@@ -337,7 +337,7 @@ async fn remote_models(State(app): State<App>, Path(id): Path<ProviderId>) -> Re
             "too many concurrent model list requests".into(),
         )
     })?;
-    let provider = app.db.call(move |s| Provider::load(&s.conn, id)).await?;
+    let provider = state::discovery_provider(&app.db, id).await?;
     let keys = tokio::time::timeout(TIMEOUT, list_remote(&app.client, &provider))
         .await
         .map_err(|_| upstream("provider model list", "request timed out"))??;
@@ -345,23 +345,7 @@ async fn remote_models(State(app): State<App>, Path(id): Path<ProviderId>) -> Re
         Ok((dir, warning)) => (Some(dir), warning),
         Err(error) => (None, Some(error.to_string())),
     };
-    let (keys, existing) = app
-        .db
-        .call(move |s| {
-            let mut stmt = s
-                .conn
-                .prepare_cached("SELECT model_key FROM llm_models WHERE provider_id=?")?;
-            let mut rows = stmt.query([id])?;
-            let mut existing = HashSet::new();
-            while let Some(row) = rows.next()? {
-                let key = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
-                if keys.contains(key) {
-                    existing.insert(key.to_owned());
-                }
-            }
-            Ok((keys, existing))
-        })
-        .await?;
+    let (keys, existing) = state::match_remote_models(&app.db, id, keys).await?;
     let bytes = tokio::task::spawn_blocking(move || {
         let metadata = directory
             .as_ref()

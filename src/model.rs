@@ -14,7 +14,6 @@ use output::Turn;
 
 mod replay;
 mod responses;
-pub(crate) mod validation;
 
 use crate::{
     App, Error, Result,
@@ -68,15 +67,6 @@ impl From<Error> for Failure {
 }
 fn fatal(msg: impl Into<String>) -> Failure {
     Failure::Fatal(Error::internal(msg))
-}
-impl From<mygo_model::Error> for Error {
-    fn from(err: mygo_model::Error) -> Self {
-        match err {
-            mygo_model::Error::BadInput(message) => Self::bad(message),
-            mygo_model::Error::Conflict(message) => Self::conflict(message),
-            mygo_model::Error::Internal(message) => Self::internal(message),
-        }
-    }
 }
 impl From<StreamError> for Failure {
     fn from(err: StreamError) -> Self {
@@ -180,12 +170,7 @@ impl App {
         out.report.cache_ttl = input.cache_ttl.clone();
         let call_origin = std::time::Instant::now();
         let body_stats = replay::RequestBodyStats::new();
-        let body = replay::replay(
-            self.db.clone(),
-            input.plan_id,
-            input.wire.clone(),
-            body_stats.clone(),
-        )?;
+        let body = replay::replay(self.db.clone(), &input, body_stats.clone())?;
         let build_ms = i64::try_from(call_origin.elapsed().as_millis()).unwrap_or(i64::MAX);
         let mut telemetry = CallTelemetry {
             protocol,

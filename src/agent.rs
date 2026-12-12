@@ -164,7 +164,7 @@ impl App {
         };
         let prepared = if selection.reviewed() {
             self.db.require_inactive_run(bid).await?;
-            Some(crate::plans::prepare(self, bid, &selection).await?)
+            Some(crate::plans::prepare(&self.db, bid, &selection).await?)
         } else {
             None
         };
@@ -188,7 +188,7 @@ impl App {
             .await;
         match (result, review_fingerprint) {
             (Err(err), Some(fp)) if crate::plans::is_drift(&err) => {
-                Err(crate::plans::drift_details(self, bid, &fp, err).await)
+                Err(crate::plans::drift_details(&self.db, bid, &fp, err).await)
             }
             (result, _) => result,
         }

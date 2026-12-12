@@ -27,6 +27,15 @@ impl Error {
             Some(ErrorKind::MembershipChanged),
         )
     }
+    pub(crate) fn is_conflict(&self) -> bool {
+        self.0 == StatusCode::CONFLICT
+    }
+    pub(crate) fn is_not_found(&self) -> bool {
+        self.0 == StatusCode::NOT_FOUND
+    }
+    pub(crate) fn is_forbidden(&self) -> bool {
+        self.0 == StatusCode::FORBIDDEN
+    }
     pub(crate) fn is_membership_changed(&self) -> bool {
         self.3 == Some(ErrorKind::MembershipChanged)
     }
@@ -66,6 +75,15 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl From<mygo_model::Error> for Error {
+    fn from(err: mygo_model::Error) -> Self {
+        match err {
+            mygo_model::Error::BadInput(message) => Self::bad(message),
+            mygo_model::Error::Conflict(message) => Self::conflict(message),
+            mygo_model::Error::Internal(message) => Self::internal(message),
+        }
+    }
+}
 impl From<mygo_trust::Error> for Error {
     fn from(err: mygo_trust::Error) -> Self {
         match err {

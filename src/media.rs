@@ -4,6 +4,7 @@ mod routes;
 mod stream;
 mod validation;
 use mygo_model::input::media_kind;
+pub(crate) use reader::MediaBlob;
 pub(crate) use routes::{download_source, routes, source_id, upload_pool_stats};
 use rusqlite::Connection;
 use serde_json::{Value, json};

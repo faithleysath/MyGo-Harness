@@ -1,7 +1,7 @@
 use super::{DeltaBatcher, Input, Output, Protocol, has_answer};
 use crate::{
     App, Error, Result,
-    id::{BranchId, RunId},
+    id::{BranchId, MessageId},
     tools,
 };
 use serde_json::{Value, json};
@@ -33,18 +33,7 @@ impl Turn<'_> {
             self.out.final_item = Some(item);
             self.out.final_output_index = Some(index);
         } else {
-            self.app
-                .accept(
-                    self.bid,
-                    self.input.call_id,
-                    self.input.provider_id,
-                    &self.input.model,
-                    item,
-                    self.out,
-                    self.hard,
-                    self.run_gen,
-                )
-                .await?;
+            self.accept(item).await?;
             self.app
                 .streams
                 .finish_item(self.bid, self.input.call_id, index);
@@ -53,48 +42,36 @@ impl Turn<'_> {
     }
 
     pub(super) async fn save_truncated_tool(&mut self, index: u32, item: Value) -> Result<()> {
-        self.app
-            .accept_truncated_tool(self.bid, self.input.call_id, item, self.out, self.run_gen)
-            .await?;
+        self.record_tool(item, true).await?;
         self.app
             .streams
             .finish_item(self.bid, self.input.call_id, index);
         Ok(())
     }
-}
 
-impl App {
-    async fn accept_truncated_tool(
-        &self,
-        bid: BranchId,
-        llm_call_id: RunId,
-        item: Value,
-        out: &mut Output,
-        run_gen: u64,
-    ) -> Result<()> {
-        out.current_head = self
+    async fn record_tool(&mut self, item: Value, truncated: bool) -> Result<Option<MessageId>> {
+        let created = self
+            .app
             .db
-            .settle_truncated_tool(bid, run_gen, llm_call_id, out.current_head, item)
+            .record_tool_call(
+                self.bid,
+                self.run_gen,
+                self.input.call_id,
+                self.out.current_head,
+                item,
+                truncated,
+            )
             .await?;
-        out.tools = true;
-        Ok(())
+        self.out.tools = true;
+        if let Some(id) = created {
+            self.out.current_head = Some(id);
+        }
+        Ok(created)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "SSE stream acceptor takes branch, call, parser state, cancellation, and timing handles explicitly"
-    )]
-    pub(super) async fn accept(
-        &self,
-        bid: BranchId,
-        llm_call_id: RunId,
-        provider_id: crate::id::ProviderId,
-        model_key: &str,
-        mut item: Value,
-        out: &mut Output,
-        hard: &CancellationToken,
-        run_gen: u64,
-    ) -> Result<()> {
+    async fn accept(&mut self, mut item: Value) -> Result<()> {
+        let bid = self.bid;
+        let llm_call_id = self.input.call_id;
         let kind = item["type"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -105,8 +82,11 @@ impl App {
         {
             obj.entry("protocol")
                 .or_insert_with(|| json!(Protocol::OpenaiResponses));
-            obj.insert("provider_id".into(), Value::String(provider_id.to_string()));
-            obj.insert("model_key".into(), Value::String(model_key.to_owned()));
+            obj.insert(
+                "provider_id".into(),
+                Value::String(self.input.provider_id.to_string()),
+            );
+            obj.insert("model_key".into(), Value::String(self.input.model.clone()));
         }
         if kind == "function_call" {
             let call = item["call_id"]
@@ -116,16 +96,10 @@ impl App {
                 .to_owned();
             let name = item["name"].as_str().unwrap_or_default().to_owned();
             let args = item["arguments"].as_str().unwrap_or_default().to_owned();
-            let id = self
-                .db
-                .record_tool_call(bid, run_gen, llm_call_id, out.current_head, item)
-                .await?;
-            out.tools = true;
-            let Some(id) = id else {
+            let Some(id) = self.record_tool(item, false).await? else {
                 return Ok(());
             };
-            out.current_head = Some(id);
-            if hard.is_cancelled() {
+            if self.hard.is_cancelled() {
                 return Ok(());
             }
             let parent = crate::delegation::current()?;
@@ -134,7 +108,7 @@ impl App {
                     branch_id: Some(bid),
                     run_id: Some(llm_call_id.to_string()),
                 },
-                &self.cluster.local.ceiling.allowed_provide,
+                &self.app.cluster.local.ceiling.allowed_provide,
                 None,
             )?;
             let call_ctx = crate::store::tasks::Call {
@@ -144,17 +118,18 @@ impl App {
                 delegation: std::sync::Arc::new(delegated),
             };
             if name == "codemode_wait" {
-                out.deferred_waits.push((call_ctx, args));
+                self.out.deferred_waits.push((call_ctx, args));
                 return Ok(());
             }
-            let app = self.clone();
-            let hard = hard.clone();
-            out.tasks
+            let app = self.app.clone();
+            let hard = self.hard.clone();
+            self.out
+                .tasks
                 .spawn(async move { tools::execute(app, call_ctx, &name, &args, hard).await });
             return Ok(());
         }
         let kind = if kind == "message" && item["role"] == "assistant" {
-            out.answer |= has_answer(&item);
+            self.out.answer |= has_answer(&item);
             "assistant_message"
         } else {
             if matches!(
@@ -171,9 +146,17 @@ impl App {
             kind.as_str()
         }
         .to_owned();
-        out.current_head = self
+        self.out.current_head = self
+            .app
             .db
-            .save_run_output(bid, run_gen, llm_call_id, out.current_head, kind, item)
+            .save_run_output(
+                bid,
+                self.run_gen,
+                llm_call_id,
+                self.out.current_head,
+                kind,
+                item,
+            )
             .await?;
         Ok(())
     }

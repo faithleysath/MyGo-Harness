@@ -8,7 +8,7 @@ use serde_json::Value;
 // The append/inbox validators already checked every row's payload and typed media sources.
 // Every unsupported modality degrades to text, so model switching only needs the text capability
 // and a proof that the selected prefix is still the one being validated.
-pub fn check_branch(conn: &Connection, bid: BranchId, modalities: &Value) -> Result<()> {
+pub(super) fn check_branch(conn: &Connection, bid: BranchId, modalities: &Value) -> Result<()> {
     if require(modalities, "text").is_ok() {
         return Ok(());
     }
@@ -26,7 +26,7 @@ pub fn check_branch(conn: &Connection, bid: BranchId, modalities: &Value) -> Res
     Ok(())
 }
 
-pub fn check_call_input(
+pub(crate) fn check_call_input(
     conn: &Connection,
     bid: BranchId,
     modalities: &Value,
