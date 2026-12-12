@@ -76,7 +76,7 @@ enum ExecReq {
     StartRun {
         branch_id: BranchId,
         target: String,
-        anchor: crate::agent::RunAnchor,
+        anchor: crate::store::RunAnchor,
         delegation: Box<crate::delegation::DelegationContext>,
     },
     PauseRun {

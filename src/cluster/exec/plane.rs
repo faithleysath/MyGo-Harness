@@ -670,10 +670,7 @@ impl ExecPlane {
                         return Err(Error::forbidden("multi-hop execution is forbidden"));
                     }
                     ctx.require_exec()?;
-                    let anchor = self
-                        .db
-                        .call(move |s| crate::agent::RunAnchor::read(&s.conn, bid))
-                        .await?;
+                    let anchor = self.db.run_anchor(bid).await?;
                     let req = ExecReq::StartRun {
                         branch_id: bid,
                         target: peer.node_id.clone(),

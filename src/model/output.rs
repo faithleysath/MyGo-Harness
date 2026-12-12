@@ -1,7 +1,7 @@
 use super::{DeltaBatcher, Input, Output, Protocol, TRUNCATED_TOOL_ERROR, has_answer};
 use crate::{
     App, Error, Result,
-    id::{BranchId, MessageId, RunId},
+    id::{BranchId, RunId},
     store, tools,
 };
 use rusqlite::OptionalExtension;
@@ -247,57 +247,10 @@ impl App {
             kind.as_str()
         }
         .to_owned();
-        let expected_head = out.current_head;
-        let (id, next_head) = self
+        out.current_head = self
             .db
-            .write_for_run(
-                bid,
-                run_gen,
-                move |conn| {
-                    let (id, next_head) =
-                        append_output(conn, bid, &kind, &item, llm_call_id, expected_head)?;
-                    Ok((id, next_head))
-                },
-                move |s, (id, next_head)| {
-                    s.item_saved(bid, id)?;
-                    Ok((id, next_head))
-                },
-            )
+            .save_run_output(bid, run_gen, llm_call_id, out.current_head, kind, item)
             .await?;
-        let _ = id;
-        out.current_head = next_head;
         Ok(())
     }
-}
-
-pub(crate) fn append_output(
-    tx: &mut crate::store::DbTx<'_>,
-    bid: BranchId,
-    kind: &str,
-    item: &serde_json::Value,
-    run: crate::id::RunId,
-    head: Option<MessageId>,
-) -> Result<(MessageId, Option<MessageId>)> {
-    if kind != "assistant_message" && kind != "assistant" {
-        return crate::store::add_context_item_at(tx, bid, kind, item, run, Some(head));
-    }
-    let mut batch = crate::resources::ReferenceBatch::new(64, 8 * 1024 * 1024);
-    if let Some(text) = item["content"].as_str() {
-        batch.scan(tx, text)?;
-    }
-    if let Some(parts) = item["content"].as_array() {
-        for text in parts.iter().filter_map(|part| part["text"].as_str()) {
-            batch.scan(tx, text)?;
-        }
-    }
-    let mut observed = Vec::new();
-    for id in batch.take_ids() {
-        match batch.render(tx, id) {
-            Ok((_, observation)) => observed.push(observation),
-            Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => (),
-            Err(e) => return Err(e),
-        }
-    }
-    let id = crate::graph::append_message(tx, bid, head, "assistant", item, &observed, Some(run))?;
-    Ok((id, Some(id)))
 }

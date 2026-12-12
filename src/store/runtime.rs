@@ -1,6 +1,15 @@
-use super::{BranchId, Control, HistoryId, MessageId, PendingWake};
+use super::{BranchId, HistoryId, MessageId, PendingWake};
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Default)]
+pub(crate) struct Control {
+    pub soft: CancellationToken,
+    pub hard: CancellationToken,
+    pub run_gen: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct RuntimeState {
     pub(super) pending_wakes: HashMap<BranchId, PendingWake>,
@@ -18,10 +27,10 @@ impl RuntimeState {
     pub(crate) fn run(&self, bid: BranchId) -> Option<&Control> {
         self.active.get(&bid)
     }
-    pub(crate) fn register_run(&mut self, bid: BranchId, control: Control) {
+    pub(super) fn register_run(&mut self, bid: BranchId, control: Control) {
         self.active.insert(bid, control);
     }
-    pub(crate) fn finish_run(&mut self, bid: BranchId, generation: u64) -> bool {
+    pub(super) fn finish_run(&mut self, bid: BranchId, generation: u64) -> bool {
         if let std::collections::hash_map::Entry::Occupied(entry) = self.active.entry(bid)
             && entry.get().run_gen == generation
         {
@@ -38,7 +47,7 @@ impl RuntimeState {
             control.hard.cancel();
         }
     }
-    pub(crate) fn wake_retry(&mut self, bid: BranchId, ticket: HistoryId) -> Option<bool> {
+    pub(super) fn wake_retry(&mut self, bid: BranchId, ticket: HistoryId) -> Option<bool> {
         self.pending_wakes
             .get_mut(&bid)
             .filter(|wake| wake.ticket == ticket)

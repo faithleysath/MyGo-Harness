@@ -169,7 +169,7 @@ pub(crate) fn begin_attempt(
     frozen: Frozen,
     ceiling: &LocalCapCeiling,
     principal: &str,
-) -> Result<(model::Input, Vec<MessageId>)> {
+) -> Result<(RunInput, Vec<MessageId>)> {
     let now = crate::utc::now_ms();
     let id = frozen.id;
     let doc = &frozen.doc;
@@ -252,7 +252,7 @@ pub(crate) async fn retry(
     bid: BranchId,
     pid: PlanId,
     generation: u64,
-) -> Result<model::Input> {
+) -> Result<RunInput> {
     let frozen = load(app, pid).await?;
     let ceiling = app.cluster.local.ceiling.clone();
     app.db
@@ -271,7 +271,7 @@ fn retry_with(
     d: &Document,
     principal: &str,
     ceiling: &LocalCapCeiling,
-) -> Result<model::Input> {
+) -> Result<RunInput> {
     let (previous, no, outcome, mut delegation, head): (RunId, i64, String, Value, Option<MessageId>) = tx.prepare_cached(
         "SELECT id,attempt_no,outcome,delegation_json,input_head_message_id FROM runs WHERE branch_id=? AND plan_id=? AND origin_node_id=? AND replica_writer='' ORDER BY attempt_no DESC LIMIT 1"
     )?.query_row((bid, pid, tx.node_id), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?.ok_or_else(|| Error::conflict("retry the frozen run on its original executor"))?;
@@ -325,7 +325,7 @@ fn open(
     no: i64,
     expected_head: Option<MessageId>,
     delegation: &Value,
-) -> Result<model::Input> {
+) -> Result<RunInput> {
     let now = crate::utc::now_ms();
     let (endpoint, model) = source::transport_fingerprints(tx, d.settings.model_id)?;
     if endpoint != d.settings.endpoint_fingerprint || model != d.settings.model_fingerprint {
@@ -347,7 +347,7 @@ fn open(
     tx.prepare_cached("INSERT INTO runs(id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot) VALUES(?,?,?,?,?,?,?,?,'running',?,?,?,?,?)")?.execute(params![run,bid,pid,delegation,no,end,head,tx.node_id,d.settings.model_id,d.settings.effort,d.settings.cache_ttl,now,pricing])?;
     crate::cluster::proofs::Proof::Run.sign(tx, run.as_str())?;
     tx.stage_graph();
-    Ok(model::Input {
+    Ok(RunInput {
         call_id: run,
         plan_id: pid,
         head,

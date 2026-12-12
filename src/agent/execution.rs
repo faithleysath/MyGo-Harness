@@ -1,41 +1,23 @@
-use super::{
-    Control, ensure_not_deleted, finalize_run_state, finish_fallback_report, pause_failed_run,
-    persist_step_state, publish_saved,
-};
-use crate::graph::loop_guard;
 use crate::{
-    App, Error, Result, calls,
+    App, Error, Result,
     id::{BranchId, MessageId},
     model::{self, Failure},
-    store,
+    store::{CallOutcome, CommitStep, Control, DeferredReport, RunInput, StartedRun, StepOutcome},
 };
 use serde_json::json;
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 
 impl App {
-    pub(super) async fn run(
-        self,
-        bid: BranchId,
-        control: Control,
-        first: Option<model::Input>,
-        principal: String,
-    ) {
+    pub(super) async fn run(self, run: StartedRun) {
+        let StartedRun {
+            bid,
+            control,
+            first,
+            principal,
+        } = run;
         let outcome = self.run_loop(bid, &control, first, &principal).await;
         if let Err(problem) = outcome {
-            let settled = self
-                .db
-                .call(move |s| {
-                    if !s.runtime.finish_run(bid, control.run_gen) {
-                        return Ok(());
-                    }
-                    let result = pause_failed_run(s, bid, &control, problem);
-                    s.refresh_local_presence(bid);
-                    result
-                })
-                .await;
+            let settled = self.db.fail_run(bid, control, problem).await;
             if let Err(err) = settled {
                 tracing::error!(%bid, error = %err, "cannot pause branch");
             }
@@ -46,7 +28,7 @@ impl App {
         &self,
         bid: BranchId,
         control: &Control,
-        mut first: Option<model::Input>,
+        mut first: Option<RunInput>,
         principal: &str,
     ) -> Result<()> {
         let mut retry = RetryState::default();
@@ -60,6 +42,7 @@ impl App {
             let step = self
                 .stream_step(bid, control, input, &retry.history)
                 .await?;
+            let final_output_index = step.final_output_index;
             let Some(commit) = retry
                 .finish_attempt(self, bid, control, attempt, step)
                 .await?
@@ -67,7 +50,12 @@ impl App {
                 continue;
             };
             retry = RetryState::default();
-            if self.commit_step(bid, control, call_id, commit).await? {
+            let outcome = self.db.commit_step(bid, control, commit).await?;
+            if let Some(idx) = final_output_index {
+                self.streams.finish_item(bid, call_id, idx);
+            }
+            self.streams.clear_call(bid, call_id, true);
+            if matches!(outcome, StepOutcome::Stopped) {
                 break;
             }
         }
@@ -78,10 +66,10 @@ impl App {
         &self,
         bid: BranchId,
         control: &Control,
-        first: Option<model::Input>,
+        first: Option<RunInput>,
         retry_plan: Option<crate::id::PlanId>,
         principal: &str,
-    ) -> Result<Option<model::Input>> {
+    ) -> Result<Option<RunInput>> {
         let run_gen = control.run_gen;
         let input = if let Some(input) = first {
             input
@@ -91,33 +79,7 @@ impl App {
             }
             crate::plans::retry(self, bid, pid, run_gen).await?
         } else {
-            let soft = control.soft.clone();
-            let needed = self
-                .db
-                .write_for_run(
-                    bid,
-                    run_gen,
-                    move |tx| {
-                        if soft.is_cancelled() {
-                            return Err(Error::conflict("paused"));
-                        }
-                        ensure_not_deleted(tx, bid)?;
-                        if store::needs_model(tx, bid)? || store::has_pending(tx, bid, tx.ceiling)?
-                        {
-                            return Ok(None);
-                        }
-                        let now = crate::utc::now_ms();
-                        tx.set_branch_durable_status(bid, "idle", "", now)?;
-                        Ok(Some(now))
-                    },
-                    move |s, done| {
-                        if let Some(now) = done {
-                            finalize_run_state(s, bid, run_gen, "idle", now)?;
-                        }
-                        Ok(done.is_none())
-                    },
-                )
-                .await?;
+            let needed = self.db.needs_run_input(bid, control).await?;
             if !needed {
                 return Ok(None);
             }
@@ -129,26 +91,10 @@ impl App {
             let mut round = 0;
             loop {
                 let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=crate::plans::prepare(self,bid,&direct)=>res};
-                let ceiling = self.cluster.local.ceiling.clone();
-                let who = principal.to_owned();
-                let soft = control.soft.clone();
                 let started = match frozen {
                     Ok(frozen) => {
                         self.db
-                            .write_for_run(
-                                bid,
-                                run_gen,
-                                move |tx| {
-                                    if soft.is_cancelled() {
-                                        return Err(Error::conflict("paused"));
-                                    }
-                                    crate::plans::begin_attempt(tx, bid, frozen, &ceiling, &who)
-                                },
-                                move |s, (input, saved)| {
-                                    publish_saved(s, bid, saved);
-                                    Ok(input)
-                                },
-                            )
+                            .begin_run_attempt(bid, control, frozen, principal.to_owned())
                             .await
                     }
                     Err(e) => Err(e),
@@ -168,26 +114,14 @@ impl App {
         &self,
         bid: BranchId,
         control: &Control,
-        input: model::Input,
+        input: RunInput,
         prior_retries: &[mygo_model::RetryRecord],
     ) -> Result<StreamStep> {
         let run_gen = control.run_gen;
         let call_id = input.call_id;
         let input_head = input.head;
         let plan_id = input.plan_id;
-        let ceiling = self.cluster.local.ceiling.clone();
-        let context = self
-            .db
-            .call(move |s| {
-                crate::cluster::proofs::authority(
-                    &s.conn,
-                    crate::cluster::proofs::Proof::Run,
-                    call_id.as_str(),
-                    &ceiling,
-                )
-                .map(|(ctx, _)| ctx)
-            })
-            .await?;
+        let context = self.db.run_authority(call_id).await?;
         context.require_exec()?;
         crate::delegation::restrict_worker(context)?;
         let attempt_started = std::time::Instant::now();
@@ -218,49 +152,27 @@ impl App {
         report.attach_retries(prior_retries);
         // The buffered terminal reply and its billing record can commit together.
         let final_report = if streamed.is_ok() && output.final_item.is_some() {
-            Some(Arc::new(Mutex::new(report)))
+            Some(DeferredReport::new(report))
         } else {
-            let (status, reason): (&str, Option<String>) = match &streamed {
-                Ok(()) => ("ok", None),
-                Err(Failure::Cancelled) => ("cancelled", Some("request cancelled locally".into())),
-                Err(Failure::Transient { message, .. }) => (
-                    "error",
-                    Some(mygo_base::truncate_utf8(
-                        message,
-                        calls::MAX_STORED_ERROR_SUMMARY_BYTES,
-                    )),
-                ),
-                Err(Failure::Fatal(err)) => (
-                    "error",
-                    Some(mygo_base::truncate_utf8(
-                        &err.1,
-                        calls::MAX_STORED_ERROR_SUMMARY_BYTES,
-                    )),
-                ),
+            let outcome = match &streamed {
+                Ok(()) => CallOutcome::Ok,
+                Err(Failure::Cancelled) => CallOutcome::Cancelled,
+                Err(Failure::Transient { message, .. }) => CallOutcome::Error(message),
+                Err(Failure::Fatal(err)) => CallOutcome::Error(&err.1),
             };
             self.db
-                .call(move |s| {
-                    s.transaction(|tx| {
-                        calls::finish(
-                            &mut report,
-                            tx,
-                            call_id,
-                            status,
-                            reason.as_deref(),
-                            finished_at,
-                        )
-                    })
-                })
+                .finish_call(call_id, report, outcome, finished_at)
                 .await?;
             None
         };
-        let fallback_report = final_report.clone();
         // Tool writes outlive a transient upstream disconnect. Publish only once all finish.
         while let Some(result) = output.tasks.join_next().await {
             if let Err(err) = result.unwrap_or_else(|e| Err(Error::internal(e.to_string()))) {
                 self.streams.clear_call(bid, call_id, true);
                 output.tasks.shutdown().await;
-                finish_fallback_report(&self.db, fallback_report, call_id, finished_at).await;
+                self.db
+                    .finish_fallback_report(final_report, call_id, finished_at)
+                    .await;
                 return Err(err);
             }
         }
@@ -272,29 +184,7 @@ impl App {
         // A call may have reached the store just as the stream was cancelled, before spawn.
         if interrupted || (output.tools && streamed.is_err()) {
             self.db
-                .call(move |s| {
-                    if s.runtime.run(bid).is_none_or(|run| run.run_gen != run_gen) {
-                        return Ok(());
-                    }
-                    let missing = s.transaction(|tx| {
-                        if tx
-                            .prepare_cached("SELECT deleted FROM branches WHERE id=?")?
-                            .query_row([bid], |r| r.get::<_, bool>(0))?
-                        {
-                            return Ok(Vec::new());
-                        }
-                        let (missing, _) = store::publish_tools(
-                            tx,
-                            bid,
-                            interrupted,
-                            Some(call_id),
-                            Some(step_head),
-                        )?;
-                        Ok(missing)
-                    })?;
-                    publish_saved(s, bid, missing);
-                    Ok(())
-                })
+                .recover_step_tools(bid, run_gen, call_id, step_head, interrupted)
                 .await?;
         }
         if interrupted {
@@ -306,137 +196,16 @@ impl App {
             input_head,
             elapsed_ms: attempt_elapsed_ms,
             http_status: last_http_status,
-            commit: StepCommit {
-                output,
+            final_output_index: output.final_output_index,
+            commit: CommitStep {
+                call_id,
+                current_head: step_head,
+                tools: output.tools,
+                final_item: output.final_item,
                 final_report,
                 finished_at,
             },
         })
-    }
-    async fn commit_step(
-        &self,
-        bid: BranchId,
-        control: &Control,
-        call_id: crate::id::RunId,
-        commit: StepCommit,
-    ) -> Result<bool> {
-        let run_gen = control.run_gen;
-        let StepCommit {
-            output,
-            final_report,
-            finished_at,
-        } = commit;
-        let fallback_report = final_report.clone();
-        let mut step_head = output.current_head;
-        let tools = output.tools;
-        let final_output_index = output.final_output_index;
-        let soft = control.soft.clone();
-        let stopped = match self
-                .db
-                .write_for_run(
-                    bid,
-                    run_gen,
-                    move |conn| {
-                        ensure_not_deleted(conn, bid)?;
-                        let mut saved=Vec::new();
-                        if tools {
-                            let current=crate::graph::single_head(conn,bid)?;
-                            if current!=step_head && let Some(head)=current && conn.prepare_cached("SELECT 1 FROM messages WHERE id=? AND send_to_llm=0")?.exists([head])?{step_head=current;}
-                            let (results, next_head) = store::publish_tools(
-                                conn,
-                                bid,
-                                false,
-                                Some(call_id),
-                                Some(step_head),
-                            )?;
-                            saved.extend(results);
-                            step_head = next_head;
-                        }
-                        if let Some(report) = final_report {
-                            calls::finish(&mut report.lock().unwrap(), conn, call_id, "ok", None, finished_at)?;
-                        }
-                        if let Some(item) = output.final_item {
-                            let (id, next_head) = model::append_output(
-                                conn,
-                                bid,
-                                "assistant_message",
-                                &item,
-                                call_id,
-                                step_head,
-                            )?;
-
-                            step_head = next_head;
-                            saved.push(id);
-                        }
-                        let has_pending = store::has_pending(conn, bid, conn.ceiling)?;
-                        let loop_guard_reason = if tools && !soft.is_cancelled() {
-                            let streak = loop_guard::recent_tool_streak(conn, bid)?;
-                            let count = streak.repeat.max(streak.error);
-                            if count >= loop_guard::LOOP_STOP_THRESHOLD {
-                                let kind = match (
-                                    streak.repeat >= loop_guard::LOOP_STOP_THRESHOLD,
-                                    streak.error >= loop_guard::LOOP_STOP_THRESHOLD,
-                                ) {
-                                    (true, true) => "repeated and failing",
-                                    (false, true) => "failing",
-                                    (true, false) => "repeated",
-                                    (false, false) => unreachable!(),
-                                };
-                                Some(format!(
-                                    "anti-loop guard: {count} consecutive {kind} tool steps; review the trace and resume when ready"
-                                ))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        let state = if soft.is_cancelled() || loop_guard_reason.is_some() {
-                            "paused"
-                        } else if tools || has_pending {
-                            "running"
-                        } else {
-                            "idle"
-                        };
-                        if !tools
-                            && state != "running"
-                            && let Some(h) = step_head
-                        {
-                            store::mark_settled(conn, bid, h)?;
-                        }
-                        let now = persist_step_state(
-                            conn,
-                            bid,
-                            state,
-                            loop_guard_reason.as_deref().unwrap_or(""),
-                        )?;
-                        Ok((saved, state, now))
-                    },
-                    move |s, (saved, state, now)| {
-                        publish_saved(s,bid,saved);
-                        let stopped = state != "running";
-                        if stopped {
-                            finalize_run_state(s, bid, run_gen, state, now)?;
-                        } else {
-                            s.publish_global("graph.changed", json!({"branch_id": bid}));
-                        }
-                        Ok(stopped)
-                    },
-                )
-                .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    finish_fallback_report(&self.db, fallback_report, call_id, finished_at).await;
-                    return Err(err);
-                }
-            };
-        if let Some(idx) = final_output_index {
-            self.streams.finish_item(bid, call_id, idx);
-        }
-        self.streams.clear_call(bid, call_id, true);
-
-        Ok(stopped)
     }
 }
 
@@ -446,18 +215,14 @@ struct RetryState {
     history: Vec<mygo_model::RetryRecord>,
     plan: Option<crate::id::PlanId>,
 }
-struct StepCommit {
-    output: model::Output,
-    final_report: Option<Arc<Mutex<mygo_model::Report>>>,
-    finished_at: i64,
-}
 struct StreamStep {
     result: std::result::Result<(), Failure>,
     plan_id: crate::id::PlanId,
     input_head: Option<MessageId>,
     elapsed_ms: i64,
     http_status: Option<u16>,
-    commit: StepCommit,
+    final_output_index: Option<u32>,
+    commit: CommitStep,
 }
 impl RetryState {
     async fn finish_attempt(
@@ -467,8 +232,8 @@ impl RetryState {
         control: &Control,
         attempt: u64,
         step: StreamStep,
-    ) -> Result<Option<StepCommit>> {
-        let output = &step.commit.output;
+    ) -> Result<Option<CommitStep>> {
+        let output = &step.commit;
         match step.result {
             Err(Failure::Transient {
                 message: reason,

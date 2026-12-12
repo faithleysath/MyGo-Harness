@@ -7,8 +7,7 @@ use crate::{
     cluster::gov::LocalCapCeiling,
     graph::Observation,
     id::{BranchId, InboxId, MessageId, ModelId, PlanId, ProviderId, RunId},
-    model,
-    store::DbTx,
+    store::{DbTx, RunInput},
 };
 use axum::{
     Router,

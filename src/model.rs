@@ -9,8 +9,8 @@ use retry::{HEADER_WAIT, UPLOAD_IDLE, read_error_detail, send_error};
 mod telemetry;
 use telemetry::{CallTelemetry, StreamTiming, extract_upstream_headers, http_version_str};
 mod output;
+use crate::store::RunInput as Input;
 use output::Turn;
-pub(crate) use output::append_output;
 
 mod replay;
 mod responses;
@@ -41,19 +41,6 @@ use tokio_util::{bytes::Bytes, codec::FramedRead, io::StreamReader, sync::Cancel
 
 const IDLE: Duration = Duration::from_secs(60);
 
-pub struct Input {
-    pub protocol: Protocol,
-    pub provider_id: crate::id::ProviderId,
-    pub call_id: RunId,
-    pub plan_id: crate::id::PlanId,
-    pub model: String,
-    pub base_url: String,
-    pub api_key: Option<String>,
-    pub cache_ttl: Option<String>,
-    pub head: Option<MessageId>,
-    pub wire: Arc<mygo_model::wire::Wire>,
-    pub prefix_bytes: usize,
-}
 #[derive(Default)]
 pub struct Output {
     pub report: Report,

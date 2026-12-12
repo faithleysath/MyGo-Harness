@@ -1,6 +1,10 @@
+mod start;
+pub(crate) use start::{RunAnchor, RunInput, StartRun, StartedRun};
 mod signals;
 use signals::CommitSignals;
 mod counts;
+mod execution;
+pub(crate) use execution::{CallOutcome, CommitStep, DeferredReport, StepOutcome};
 mod history;
 mod inbox;
 mod sentinel;
@@ -34,7 +38,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     Error, Result,
-    agent::Control,
     cluster::{
         ClusterSignal,
         crypto::MlDsaKeyPair,
@@ -296,6 +299,7 @@ pub struct PendingWake {
 }
 
 mod runtime;
+pub(crate) use runtime::Control;
 use runtime::RuntimeState;
 
 pub struct Store {
@@ -557,17 +561,6 @@ impl Db {
             publish,
         )
         .await
-    }
-
-    pub async fn start_write<T: 'static, R: Send + 'static>(
-        &self,
-        bid: BranchId,
-        ticket: Option<HistoryId>,
-        apply: impl FnOnce(&mut DbTx<'_>, bool) -> Result<T> + Send + 'static,
-        publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
-    ) -> Result<R> {
-        self.grouped_write(Some((bid, ticket)), None, apply, publish)
-            .await
     }
 
     async fn grouped_write<T: 'static, R: Send + 'static>(
