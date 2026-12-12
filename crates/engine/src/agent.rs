@@ -36,11 +36,14 @@ impl Engine {
         if selection.plan_id.is_some() && selection.preview_fingerprint.is_some() {
             return Err(Error::bad("specify plan_id or preview_fingerprint"));
         }
-        if selection.reviewed()
-            && let Some(target) = &node
-        {
-            self.db().require_review_target(target.clone()).await?;
-        }
+        let node = match node {
+            Some(target) if selection.reviewed() => {
+                self.db().require_review_target(target).await?;
+                // Pin the local route. The name may change hands before coordination.
+                None
+            }
+            other => other,
+        };
         self.launch(bid, node, principal, selection, None).await
     }
     pub async fn start_remote(
@@ -133,6 +136,11 @@ impl Start<'_> {
         self.ticket.is_some()
     }
     pub async fn outbound(&self) -> Result<DelegationContext> {
+        if self.selection.reviewed() {
+            return Err(Error::conflict(
+                "reviewed plan must be sent on its originating node",
+            ));
+        }
         let ctx = self.engine.capabilities().checked_current().await?;
         if ctx.is_remote() {
             return Err(Error::forbidden("multi-hop execution is forbidden"));
