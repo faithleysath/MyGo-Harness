@@ -328,18 +328,16 @@ pub(super) fn task_superseded(conn: &Connection, reset_gen: u64, task: &Task) ->
 }
 
 fn tick(s: &mut Store, dispatch: &WakeDispatch, id: MessageId) -> Result<Option<Instant>> {
-    let bid = s.runtime.tasks[&id].origin.bid;
-    let cur_gen = s.reset_gen(bid);
-    if task_superseded(&s.conn, cur_gen, &s.runtime.tasks[&id])? {
+    let Some(task) = s.runtime.tasks.get(&id) else {
+        return Ok(None);
+    };
+    let bid = task.origin.bid;
+    if task_superseded(&s.conn, s.reset_gen(bid), task)? {
         s.runtime.tasks.get_mut(&id).unwrap().stop("superseded");
         return Ok(None);
     }
     let now = Instant::now();
-    if s.runtime.tasks[&id]
-        .kill
-        .as_ref()
-        .is_some_and(|k| now >= k.until)
-    {
+    if task.kill.as_ref().is_some_and(|k| now >= k.until) {
         let task = s.runtime.tasks.get_mut(&id).unwrap();
         let _ = task
             .kill
@@ -428,12 +426,11 @@ fn complete(
     id: MessageId,
     result: &Delivery,
 ) -> Result<()> {
-    let (bid, cur_gen) = {
-        let task = &s.runtime.tasks[&id];
-        (task.origin.bid, s.reset_gen(task.origin.bid))
+    let Some(task) = s.runtime.tasks.get(&id) else {
+        return Ok(());
     };
-    let superseded = task_superseded(&s.conn, cur_gen, &s.runtime.tasks[&id])?;
-    if superseded {
+    let bid = task.origin.bid;
+    if task_superseded(&s.conn, s.reset_gen(bid), task)? {
         let mut task = remove_task(s, id);
         s.refresh_local_presence(bid);
         notify_if_idle(s, bid);
@@ -447,7 +444,6 @@ fn complete(
         return Ok(());
     }
     let (kill_reply, saved) = {
-        let task = &s.runtime.tasks[&id];
         let origin = task.origin.clone();
         let background = task.background;
         let has_kill = task.kill.is_some();
