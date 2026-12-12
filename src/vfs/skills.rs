@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::Db;
-use axum::http::StatusCode;
+use ::http::StatusCode;
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 #[derive(Serialize)]

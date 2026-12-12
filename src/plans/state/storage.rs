@@ -137,7 +137,7 @@ pub(super) fn input_authority(
     if let Some(head) = base.head {
         let author = Proof::Message.verify(conn, head.as_str(), ceiling)?;
         if author != ctx.target_node_id {
-            ctx.intersect(&crate::delegation::remote(
+            ctx.intersect(&crate::store::delegation::remote(
                 conn,
                 &author,
                 &ctx.target_node_id,
@@ -154,7 +154,7 @@ pub(super) fn input_authority(
             ctx.intersect(&proofs::authority(conn, Proof::Run, id.as_str(), ceiling)?.0)?;
         }
     }
-    crate::delegation::refresh(&mut ctx, conn, ceiling)?;
+    crate::store::delegation::refresh(&mut ctx, conn, ceiling)?;
     ctx.require_exec()?;
     if !ctx.data_scopes.sessions_read || !ctx.data_scopes.sessions_write {
         return Err(Error::forbidden("execution requires workspace access"));
@@ -290,7 +290,7 @@ fn retry_with(
         )?
         .0,
     )?;
-    crate::delegation::refresh(&mut ctx, tx, ceiling)?;
+    crate::store::delegation::refresh(&mut ctx, tx, ceiling)?;
     ctx.require_exec()?;
     delegation["targets"] = json!(crate::cluster::proofs::targets(tx, &ctx, Some(tx.node_id))?);
     delegation["context"] = json!(ctx);

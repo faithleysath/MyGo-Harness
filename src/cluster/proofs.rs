@@ -1,8 +1,8 @@
 use super::{crypto, gov};
 use crate::{
     Error, Result,
-    delegation::{self, DelegationContext},
     store::DbTx,
+    store::delegation::{self, DelegationContext},
 };
 use mygo_trust::proofs::{
     self, Field, add_field, parse_delegation, sign_envelope, verify_envelope,

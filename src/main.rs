@@ -57,7 +57,6 @@ mod vfs;
 mod webui;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod webui_cli;
-use axum::http::StatusCode;
 use cli::{Cli, CliArgs, DaemonOptions};
 use daemon::App;
 use http::{ErrorBody, Json, Query, is_json_content_type};

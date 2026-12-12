@@ -23,7 +23,7 @@ use std::{
 
 // These are the iroh-base value types re-exported by iroh, including its exact
 // EndpointId parser. No endpoint, connection or transport is needed in storage.
-use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+use iroh_base::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 pub(crate) use ledger::ClusterSignal;
 pub(crate) use mygo_trust::crypto;
 use mygo_trust::identity::validate_admin_label;

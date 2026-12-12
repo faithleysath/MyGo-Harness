@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashSet};
 pub(crate) use validation::check_call_input;
 
-use reqwest::Url;
+use url::Url;
 type Document = Map<String, Value>;
 
 fn document<T: DeserializeOwned + Serialize>(old: Option<&T>, fields: Document) -> Result<T> {

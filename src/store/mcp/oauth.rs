@@ -5,7 +5,6 @@ use crate::{Error, Result, id::McpServerId, store::Db};
 pub(crate) use account::{Account, Authorization, needs_refresh};
 pub(crate) use coord::{Precheck, ReconciledOAuth, RefreshCoordination, RefreshPlan};
 pub(crate) use login::{Grant, LoginStart, PendingLogin, Status};
-use reqwest::Url;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -17,6 +16,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub(crate) struct AuthorizationMetadata {

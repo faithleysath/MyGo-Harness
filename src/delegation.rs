@@ -1,6 +1,5 @@
 pub(crate) use crate::store::delegation::{
-    ActorKind, DelegationContext, OriginPrincipal, check_origins, current, inherit, refresh,
-    remote, restrict_worker, scope,
+    ActorKind, DelegationContext, OriginPrincipal, current, inherit, restrict_worker, scope,
 };
 use crate::{App, Error, Result};
 use axum::{extract::Request, middleware::Next};

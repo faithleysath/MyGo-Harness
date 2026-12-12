@@ -1,7 +1,7 @@
 use crate::principal::{BlobOwnerKind, BlobScope};
 use std::collections::HashSet;
 
-use axum::body::Bytes;
+use bytes::Bytes;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

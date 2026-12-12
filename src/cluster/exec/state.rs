@@ -6,8 +6,8 @@ use crate::{
         identity::{PeerInfo, ResolvedNode, get_peer, resolve_node_target},
         ledger::{branch_complete, probe_heads},
     },
-    delegation::{self, DelegationContext},
     id::{BranchId, MessageId},
+    store::delegation::{self, DelegationContext},
     store::{BranchStatus, Db, branch},
 };
 use rusqlite::OptionalExtension;

@@ -1,8 +1,8 @@
 use crate::{
     Error, Result,
     cluster::gov::CapPrimitive,
-    delegation::{self, DelegationContext},
     store::Db,
+    store::delegation::{self, DelegationContext},
 };
 
 impl Db {

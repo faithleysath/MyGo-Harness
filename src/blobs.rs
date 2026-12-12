@@ -1,6 +1,6 @@
 use crate::principal::{BlobOwnerKind, BlobScope};
-use axum::body::Bytes;
-use axum::http::StatusCode;
+use ::http::StatusCode;
+use bytes::Bytes;
 use rusqlite::{Connection, OptionalExtension, blob::ZeroBlob, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};

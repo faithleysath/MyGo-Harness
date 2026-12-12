@@ -34,6 +34,7 @@ fips205 = { version = "0.5", default-features = false, features = ["slh-dsa-sha2
 form_urlencoded = "1.2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", features = ["std"] }
+http = "1.5.0"
 iroh = { version = "1.5.0", default-features = false, features = ["tls-aws-lc-rs", "unstable-custom-transports"] }
 iroh-base = { version = "1.5.0", default-features = false }
 mime = "0.3.18"
@@ -84,10 +85,13 @@ mygo-sandbox.workspace = true
 aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
+bytes.workspace = true
 blake3.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+http.workspace = true
+iroh-base = { workspace = true, features = ["key"] }
 iroh = { workspace = true, features = ["unstable-net-report", "metrics"] }
 mime.workspace = true
 postcard.workspace = true
@@ -102,6 +106,7 @@ tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "net",
 tokio-util = { workspace = true, features = ["io", "codec", "rt"] }
 tower.workspace = true
 tracing.workspace = true
+url.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]

@@ -10,7 +10,7 @@ use crate::{
     principal::task_media as media_principal,
     utc,
 };
-use axum::body::Bytes;
+use bytes::Bytes;
 pub(crate) use control::TaskLaunch;
 pub(super) use control::shutdown_tasks;
 use control::task_superseded;

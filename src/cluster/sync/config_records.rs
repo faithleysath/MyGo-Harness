@@ -30,7 +30,7 @@ impl ConfigRecord {
             Self::Provider(mut p) => {
                 // Moving an endpoint must never send the old destination's key to the new one.
                 p.api_key = None;
-                let url = reqwest::Url::parse(&p.base_url)
+                let url = url::Url::parse(&p.base_url)
                     .map_err(|_| Error::bad("invalid provider destination"))?;
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host().is_none()

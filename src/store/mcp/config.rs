@@ -1,14 +1,12 @@
 use super::oauth;
 use crate::{Error, Result, id::McpServerId, store::Db};
+use ::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use mygo_host::stdio;
-use reqwest::{
-    Url,
-    header::{HeaderName, HeaderValue},
-};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use url::Url;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -383,7 +381,7 @@ fn validate(c: &mut McpServerConfig) -> Result<()> {
             if let Some(oauth) = &c.oauth {
                 oauth.validate()?;
                 super::oauth::validate_endpoint(&url)?;
-                if headers.contains_key(&reqwest::header::AUTHORIZATION) {
+                if headers.contains_key(&AUTHORIZATION) {
                     return Err(Error::bad(
                         "OAuth and an Authorization header cannot be combined",
                     ));

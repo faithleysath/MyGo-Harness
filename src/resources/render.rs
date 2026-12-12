@@ -237,7 +237,7 @@ fn byte_source(
 ) -> Result<(Option<ResolvedBlobRef>, ResourceDependency)> {
     let reference = match blobs::resolve_source(conn, &BlobSource::revision(id), LOCAL_PRINCIPAL) {
         Ok(reference) => Some(reference),
-        Err(error) if error.0 == axum::http::StatusCode::NOT_FOUND => None,
+        Err(error) if error.is_not_found() => None,
         Err(error) => return Err(error),
     };
     let local_present = if let Some(r) = &reference {
@@ -282,7 +282,7 @@ pub(crate) fn dependencies_changed(
                 fingerprint,
             } => match directory_members(conn, *target_id) {
                 Ok((_, _, current)) => current != *fingerprint,
-                Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => true,
+                Err(e) if e.is_not_found() => true,
                 Err(e) => return Err(e),
             },
             ResourceDependency::VfsPath {

@@ -4,6 +4,7 @@ use crate::{
     id::{BranchId, HistoryId, MessageId, RunId},
     plans::Frozen,
 };
+use ::http::StatusCode;
 use mygo_types::Protocol;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -146,10 +147,10 @@ impl Db {
                 tracing::error!(%bid, error=%e, "could not start branch for a pending event");
                 let can_sync_pause = !matches!(
                     e.0,
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE
-                        | axum::http::StatusCode::FORBIDDEN
-                        | axum::http::StatusCode::GATEWAY_TIMEOUT
-                        | axum::http::StatusCode::CONFLICT
+                    StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::GATEWAY_TIMEOUT
+                        | StatusCode::CONFLICT
                 );
                 if !s.runtime.closing
                     && branch(&s.conn, bid)?.status == BranchStatus::Idle

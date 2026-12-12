@@ -5,7 +5,7 @@ use crate::{
     principal::BlobOwnerKind,
     store::Db,
 };
-use axum::body::Bytes;
+use bytes::Bytes;
 use mygo_model::wire::{MediaRef, Wire};
 use rusqlite::Connection;
 use std::sync::Arc;

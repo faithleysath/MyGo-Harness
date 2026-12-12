@@ -454,17 +454,17 @@ fn pause_failed_run(s: &mut Store, bid: BranchId, control: &Control, problem: Er
         return Ok(());
     }
     let reason = if control.soft.is_cancelled() {
-        current.last_error
+        &current.last_error
     } else {
-        problem.1
+        &problem.1
     };
-    if problem.0 == axum::http::StatusCode::FORBIDDEN && !control.soft.is_cancelled() {
-        s.transaction(|tx| tx.set_branch_local_status(bid, "paused", &reason))?;
+    if problem.is_forbidden() && !control.soft.is_cancelled() {
+        s.transaction(|tx| tx.set_branch_local_status(bid, "paused", reason))?;
         s.refresh_local_presence(bid);
-        s.notify_status(bid, "paused", &reason, crate::utc::now_ms());
+        s.notify_status(bid, "paused", reason, crate::utc::now_ms());
         return Ok(());
     }
-    s.status(bid, "paused", &reason)
+    s.status(bid, "paused", reason)
 }
 
 fn append_output(
@@ -491,7 +491,7 @@ fn append_output(
     for id in batch.take_ids() {
         match batch.render(tx, id) {
             Ok((_, observation)) => observed.push(observation),
-            Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => (),
+            Err(e) if e.is_not_found() => (),
             Err(e) => return Err(e),
         }
     }

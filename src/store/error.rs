@@ -1,4 +1,4 @@
-use crate::StatusCode;
+use ::http::StatusCode;
 use std::fmt;
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
