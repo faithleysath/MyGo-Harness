@@ -1,8 +1,6 @@
 mod delegation;
 mod tasks;
-use crate::{
-    App, Error, ErrorBody, Json, Result, agent, dialogue, update::config::ReleaseSettings,
-};
+use crate::{App, Error, ErrorBody, Json, Result, agent, dialogue, store::ReleaseSettings};
 use axum::{
     Router,
     extract::{Request, State},
@@ -111,7 +109,7 @@ async fn get_release_settings(
     _: crate::delegation::DirectAdmin,
     State(app): State<App>,
 ) -> Result<Json<ReleaseSettings>> {
-    let settings = app.db.call(|s| Ok(ReleaseSettings::read(&s.conn)?)).await?;
+    let settings = app.db.release_settings().await?;
     Ok(Json(settings))
 }
 
@@ -125,15 +123,6 @@ async fn put_release_settings(
     }
     crate::update::config::release_sources(&settings.release_source)
         .map_err(|_| Error::bad("invalid release source"))?;
-    let settings = app
-        .db
-        .write(
-            move |tx| {
-                settings.write(tx)?;
-                Ok(settings)
-            },
-            |_, settings| Ok(settings),
-        )
-        .await?;
+    let settings = app.db.set_release_settings(settings).await?;
     Ok(Json(settings))
 }

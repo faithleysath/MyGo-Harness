@@ -5,6 +5,13 @@ pub(crate) use start::{RunAnchor, RunInput, StartRun, StartedRun};
 mod signals;
 use signals::CommitSignals;
 mod counts;
+pub(crate) mod delegation;
+mod error;
+pub(crate) use error::{Error, Result};
+mod maintenance;
+pub(crate) mod principal;
+mod system;
+pub(crate) use system::ReleaseSettings;
 mod execution;
 pub(crate) use execution::{CallOutcome, CommitStep, DeferredReport, StepOutcome};
 mod branches;
@@ -17,7 +24,7 @@ pub(crate) mod mcp;
 mod sentinel;
 pub(crate) mod tasks;
 mod tools;
-pub(crate) use counts::logical_counts;
+pub(crate) use counts::RuntimeSnapshot;
 mod workspace;
 
 pub(crate) use dialogue::{AppendInput, TurnInput, TurnReceipt};
@@ -47,7 +54,6 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    Error, Result,
     cluster::{
         ClusterSignal,
         crypto::MlDsaKeyPair,
@@ -537,9 +543,9 @@ impl Db {
         f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (send, recv) = oneshot::channel();
-        let delegation = crate::delegation::current().ok();
+        let delegation = delegation::current().ok();
         let cmd = Command::Call(Box::new(move |store| {
-            crate::delegation::sync_with(delegation, || {
+            delegation::sync_with(delegation, || {
                 send_erased_reply(
                     send,
                     f(store).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
@@ -584,12 +590,12 @@ impl Db {
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         let (send, recv) = oneshot::channel();
-        let delegation = crate::delegation::current().ok();
+        let delegation = delegation::current().ok();
         let cmd = Command::Write(Write {
             start_branch,
             expected_run_gen,
             apply: Box::new(move |tx, active| {
-                let result = crate::delegation::sync_with(delegation.clone(), || {
+                let result = delegation::sync_with(delegation.clone(), || {
                     tx.and_then(|tx| {
                         let before = tx.conn.total_changes();
                         let value = apply(tx, active)?;
@@ -603,9 +609,7 @@ impl Db {
                         let result = match committed {
                             Ok(()) => result
                                 .and_then(|value| {
-                                    crate::delegation::sync_with(delegation, || {
-                                        publish(store, value)
-                                    })
+                                    delegation::sync_with(delegation, || publish(store, value))
                                 })
                                 .map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
                             Err(error) => Err(error.clone()),
@@ -809,10 +813,7 @@ impl Store {
         let mut batch_staged = CommitSignals::default();
         let committed = (|| -> Result<()> {
             if starting && self.runtime.closing {
-                return Err(Error::new(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "shutting down".into(),
-                ));
+                return Err(Error::unavailable("shutting down"));
             }
             let active_map = &self.runtime.active;
             let local_node_id = self.local_node_id.as_str();

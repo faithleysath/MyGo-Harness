@@ -14,7 +14,7 @@ use crate::{
     codemode,
     events::HubStats,
     media,
-    store::{self},
+    store::RuntimeSnapshot,
 };
 
 static STARTED_AT_MS: OnceLock<i64> = OnceLock::new();
@@ -171,10 +171,6 @@ fn sqlite_file_sizes(db_path: &Path) -> (u64, u64, u64) {
     (db_bytes, wal_bytes, shm_bytes)
 }
 
-fn pragma_val<T: rusqlite::types::FromSql>(conn: &rusqlite::Connection, sql: &str) -> Result<T> {
-    Ok(conn.prepare_cached(sql)?.query_row([], |r| r.get(0))?)
-}
-
 async fn runtime_snapshot(State(app): State<App>) -> Result<Json<Value>> {
     let mode = app.system.mode().await;
     let started_at = started_at_ms();
@@ -200,54 +196,46 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<Value>> {
     let inbound_exec_used = app.cluster.net.exec_inbound_used();
     let remote_relays = app.cluster.net.remote_sse_used();
 
-    let (node_id, drift_ms, storage_json, active_branches, cm_stats, mcp_json) = app
-        .db
-        .call(move |s| {
-            let page_size: i64 = pragma_val(&s.conn, "PRAGMA page_size")?;
-            let page_count: i64 = pragma_val(&s.conn, "PRAGMA page_count")?;
-            let freelist_count: i64 = pragma_val(&s.conn, "PRAGMA freelist_count")?;
-            let user_version: i64 = pragma_val(&s.conn, "PRAGMA user_version")?;
-            let journal_mode: String = pragma_val(&s.conn, "PRAGMA journal_mode")?;
-            let counts = store::logical_counts(s)?;
-            let active_clients = s.runtime.mcp.active_clients(&s.conn)?;
-            let cm = s.task_pool_stats();
-            let storage = json!({
-                "db_bytes": db_bytes,
-                "wal_bytes": wal_bytes,
-                "shm_bytes": shm_bytes,
-                "wal_ratio": wal_ratio,
-                "page_size": page_size,
-                "page_count": page_count,
-                "freelist_count": freelist_count,
-                "user_version": user_version,
-                "journal_mode": journal_mode,
-                "rows": {
-                    "branches": counts.branches,
-                    "messages": counts.messages,
-                    "inbox": counts.inbox,
-                    "input_plans": counts.plans,
-                    "runs": counts.runs,
-                    "blobs": counts.blobs,
-                },
-                "blob_bytes": counts.blob_bytes,
-                "missing_blobs": counts.missing_blobs,
-                "writer": writer,
-            });
-            let mcp = json!({
-                "configured": counts.mcp_configured,
-                "enabled": counts.mcp_enabled,
-                "active_clients": active_clients,
-            });
-            Ok((
-                s.local_node_id.clone(),
-                s.hlc_drift_ms(),
-                storage,
-                s.runtime.active_branches().len(),
-                cm,
-                mcp,
-            ))
-        })
-        .await?;
+    let RuntimeSnapshot {
+        node_id,
+        drift_ms,
+        active_branches,
+        page_size,
+        page_count,
+        freelist_count,
+        user_version,
+        journal_mode,
+        counts,
+        active_clients,
+        task_pool: cm_stats,
+    } = app.db.runtime_snapshot().await?;
+    let storage_json = json!({
+        "db_bytes": db_bytes,
+        "wal_bytes": wal_bytes,
+        "shm_bytes": shm_bytes,
+        "wal_ratio": wal_ratio,
+        "page_size": page_size,
+        "page_count": page_count,
+        "freelist_count": freelist_count,
+        "user_version": user_version,
+        "journal_mode": journal_mode,
+        "rows": {
+            "branches": counts.branches,
+            "messages": counts.messages,
+            "inbox": counts.inbox,
+            "input_plans": counts.plans,
+            "runs": counts.runs,
+            "blobs": counts.blobs,
+        },
+        "blob_bytes": counts.blob_bytes,
+        "missing_blobs": counts.missing_blobs,
+        "writer": writer,
+    });
+    let mcp_json = json!({
+        "configured": counts.mcp_configured,
+        "enabled": counts.mcp_enabled,
+        "active_clients": active_clients,
+    });
 
     let mut process = json!({
         "pid": std::process::id(),

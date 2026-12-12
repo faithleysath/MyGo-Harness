@@ -1,40 +1,6 @@
+pub(crate) use crate::store::ReleaseSettings;
 use reqwest::Url;
-use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
 use std::{io, net::IpAddr};
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReleaseSettings {
-    pub release_channel: String,
-    pub release_source: String,
-}
-
-impl ReleaseSettings {
-    pub fn write(&self, tx: &mut crate::store::DbTx<'_>) -> rusqlite::Result<()> {
-        let changed = tx.execute(
-            "UPDATE local_node SET release_channel=?, release_source=? WHERE id=1",
-            (&self.release_channel, &self.release_source),
-        )?;
-        if changed == 0 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(())
-    }
-
-    pub fn read(conn: &Connection) -> rusqlite::Result<Self> {
-        conn.query_row(
-            "SELECT release_channel, release_source FROM local_node WHERE id=1",
-            [],
-            |row| {
-                Ok(Self {
-                    release_channel: row.get(0)?,
-                    release_source: row.get(1)?,
-                })
-            },
-        )
-    }
-}
 
 fn repository(value: &str) -> bool {
     value.split_once('/').is_some_and(|(owner, repo)| {

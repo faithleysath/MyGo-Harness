@@ -14,7 +14,7 @@ pub(crate) struct LogicalCounts {
     pub(crate) mcp_enabled: i64,
 }
 
-pub(crate) fn logical_counts(s: &mut Store) -> Result<LogicalCounts> {
+fn logical_counts(s: &mut Store) -> Result<LogicalCounts> {
     let changes = s.conn.total_changes();
     let version = s
         .conn
@@ -58,4 +58,43 @@ pub(crate) fn logical_counts(s: &mut Store) -> Result<LogicalCounts> {
         })?;
     s.runtime_counts = committed.then_some((changes, version, counts));
     Ok(counts)
+}
+
+pub(crate) struct RuntimeSnapshot {
+    pub(crate) node_id: String,
+    pub(crate) drift_ms: i64,
+    pub(crate) active_branches: usize,
+    pub(crate) page_size: i64,
+    pub(crate) page_count: i64,
+    pub(crate) freelist_count: i64,
+    pub(crate) user_version: i64,
+    pub(crate) journal_mode: String,
+    pub(crate) counts: LogicalCounts,
+    pub(crate) active_clients: Vec<super::mcp::ActiveMcpClientView>,
+    pub(crate) task_pool: (usize, usize, usize, usize),
+}
+
+fn pragma_val<T: rusqlite::types::FromSql>(conn: &rusqlite::Connection, sql: &str) -> Result<T> {
+    Ok(conn.prepare_cached(sql)?.query_row([], |r| r.get(0))?)
+}
+
+impl super::Db {
+    pub(crate) async fn runtime_snapshot(&self) -> Result<RuntimeSnapshot> {
+        self.call(|s| {
+            Ok(RuntimeSnapshot {
+                page_size: pragma_val(&s.conn, "PRAGMA page_size")?,
+                page_count: pragma_val(&s.conn, "PRAGMA page_count")?,
+                freelist_count: pragma_val(&s.conn, "PRAGMA freelist_count")?,
+                user_version: pragma_val(&s.conn, "PRAGMA user_version")?,
+                journal_mode: pragma_val(&s.conn, "PRAGMA journal_mode")?,
+                counts: logical_counts(s)?,
+                active_clients: s.runtime.mcp.active_clients(&s.conn)?,
+                task_pool: s.task_pool_stats(),
+                node_id: s.local_node_id.clone(),
+                drift_ms: s.hlc_drift_ms(),
+                active_branches: s.runtime.active_branches().len(),
+            })
+        })
+        .await
+    }
 }

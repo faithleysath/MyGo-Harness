@@ -84,12 +84,6 @@ fn origins_of(conn: &Connection, ids: &[MessageId]) -> Result<HashSet<MessageId>
     Ok(set)
 }
 
-impl From<mygo_tools::PairError> for Error {
-    fn from(error: mygo_tools::PairError) -> Self {
-        Self::conflict(error.to_string())
-    }
-}
-
 pub(super) fn check_tool_pairs(conn: &Connection, ids: &[MessageId]) -> Result<()> {
     let mut pairs = ToolPairs::<String>::default();
     let mut stmt = conn.prepare_cached("SELECT CASE WHEN kind='merge_import' THEN json_extract(payload_json,'$.kind') ELSE kind END,

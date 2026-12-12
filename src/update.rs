@@ -7,8 +7,6 @@ use crate::{Cli, install::Scope, service};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use config::{ReleaseSettings, release_sources};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use rusqlite::{Connection, OpenFlags};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::{
@@ -98,23 +96,6 @@ fn override_value(cli: Option<String>, name: &str) -> io::Result<Option<String>>
     }
 }
 
-fn is_sqlite_locked(err: &rusqlite::Error) -> bool {
-    matches!(
-        err.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-    )
-}
-
-fn read_settings_sqlite(path: &Path) -> Result<ReleaseSettings, rusqlite::Error> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    // The rusqlite busy_timeout helper requires a newer SQLite than macOS ships.
-    let _ = db.execute_batch("PRAGMA busy_timeout = 1000");
-    ReleaseSettings::read(&db)
-}
-
 fn settings(scope: Scope, managed: bool) -> io::Result<ReleaseSettings> {
     let service_db = service::data_dir(scope)?.join("mygo.sqlite3");
     #[cfg(unix)]
@@ -136,9 +117,9 @@ fn settings(scope: Scope, managed: bool) -> io::Result<ReleaseSettings> {
             release_source: String::new(),
         });
     }
-    match read_settings_sqlite(&path) {
-        Ok(cfg) => Ok(cfg),
-        Err(err) if is_sqlite_locked(&err) => {
+    match ReleaseSettings::try_read_offline(&path) {
+        Ok(Some(cfg)) => Ok(cfg),
+        Ok(None) => {
             #[cfg(unix)]
             if !use_service_db
                 && scope == Scope::User

@@ -1,4 +1,4 @@
-use crate::{App, Error, Json, Query, Result, update::config::ReleaseSettings};
+use crate::{App, Error, Json, Query, Result};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{
     install::Scope,
@@ -271,17 +271,7 @@ async fn get_info(State(app): State<App>) -> Result<Json<SystemInfo>> {
         app.system.running_scope().await.is_some(),
     );
 
-    let active_branches: i64 = app
-        .db
-        .call(|s| {
-            let count: i64 = s.conn.query_row(
-                "SELECT count(*) FROM branches WHERE deleted=0 AND coalesce(local_status, status) IN ('running', 'pausing')",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok(count)
-        })
-        .await?;
+    let active_branches = app.db.active_branch_count().await?;
 
     Ok(Json(SystemInfo {
         version: crate::VERSION,
@@ -312,7 +302,7 @@ async fn check_updates(
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let refresh = is_truthy(query.refresh.as_deref());
-        let saved = app.db.call(|s| Ok(ReleaseSettings::read(&s.conn)?)).await?;
+        let saved = app.db.release_settings().await?;
         let (channel, source) =
             update::effective_release_config(saved).map_err(|e| Error::bad(e.to_string()))?;
         let key = (channel.clone(), source.clone());
@@ -402,7 +392,7 @@ async fn start_update(
         let mut guard = app
             .system
             .try_claim_busy(&app, "an update or restart is already in progress")?;
-        let saved = app.db.call(|s| Ok(ReleaseSettings::read(&s.conn)?)).await?;
+        let saved = app.db.release_settings().await?;
         let (channel, source) =
             update::effective_release_config(saved).map_err(|e| Error::bad(e.to_string()))?;
         let sources = release_sources(&source).map_err(|e| Error::bad(e.to_string()))?;

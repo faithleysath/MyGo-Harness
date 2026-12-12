@@ -57,14 +57,16 @@ mod vfs;
 mod webui;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod webui_cli;
+use axum::http::StatusCode;
 use cli::{Cli, CliArgs, DaemonOptions};
 use daemon::App;
-use http::{Error, ErrorBody, Json, Query, Result, is_json_content_type};
+use http::{ErrorBody, Json, Query, is_json_content_type};
 use mygo_base::{decompress_asset, decompress_asset_str, utc};
 use mygo_events as events;
 use mygo_host::{outbound, proc_cage, redact};
 use mygo_types::id;
 use std::{io, process::ExitCode};
+use store::{Error, Result};
 use style::Style;
 pub const BIN_NAME: &str = "mygo";
 pub const VERSION: &str = env!("MYGO_VERSION");

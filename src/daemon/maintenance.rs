@@ -1,4 +1,4 @@
-use crate::{blobs, media::UPLOAD_TTL_MS, store::Db};
+use crate::{media::UPLOAD_TTL_MS, store::Db};
 use std::time::Duration;
 pub async fn reap_orphan_blobs(db: Db, stopping: tokio_util::sync::CancellationToken) {
     let mut cursor = (i64::MIN, i64::MIN);
@@ -14,19 +14,7 @@ pub async fn reap_orphan_blobs(db: Db, stopping: tokio_util::sync::CancellationT
             if stopping.is_cancelled() {
                 return;
             }
-            match db
-                .write(
-                    move |tx| {
-                        let expired_plans =
-                            crate::plans::expire_staged(tx, crate::utc::now_ms(), 8)?;
-                        let (removed, next) = blobs::gc_batch(tx, cutoff, cursor, 64)?;
-                        let receipts = crate::vfs::reap_receipts(tx, crate::utc::now_ms())?;
-                        Ok((expired_plans == 8 || removed >= 64 || receipts == 64, next))
-                    },
-                    |_, result| Ok(result),
-                )
-                .await
-            {
+            match db.reap_batch(cutoff, cursor).await {
                 Ok((_, Some(next))) => {
                     cursor = next;
                     delay = Duration::from_secs(1);
