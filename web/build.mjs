@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const outDir = resolve(here, "../src/webui");
+const outDir = resolve(here, "../crates/harness/src/webui");
 mkdirSync(outDir, { recursive: true });
 
 const result = await Bun.build({

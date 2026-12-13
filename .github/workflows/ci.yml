@@ -38,7 +38,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: webui-assets
-          path: src/webui/*
+          path: crates/harness/src/webui/*
           retention-days: 1
           if-no-files-found: error
 
@@ -62,7 +62,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: webui-assets
-          path: src/webui
+          path: crates/harness/src/webui
 
       - name: Install Linux system libraries
         if: runner.os == 'Linux'

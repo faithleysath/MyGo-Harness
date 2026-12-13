@@ -2,7 +2,7 @@
 /mygo.sqlite3*
 /mygo.log
 /target/
-/src/webui/
+/crates/harness/src/webui/
 /web/node_modules/
 /.task/
 .DS_Store

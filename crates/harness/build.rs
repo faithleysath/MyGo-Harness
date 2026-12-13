@@ -1,8 +1,18 @@
 use mygo_build_tools::{minify_json, write_lz4};
 use std::{env, path::Path, process::Command};
 
+const PACKAGE_ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+fn repo_root() -> &'static Path {
+    Path::new(PACKAGE_ROOT)
+        .ancestors()
+        .nth(2)
+        .expect("crates/harness")
+}
+
 fn git(args: &[&str]) -> Option<String> {
     let result = Command::new("git")
+        .current_dir(repo_root())
         .arg("--no-optional-locks")
         .args(args)
         .output()
@@ -14,7 +24,7 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn watch_git_path(name: &str) {
-    if let Some(path) = git(&["rev-parse", "--git-path", name]) {
+    if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", name]) {
         let path = Path::new(path.trim_end());
         if path.exists() {
             println!("cargo::rerun-if-changed={}", path.display());
@@ -53,15 +63,29 @@ fn git_build() -> Option<String> {
     }
     println!("cargo::rerun-if-changed=src");
     // Include edits to tracked scripts and docs in the dirty flag too.
+    let package = Path::new(PACKAGE_ROOT);
+    let src = package.join("src");
+    let build = package.join("build.rs");
     for path in git(&["ls-files", "-z"])?.split_terminator('\0') {
-        if !path.starts_with("src/") && path != "build.rs" && Path::new(path).exists() {
-            println!("cargo::rerun-if-changed={path}");
+        let path = repo_root().join(path);
+        if !path.starts_with(&src) && path != build && path.exists() {
+            println!("cargo::rerun-if-changed={}", path.display());
         }
     }
     let commit = git(&["show", "-s", "--abbrev=7", "--format=%ct %h", "HEAD"])?;
     let (seconds, sha) = commit.trim().split_once(' ')?;
     let date = utc_date(seconds.parse().ok()?);
     let dirty = git(&["status", "--porcelain", "--untracked-files=no"])?;
+    // A file moved back into place can retain an old mtime. While a tracked file
+    // is missing, keep Cargo checking via a deliberately absent path in OUT_DIR.
+    if dirty
+        .lines()
+        .any(|line| line.as_bytes().get(1) == Some(&b'D'))
+    {
+        let out = env::var_os("OUT_DIR").expect("Cargo OUT_DIR");
+        let missing = Path::new(&out).join("missing-tracked-file");
+        println!("cargo::rerun-if-changed={}", missing.display());
+    }
     Some(format!(
         "{date}.{}{}",
         sha.get(..7)?,
@@ -80,7 +104,7 @@ fn ensure_webui() {
     if env::var("MYGO_WEBUI_PREBUILT").as_deref() == Ok("1") {
         assert!(
             all_present,
-            "MYGO_WEBUI_PREBUILT=1 is set but src/webui/ artifacts are missing"
+            "MYGO_WEBUI_PREBUILT=1 is set but crates/harness/src/webui/ artifacts are missing"
         );
         for p in outputs {
             println!("cargo::rerun-if-changed={}", p.display());
@@ -88,18 +112,16 @@ fn ensure_webui() {
         return;
     }
 
+    let web = repo_root().join("web");
     let mut latest_src = None;
-    for path in [
-        Path::new("web/build.mjs"),
-        Path::new("web/package.json"),
-        Path::new("web/tsconfig.json"),
-    ] {
+    for file in ["build.mjs", "package.json", "tsconfig.json"] {
+        let path = web.join(file);
         println!("cargo::rerun-if-changed={}", path.display());
         if let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) {
             latest_src = Some(latest_src.map_or(mtime, |cur| std::cmp::max(cur, mtime)));
         }
     }
-    let mut stack = vec![Path::new("web/src").to_path_buf()];
+    let mut stack = vec![web.join("src")];
     while let Some(dir) = stack.pop() {
         println!("cargo::rerun-if-changed={}", dir.display());
         if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -128,17 +150,17 @@ fn ensure_webui() {
         return;
     }
 
-    if !Path::new("web/node_modules").is_dir() {
+    if !web.join("node_modules").is_dir() {
         let install = Command::new("bun")
             .args(["install", "--frozen-lockfile"])
-            .current_dir("web")
+            .current_dir(&web)
             .status();
         match install {
             Ok(status) if status.success() => {}
             Ok(status) => panic!("bun install failed in web/: {status}"),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 panic!(
-                    "WebUI assets are missing or outdated in src/webui/; install Bun and run 'cd web && bun install && bun run build'"
+                    "WebUI assets are missing or outdated in crates/harness/src/webui/. Install Bun and run 'cd web && bun install && bun run build' from the repository root"
                 );
             }
             Err(err) => panic!("starting bun install: {err}"),
@@ -147,14 +169,14 @@ fn ensure_webui() {
 
     let build = Command::new("bun")
         .args(["run", "build"])
-        .current_dir("web")
+        .current_dir(&web)
         .status();
     match build {
         Ok(status) if status.success() => {}
         Ok(status) => panic!("bun run build failed in web/: {status}"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             panic!(
-                "WebUI assets are missing or outdated in src/webui/; install Bun and run 'cd web && bun install && bun run build'"
+                "WebUI assets are missing or outdated in crates/harness/src/webui/. Install Bun and run 'cd web && bun install && bun run build' from the repository root"
             );
         }
         Err(err) => panic!("starting bun run build: {err}"),
@@ -172,8 +194,9 @@ fn embed_static_text() {
         minify_json(&openapi).as_bytes(),
     );
 
-    println!("cargo::rerun-if-changed=CHANGELOG.md");
-    let changelog = std::fs::read("CHANGELOG.md").expect("read CHANGELOG.md");
+    let changelog = repo_root().join("CHANGELOG.md");
+    println!("cargo::rerun-if-changed={}", changelog.display());
+    let changelog = std::fs::read(changelog).expect("read CHANGELOG.md");
     write_lz4(&out_dir.join("CHANGELOG.md.lz4"), &changelog);
 }
 
@@ -199,7 +222,6 @@ fn main() {
         env::var("TARGET").unwrap()
     );
     println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-changed=CHANGELOG.md");
     println!("cargo::rerun-if-env-changed=MYGO_BUILD");
     println!("cargo::rerun-if-env-changed=MYGO_RELEASE_VERSION");
     let mut version = match env::var("MYGO_RELEASE_VERSION") {
