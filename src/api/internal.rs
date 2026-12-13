@@ -1,4 +1,5 @@
-use crate::{Error, Result, principal::MediaPrincipal};
+use crate::api::principal::MediaPrincipal;
+use crate::{Error, Result};
 use axum::{
     body::Body,
     http::{Request, Response},

@@ -1,4 +1,5 @@
-use crate::{App, Error, http::ApiResult};
+use crate::api::http::ApiResult;
+use crate::{Error, daemon::App};
 use axum::{extract::Request, middleware::Next, response::Response};
 use mygo_state::store::delegation::scope;
 use mygo_trust::delegation::DelegationContext;

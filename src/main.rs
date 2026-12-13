@@ -1,61 +1,22 @@
 #![recursion_limit = "256"]
 
-mod agent;
 mod api;
-mod calls;
-mod catalog;
-mod cluster {
-    pub mod api;
-}
-mod cluster_cli;
+mod cli;
 mod daemon;
-mod delegation;
-mod docs;
-mod exec_cli;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod platform;
+mod update;
 
-mod heap;
+use cli::{Cli, style::Style};
+use mygo_state::store::{Error, Result};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use platform::{install, service};
+use std::{io, process::ExitCode};
 
 #[cfg(target_os = "macos")]
 #[global_allocator]
-static ALLOC: heap::Direct = heap::Direct;
-mod branches;
-mod cli;
-mod daemon_client;
-mod daemon_log;
-mod dialogue;
-mod host_files;
-mod http;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-#[cfg_attr(windows, path = "install/windows.rs")]
-mod install;
-mod ipc;
-#[cfg(windows)]
-mod launcher;
-#[cfg(target_os = "macos")]
-mod macos;
-mod mcp;
-mod media;
-mod observability;
-mod plans;
-mod principal;
-mod resources;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-mod service;
-#[cfg(unix)]
-mod socket;
-mod style;
-mod system;
-mod update;
-mod vfs;
-mod webui;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-mod webui_cli;
-use cli::{Cli, CliArgs, DaemonOptions};
-use daemon::App;
-use http::{ErrorBody, Json, Query, is_json_content_type};
-use mygo_state::store::{Error, Result};
-use std::{io, process::ExitCode};
-use style::Style;
+static ALLOC: daemon::heap::Direct = daemon::heap::Direct;
+
 pub const BIN_NAME: &str = "mygo";
 pub const VERSION: &str = env!("MYGO_VERSION");
 const DEFAULT_PORT: u16 = 26946;
@@ -79,7 +40,9 @@ fn main() -> ExitCode {
         Ok(Cli::Cluster(options)) => return options.run(),
         Ok(Cli::Exit(code)) => return code,
         #[cfg(windows)]
-        Ok(Cli::Launcher) => return launcher::run().map_or_else(cli_error, |()| ExitCode::SUCCESS),
+        Ok(Cli::Launcher) => {
+            return platform::launcher::run().map_or_else(cli_error, |()| ExitCode::SUCCESS);
+        }
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Ok(Cli::Update(scope, channel, source)) => {
             return update::run(scope, channel, source)
@@ -87,7 +50,7 @@ fn main() -> ExitCode {
         }
         #[cfg(target_os = "macos")]
         Ok(Cli::Permissions(action)) => {
-            return macos::cli::run(action).unwrap_or_else(cli_error);
+            return platform::macos::cli::run(action).unwrap_or_else(cli_error);
         }
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Ok(Cli::Webui(options)) => {
