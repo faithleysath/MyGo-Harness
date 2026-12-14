@@ -145,7 +145,7 @@ CREATE TABLE sync_prefixes (
 CREATE TABLE file_command_receipts (
     principal TEXT NOT NULL, command_id TEXT NOT NULL, request_hash BLOB NOT NULL,
     entry_id TEXT NOT NULL, parent_id TEXT, path TEXT NOT NULL, revision_id TEXT NOT NULL,
-    place_ts TEXT NOT NULL, updated_at INTEGER NOT NULL, meta_json TEXT, commit_cursor INTEGER NOT NULL, unresolved_json TEXT,
+    place_ts TEXT NOT NULL, updated_at INTEGER NOT NULL, commit_cursor INTEGER NOT NULL, unresolved_json TEXT,
     received_at INTEGER NOT NULL,
     PRIMARY KEY(principal,command_id)
 ) WITHOUT ROWID;
@@ -158,9 +158,6 @@ CREATE TABLE entries (
     parent_id TEXT,
     name TEXT NOT NULL CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 255 AND name NOT IN ('.','..') AND instr(name,'/')=0 AND instr(name,char(92))=0 AND instr(name,char(0))=0),
     place_ts TEXT NOT NULL,
-    mime_type TEXT NOT NULL DEFAULT '',
-    meta_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(meta_json)='object'),
-    meta_ts TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
@@ -180,8 +177,7 @@ CREATE TABLE entry_revisions (
     blob_hash BLOB NOT NULL CHECK (typeof(blob_hash)='blob' AND length(blob_hash)=32),
     filename TEXT NOT NULL,
     byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len >= 0),
-    mime_type TEXT NOT NULL DEFAULT '',
-    payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(payload_json)='object'),
+    mime_type TEXT NOT NULL,
     author_principal TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
@@ -551,4 +547,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 16;
+PRAGMA user_version = 17;

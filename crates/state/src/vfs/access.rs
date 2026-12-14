@@ -222,14 +222,9 @@ impl Db {
             .into_iter()
             .find(|e| e.path == path && e.kind == "file")
             .ok_or_else(|| Error::not_found("snapshot file missing"))?;
-        let hash = blobs::hex_decode_32(entry.content_hash.as_deref().unwrap())?;
+        let reference = entry.file_ref(path)?;
+        let hash = reference.hash;
         self.hydrate_missing(vec![(hash, entry.byte_len)]).await?;
-        let reference = ResolvedBlobRef {
-            hash,
-            byte_len: entry.byte_len,
-            mime_type: entry.mime_type.clone(),
-            filename: base_name(path),
-        };
         Ok((
             entry,
             PreviewSource::Snapshot(SnapshotFile(reference)),

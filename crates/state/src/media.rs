@@ -246,11 +246,7 @@ fn source_for_part(conn: &Connection, part: &Value) -> Result<BlobSource> {
     if info.entry_type != "file" {
         return Err(Error::bad("media source must be a file"));
     }
-    let rev = info
-        .revision_id
-        .filter(|_| info.heads.len() == 1)
-        .ok_or_else(|| Error::conflict("select a file revision for this media part"))?;
-    Ok(BlobSource::revision(rev))
+    Ok(BlobSource::revision(crate::vfs::current_revision(&info)?))
 }
 
 fn check_part_reference(conn: &Connection, part: &Value, r: &ResolvedBlobRef) -> Result<()> {

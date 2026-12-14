@@ -62,11 +62,9 @@ export interface VfsSnapshotEntry {
   entry_id: string | null;
   kind: string;
   revision_id: string | null;
-  mime_type: string;
+  mime_type?: string;
   content_hash: string | null;
   byte_len: number;
-  meta_json: Record<string, unknown>;
-  payload_json: unknown;
 }
 
 export interface VfsSnapshotView {
@@ -88,12 +86,11 @@ export interface VfsEntryInfo {
   heads: string[];
   heads_truncated: boolean;
   place_ts: string;
-  meta_json: Record<string, unknown> | null;
   path: string;
   parent_dir: string;
   name: string;
   entry_type: "file" | "dir";
-  mime_type: string;
+  mime_type?: string;
   byte_len: number;
   content_hash: string | null;
   local_present: boolean;
@@ -129,7 +126,7 @@ export interface SkillFileDetail {
   truncated: boolean;
   content_hash: string | null;
   byte_len: number;
-  mime_type: string;
+  mime_type?: string;
 }
 
 export interface SkillDetailResp {
@@ -1259,6 +1256,7 @@ export interface CanvasPage {
 
 
 export interface SavedMediaFile extends VfsEntryInfo {
+  mime_type: string;
   entry_id: string;
   entry_type: "file";
   revision_id: string;

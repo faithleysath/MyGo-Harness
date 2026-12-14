@@ -17,7 +17,7 @@ interface SaveCommand {
   id: string;
   seq: number;
   path: string;
-  mime: string;
+  mime?: string;
   parents: string[];
   content: string;
 }
@@ -113,7 +113,7 @@ export class DocumentSaver {
       this.editSeq = 1;
       this.stored = true;
       const cmd = draft.command as SaveCommand | undefined;
-      if (cmd && typeof cmd.id === "string" && typeof cmd.path === "string" && typeof cmd.mime === "string" &&
+      if (cmd && typeof cmd.id === "string" && typeof cmd.path === "string" && (cmd.mime === undefined || typeof cmd.mime === "string") &&
           Array.isArray(cmd.parents) && cmd.parents.length && cmd.parents.every(p => typeof p === "string")) {
         const content = typeof cmd.content === "string" ? cmd.content : this.text;
         this.pending = { ...cmd, content, seq: 1 };

@@ -48,7 +48,7 @@ static PROJECTIONS: [Projection; 19] = [
         "workspace",
         "entries",
         "entry.upsert",
-        "id,kind,parent_id,name,place_ts,mime_type,meta_json,meta_ts,created_at,updated_at,deleted,deleted_ts",
+        "id,kind,parent_id,name,place_ts,created_at,updated_at,deleted,deleted_ts",
         "id",
         "1"
     ),
@@ -56,7 +56,7 @@ static PROJECTIONS: [Projection; 19] = [
         "workspace",
         "entry_revisions",
         "entry.revision",
-        "id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,filename,payload_json,author_principal,created_at",
+        "id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,filename,author_principal,created_at",
         "id",
         "1"
     ),

@@ -16,9 +16,14 @@ export function entryRawPath(id: string, revision?: string | null): string {
   return revision ? `${path}?rev=${encodeURIComponent(revision)}` : path;
 }
 
+function requireRevision(entry: VfsEntryInfo): string {
+  if (!entry.heads.length) throw new ApiError("File revision unavailable", 404);
+  if (!entry.revision_id) throw new ApiError("Select a single file revision", 409);
+  return entry.revision_id;
+}
+
 export async function acquireEntryUrl(id: string, revision?: string | null) {
-  const rev = revision || (await getVfsEntry(id)).revision_id;
-  if (!rev) throw new ApiError("Select a single file revision", 409);
+  const rev = revision || requireRevision(await getVfsEntry(id));
   const path = entryRawPath(id, rev);
   return acquireAuthObjectUrl(path, path);
 }
@@ -28,8 +33,7 @@ export async function resolveVfsFile(path: string, signal?: AbortSignal) {
   const { entries } = await listVfsEntries({ path: parent }, { signal });
   const file = entries.find((entry) => entry.path === path && entry.entry_type === "file");
   if (!file?.entry_id) throw new ApiError("File not found", 404);
-  if (!file.revision_id) throw new ApiError("Select a single file revision", 409);
-  return { id: file.entry_id, revision: file.revision_id };
+  return { id: file.entry_id, revision: requireRevision(file) };
 }
 
 export async function acquireVfsUrl(path: string) {

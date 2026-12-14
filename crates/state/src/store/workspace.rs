@@ -48,7 +48,7 @@ impl Watch {
         };
         for (action, row) in [("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")] {
             let entry_changed = if action == "UPDATE" {
-                "OLD.parent_id IS NOT NEW.parent_id OR OLD.name<>NEW.name OR OLD.place_ts<>NEW.place_ts OR OLD.deleted<>NEW.deleted OR OLD.updated_at<>NEW.updated_at OR OLD.mime_type<>NEW.mime_type OR OLD.meta_json<>NEW.meta_json"
+                "OLD.parent_id IS NOT NEW.parent_id OR OLD.name<>NEW.name OR OLD.place_ts<>NEW.place_ts OR OLD.deleted<>NEW.deleted OR OLD.updated_at<>NEW.updated_at"
             } else {
                 "1"
             };

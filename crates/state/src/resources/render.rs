@@ -22,7 +22,6 @@ pub struct EntryState {
     name: String,
     kind: String,
     place_ts: String,
-    meta_ts: String,
     heads: Vec<RevisionId>,
     #[serde(default)]
     heads_truncated: bool,
@@ -185,13 +184,12 @@ pub(crate) fn file_read_observation(
 
 fn entry_state(conn: &Connection, id: EntryId) -> Result<Option<EntryState>> {
     let state = conn
-        .prepare_cached("SELECT name,kind,place_ts,meta_ts FROM entries WHERE id=?1 AND deleted=0")?
+        .prepare_cached("SELECT name,kind,place_ts FROM entries WHERE id=?1 AND deleted=0")?
         .query_row([id], |r| {
             Ok(EntryState {
                 name: r.get(0)?,
                 kind: r.get(1)?,
                 place_ts: r.get(2)?,
-                meta_ts: r.get(3)?,
                 heads: vec![],
                 heads_truncated: false,
             })

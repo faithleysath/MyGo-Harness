@@ -6433,7 +6433,7 @@
             }
           },
           "404": {
-            "description": "The source entry is missing.",
+            "description": "The source entry is missing or a source file has no revision head.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6443,7 +6443,7 @@
             }
           },
           "409": {
-            "description": "The destination exists or a required source revision is unavailable or ambiguous.",
+            "description": "The destination exists, a source file has multiple heads, or the bytes of an existing revision cannot be obtained.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10809,7 +10809,7 @@
             }
           },
           "404": {
-            "description": "The source path or specified branch is missing.",
+            "description": "The source path or specified branch is missing, or a source file has no revision head.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10819,7 +10819,7 @@
             }
           },
           "409": {
-            "description": "A source has multiple heads or a required revision reference is unavailable.",
+            "description": "A source file has multiple heads, a required revision reference is unavailable, or the bytes of an existing revision cannot be obtained.",
             "content": {
               "application/json": {
                 "schema": {
@@ -19441,7 +19441,6 @@
           "byte_len",
           "local_present",
           "place_ts",
-          "meta_json",
           "updated_at"
         ],
         "properties": {
@@ -19532,10 +19531,6 @@
           "place_ts": {
             "type": "string",
             "description": "Placement HLC."
-          },
-          "meta_json": {
-            "type": ["object", "null"],
-            "additionalProperties": true
           },
           "updated_at": {
             "type": "integer",
@@ -20789,6 +20784,9 @@
       },
       "MergeResult": {
         "type": "object",
+        "if": { "properties": { "revision_id": { "type": "string" } } },
+        "then": { "required": ["mime_type"] },
+        "else": { "not": { "required": ["mime_type"] } },
         "properties": {
           "heads_truncated": {
             "$ref": "#/components/schemas/HeadsTruncated"
@@ -20828,7 +20826,8 @@
             "$ref": "#/components/schemas/VfsKind"
           },
           "mime_type": {
-            "type": "string"
+            "type": "string",
+            "description": "MIME type of revision_id. Omitted when no single revision is selected."
           },
           "revision_id": {
             "anyOf": [
@@ -20866,13 +20865,6 @@
             "type": "string",
             "description": "Placement HLC. Virtual directories have an empty timestamp."
           },
-          "meta_json": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "additionalProperties": true
-          },
           "updated_at": {
             "type": "integer",
             "format": "int64",
@@ -20890,14 +20882,12 @@
           "parent_dir",
           "name",
           "entry_type",
-          "mime_type",
           "revision_id",
           "heads",
           "content_hash",
           "byte_len",
           "local_present",
           "place_ts",
-          "meta_json",
           "updated_at",
           "heads_truncated",
           "new_revision"
@@ -20906,6 +20896,9 @@
       },
       "VfsEntryInfo": {
         "type": "object",
+        "if": { "properties": { "revision_id": { "type": "string" } } },
+        "then": { "required": ["mime_type"] },
+        "else": { "not": { "required": ["mime_type"] } },
         "properties": {
           "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "entry_id": {
@@ -20943,7 +20936,8 @@
             "$ref": "#/components/schemas/VfsKind"
           },
           "mime_type": {
-            "type": "string"
+            "type": "string",
+            "description": "MIME type of revision_id. Omitted when no single revision is selected."
           },
           "revision_id": {
             "anyOf": [
@@ -20981,10 +20975,6 @@
             "type": "string",
             "description": "Placement HLC. Virtual directories have an empty timestamp."
           },
-          "meta_json": {
-            "type": ["object", "null"],
-            "additionalProperties": true
-          },
           "updated_at": {
             "type": "integer",
             "format": "int64",
@@ -20998,14 +20988,12 @@
           "parent_dir",
           "name",
           "entry_type",
-          "mime_type",
           "revision_id",
           "heads",
           "content_hash",
           "byte_len",
           "local_present",
           "place_ts",
-          "meta_json",
           "updated_at",
           "heads_truncated"
         ],
@@ -21285,6 +21273,9 @@
       },
       "VfsManifestEntry": {
         "type": "object",
+        "if": { "properties": { "revision_id": { "type": "string" } } },
+        "then": { "required": ["mime_type"] },
+        "else": { "not": { "required": ["mime_type"] } },
         "properties": {
           "path": {
             "anyOf": [
@@ -21337,15 +21328,8 @@
             "maximum": 52428800
           },
           "mime_type": {
-            "type": "string"
-          },
-          "meta_json": {
-            "type": "object",
-            "additionalProperties": true
-          },
-          "payload_json": {
-            "type": "object",
-            "additionalProperties": true
+            "type": "string",
+            "description": "MIME type of revision_id. Omitted when no single revision is selected."
           }
         },
         "required": [
@@ -21354,10 +21338,7 @@
           "kind",
           "revision_id",
           "content_hash",
-          "byte_len",
-          "mime_type",
-          "meta_json",
-          "payload_json"
+          "byte_len"
         ],
         "additionalProperties": false
       },
@@ -21866,6 +21847,9 @@
       },
       "VfsSkillFile": {
         "type": "object",
+        "if": { "properties": { "revision_id": { "type": "string" } } },
+        "then": { "required": ["mime_type"] },
+        "else": { "not": { "required": ["mime_type"] } },
         "properties": {
           "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "path": {
@@ -21913,7 +21897,8 @@
             "format": "int64"
           },
           "mime_type": {
-            "type": "string"
+            "type": "string",
+            "description": "MIME type of revision_id. Omitted when no single revision is selected."
           }
         },
         "required": [
@@ -21925,7 +21910,6 @@
           "truncated",
           "content_hash",
           "byte_len",
-          "mime_type",
           "heads_truncated"
         ],
         "additionalProperties": false
@@ -23897,9 +23881,6 @@
                       "place_ts": {
                         "type": "string"
                       },
-                      "meta_ts": {
-                        "type": "string"
-                      },
                       "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
                       "heads": {
                         "type": "array",
@@ -23913,7 +23894,6 @@
                       "name",
                       "kind",
                       "place_ts",
-                      "meta_ts",
                       "heads"
                     ],
                     "additionalProperties": false
@@ -24582,6 +24562,9 @@
       },
       "VfsCommandReceipt": {
         "type": "object",
+        "if": { "properties": { "revision_id": { "type": "string" } } },
+        "then": { "required": ["mime_type"] },
+        "else": { "not": { "required": ["mime_type"] } },
         "properties": {
           "entry_id": {
             "$ref": "#/components/schemas/VfsEntryId"
@@ -24610,7 +24593,8 @@
             "const": "file"
           },
           "mime_type": {
-            "type": "string"
+            "type": "string",
+            "description": "MIME type of revision_id. Omitted when no single revision is selected."
           },
           "revision_id": {
             "anyOf": [{ "$ref": "#/components/schemas/VfsRevisionId" }, { "type": "null" }]
@@ -24638,10 +24622,6 @@
           "place_ts": {
             "type": "string",
             "description": "Placement HLC. Virtual directories have an empty timestamp."
-          },
-          "meta_json": {
-            "type": ["object", "null"],
-            "additionalProperties": true
           },
           "updated_at": {
             "type": "integer",
@@ -24675,14 +24655,12 @@
           "parent_dir",
           "name",
           "entry_type",
-          "mime_type",
           "revision_id",
           "heads",
           "content_hash",
           "byte_len",
           "local_present",
           "place_ts",
-          "meta_json",
           "updated_at",
           "heads_truncated",
           "directory_id",
@@ -24695,6 +24673,9 @@
       },
       "VfsEntryQuery": {
         "type": "object",
+        "if": { "properties": { "revision_id": { "type": "string" } } },
+        "then": { "required": ["mime_type"] },
+        "else": { "not": { "required": ["mime_type"] } },
         "properties": {
           "heads_truncated": { "$ref": "#/components/schemas/HeadsTruncated" },
           "entry_id": {
@@ -24732,7 +24713,8 @@
             "$ref": "#/components/schemas/VfsKind"
           },
           "mime_type": {
-            "type": "string"
+            "type": "string",
+            "description": "MIME type of revision_id. Omitted when no single revision is selected."
           },
           "revision_id": {
             "anyOf": [
@@ -24770,10 +24752,6 @@
             "type": "string",
             "description": "Placement HLC. Virtual directories have an empty timestamp."
           },
-          "meta_json": {
-            "type": ["object", "null"],
-            "additionalProperties": true
-          },
           "updated_at": {
             "type": "integer",
             "format": "int64",
@@ -24790,14 +24768,12 @@
           "parent_dir",
           "name",
           "entry_type",
-          "mime_type",
           "revision_id",
           "heads",
           "content_hash",
           "byte_len",
           "local_present",
           "place_ts",
-          "meta_json",
           "updated_at",
           "commit_cursor",
           "heads_truncated"

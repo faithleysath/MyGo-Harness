@@ -12,7 +12,7 @@ pub struct BaselineEntry {
     pub revision: Option<RevisionId>,
     pub hash: Option<[u8; 32]>,
     pub len: usize,
-    mime: String,
+    mime: Option<String>,
     pub present: bool,
     place_ts: String,
 }
@@ -150,7 +150,11 @@ fn collect_tree_for_export(conn: &Connection, path: &str) -> Result<MountBaselin
                 return Err(Error::bad("invalid export file size"));
             }
             total = total.saturating_add(
-                e.byte_len as usize + e.path.len() + e.mime_type.len() + e.place_ts.len() + 256,
+                e.byte_len as usize
+                    + e.path.len()
+                    + e.mime_type.as_ref().map_or(0, String::len)
+                    + e.place_ts.len()
+                    + 256,
             );
             if total > MAX_TREE_BYTES {
                 return Err(Error::bad("vfsMount export exceeds 128 MiB"));
@@ -353,7 +357,7 @@ fn apply_scan(
             if original.is_some() || child(tx.conn, parent, name)?.is_some() {
                 out.conflicts += 1;
             }
-            let id = insert_entry(tx, parent, name, "dir", "inode/directory", &json!({}))?;
+            let id = insert_entry(tx, parent, name, "dir")?;
             out.written += 1;
             parent.descend(id)
         };
@@ -372,7 +376,10 @@ fn apply_scan(
             if live.heads.as_slice() != [base] {
                 out.conflicts += 1;
             }
-            let exists:bool=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM entry_heads h JOIN entry_revisions r ON r.id=h.revision_id WHERE h.entry_id=?1 AND r.parent_ids_json=?2 AND r.blob_hash=?3)")?.query_row(params![old.id,json!([base]),fresh.hash],|r|r.get(0))?;
+            let exists = tx.prepare_cached(
+                "SELECT 1 FROM entry_heads h JOIN entry_revisions r ON r.id=h.revision_id
+                 WHERE h.entry_id=? AND r.parent_ids_json=? AND r.blob_hash=? AND r.mime_type=? AND r.filename=?"
+            )?.exists(params![old.id, json!([base]), fresh.hash, old.mime, live.name])?;
             if !exists {
                 if live.heads.len() == MAX_HEADS
                     && !tx
@@ -385,9 +392,12 @@ fn apply_scan(
                         "too many competing revisions for mount write-back",
                     ));
                 }
-                fresh.mime_type = old.mime.clone();
+                fresh.mime_type = old
+                    .mime
+                    .clone()
+                    .ok_or_else(|| Error::conflict("mount revision missing MIME type"))?;
                 fresh.filename.clone_from(&live.name);
-                append_file_revision(tx, old.id, &[base], &fresh, &json!({}), author)?;
+                append_file_revision(tx, old.id, &[base], &fresh, author)?;
                 out.written += 1;
             }
         } else {
@@ -399,8 +409,8 @@ fn apply_scan(
             {
                 out.conflicts += 1;
             }
-            let id = insert_entry(tx, parent, name, "file", &fresh.mime_type, &json!({}))?;
-            append_file_revision(tx, id, &[], &fresh, &json!({}), author)?;
+            let id = insert_entry(tx, parent, name, "file")?;
+            append_file_revision(tx, id, &[], &fresh, author)?;
             out.written += 1;
         }
     }

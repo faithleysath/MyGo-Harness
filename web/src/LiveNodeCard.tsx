@@ -79,7 +79,8 @@ export function LiveNodeCard({ card, selected, dragging, compact, canReference, 
       <ActionMenu items={menu} ariaLabel={t("Actions")} align="right" />
     </div>
     {!collapsed && !compact && <>
-      {entry?.entry_type === "file" && heads.length <= 1 ? <FileExcerpt entry={entry} />
+      {entry?.entry_type === "file" && entry.revision_id ? <FileExcerpt entry={entry} />
+        : entry?.entry_type === "file" && !heads.length ? <div class="canvas-card-body xs muted">{zh ? "文件修订尚未同步" : "File revision not yet available"}</div>
         : <div class="canvas-card-body xs muted" style="flex:1;overflow:auto">{kind}{heads.length > 1 && heads.map(h => <div class="mono truncate" key={h} title={h}>{h}</div>)}</div>}
       <div class="row gap-1" style="padding:4px 10px 9px">
         {open && <button class="btn-ghost btn-xs" onClick={() => act("open")}><Icon n="arrowRight" s={12} />{directory ? t("Open folder") : t("Open")}</button>}

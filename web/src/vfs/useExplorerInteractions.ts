@@ -308,7 +308,14 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
   const downloadEntries = async (entries: VfsEntryInfo[]) => {
     for (const entry of entries) {
       if (entry.entry_type !== "file") continue;
-      if (!entry.entry_id || !entry.revision_id) { onToast(zh ? "请先选择版本" : "Choose a revision first", "danger"); continue; }
+      if (entry.heads.length > 1) {
+        onToast(zh ? "请先选择版本" : "Choose a revision first", "danger");
+        continue;
+      }
+      if (!entry.entry_id || !entry.revision_id) {
+        onToast(zh ? "文件修订尚未同步" : "File revision not yet available", "danger");
+        continue;
+      }
       try { await downloadAuthPath(entryRawPath(entry.entry_id, entry.revision_id), entry.name); }
       catch (e) { onToast(errorMessage(e), "danger"); }
     }

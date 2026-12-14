@@ -132,9 +132,7 @@ fn summarize(
     else {
         return Ok(None);
     };
-    let Some(hex) = md.content_hash.as_ref() else {
-        return Err(conflict(md.entry_id, &md.heads, md.heads_truncated));
-    };
+    let revision = current_revision(md)?;
     let path_prefix = format!("{root}/");
     let name = base_name(root);
     let mut files = Vec::new();
@@ -161,7 +159,7 @@ fn summarize(
     }
     let source = crate::media::resolve_source(
         conn,
-        &crate::media::BlobSource::revision(current_revision(md)?),
+        &crate::media::BlobSource::revision(revision),
         crate::principal::LOCAL_PRINCIPAL,
     )?;
     let (bytes, _) = blobs::read_prefix(conn, &source.hash, PREFIX)?
@@ -174,7 +172,7 @@ fn summarize(
         description,
         path: root.into(),
         content_hash: hash.finalize().to_hex().to_string(),
-        skill_md_hash: hex.clone(),
+        skill_md_hash: mygo_base::hex_encode(&source.hash),
         updated_at,
         files,
     }))
@@ -209,8 +207,8 @@ fn list_skills(conn: &Connection) -> Result<SkillCatalog> {
         };
         let reason = if md.heads.len() > 1 {
             Some("conflicting revisions")
-        } else if md.meta_json.is_null() || md.content_hash.is_none() {
-            Some("invalid manifest metadata")
+        } else if md.content_hash.is_none() {
+            Some("manifest revision unavailable")
         } else {
             None
         };
@@ -370,11 +368,15 @@ impl Db {
                     budget -= bytes.len();
                     (Some(String::from_utf8_lossy(&bytes).into_owned()), truncated)
                 } else { (None, true) };
-                files.insert(&e.path[root.len() + 1..], json!({
+                let mut file = json!({
                     "path": e.path, "entry_id": e.entry_id, "revision_id": e.revision_id, "heads": e.heads,
                     "heads_truncated": e.heads_truncated, "content": text, "truncated": truncated, "content_hash": e.content_hash,
-                    "byte_len": e.byte_len, "mime_type": e.mime_type,
-                }));
+                    "byte_len": e.byte_len,
+                });
+                if let Some(mime) = &e.mime_type {
+                    file["mime_type"] = json!(mime);
+                }
+                files.insert(&e.path[root.len() + 1..], file);
             }
             Ok(json!({"skill":skill,"files":files}))
         })

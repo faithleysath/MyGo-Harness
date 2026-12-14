@@ -104,6 +104,7 @@ export function useEntryInspector({
     setTooLarge(false);
     setLoading(true);
     async function read(entry: VfsEntryInfo, kind: NonNullable<typeof info>) {
+      if (!entry.heads.length) throw new Error(zh ? "文件修订尚未同步" : "File revision not yet available");
       if (!entry.revision_id) throw new Error(zh ? "请选择要查看的版本" : "Choose a revision to preview");
       if (kind.isMedia) {
         if (entry.byte_len > MAX_INLINE_TEXT_BYTES && !forceLoadLarge) { setTooLarge(true); return; }
@@ -132,7 +133,7 @@ export function useEntryInspector({
     void read(singleEntry, info).catch(e => { if (current()) setLoadError(errorMessage(e)); })
       .finally(() => { if (current()) setLoading(false); });
     return () => { ac.abort(); if (url) URL.revokeObjectURL(url); };
-  }, [singleEntry?.entry_id, singleEntry?.path, singleEntry?.revision_id, forceLoadLarge]);
+  }, [singleEntry?.entry_id, singleEntry?.path, singleEntry?.revision_id, singleEntry?.heads.length, forceLoadLarge]);
 
   const { snapshots, snapBusy, snapsOpen, setSnapsOpen, snapError, changeSnapshot } =
     useSnapshots(singleEntry, zh, life, mutation, onSaved, onToast);

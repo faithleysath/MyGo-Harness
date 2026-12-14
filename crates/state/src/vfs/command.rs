@@ -28,13 +28,12 @@ struct Receipt {
     revision_id: RevisionId,
     place_ts: String,
     updated_at: i64,
-    meta: Option<Value>,
+    mime_type: Option<String>,
     cursor: i64,
 }
 
 #[derive(Deserialize, Serialize)]
 struct UnresolvedHeads {
-    mime_type: String,
     heads: Vec<RevisionId>,
     heads_truncated: bool,
 }
@@ -89,9 +88,12 @@ impl FileCommand {
             *blake3::hash(fields.to_string().as_bytes()).as_bytes()
         });
         if let (Some(command), Some(expected)) = (&self.command_id, fingerprint) {
-            let previous = tx.prepare_cached("SELECT request_hash,entry_id,parent_id,path,revision_id,place_ts,updated_at,meta_json,commit_cursor,unresolved_json FROM file_command_receipts WHERE principal=? AND command_id=?")?
+            let previous = tx.prepare_cached("SELECT c.request_hash,c.entry_id,c.parent_id,c.path,c.revision_id,c.place_ts,c.updated_at,
+                CASE WHEN c.unresolved_json IS NULL THEN r.mime_type END,c.commit_cursor,c.unresolved_json
+                FROM file_command_receipts c JOIN entry_revisions r ON r.id=c.revision_id AND r.entry_id=c.entry_id
+                WHERE c.principal=? AND c.command_id=?")?
                 .query_row((principal,command), |r| Ok((r.get::<_,[u8;32]>(0)?, Receipt {
-                    entry_id:r.get(1)?, parent_id:r.get(2)?, path:r.get(3)?, revision_id:r.get(4)?, place_ts:r.get(5)?, updated_at:r.get(6)?, meta:r.get(7)?, cursor:r.get(8)?,
+                    entry_id:r.get(1)?, parent_id:r.get(2)?, path:r.get(3)?, revision_id:r.get(4)?, place_ts:r.get(5)?, updated_at:r.get(6)?, mime_type:r.get(7)?, cursor:r.get(8)?,
                 }, r.get::<_, Option<String>>(9)?))).optional()?;
             if let Some((stored, receipt, unresolved)) = previous {
                 if stored != expected {
@@ -132,7 +134,6 @@ impl FileCommand {
             .checked_add(1)
             .ok_or_else(|| Error::conflict("local commit sequence exhausted"))?;
         let unresolved = entry.revision_id.is_none().then_some(UnresolvedHeads {
-            mime_type: entry.mime_type,
             heads: entry.heads,
             heads_truncated: entry.heads_truncated,
         });
@@ -143,15 +144,14 @@ impl FileCommand {
             revision_id: new_revision,
             place_ts: entry.place_ts,
             updated_at: entry.updated_at,
-            meta: (!entry.meta_json.as_object().is_some_and(|m| m.is_empty()))
-                .then_some(entry.meta_json),
+            mime_type: entry.mime_type,
             cursor,
         };
         if let (Some(command), Some(digest)) = (&self.command_id, fingerprint) {
-            // Single-head receipts reconstruct the file view from the retry. A partial merge
-            // also pins the bounded head preview and its MIME at this cursor.
-            tx.prepare_cached("INSERT INTO file_command_receipts(principal,command_id,request_hash,entry_id,parent_id,path,revision_id,place_ts,updated_at,meta_json,commit_cursor,unresolved_json,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?
-                .execute(params![principal,command,digest,receipt.entry_id,receipt.parent_id,receipt.path,receipt.revision_id,receipt.place_ts,receipt.updated_at,receipt.meta.as_ref().map(Value::to_string),receipt.cursor,unresolved.as_ref().map(|u| json!(u)),mygo_base::utc::now_ms()])?;
+            // The immutable revision supplies the MIME on replay. A partial merge also
+            // pins the bounded head preview at this cursor.
+            tx.prepare_cached("INSERT INTO file_command_receipts(principal,command_id,request_hash,entry_id,parent_id,path,revision_id,place_ts,updated_at,commit_cursor,unresolved_json,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?
+                .execute(params![principal,command,digest,receipt.entry_id,receipt.parent_id,receipt.path,receipt.revision_id,receipt.place_ts,receipt.updated_at,receipt.cursor,unresolved.as_ref().map(|u| json!(u)),mygo_base::utc::now_ms()])?;
         }
         Ok(receipt.result(&self, hash, bytes.len(), unresolved, true))
     }
@@ -168,17 +168,9 @@ impl Receipt {
     ) -> FileCommit {
         let ack = json!({"entry_id":self.entry_id,"directory_id":self.parent_id.as_ref().map_or("", |id| id.as_str()),"command_id":command.command_id,"new_revision":self.revision_id,"commit_cursor":self.cursor});
         let single = unresolved.is_none();
-        let (mime_type, heads, heads_truncated) = match unresolved {
-            Some(view) => (view.mime_type, view.heads, view.heads_truncated),
-            None => (
-                command
-                    .mime
-                    .as_deref()
-                    .unwrap_or_else(|| guess_mime(&self.path))
-                    .into(),
-                vec![self.revision_id],
-                false,
-            ),
+        let (heads, heads_truncated) = match unresolved {
+            Some(view) => (view.heads, view.heads_truncated),
+            None => (vec![self.revision_id], false),
         };
         let entry = VfsEntryInfo {
             entry_id: Some(self.entry_id),
@@ -186,7 +178,7 @@ impl Receipt {
             name: base_name(&self.path),
             parent_dir: parent_path(&self.path).into(),
             entry_type: "file".into(),
-            mime_type,
+            mime_type: self.mime_type,
             path: self.path,
             revision_id: single.then_some(self.revision_id),
             heads,
@@ -195,7 +187,6 @@ impl Receipt {
             byte_len: if single { len as i64 } else { 0 },
             local_present: single,
             place_ts: self.place_ts,
-            meta_json: self.meta.unwrap_or_else(|| json!({})),
             updated_at: self.updated_at,
         };
         let mut response = json!(entry);

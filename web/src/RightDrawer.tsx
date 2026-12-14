@@ -55,7 +55,7 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
     const ctrl = new AbortController();
     setError("");
     const read = async () => {
-      if (entry.entry_type === "file" && info.isTextPreferred && !multiHead) {
+      if (entry.entry_type === "file" && entry.revision_id && info.isTextPreferred && !multiHead) {
         const result = await vfsApi.previewVfsFile(entry.path, 65536, { signal: ctrl.signal });
         if (ctrl.signal.aborted) return;
         if (result.entry.entry_id !== entry.entry_id || result.entry.revision_id !== entry.revision_id) {
@@ -75,13 +75,10 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
   if (directory) {
     if (listing.loading) return <SkeletonLines rows={3} compact />;
     const children = listing.entries;
-    const metaEntry = entry.meta_json?.entry_file;
-    const entryFile = typeof metaEntry === "string" && metaEntry ||
-      children.find((child) => child.entry_type === "file" && child.name.toLowerCase() === "index.html")?.name ||
-      children.find((child) => child.entry_type === "file" && child.name === "deck.json")?.name;
-    const kind = entryFile && /\.svg$/i.test(entryFile) ? "svg"
-      : entryFile && /(?:^|\/)deck\.json$/i.test(entryFile) ? "slides"
-      : entryFile && /\.(md|markdown)$/i.test(entryFile) ? "markdown" : "html";
+    const entryFile =
+      children.find((child) => child.entry_type === "file" && child.revision_id && child.name.toLowerCase() === "index.html")?.name ||
+      children.find((child) => child.entry_type === "file" && child.revision_id && child.name === "deck.json")?.name;
+    const kind = entryFile === "deck.json" ? "slides" : "html";
     return <>
       {entryFile && <div class="drawer-artifact-frame"><ArtifactPreview vfsDir={entry.path} artifactType={kind} entryFile={entryFile} revKey={listing.cursor} theme={theme} /></div>}
       <div class="drawer-note-body">
@@ -95,7 +92,8 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
       </div>
     </>;
   }
-  const download = entry.entry_id && entry.revision_id ? entryRawPath(entry.entry_id, entry.revision_id) : null;
+  if (!entry.revision_id) return <p class="muted small">{locale === "zh" ? "文件修订尚未同步。" : "File revision not yet available."}</p>;
+  const download = entry.entry_id ? entryRawPath(entry.entry_id, entry.revision_id) : null;
   if (info.isTextPreferred && !textPreview) return <SkeletonLines rows={3} compact />;
   return <div class="drawer-note-body">
     {typeof textPreview?.content === "string" ? <>

@@ -5,6 +5,7 @@ use super::*;
 use crate::store::{Db, retention};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotEntry {
     pub path: String,
     pub entry_id: Option<EntryId>,
@@ -12,9 +13,8 @@ pub struct SnapshotEntry {
     pub revision_id: Option<RevisionId>,
     pub content_hash: Option<String>,
     pub byte_len: i64,
-    pub mime_type: String,
-    pub meta_json: Value,
-    pub payload_json: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -32,10 +32,7 @@ pub struct VfsSnapshotView {
 }
 
 fn metadata_cost(e: &SnapshotEntry) -> usize {
-    320 + e.path.len()
-        + e.mime_type.len()
-        + e.meta_json.to_string().len()
-        + e.payload_json.to_string().len()
+    320 + e.path.len() + e.mime_type.as_ref().map_or(0, String::len)
 }
 
 pub(super) fn freeze(
@@ -68,28 +65,22 @@ pub(super) fn freeze(
                 "move recovered entries to physical directories or select a recovered subtree",
             ));
         }
-        if e.meta_json.is_null() {
-            return Err(Error::bad("cannot snapshot omitted entry metadata"));
-        }
-        let mut record = SnapshotEntry {
-            path: relative,
-            entry_id: e.entry_id,
-            kind: e.entry_type.clone(),
-            revision_id: e.revision_id,
-            content_hash: e.content_hash.clone(),
-            byte_len: e.byte_len,
-            mime_type: e.mime_type.clone(),
-            meta_json: e.meta_json.clone(),
-            payload_json: json!({}),
-        };
-        if record.kind != "dir" {
-            let rev = current_revision(&e)?;
-            record.payload_json = revision_payload(conn, e.entry_id.unwrap(), rev)?;
-            if !(0..=MAX_VFS_FILE_BYTES as i64).contains(&record.byte_len) {
+        if e.entry_type == "file" {
+            current_revision(&e)?;
+            if !(0..=MAX_VFS_FILE_BYTES as i64).contains(&e.byte_len) {
                 return Err(Error::bad("invalid revision byte length"));
             }
-            total = total.saturating_add(record.byte_len as usize);
+            total = total.saturating_add(e.byte_len as usize);
         }
+        let record = SnapshotEntry {
+            path: relative,
+            entry_id: e.entry_id,
+            kind: e.entry_type,
+            revision_id: e.revision_id,
+            content_hash: e.content_hash,
+            byte_len: e.byte_len,
+            mime_type: e.mime_type,
+        };
         check_count(entries.len() + 1)?;
         metadata += metadata_cost(&record);
         if metadata > MAX_METADATA
@@ -102,19 +93,18 @@ pub(super) fn freeze(
     Ok(entries)
 }
 
-fn entry_ref(entry: &SnapshotEntry) -> Result<Option<ResolvedBlobRef>> {
-    entry
-        .content_hash
-        .as_deref()
-        .map(|hex| {
-            Ok(ResolvedBlobRef {
-                hash: blobs::hex_decode_32(hex)?,
-                byte_len: entry.byte_len,
-                mime_type: entry.mime_type.clone(),
-                filename: base_name(&entry.path),
-            })
+impl SnapshotEntry {
+    pub(super) fn file_ref(&self, path: &str) -> Result<ResolvedBlobRef> {
+        let (Some(hex), Some(mime)) = (&self.content_hash, &self.mime_type) else {
+            return Err(Error::conflict("snapshot file revision unavailable"));
+        };
+        Ok(ResolvedBlobRef {
+            hash: blobs::hex_decode_32(hex)?,
+            byte_len: self.byte_len,
+            mime_type: mime.clone(),
+            filename: base_name(path),
         })
-        .transpose()
+    }
 }
 
 pub(super) fn file_parts(entries: &[SnapshotEntry]) -> Result<Vec<retention::Part>> {
@@ -307,10 +297,22 @@ fn validate_manifest(
             ));
         }
         match e.kind.as_str() {
-            "dir" if e.revision_id.is_none() && e.content_hash.is_none() && e.byte_len == 0 => {
+            "dir"
+                if e.revision_id.is_none()
+                    && e.content_hash.is_none()
+                    && e.mime_type.is_none()
+                    && e.byte_len == 0 =>
+            {
                 dirs.insert(e.path.as_str());
             }
-            "file" if e.revision_id.is_some() && e.content_hash.is_some() => {
+            "file"
+                if e.entry_id.is_some() && e.revision_id.is_some() && e.content_hash.is_some() =>
+            {
+                crate::mime_types::any_concrete_mime(
+                    e.mime_type
+                        .as_deref()
+                        .ok_or_else(|| Error::conflict("snapshot file missing MIME type"))?,
+                )?;
                 files += 1;
             }
             _ => return Err(Error::conflict("invalid snapshot entry kind or revision")),
@@ -490,50 +492,28 @@ pub(super) fn apply(
             } else {
                 ensure_dir(tx, parent_path(&path))?
             };
-            let id = insert_entry(
-                tx,
-                p,
-                &base_name(&path),
-                &e.kind,
-                &e.mime_type,
-                &e.meta_json,
-            )?;
+            let id = insert_entry(tx, p, &base_name(&path), &e.kind)?;
             p.descend(id)
         };
         if e.kind == "dir" {
-            created.insert(path.clone(), loc);
+            created.insert(path, loc);
+            continue;
         }
-        let Some(id) = loc.id() else { continue };
-        if old.as_ref().is_some_and(|o| o.meta_json != e.meta_json) {
-            let ts = tx.tick_hlc()?;
-            tx.prepare_cached("UPDATE entries SET meta_json=?1,meta_ts=?2,updated_at=max(updated_at,?3) WHERE id=?4")?.execute(params![e.meta_json,ts,mygo_base::utc::now_ms(),id])?;
-            tx.stage_graph();
-        }
-        if e.kind != "dir" {
-            if let Some(o) = old.as_ref() {
-                let current = current_revision(o)?;
-                if Some(current) == e.revision_id {
-                    continue;
-                }
-                if o.content_hash == e.content_hash
-                    && o.mime_type == e.mime_type
-                    && revision_payload(tx.conn, id, current)? == e.payload_json
-                {
-                    continue;
-                }
+        if let Some(o) = old.as_ref() {
+            current_revision(o)?;
+            if o.content_hash == e.content_hash && o.mime_type == e.mime_type {
+                continue;
             }
-            let mut blob =
-                entry_ref(e)?.ok_or_else(|| Error::conflict("file revision has no source"))?;
-            blob.filename = base_name(&path);
-            append_file_revision(
-                tx,
-                id,
-                old.as_ref().map_or(&[], |o| o.heads.as_slice()),
-                &blob,
-                &e.payload_json,
-                principal,
-            )?;
         }
+        let blob = e.file_ref(&path)?;
+        append_file_revision(
+            tx,
+            loc.id()
+                .ok_or_else(|| Error::conflict("expected a physical file"))?,
+            old.as_ref().map_or(&[], |o| o.heads.as_slice()),
+            &blob,
+            principal,
+        )?;
     }
     Ok(entries.len())
 }

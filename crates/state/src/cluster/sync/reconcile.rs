@@ -140,9 +140,6 @@ pub struct Entry {
     parent_id: Option<EntryId>,
     name: String,
     place_ts: String,
-    mime_type: String,
-    meta_json: String,
-    meta_ts: String,
     created_at: i64,
     updated_at: i64,
     deleted: i64,
@@ -158,7 +155,6 @@ pub struct Revision {
     filename: String,
     byte_len: i64,
     mime_type: String,
-    payload_json: String,
     author_principal: String,
     created_at: i64,
 }
@@ -169,7 +165,6 @@ impl Revision {
         if p.len() > 64
             || p.contains(&self.id)
             || !(0..=mygo_types::MAX_BLOB_BYTES as i64).contains(&self.byte_len)
-            || self.payload_json.len() > 65536
             || self.author_principal.len() > 1024
             || self.mime_type.len() > 255
             || p.windows(2).any(|pair| pair[0] >= pair[1])
@@ -210,14 +205,12 @@ impl Change {
             Self::Entry(e) => {
                 crate::vfs::validate_name(&e.name)?;
                 if !matches!(e.kind.as_str(), "dir" | "file")
-                    || e.meta_json.len() > 65536
-                    || e.mime_type.len() > 255
                     || !matches!(e.deleted, 0 | 1)
                     || e.place_ts.is_empty()
                 {
                     return Err(Error::bad("invalid entry metadata"));
                 }
-                for ts in [&e.place_ts, &e.meta_ts, &e.deleted_ts] {
+                for ts in [&e.place_ts, &e.deleted_ts] {
                     tx.observe_hlc(ts)?;
                 }
                 // Directory placement already projects missing parents and cycles. Requiring
@@ -233,7 +226,15 @@ impl Change {
                     tx.prepare_cached("UPDATE entries SET release_through=coalesce((SELECT max(local_seq) FROM entry_revisions),0) WHERE id=?")?.execute([e.id])?;
                     tx.staged.retired = true;
                 }
-                tx.execute("INSERT INTO entries(id,kind,parent_id,name,place_ts,mime_type,meta_json,meta_ts,created_at,updated_at,deleted,deleted_ts) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(id) DO UPDATE SET parent_id=CASE WHEN excluded.place_ts>place_ts THEN excluded.parent_id ELSE parent_id END,name=CASE WHEN excluded.place_ts>place_ts THEN excluded.name ELSE name END,place_ts=max(place_ts,excluded.place_ts),mime_type=CASE WHEN excluded.meta_ts>meta_ts THEN excluded.mime_type ELSE mime_type END,meta_json=CASE WHEN excluded.meta_ts>meta_ts THEN excluded.meta_json ELSE meta_json END,meta_ts=max(meta_ts,excluded.meta_ts),updated_at=max(updated_at,excluded.updated_at),deleted=max(deleted,excluded.deleted),deleted_ts=max(deleted_ts,excluded.deleted_ts)",params![e.id,e.kind,e.parent_id,e.name,e.place_ts,e.mime_type,e.meta_json,e.meta_ts,e.created_at,e.updated_at,e.deleted,e.deleted_ts])?;
+                tx.execute(
+                    "INSERT INTO entries(id,kind,parent_id,name,place_ts,created_at,updated_at,deleted,deleted_ts)
+                     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                     parent_id=CASE WHEN excluded.place_ts>place_ts THEN excluded.parent_id ELSE parent_id END,
+                     name=CASE WHEN excluded.place_ts>place_ts THEN excluded.name ELSE name END,
+                     place_ts=max(place_ts,excluded.place_ts),updated_at=max(updated_at,excluded.updated_at),
+                     deleted=max(deleted,excluded.deleted),deleted_ts=max(deleted_ts,excluded.deleted_ts)",
+                    params![e.id,e.kind,e.parent_id,e.name,e.place_ts,e.created_at,e.updated_at,e.deleted,e.deleted_ts],
+                )?;
             }
             Self::Revision(r, hash) => {
                 let parents = r.parents()?;
@@ -259,7 +260,7 @@ impl Change {
                     .prepare_cached("SELECT 1 FROM entry_revisions WHERE id=?")?
                     .exists([r.id])?
                 {
-                    let same=tx.prepare_cached("SELECT 1 FROM entry_revisions WHERE id=? AND entry_id=? AND parent_ids_json=? AND blob_hash IS ? AND byte_len=? AND mime_type=? AND filename=? AND payload_json=? AND author_principal=? AND created_at=?")?.exists(params![r.id,r.entry_id,r.parent_ids_json,hash,r.byte_len,r.mime_type,r.filename,r.payload_json,r.author_principal,r.created_at])?;
+                    let same=tx.prepare_cached("SELECT 1 FROM entry_revisions WHERE id=? AND entry_id=? AND parent_ids_json=? AND blob_hash IS ? AND byte_len=? AND mime_type=? AND filename=? AND author_principal=? AND created_at=?")?.exists(params![r.id,r.entry_id,r.parent_ids_json,hash,r.byte_len,r.mime_type,r.filename,r.author_principal,r.created_at])?;
                     if same {
                         return Ok(true);
                     }
@@ -273,7 +274,6 @@ impl Change {
                     filename: &r.filename,
                     byte_len: r.byte_len,
                     mime: &r.mime_type,
-                    payload: &r.payload_json,
                     author: &r.author_principal,
                     created_at: r.created_at,
                 }

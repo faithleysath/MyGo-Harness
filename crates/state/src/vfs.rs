@@ -60,7 +60,8 @@ pub struct VfsEntryInfo {
     pub parent_dir: String,
     pub name: String,
     pub entry_type: String,
-    pub mime_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
     pub revision_id: Option<RevisionId>,
     pub heads: Vec<RevisionId>,
     pub heads_truncated: bool,
@@ -68,7 +69,6 @@ pub struct VfsEntryInfo {
     pub byte_len: i64,
     pub local_present: bool,
     pub place_ts: String,
-    pub meta_json: Value,
     pub updated_at: i64,
 }
 
@@ -147,7 +147,7 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
         name: base_name(&path),
         path,
         entry_type: "dir".into(),
-        mime_type: "inode/directory".into(),
+        mime_type: None,
         revision_id: None,
         heads: vec![],
         heads_truncated: false,
@@ -155,11 +155,16 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
         byte_len: 0,
         local_present: true,
         place_ts: String::new(),
-        meta_json: json!({}),
         updated_at: 0,
     };
     let Some(id) = loc.id() else { return Ok(out) };
-    let mut stmt = conn.prepare_cached("SELECT e.parent_id,e.kind,e.place_ts,e.updated_at,e.mime_type,CASE WHEN length(CAST(e.meta_json AS BLOB))<=65536 THEN e.meta_json END,h.revision_id,r.blob_hash,r.byte_len,r.mime_type,EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len AND b.ready=1) FROM entries e LEFT JOIN entry_heads h ON h.entry_id=e.id LEFT JOIN entry_revisions r ON r.id=h.revision_id AND r.entry_id=e.id WHERE e.id=?1 AND e.deleted=0 ORDER BY h.revision_id LIMIT ?2")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT e.parent_id,e.kind,e.place_ts,e.updated_at,h.revision_id,r.blob_hash,r.byte_len,r.mime_type,
+                EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len AND b.ready=1)
+         FROM entries e LEFT JOIN entry_heads h ON h.entry_id=e.id AND e.kind='file'
+         LEFT JOIN entry_revisions r ON r.id=h.revision_id AND r.entry_id=e.id
+         WHERE e.id=?1 AND e.deleted=0 ORDER BY h.revision_id LIMIT ?2",
+    )?;
     let mut rows = stmt.query(params![id, MAX_HEADS as i64 + 1])?;
     let r = rows
         .next()?
@@ -169,30 +174,22 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
     out.local_present = out.entry_type == "dir";
     out.place_ts = r.get(2)?;
     out.updated_at = r.get(3)?;
-    out.mime_type = r.get(4)?;
-    out.meta_json = r
-        .get::<_, Option<String>>(5)?
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or(Value::Null);
-    if let Some(rev) = r.get::<_, Option<RevisionId>>(6)? {
-        out.revision_id = Some(rev);
+    if let Some(rev) = r.get::<_, Option<RevisionId>>(4)? {
         out.heads.push(rev);
-        let hash: Option<[u8; 32]> = r.get(7)?;
-        out.content_hash = hash.as_ref().map(|h| mygo_base::hex_encode(h));
-        out.byte_len = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
-        if let Some(m) = r.get::<_, Option<String>>(9)? {
-            out.mime_type = m;
-        }
-        out.local_present = r.get(10)?;
+        let hash: [u8; 32] = r.get(5)?;
+        let len = r.get(6)?;
+        let mime = r.get(7)?;
+        let present = r.get(8)?;
         while let Some(r) = rows.next()? {
-            out.heads.push(r.get(6)?);
+            out.heads.push(r.get(4)?);
         }
         out.heads_truncated = truncate_heads(&mut out.heads);
-        if out.heads.len() > 1 {
-            out.revision_id = None;
-            out.content_hash = None;
-            out.byte_len = 0;
-            out.local_present = false;
+        if out.heads.len() == 1 {
+            out.revision_id = Some(rev);
+            out.content_hash = Some(mygo_base::hex_encode(&hash));
+            out.byte_len = len;
+            out.mime_type = Some(mime);
+            out.local_present = present;
         }
     }
     Ok(out)
@@ -299,6 +296,7 @@ pub(crate) fn single_revision(
     truncated: bool,
 ) -> Result<RevisionId> {
     match heads {
+        [] => Err(Error::not_found("file has no revision yet")),
         [head] if !truncated => Ok(*head),
         _ => Err(conflict(entry, heads, truncated)),
     }
@@ -308,14 +306,7 @@ pub fn current_revision(e: &VfsEntryInfo) -> Result<RevisionId> {
     single_revision(e.entry_id, &e.heads, e.heads_truncated)
 }
 
-fn insert_entry(
-    tx: &mut DbTx<'_>,
-    parent: Location,
-    name: &str,
-    kind: &str,
-    mime: &str,
-    meta: &Value,
-) -> Result<EntryId> {
+fn insert_entry(tx: &mut DbTx<'_>, parent: Location, name: &str, kind: &str) -> Result<EntryId> {
     validate_name(name)?;
     if parent.node == Node::Recovered {
         return Err(Error::bad(
@@ -325,7 +316,7 @@ fn insert_entry(
     let id = EntryId::new()?;
     let ts = tx.tick_hlc()?;
     let now = mygo_base::utc::now_ms();
-    tx.prepare_cached("INSERT INTO entries(id,parent_id,name,place_ts,kind,mime_type,meta_json,meta_ts,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?4,?8,?8)")?.execute(params![id,parent.id(),name,ts,kind,mime,meta,now])?;
+    tx.prepare_cached("INSERT INTO entries(id,parent_id,name,place_ts,kind,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)")?.execute(params![id,parent.id(),name,ts,kind,now])?;
     tx.stage_graph();
     Ok(id)
 }
@@ -339,7 +330,7 @@ fn ensure_dir(tx: &mut DbTx<'_>, path: &str) -> Result<Location> {
             }
             c
         } else {
-            let id = insert_entry(tx, at, name, "dir", "inode/directory", &json!({}))?;
+            let id = insert_entry(tx, at, name, "dir")?;
             at.descend(id)
         };
     }
@@ -352,20 +343,6 @@ pub(crate) fn mkdir(tx: &mut DbTx<'_>, raw: &str) -> Result<VfsEntryInfo> {
     info(tx.conn, loc, path)
 }
 
-fn revision_payload(conn: &Connection, entry: EntryId, rev: RevisionId) -> Result<Value> {
-    let payload: Option<String> = conn
-        .prepare_cached(
-            "SELECT CASE WHEN length(CAST(payload_json AS BLOB))<=65536 THEN payload_json END
-         FROM entry_revisions WHERE id=? AND entry_id=?",
-        )?
-        .query_row((rev, entry), |r| r.get(0))?;
-    let payload = serde_json::from_str(
-        &payload.ok_or_else(|| Error::bad("revision payload exceeds 64 KiB"))?,
-    )
-    .map_err(|_| Error::conflict("invalid revision payload"))?;
-    Ok(payload)
-}
-
 pub(crate) struct RevisionRow<'a> {
     pub id: RevisionId,
     pub entry: EntryId,
@@ -374,7 +351,6 @@ pub(crate) struct RevisionRow<'a> {
     pub filename: &'a str,
     pub byte_len: i64,
     pub mime: &'a str,
-    pub payload: &'a str,
     pub author: &'a str,
     pub created_at: i64,
 }
@@ -385,7 +361,7 @@ impl RevisionRow<'_> {
         crate::mime_types::any_concrete_mime(self.mime)?;
         let mut parents = self.parents.to_vec();
         parents.sort_unstable();
-        tx.prepare_cached("INSERT INTO entry_revisions(id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,filename,payload_json,author_principal,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")?.execute(params![self.id,self.entry,json!(parents),self.hash,self.byte_len,self.mime,self.filename,self.payload,self.author,self.created_at])?;
+        tx.prepare_cached("INSERT INTO entry_revisions(id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,filename,author_principal,created_at) VALUES(?,?,?,?,?,?,?,?,?)")?.execute(params![self.id,self.entry,json!(parents),self.hash,self.byte_len,self.mime,self.filename,self.author,self.created_at])?;
         if tx
             .prepare_cached("SELECT 1 FROM entries WHERE id=? AND deleted=0")?
             .exists([self.entry])?
@@ -409,7 +385,6 @@ fn append_file_revision(
     id: EntryId,
     parents: &[RevisionId],
     blob: &ResolvedBlobRef,
-    payload: &Value,
     principal: &str,
 ) -> Result<RevisionId> {
     blobs::require_ready(tx, &blob.hash, blob.byte_len)?;
@@ -422,7 +397,6 @@ fn append_file_revision(
         filename: &blob.filename,
         byte_len: blob.byte_len,
         mime: &blob.mime_type,
-        payload: &payload.to_string(),
         author: principal,
         created_at: mygo_base::utc::now_ms(),
     }
@@ -498,27 +472,13 @@ fn write_file_from_source_as(
         existing
     } else {
         check_parents(tx, None, parents)?;
-        parent.descend(insert_entry(
-            tx,
-            parent,
-            &name,
-            "file",
-            &source.mime_type,
-            &json!({}),
-        )?)
+        parent.descend(insert_entry(tx, parent, &name, "file")?)
     };
     let reference = ResolvedBlobRef {
         filename: name,
         ..source.clone()
     };
-    let new_revision = append_file_revision(
-        tx,
-        loc.id().unwrap(),
-        parents,
-        &reference,
-        &json!({}),
-        principal,
-    )?;
+    let new_revision = append_file_revision(tx, loc.id().unwrap(), parents, &reference, principal)?;
     Ok(WrittenFile {
         entry: info(tx.conn, loc, path)?,
         new_revision,
@@ -581,8 +541,7 @@ pub(crate) fn list(conn: &Connection, raw: &str, recursive: bool) -> Result<Vec<
             }
             let e = info(conn, c, path.clone())?;
             budget += path.len() * 3
-                + e.mime_type.len()
-                + e.meta_json.to_string().len()
+                + e.mime_type.as_ref().map_or(0, String::len)
                 + e.heads.len() * 32
                 + 384;
             if budget > MAX_METADATA {
