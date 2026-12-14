@@ -434,7 +434,7 @@ pub(super) fn consume_one(
          FROM inbox WHERE id=?1 AND branch_id=?2 AND withdrawn=0 AND consumed_by_message_id IS NULL",
     )?.query_row((id,bid),|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
         .optional()?.ok_or_else(|| Error::conflict("input was withdrawn or already consumed"))?;
-    // A tool receipt may be published through restart recovery before the next plan opens.
+    // A tool receipt may be published through restart recovery before the next attempt starts.
     if tool_run.is_some() {
         proofs::authority(tx, Proof::Inbox, id.as_str(), tx.ceiling)?;
     }

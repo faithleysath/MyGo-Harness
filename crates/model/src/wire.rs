@@ -10,7 +10,7 @@ use mygo_types::{
     Protocol, ResolvedBlobRef,
     id::{BranchId, MessageId, ProviderId},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -30,7 +30,7 @@ impl MediaInputs {
     fn key(part: &Value) -> String {
         part.get("source").unwrap_or(part).to_string()
     }
-    pub(super) fn resolve(&self, part: &Value) -> Result<&MediaInput> {
+    pub fn resolve(&self, part: &Value) -> Result<&MediaInput> {
         self.0
             .get(&Self::key(part))
             .ok_or_else(|| Error::conflict("media source was not pinned"))
@@ -50,14 +50,7 @@ impl MediaInputs {
         self.0.insert(key, resolve()?);
         Ok(())
     }
-    pub fn root(&self, media: &MediaRef) -> Result<&ResolvedBlobRef> {
-        self.0
-            .values()
-            .map(|m| &m.reference)
-            .find(|r| MediaRef::from(*r) == *media)
-            .ok_or_else(|| Error::conflict("media source changed while freezing plan"))
-    }
-    pub fn fingerprint(&self) -> String {
+    fn fingerprint(&self) -> String {
         let mut hasher = blake3::Hasher::new();
         for (key, item) in &self.0 {
             let dep = serde_json::to_vec(&(key, &item.reference, &item.vfs_path))
@@ -248,7 +241,7 @@ impl Page {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct MediaRef {
     pub blob_hash: String,
     pub byte_len: i64,
@@ -265,12 +258,12 @@ impl From<&ResolvedBlobRef> for MediaRef {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Insertion {
     pub offset: usize,
     pub media: usize,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize)]
 pub struct Segment {
     pub source: String,
     pub kind: String,
@@ -284,7 +277,7 @@ pub struct Segment {
     pub insertions: Vec<Insertion>,
     pub wire: String,
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default)]
 pub struct Wire {
     pub segments: Vec<Segment>,
     pub media: Vec<MediaRef>,
@@ -292,7 +285,7 @@ pub struct Wire {
 }
 impl Wire {
     pub fn validate(&self) -> Result<()> {
-        let invalid = || Error::conflict("invalid frozen protocol segments");
+        let invalid = || Error::conflict("invalid compiled protocol segments");
         if self.segments.len() > crate::input::MAX_ROWS * 2 + 1024
             || self.media.len() > crate::input::MAX_MEDIA
         {
@@ -365,47 +358,6 @@ impl Wire {
             .sum::<usize>()
             .div_ceil(4)
     }
-    pub fn common_prefix(&self, other: &Self) -> Result<usize> {
-        self.validate()?;
-        other.validate()?;
-        // A byte is only proven when its literal value or immutable media source matches.
-        let mut n = 0;
-        for (a, b) in self.segments.iter().zip(&other.segments) {
-            let mut at = 0;
-            let mut old = b.insertions.iter();
-            for v in &a.insertions {
-                let w = old.next();
-                let to = v.offset.min(w.map_or(b.wire.len(), |w| w.offset));
-                let same = a.wire.as_bytes()[at..to]
-                    .iter()
-                    .zip(&b.wire.as_bytes()[at..to])
-                    .take_while(|(x, y)| x == y)
-                    .count();
-                n += same;
-                if at + same != to
-                    || w.is_none_or(|w| {
-                        w.offset != v.offset || self.media[v.media] != other.media[w.media]
-                    })
-                {
-                    return Ok(n);
-                }
-                n += encoded_len(self.media[v.media].byte_len);
-                at = to;
-            }
-            let remaining = old.next();
-            let b_end = remaining.map_or(b.wire.len(), |v| v.offset);
-            let same = a.wire.as_bytes()[at..]
-                .iter()
-                .zip(&b.wire.as_bytes()[at..b_end])
-                .take_while(|(x, y)| x == y)
-                .count();
-            n += same;
-            if remaining.is_some() || at + same != a.wire.len() || at + same != b.wire.len() {
-                break;
-            }
-        }
-        Ok(n)
-    }
     fn add(
         &mut self,
         row: &SourceRow,
@@ -415,7 +367,7 @@ impl Wire {
         mark: bool,
     ) -> Result<()> {
         let mut media_sources = Vec::new();
-        for part in row.media_parts() {
+        for (_, part) in row.media_parts() {
             let item = inputs.resolve(part)?;
             let index = self.media_index(&item.reference)?;
             if !media_sources.contains(&index) {
@@ -662,7 +614,7 @@ pub fn compile(
         }
         if encoded_text > crate::input::MAX_INPUT_BYTES {
             return Err(Error::bad(
-                "compiled model text exceeds the plan byte budget",
+                "compiled model text exceeds the input byte budget",
             ));
         }
     }

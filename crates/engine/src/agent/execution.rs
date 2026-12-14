@@ -14,10 +14,9 @@ impl Engine {
         let StartedRun {
             bid,
             control,
-            first,
             principal,
         } = run;
-        let outcome = self.run_loop(bid, &control, first, &principal).await;
+        let outcome = self.run_loop(bid, &control, &principal).await;
         if let Err(problem) = outcome {
             let settled = self.db().fail_run(bid, control, problem).await;
             if let Err(err) = settled {
@@ -30,13 +29,13 @@ impl Engine {
         self: &Arc<Self>,
         bid: BranchId,
         control: &Control,
-        mut first: Option<RunInput>,
         principal: &str,
     ) -> Result<()> {
         let mut retry = RetryState::default();
         let mut attempt = 0u64;
         while let Some(input) = self
-            .next_input(bid, control, first.take(), retry.plan.take(), principal)
+            .db()
+            .next_input(bid, control, retry.previous.take(), principal)
             .await?
         {
             attempt += 1;
@@ -52,7 +51,11 @@ impl Engine {
                 continue;
             };
             retry = RetryState::default();
-            let outcome = self.db().commit_step(bid, control, commit).await?;
+            let outcome = self.db().commit_step(bid, control, commit).await;
+            if outcome.is_err() {
+                self.streams.clear_call(bid, call_id, true);
+            }
+            let outcome = outcome?;
             if let Some(idx) = final_output_index {
                 self.streams.finish_item(bid, call_id, idx);
             }
@@ -64,53 +67,6 @@ impl Engine {
         Ok(())
     }
 
-    async fn next_input(
-        &self,
-        bid: BranchId,
-        control: &Control,
-        first: Option<RunInput>,
-        retry_plan: Option<mygo_types::id::PlanId>,
-        principal: &str,
-    ) -> Result<Option<RunInput>> {
-        let run_gen = control.run_gen;
-        let input = if let Some(input) = first {
-            input
-        } else if let Some(pid) = retry_plan {
-            if control.soft.is_cancelled() {
-                return Err(Error::conflict("paused"));
-            }
-            mygo_state::plans::retry(self.db(), bid, pid, run_gen).await?
-        } else {
-            let needed = self.db().needs_run_input(bid, control).await?;
-            if !needed {
-                return Ok(None);
-            }
-            if self.presence.has_null_attachments() {
-                self.db().ensure_branch_blobs(bid).await?;
-            }
-            let direct = mygo_state::plans::Selection::default();
-            let mut round = 0;
-            loop {
-                let frozen = tokio::select! {biased;_=control.soft.cancelled()=>return Err(Error::conflict("paused")),res=mygo_state::plans::prepare(self.db(),bid,&direct)=>res};
-                let started = match frozen {
-                    Ok(frozen) => {
-                        self.db()
-                            .begin_run_attempt(bid, control, frozen, principal.to_owned())
-                            .await
-                    }
-                    Err(e) => Err(e),
-                };
-                match started {
-                    Err(e) if mygo_state::plans::is_drift(&e) && round < 2 => {
-                        round += 1;
-                        continue;
-                    }
-                    result => break result?,
-                }
-            }
-        };
-        Ok(Some(input))
-    }
     async fn stream_step(
         self: &Arc<Self>,
         bid: BranchId,
@@ -121,10 +77,7 @@ impl Engine {
         let run_gen = control.run_gen;
         let call_id = input.call_id;
         let input_head = input.head;
-        let plan_id = input.plan_id;
-        let context = self.db().run_authority(call_id).await?;
-        context.require_exec()?;
-        crate::delegation::restrict_worker(context)?;
+        let retry = input.retry();
         let attempt_started = std::time::Instant::now();
         self.streams.start_call(bid, call_id);
         let mut output = model::Output {
@@ -134,7 +87,12 @@ impl Engine {
         let streamed = tokio::select! {
             biased;
             _ = control.hard.cancelled() => Err(Failure::Cancelled),
-            result = self.stream(bid,input,&mut output,&control.hard,run_gen) => result,
+            result = async {
+                let context=self.db().run_authority(call_id).await?;
+                context.require_exec().map_err(Error::from)?;
+                crate::delegation::restrict_worker(context)?;
+                self.stream(bid,input,&mut output,&control.hard,run_gen).await
+            } => result,
         }
         .and_then(|()| {
             if output.answer || output.tools {
@@ -193,7 +151,7 @@ impl Engine {
         }
         Ok(StreamStep {
             result: streamed,
-            plan_id,
+            retry,
             input_head,
             elapsed_ms: attempt_elapsed_ms,
             http_status: last_http_status,
@@ -214,11 +172,11 @@ impl Engine {
 struct RetryState {
     retries: u32,
     history: Vec<mygo_model::RetryRecord>,
-    plan: Option<mygo_types::id::PlanId>,
+    previous: Option<mygo_state::input::Retry>,
 }
 struct StreamStep {
     result: std::result::Result<(), Failure>,
-    plan_id: mygo_types::id::PlanId,
+    retry: mygo_state::input::Retry,
     input_head: Option<MessageId>,
     elapsed_ms: i64,
     http_status: Option<u16>,
@@ -243,7 +201,7 @@ impl RetryState {
                 && !output.tools
                 && output.current_head == step.input_head =>
             {
-                self.plan = Some(step.plan_id);
+                self.previous = Some(step.retry);
                 self.retries += 1;
                 let mut rand_bytes = [0u8; 4];
                 let _ = getrandom::fill(&mut rand_bytes);
@@ -270,7 +228,12 @@ impl RetryState {
             Err(Failure::Transient {
                 message: reason, ..
             }) => {
-                return Err(Error::internal(format!("retry limit reached: {reason}")));
+                let cause = if output.tools || output.current_head != step.input_head {
+                    "automatic retry skipped after committed output or tool call"
+                } else {
+                    "retry limit reached"
+                };
+                return Err(Error::internal(format!("{cause}: {reason}")));
             }
             Err(Failure::Cancelled) => return Err(Error::conflict("paused")),
             Err(Failure::Fatal(err)) => {

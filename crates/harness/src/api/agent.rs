@@ -2,7 +2,7 @@ use crate::api::http::{ApiResult, Json, Query};
 use crate::{Error, daemon::App};
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
 };
 use mygo_types::Branch;
 use mygo_types::id::BranchId;
@@ -13,33 +13,28 @@ use serde::Deserialize;
 struct StartRunBody {
     #[serde(default)]
     node: Option<String>,
-    #[serde(default)]
-    plan_id: Option<mygo_types::id::PlanId>,
-    #[serde(default)]
-    preview_fingerprint: Option<String>,
 }
 
 pub async fn start(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     principal: crate::api::principal::MediaPrincipal,
+    RawQuery(query): RawQuery,
     body: Bytes,
 ) -> ApiResult<Json<Branch>> {
+    if query.is_some_and(|q| !q.is_empty()) {
+        return Err(Error::bad("run accepts only an optional node in the JSON body").into());
+    }
     let req: StartRunBody = if body.is_empty() {
         StartRunBody::default()
     } else {
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(Error::bad("expected a JSON object").into());
+        }
         serde_json::from_slice(&body).map_err(|e| Error::bad(e.to_string()))?
     };
     app.db.require_workspace_write(principal.0.clone()).await?;
-    let selection = mygo_state::plans::Selection {
-        plan_id: req.plan_id,
-        preview_fingerprint: req.preview_fingerprint,
-    };
-    Ok(Json(
-        app.engine
-            .start(bid, req.node, principal.0, selection)
-            .await?,
-    ))
+    Ok(Json(app.engine.start(bid, req.node, principal.0).await?))
 }
 
 #[derive(Deserialize, Default)]

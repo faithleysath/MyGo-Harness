@@ -2,7 +2,7 @@ use crate::{Error, Result};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use mygo_state::{
-    plans::ReplayFrame as Frame,
+    input::ReplayFrame as Frame,
     store::{Db, RunInput},
 };
 use std::{
@@ -57,7 +57,7 @@ pub(crate) fn replay(
                         }),
                     )),
                     Frame::Media(idx) => {
-                        let blob = replay.media(&db, idx).await?;
+                        let blob = replay.media(idx)?;
                         Ok(futures_util::future::Either::Right(
                             blob.encoded_chunks(db).inspect_ok(move |b| {
                                 stats

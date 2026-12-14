@@ -1,5 +1,5 @@
 use super::{Control, Db, branch};
-use crate::{Error, Result, plans::Frozen};
+use crate::{Error, Result};
 use ::http::StatusCode;
 use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES;
 use mygo_types::Protocol;
@@ -9,10 +9,7 @@ use mygo_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -43,14 +40,20 @@ pub struct RunInput {
     pub protocol: Protocol,
     pub provider_id: mygo_types::id::ProviderId,
     pub call_id: RunId,
-    pub plan_id: mygo_types::id::PlanId,
     pub model: String,
     pub base_url: String,
     pub api_key: Option<String>,
     pub cache_ttl: Option<String>,
     pub head: Option<MessageId>,
-    pub wire: Arc<mygo_model::wire::Wire>,
-    pub prefix_bytes: usize,
+    pub(crate) wire: Arc<mygo_model::wire::Wire>,
+    pub(crate) sources: Arc<Vec<crate::input::MessageMedia>>,
+    pub(crate) retry: crate::input::Retry,
+}
+
+impl RunInput {
+    pub fn wire_bytes(&self) -> usize {
+        self.wire.wire_bytes
+    }
 }
 
 pub struct StartRun {
@@ -58,15 +61,12 @@ pub struct StartRun {
     pub ticket: Option<HistoryId>,
     pub verify_standalone: bool,
     pub anchor: Option<RunAnchor>,
-    pub prepared: Option<Frozen>,
     pub principal: String,
-    pub accepted: Option<Arc<AtomicBool>>,
 }
 
 pub struct StartedRun {
     pub bid: BranchId,
     pub control: Control,
-    pub first: Option<RunInput>,
     pub principal: String,
 }
 
@@ -76,7 +76,6 @@ enum StartEffect {
     Worker {
         saved: Vec<MessageId>,
         updated_at: i64,
-        first: Option<Box<RunInput>>,
         principal: String,
     },
 }
@@ -89,30 +88,6 @@ impl Db {
     pub async fn require_workspace_write(&self, actor: String) -> Result<()> {
         self.call(move |s| crate::media::require_workspace_write(&s.conn, &actor))
             .await
-    }
-
-    pub async fn require_review_target(&self, target: String) -> Result<()> {
-        self.call(move |s| {
-            match crate::cluster::identity::resolve_node_target(&s.conn, target.trim()) {
-                Ok(crate::cluster::identity::ResolvedNode::Local { .. }) => Ok(()),
-                Ok(_) => Err(Error::conflict(
-                    "reviewed plan must be sent on its originating node",
-                )),
-                Err((_, e)) => Err(Error::bad(e)),
-            }
-        })
-        .await
-    }
-
-    pub async fn require_inactive_run(&self, bid: BranchId) -> Result<()> {
-        self.call(move |s| {
-            if s.runtime.run(bid).is_some() {
-                Err(Error::conflict("branch already running"))
-            } else {
-                Ok(())
-            }
-        })
-        .await
     }
 
     pub async fn branch_view(&self, bid: BranchId) -> Result<Branch> {
@@ -183,9 +158,7 @@ impl Db {
             ticket,
             verify_standalone,
             anchor,
-            prepared,
             principal,
-            accepted,
         } = request;
         self.grouped_write(
             Some((bid, ticket)),
@@ -220,9 +193,6 @@ impl Db {
                     return Err(Error::conflict("branch is pausing"));
                 }
                 if active {
-                    if prepared.is_some() {
-                        return Err(Error::conflict("branch already running"));
-                    }
                     return Ok((current, StartEffect::None));
                 }
                 if !crate::cluster::ledger::branch_complete(conn, bid)? {
@@ -233,28 +203,16 @@ impl Db {
                 let unfinished = super::needs_model(conn, bid)?;
                 let now = mygo_base::utc::now_ms();
                 if !unfinished && !super::has_pending(conn, bid, conn.ceiling)? {
-                    if let Some(plan) = &prepared {
-                        plan.verify_for_start(conn, bid, conn.ceiling)?;
-                        return Err(Error::conflict("branch has no pending model input"));
-                    }
                     if current.status == BranchStatus::Paused {
                         conn.set_branch_durable_status(bid, "idle", "", now)?;
                         return Ok((branch(conn, bid)?, StartEffect::Idle(now)));
                     }
                     return Ok((current, StartEffect::None));
                 }
-                let mut saved = if unfinished {
+                let saved = if unfinished {
                     super::publish_tools(conn, bid, true, None, Some(current.head_message_id))?.0
                 } else {
                     Vec::new()
-                };
-                let first = if let Some(plan) = prepared {
-                    let (input, messages) =
-                        crate::plans::begin_attempt(conn, bid, plan, conn.ceiling, &principal)?;
-                    saved.extend(messages);
-                    Some(Box::new(input))
-                } else {
-                    None
                 };
                 conn.set_branch_local_status(bid, "running", "")?;
                 Ok((
@@ -262,7 +220,6 @@ impl Db {
                     StartEffect::Worker {
                         saved,
                         updated_at: now,
-                        first,
                         principal,
                     },
                 ))
@@ -287,12 +244,8 @@ impl Db {
                     StartEffect::Worker {
                         saved,
                         updated_at,
-                        first,
                         principal,
                     } => {
-                        if let Some(accepted) = accepted {
-                            accepted.store(true, Ordering::Release);
-                        }
                         s.publish_saved(bid, saved);
                         let run_gen = s.bump_run_gen(bid);
                         let control = Control {
@@ -308,7 +261,6 @@ impl Db {
                         dispatch(StartedRun {
                             bid,
                             control,
-                            first: first.map(|v| *v),
                             principal,
                         });
                     }

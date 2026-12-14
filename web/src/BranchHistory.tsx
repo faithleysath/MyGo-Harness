@@ -80,7 +80,7 @@ function RunAttempts({ branch, inspect }: { branch: BranchInfo; inspect: (id: st
     {runs.map((run) => <div key={run.id} class="row gap-2 small" title={formatAbsTime(run.started_at)}>
       <span>{formatShortTimeLoc(run.started_at, locale)}</span><span class="mono">#{run.attempt_no}</span>
       <span class="pill">{run.outcome === "unknown" && zh ? "结果未知" : statusText(run.outcome, locale)}</span>
-      <button type="button" class="btn-ghost btn-xs mono" onClick={() => inspect(run.id)} title={run.plan_id}>
+      <button type="button" class="btn-ghost btn-xs mono" onClick={() => inspect(run.id)} title={run.input_head_message_id}>
         <Icon n="eye" s={12} /> {run.id}</button>
       {run.error_summary && <span class="muted">{run.error_summary}</span>}
     </div>)}
@@ -106,14 +106,15 @@ export function BranchHistoryControls({ branch, head, selectHead, fork, inspect,
   const active = useRef(true);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   const target = head || branch.head_message_id;
-  const sources = branches.flatMap((b) => b.heads.filter((id) => id !== target).map((id) => ({ id, branch: b })));
+  const sources = branches.flatMap((b) => b.heads.filter((id) => id !== target).map((id) => ({ id, branch: b, key: `${b.id}/${id}` })));
+  const selected = sources.find((s) => s.key === source);
   const occupied = branch.status === "running" || branch.status === "pausing";
   const merge = async () => {
-    if (lock.current || occupied || !source || source === target) return;
+    if (lock.current || occupied || !selected) return;
     lock.current = true;
     setBusy(true); setError("");
     try {
-      await branchesApi.mergeBranch(branch.id, { source_head: source, target_head: target });
+      await branchesApi.mergeBranch(branch.id, { source_branch_id: selected.branch.id, source_head: selected.id, target_head: target });
       if (active.current) { setSource(""); setShowMerge(false); }
     } catch (e) { if (active.current) setError(errorMessage(e)); }
     finally { lock.current = false; if (active.current) setBusy(false); }
@@ -134,9 +135,9 @@ export function BranchHistoryControls({ branch, head, selectHead, fork, inspect,
     {showMerge && <div class="card-body row gap-2">
       <label class="small">{zh ? "来源分支头" : "Source head"} <select value={source} disabled={busy} onChange={(e) => { setError(""); setSource(e.currentTarget.value); }}>
         <option value="">{zh ? "选择…" : "Choose…"}</option>
-        {sources.map(({ id, branch: b }) => <option key={b.id + id} value={id}>{b.title || b.id} · {id}</option>)}
+        {sources.map(({ id, branch: b, key }) => <option key={key} value={key}>{b.title || b.id} · {id}</option>)}
       </select></label>
-      <button type="button" class="btn-ghost btn-sm" disabled={busy || occupied || !sources.some((s) => s.id === source)} onClick={merge}>
+      <button type="button" class="btn-ghost btn-sm" disabled={busy || occupied || !selected} onClick={merge}>
         {zh ? "导入到当前头" : "Import into current head"}</button>
       {error && <span class="err-inline" role="alert">{error}</span>}
     </div>}

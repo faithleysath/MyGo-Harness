@@ -12,7 +12,6 @@ pub(crate) use index::{leaves, summary};
 pub(super) enum MergePolicy {
     Clock,
     Tombstone,
-    Plan,
     Immutable,
     SignedRun,
 }
@@ -43,7 +42,7 @@ macro_rules! project {
     (@merge) => { None };
     (@merge $policy:ident) => { Some(MergePolicy::$policy) };
 }
-static PROJECTIONS: [Projection; 19] = [
+static PROJECTIONS: [Projection; 18] = [
     project!(
         "workspace",
         "entries",
@@ -154,15 +153,6 @@ static PROJECTIONS: [Projection; 19] = [
         Clock
     ),
     project!(
-        "workspace",
-        "input_plans",
-        "plan.upsert",
-        "id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,segments_byte_len,media_blobs,deps_fingerprint,est_input_tokens,state,expires_at,created_at",
-        "id",
-        "1",
-        Plan
-    ),
-    project!(
         "catalog",
         "llm_providers",
         "provider.upsert",
@@ -198,7 +188,7 @@ static PROJECTIONS: [Projection; 19] = [
         "calls",
         "runs",
         "run.receipt",
-        "id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics,input_head_message_id,origin_sig",
+        "id,branch_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics,input_head_message_id,origin_sig",
         "id",
         "origin_sig<>''",
         SignedRun
@@ -405,9 +395,7 @@ fn install_owner_guard(conn: &Connection, id: usize, p: &Projection) -> Result<(
         "messages" => {
             "json_array('branches',NEW.branch_origin_id),json_array('messages',NEW.parent_id),json_array('inbox',NEW.inbox_id)"
         }
-        "inbox" | "input_plans" | "runs" | "branch_subscriptions" => {
-            "json_array('branches',NEW.branch_id)"
-        }
+        "inbox" | "runs" | "branch_subscriptions" => "json_array('branches',NEW.branch_id)",
         "branch_head_adds" | "branch_head_removals" => {
             "json_array('branches',NEW.branch_id),json_array('messages',NEW.message_id)"
         }

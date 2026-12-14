@@ -299,7 +299,6 @@ fn input_source(conn: &Connection, part: &Value, principal: &str) -> Result<Blob
 pub(crate) fn missing_resources(
     conn: &Connection,
     observed: &[crate::graph::Observation],
-    expected_present: bool,
 ) -> Result<BTreeSet<[u8; 32]>> {
     let mut hashes = BTreeSet::new();
     if !blobs::has_missing_blobs(conn)? {
@@ -308,7 +307,7 @@ pub(crate) fn missing_resources(
     for obs in observed {
         for dep in obs.deps_json.as_array().into_iter().flatten() {
             if dep["target_kind"] != "revision_bytes"
-                || dep["local_present"] != expected_present
+                || dep["local_present"] != false
                 || dep["hash"].is_null()
             {
                 continue;
@@ -432,6 +431,10 @@ pub(crate) fn acquire_parts(tx: &mut DbTx<'_>, parts: &[([u8; 32], i64)]) -> Res
     Ok(())
 }
 
+pub(crate) fn stored_part(kind: &str, r: &ResolvedBlobRef) -> Value {
+    json!({"type":kind,"blob_hash":mygo_base::hex_encode(&r.hash),"byte_len":r.byte_len,"mime_type":r.mime_type,"filename":r.filename})
+}
+
 pub(crate) fn bind_parts(tx: &mut DbTx<'_>, content: &mut Value, principal: &str) -> Result<()> {
     let Some(parts) = content.as_array_mut() else {
         return Ok(());
@@ -454,7 +457,7 @@ pub(crate) fn bind_parts(tx: &mut DbTx<'_>, content: &mut Value, principal: &str
         if source.owner_kind == BlobOwnerKind::TempUpload {
             uploads.insert(source.owner_id);
         }
-        *part = json!({"type":kind,"blob_hash":mygo_base::hex_encode(&r.hash),"byte_len":r.byte_len,"mime_type":r.mime_type,"filename":r.filename});
+        *part = stored_part(kind, &r);
     }
     for id in uploads {
         if blobs::unstage(tx, "temp_upload", &id, principal)? != 1 {

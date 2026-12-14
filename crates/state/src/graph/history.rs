@@ -156,7 +156,44 @@ pub(crate) fn validate_transition(
         .map_err(Into::into)
 }
 
-/// Freeze one flat source record. Repeated imports retain the same original IDs and never nest.
+// A message can be a head on several forks. A historical head remains
+// addressable after a branch advances, via its immutable add tag.
+fn source_branch(
+    conn: &Connection,
+    head: MessageId,
+    requested: Option<BranchId>,
+) -> Result<BranchId> {
+    if let Some(id) = requested {
+        if !conn
+            .prepare_cached("SELECT 1 FROM branch_head_adds WHERE branch_id=? AND message_id=?")?
+            .exists((id, head))?
+        {
+            return Err(Error::conflict(
+                "source head does not belong to the selected branch",
+            ));
+        }
+        return Ok(id);
+    }
+    for sql in [
+        "SELECT h.branch_id FROM branch_heads h JOIN branches b ON b.id=h.branch_id WHERE h.message_id=? AND b.deleted=0 LIMIT 2",
+        "SELECT DISTINCT branch_id FROM branch_head_adds WHERE message_id=? LIMIT 2",
+    ] {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query([head])?;
+        if let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            if rows.next()?.is_some() {
+                return Err(Error::conflict(
+                    "ambiguous source head, specify source_branch_id",
+                ));
+            }
+            return Ok(id);
+        }
+    }
+    Err(Error::conflict("source branch history has not arrived"))
+}
+
+/// Copy one flat source record. Repeated imports retain the same original IDs and never nest.
 fn append_copy(
     tx: &mut DbTx<'_>,
     bid: BranchId,
@@ -164,6 +201,7 @@ fn append_copy(
     source_head: MessageId,
     record: Record,
     target_model: Option<(&str, &str, &str)>,
+    source_branch_id: BranchId,
 ) -> Result<MessageId> {
     let original = if record.kind == "merge_import" {
         record.payload["source_message_id"]
@@ -200,9 +238,9 @@ fn append_copy(
         (kind, body.clone())
     };
     let id = MessageId::new()?;
-    let payload =
-        json!({"source_head":source_head,"source_message_id":original,"kind":kind,"payload":body});
-    let id = append_prepared(
+    let payload = json!({"source_head":source_head,"source_message_id":original,
+        "source_branch_id":source_branch_id,"kind":kind,"payload":body});
+    append_prepared(
         tx,
         bid,
         parent,
@@ -217,10 +255,7 @@ fn append_copy(
             turn_id: record.turn,
             send_to_llm: record.send,
         },
-    )?;
-    tx.prepare_cached("INSERT INTO turn_settled(message_id) SELECT ?1 FROM turn_settled WHERE message_id=?2 ON CONFLICT(message_id) DO NOTHING")?.execute((id,record.id))?;
-    tx.stage_graph();
-    Ok(id)
+    )
 }
 
 #[derive(Serialize)]
@@ -234,6 +269,7 @@ fn merge(
     bid: BranchId,
     target_head: Option<MessageId>,
     source_head: MessageId,
+    source_branch_id: Option<BranchId>,
 ) -> Result<Change> {
     let branch = branch(tx, bid)?;
     if matches!(branch.status, BranchStatus::Running | BranchStatus::Pausing) {
@@ -258,6 +294,7 @@ fn merge(
     let (protocol, provider, model): (String, String, String) = tx
         .prepare_cached("SELECT protocol,provider_id,model_key FROM model_catalog WHERE id=?")?
         .query_row([branch.model_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let source_branch_id = source_branch(tx, source_head, source_branch_id)?;
     let mut head = target;
     let mut appended = 0;
     let mut remaining = MAX_IMPORT_BYTES;
@@ -285,12 +322,13 @@ fn merge(
             source_head,
             record,
             Some((&protocol, &provider, &model)),
+            source_branch_id,
         )?);
         appended += 1;
     }
     imported_tools.finish()?;
     let head = head.ok_or_else(|| Error::conflict("empty merge"))?;
-    if source_head != head && branch.heads.contains(&source_head) {
+    if source_branch_id == bid && source_head != head && branch.heads.contains(&source_head) {
         super::replace_head(tx, bid, Some(source_head), None)?;
     }
     if branch.heads.len() > 1 {
@@ -308,9 +346,10 @@ impl Db {
         bid: BranchId,
         target_head: Option<MessageId>,
         source_head: MessageId,
+        source_branch_id: Option<BranchId>,
     ) -> Result<Change> {
         self.write(
-            move |tx| merge(tx, bid, target_head, source_head),
+            move |tx| merge(tx, bid, target_head, source_head, source_branch_id),
             move |s, change| {
                 s.bump_view_rev(bid);
                 s.streams.publish_branch(bid, "branch.reset", json!({}));

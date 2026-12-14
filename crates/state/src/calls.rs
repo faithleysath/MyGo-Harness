@@ -5,7 +5,7 @@ use crate::{
 };
 use mygo_base::truncate_utf8;
 use mygo_model::{Report, pricing, retry::MAX_ERROR_SUMMARY_BYTES};
-use mygo_types::id::{BranchId, ModelId, PlanId, RunId};
+use mygo_types::id::{BranchId, MessageId, ModelId, RunId};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -172,12 +172,12 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
         "origin_node_id": r.get::<_, String>("origin_node_id")?,
         "reasoning_effort": r.get::<_, Option<String>>("reasoning_effort")?,
         "cache_ttl": r.get::<_, Option<String>>("cache_ttl")?,
-        "input_end_position": r.get::<_, Option<i64>>("input_end_position")?,
+        "input_end_position": r.get::<_, i64>("input_end_position")?,
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_ms": duration_ms,
         "outcome": r.get::<_, String>("outcome")?,
-        "plan_id":r.get::<_,PlanId>("plan_id")?,
+        "input_head_message_id":r.get::<_,MessageId>("input_head_message_id")?,
         "attempt_no":r.get::<_,i64>("attempt_no")?,
         "upstream_response_id": r.get::<_, Option<String>>("upstream_response_id")?,
         "http_status": r.get::<_, Option<i64>>("http_status")?,
@@ -446,7 +446,7 @@ pub async fn summary(db: &Db, q: SummaryFilter) -> Result<Value> {
                    coalesce(sum(coalesce(reasoning_tokens, 0)), 0),
                    coalesce(sum(coalesce(cost_nano_usd, 0)), 0),
                    coalesce(sum(CASE WHEN outcome='ok' AND cost_nano_usd IS NULL THEN 1 ELSE 0 END), 0),
-                   coalesce(sum(retry_count), 0),
+                   coalesce(sum(attempt_no>1), 0),
                    coalesce(sum(coalesce(request_bytes, 0)), 0),
                    coalesce(sum(coalesce(response_bytes, 0)), 0),
                    avg(CASE WHEN outcome='ok' AND ttfb_ms IS NOT NULL THEN CAST(ttfb_ms AS REAL) END),
@@ -455,7 +455,7 @@ pub async fn summary(db: &Db, q: SummaryFilter) -> Result<Value> {
                                  AND (finished_at - started_at - ttft_ms) > 0
                             THEN (CAST(output_tokens AS REAL) * 1000.0) / CAST(finished_at - started_at - ttft_ms AS REAL) END), coalesce(sum(cache_saved_nano_usd),0)", " FROM (SELECT ",
                   "outcome,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,cost_nano_usd,cache_saved_nano_usd,",
-                  "retry_count,request_bytes,response_bytes,ttfb_ms,ttft_ms,finished_at,started_at"),
+                  "attempt_no,request_bytes,response_bytes,ttfb_ms,ttft_ms,finished_at,started_at"),
                 " ORDER BY rowid)");
             let mut stmt = s.conn.prepare_cached(aggregate_sql)?;
             bind_filters(&mut stmt, &q)?;

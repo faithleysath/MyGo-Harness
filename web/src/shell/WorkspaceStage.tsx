@@ -17,7 +17,7 @@ export function WorkspaceStage() {
     t, route, libraryTab, setLibraryTab, librarySkillHint, libraryVfsJumpPath,
     setLibraryVfsJumpPath, setSkillsCount, setLibraryDirty, usageBranchFilter, setUsageBranchFilter,
     rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId,
-    docReturnRoute, setXRay, canvasFocusTarget, sidebarCollapsed, setDismissedErrKey, errExpanded,
+    docReturnRoute, canvasFocusTarget, sidebarCollapsed, setDismissedErrKey, errExpanded,
     setErrExpanded, guardNavigation, navigateRoute, handleChangeRightDrawerWidth, openSidebar,
     openModelsSettings, handleOpenBranch, handleCreateBranch, handleSelectCanvas, openDoc, openVfsPath,
     handleReferenceNode, handleLocateNodeOnCanvas, handleRequestDeleteNodeFromDrawer, resolvedTheme,
@@ -169,7 +169,6 @@ export function WorkspaceStage() {
                   nodeNameById={nodeNameById}
                   branchFilter={usageBranchFilter}
                   onChangeBranchFilter={setUsageBranchFilter}
-                  onInspectRun={(branchId, runId) => setXRay({ branchId, runId })}
                   onOpenBranch={handleOpenBranch}
                 />
               )}

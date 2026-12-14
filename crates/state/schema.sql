@@ -209,7 +209,7 @@ CREATE INDEX snapshots_by_path ON snapshots(root_path_hint,created_at DESC,id);
 CREATE TABLE placements (
     id TEXT PRIMARY KEY NOT NULL,
     directory_id TEXT NOT NULL,
-    target_kind TEXT NOT NULL CHECK (target_kind IN ('entry','branch','revision','run')),
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('entry','branch')),
     target_id TEXT NOT NULL,
     x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
     collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0,1)),
@@ -278,6 +278,7 @@ CREATE TABLE branch_head_adds (
     tag TEXT NOT NULL,
     PRIMARY KEY (branch_id,message_id,tag)
 ) WITHOUT ROWID;
+CREATE INDEX branch_adds_by_message ON branch_head_adds(message_id,branch_id);
 CREATE TABLE branch_head_removals (
     branch_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
@@ -294,7 +295,7 @@ CREATE TABLE branch_heads (
 CREATE INDEX branch_heads_by_message ON branch_heads(message_id,branch_id);
 CREATE TABLE turn_settled (
     message_id TEXT PRIMARY KEY NOT NULL
-) WITHOUT ROWID;
+);
 CREATE TABLE messages (
     id TEXT PRIMARY KEY NOT NULL,
     parent_id TEXT,
@@ -313,6 +314,8 @@ CREATE TABLE messages (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX messages_by_parent ON messages(parent_id);
+CREATE INDEX messages_imports ON messages(id,json_extract(payload_json,'$.source_branch_id'),json_extract(payload_json,'$.source_head'),json_extract(payload_json,'$.source_message_id'))
+    WHERE kind='merge_import';
 CREATE INDEX messages_by_branch ON messages(branch_origin_id,created_at DESC,id DESC);
 CREATE INDEX messages_by_run ON messages(run_id,id) WHERE run_id IS NOT NULL;
 CREATE INDEX messages_by_inbox ON messages(inbox_id,id) WHERE inbox_id IS NOT NULL;
@@ -347,33 +350,13 @@ CREATE INDEX inbox_terminal_reservations ON inbox(branch_id) WHERE terminal_rese
 CREATE INDEX inbox_by_task_sequence ON inbox(branch_id,json_extract(payload_json,'$.task_id'),json_extract(payload_json,'$.sequence')) WHERE kind='codemode_event';
 CREATE INDEX inbox_background_by_origin ON inbox(json_extract(payload_json,'$.origin_node_id'),branch_id)
     WHERE kind='codemode_event' AND json_extract(payload_json,'$.background')=1;
-CREATE TABLE input_plans (
-    id TEXT PRIMARY KEY NOT NULL,
-    branch_id TEXT NOT NULL,
-    head_message_id TEXT,
-    inbox_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(inbox_ids_json)='array'),
-    model_id TEXT NOT NULL,
-    protocol TEXT NOT NULL,
-    renderer_version INTEGER NOT NULL,
-    segments_blob_hash BLOB NOT NULL CHECK (typeof(segments_blob_hash)='blob' AND length(segments_blob_hash)=32),
-    segments_byte_len INTEGER NOT NULL CHECK (segments_byte_len BETWEEN 1 AND 41943040),
-    media_blobs BLOB NOT NULL CHECK (typeof(media_blobs)='blob' AND length(media_blobs)<=9216 AND length(media_blobs)%36=0),
-    deps_fingerprint TEXT NOT NULL,
-    est_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (est_input_tokens>=0),
-    state TEXT NOT NULL CHECK (state IN ('staged','committed','expired')),
-    expires_at INTEGER,
-    created_at INTEGER NOT NULL
-);
-CREATE INDEX input_plans_by_branch ON input_plans(branch_id,created_at DESC,id);
-CREATE INDEX input_plans_expiry ON input_plans(expires_at) WHERE state='staged';
 CREATE TABLE runs (
     id TEXT PRIMARY KEY NOT NULL,
     branch_id TEXT NOT NULL,
-    plan_id TEXT NOT NULL,
     delegation_json TEXT NOT NULL CHECK (json_type(delegation_json)='object'),
     attempt_no INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no>0),
-    input_end_position INTEGER,
-    input_head_message_id TEXT,
+    input_end_position INTEGER NOT NULL CHECK (input_end_position>0),
+    input_head_message_id TEXT NOT NULL,
     origin_node_id TEXT NOT NULL,
     origin_sig TEXT NOT NULL DEFAULT '',
     replica_writer TEXT NOT NULL DEFAULT '',
@@ -404,9 +387,9 @@ CREATE TABLE runs (
     metrics TEXT CHECK (metrics IS NULL OR json_type(metrics)='object')
 );
 CREATE INDEX runs_by_branch ON runs(branch_id,id);
+CREATE INDEX runs_by_input ON runs(input_head_message_id,branch_id);
 CREATE INDEX runs_by_model ON runs(model_id,id);
 CREATE INDEX runs_by_started ON runs(started_at,id);
-CREATE UNIQUE INDEX runs_by_plan ON runs(plan_id,attempt_no,origin_node_id);
 CREATE INDEX runs_in_flight ON runs(id) WHERE outcome='running';
 CREATE TABLE branch_context (
     branch_id TEXT NOT NULL,
@@ -547,4 +530,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 17;
+PRAGMA user_version = 18;

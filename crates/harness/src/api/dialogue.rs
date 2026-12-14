@@ -200,10 +200,7 @@ async fn create_turn(
         .create_turn(bid, input, key, principal.clone())
         .await?;
     if req.auto_run && receipt.message_id.is_none() {
-        receipt.branch = app
-            .engine
-            .start(bid, req.node, principal, Default::default())
-            .await?;
+        receipt.branch = app.engine.start(bid, req.node, principal).await?;
         receipt.message_id = app.db.consumed_message(receipt.inbox_id).await?;
     }
     Ok((
@@ -263,6 +260,7 @@ async fn external_event(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MergeRequest {
+    source_branch_id: Option<BranchId>,
     source_head: MessageId,
     target_head: Option<MessageId>,
 }
@@ -284,7 +282,7 @@ async fn merge_route(
     }
     Ok(Json(
         app.db
-            .merge_history(bid, req.target_head, req.source_head)
+            .merge_history(bid, req.target_head, req.source_head, req.source_branch_id)
             .await?,
     ))
 }

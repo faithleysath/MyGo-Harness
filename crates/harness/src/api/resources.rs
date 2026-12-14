@@ -1,4 +1,4 @@
-use crate::api::http::{ApiResult, Json, Query};
+use crate::api::http::{ApiResult, Json, JsonObject, Query};
 use crate::api::principal::MediaPrincipal;
 use crate::daemon::App;
 use axum::{
@@ -49,7 +49,7 @@ async fn get_canvas(
 async fn post_placement(
     State(app): State<App>,
     MediaPrincipal(principal): MediaPrincipal,
-    Json(input): Json<PlacementInput>,
+    JsonObject(input): JsonObject<PlacementInput>,
 ) -> ApiResult<(StatusCode, Json<PlacementView>)> {
     Ok((
         StatusCode::CREATED,
@@ -61,7 +61,7 @@ async fn patch_placement(
     State(app): State<App>,
     Path(id): Path<PlacementId>,
     MediaPrincipal(principal): MediaPrincipal,
-    Json(input): Json<PlacementPatch>,
+    JsonObject(input): JsonObject<PlacementPatch>,
 ) -> ApiResult<Json<PlacementView>> {
     Ok(Json(app.db.update_placement(id, input, principal).await?))
 }

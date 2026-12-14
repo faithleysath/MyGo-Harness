@@ -61,7 +61,7 @@ define_ids! {
     (Snapshot, SnapshotId, "snp"), (Placement, PlacementId, "plc"),
     (Comment, CommentId, "cmt"), (Link, LinkId, "lnk"),
     (Message, MessageId, "msg"), (Inbox, InboxId, "inb"),
-    (Plan, PlanId, "pln"), (Run, RunId, "run"), (Upload, UploadId, "upl"),
+    (Run, RunId, "run"), (Upload, UploadId, "upl"),
 }
 
 /// Queued inputs and committed messages both appear in history and have independent identities.

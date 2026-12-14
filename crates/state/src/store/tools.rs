@@ -48,7 +48,9 @@ pub(crate) fn publish_tools(
     let run = match (run_id, head) {
         (Some(id), _) => Some(id),
         (None, Some(id)) => tx
-            .prepare_cached("SELECT run_id FROM messages WHERE id=?")?
+            .prepare_cached(
+                "SELECT CASE WHEN kind!='merge_import' THEN run_id END FROM messages WHERE id=?",
+            )?
             .query_row([id], |r| r.get(0))?,
         _ => None,
     };

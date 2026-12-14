@@ -20,7 +20,7 @@ use crate::{Engine, Error, Result, tools};
 use futures_util::{StreamExt, TryStreamExt};
 use mygo_events::SseLines;
 use mygo_types::Protocol;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     io,
     sync::{
@@ -187,7 +187,7 @@ impl Engine {
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .body(body);
-        request = request.header(reqwest::header::CONTENT_LENGTH, input.wire.wire_bytes);
+        request = request.header(reqwest::header::CONTENT_LENGTH, input.wire_bytes());
         if protocol == Protocol::AnthropicMessages {
             request = request.header("anthropic-version", "2023-06-01");
             if let Some(key) = &input.api_key {
@@ -455,18 +455,6 @@ impl Engine {
             deadline = Instant::now() + IDLE;
         };
         telemetry.write_to(&mut turn.out.report, Some(&turn.batcher.timing));
-        if let Some(metrics) = turn
-            .out
-            .report
-            .metrics
-            .as_mut()
-            .and_then(Value::as_object_mut)
-        {
-            metrics.insert(
-                "local_proven_prefix_bytes".into(),
-                json!(turn.input.prefix_bytes),
-            );
-        }
         // Spawn deferred `codemode_wait` calls only after all sibling `function_call` items
         // from this model response have been persisted, avoiding false "no active tasks" races.
         if !hard.is_cancelled() {

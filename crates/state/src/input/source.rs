@@ -6,121 +6,89 @@ use std::sync::{Arc, Mutex};
 const MAX_OBS: usize = 256;
 const MAX_PENDING_MATERIAL: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Base {
     pub head: Option<MessageId>,
     pub inbox: Vec<InboxId>,
     pub end: i64,
-    pub model_stamp: String,
-    pub subscriptions_stamp: String,
-    pub skills_stamp: String,
-    pub previous: Option<PlanId>,
+    pub subscriptions: Vec<(String, String, bool)>,
 }
 
-pub(super) struct Baseline {
-    pub base: Base,
-    pub settings: Settings,
-    skills: Arc<crate::vfs::SkillCatalog>,
-}
-
-pub(super) fn transport_fingerprints(conn: &Connection, id: ModelId) -> Result<(String, String)> {
-    let (base,protocol,model):(String,Protocol,String)=conn.prepare_cached("SELECT p.base_url,p.protocol,json_array(m.id,p.id,p.protocol,m.model_key,m.max_output_tokens,m.context_window_tokens,json(m.input_modalities),json(m.reasoning_efforts),json(m.cache_ttls)) FROM llm_models m JOIN llm_providers p ON p.id=m.provider_id WHERE m.id=? AND m.archived_at IS NULL AND p.archived_at IS NULL")?.query_row([id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(||Error::conflict("frozen model or provider is unavailable"))?;
-    // Store only one-way fingerprints, including the gateway path and any URL query. The
-    // endpoint may contain private routing information or credentials and must never reach CAS.
-    Ok((digest(&protocol.url(&base))?, digest(&model)?))
-}
-
-pub(super) fn baseline(
-    conn: &Connection,
-    cache: &crate::vfs::SkillCache,
-    bid: BranchId,
-    ceiling: &LocalCapCeiling,
-) -> Result<Baseline> {
-    let head = crate::graph::single_head(conn, bid)?;
-    let inbox = crate::store::eligible_ids(conn, bid, ceiling)?;
-    let end = crate::store::max_context_position(conn, bid)?;
-    if inbox.len() > 128 || end < 0 || end as usize + inbox.len() > MAX_ROWS {
-        return Err(Error::bad("model input exceeds message limit"));
+impl Base {
+    pub fn skills_muted(&self) -> bool {
+        self.subscriptions
+            .iter()
+            .any(|(kind, id, muted)| kind == "skills_catalog" && id == "/skills" && *muted)
     }
-    let selection = conn.prepare_cached(
-        "SELECT m.id,m.provider_id,m.model_key,b.reasoning_effort,b.cache_ttl,m.max_output_tokens,
-                json_array(b.selection_ts,m.identity_ts,m.max_output_ts,m.context_window_ts,m.input_modalities_ts,
-                           m.reasoning_efforts_ts,m.cache_ttls_ts,m.pricing_ts,p.endpoint_ts,p.protocol_ts)
+}
+
+#[derive(PartialEq)]
+pub(super) struct Target {
+    pub settings: Settings,
+    pub url: String,
+}
+
+pub(super) fn target(conn: &Connection, bid: BranchId) -> Result<Target> {
+    let (model_id, provider_id, model, effort, cache_ttl, max_output_tokens, url) = conn.prepare_cached(
+        "SELECT m.id,m.provider_id,m.model_key,b.reasoning_effort,b.cache_ttl,m.max_output_tokens,p.base_url
          FROM branches b JOIN llm_models m ON m.id=b.model_id JOIN llm_providers p ON p.id=m.provider_id
-         WHERE b.id=? AND b.deleted=0",
+         WHERE b.id=? AND b.deleted=0 AND m.archived_at IS NULL AND p.archived_at IS NULL",
     )?.query_row([bid], |r| Ok((r.get::<_,ModelId>(0)?,r.get::<_,ProviderId>(1)?,r.get::<_,String>(2)?,
-                                 r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?)))?;
-    let (model_id, provider_id, model, effort, cache_ttl, max_output_tokens, versions) = selection;
+                                 r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get(5)?,r.get(6)?)))
+        .optional()?.ok_or_else(||Error::conflict("model or provider unavailable"))?;
     let (modalities, protocol) = crate::catalog::validate_model_selection(
         conn,
         model_id,
         effort.as_deref(),
         cache_ttl.as_deref(),
     )?;
-    let (endpoint_fingerprint, model_fingerprint) = transport_fingerprints(conn, model_id)?;
-    let model_stamp = digest(&(
-        &endpoint_fingerprint,
-        &model_fingerprint,
-        &effort,
-        &cache_ttl,
-        &versions,
-    ))?;
-    let previous:Option<(PlanId,Option<i64>)>=conn.prepare_cached("SELECT plan_id,input_end_position FROM runs WHERE branch_id=? AND outcome='ok' ORDER BY id DESC LIMIT 1")?.query_row([bid],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let prev_cache_end = previous.and_then(|p| p.1).filter(|p| *p > 0 && *p <= end);
+    let prev_cache_end = if protocol == Protocol::AnthropicMessages {
+        conn.prepare_cached("SELECT r.input_end_position FROM runs r
+            JOIN branch_context c ON c.branch_id=r.branch_id AND c.position=r.input_end_position AND c.message_id=r.input_head_message_id
+            WHERE r.branch_id=? AND r.outcome='ok' AND r.model_id=? ORDER BY r.id DESC LIMIT 1")?
+            .query_row((bid,model_id), |r| r.get(0)).optional()?
+    } else {
+        None
+    };
     let system_prompt = mygo_model::INSTRUCTIONS.to_owned();
     let system_sources =
         vec![json!({"source":"builtin","offset":0,"byte_len":system_prompt.len()})];
-    let mut sub=conn.prepare_cached("SELECT target_kind,target_id,muted FROM branch_subscriptions WHERE branch_id=? ORDER BY target_kind,target_id LIMIT ?")?;
-    let subs = sub
-        .query_map(
-            params![bid, crate::graph::MAX_BRANCH_SUBSCRIPTIONS as i64 + 1],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if subs.len() > crate::graph::MAX_BRANCH_SUBSCRIPTIONS {
-        return Err(Error::bad("too many subscriptions for one input plan"));
-    }
-    let subscriptions_stamp = digest(&subs)?;
-    let skills = cache.get(conn)?;
-    let skills_stamp = skills.fingerprint.clone();
-    let settings = Settings {
-        model_id,
-        provider_id,
-        endpoint_fingerprint,
-        model_fingerprint,
-        model,
-        protocol,
-        effort,
-        cache_ttl,
-        max_output_tokens,
-        modalities,
-        system_prompt,
-        system_sources,
-        prev_cache_end,
-    };
-    Ok(Baseline {
-        base: Base {
-            head,
-            inbox,
-            end,
-            model_stamp,
-            subscriptions_stamp,
-            skills_stamp,
-            previous: previous.map(|p| p.0),
+    Ok(Target {
+        url,
+        settings: Settings {
+            model_id,
+            provider_id,
+            model,
+            effort,
+            cache_ttl,
+            max_output_tokens,
+            modalities,
+            protocol,
+            prev_cache_end,
+            system_prompt,
+            system_sources,
         },
-        settings,
-        skills,
     })
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+pub(super) fn subscriptions(
+    conn: &Connection,
+    bid: BranchId,
+) -> Result<Vec<(String, String, bool)>> {
+    let mut stmt=conn.prepare_cached("SELECT target_kind,target_id,muted FROM branch_subscriptions WHERE branch_id=? ORDER BY target_kind,target_id LIMIT ?")?;
+    let subs = stmt
+        .query_map(
+            params![bid, crate::graph::MAX_BRANCH_SUBSCRIPTIONS as i64 + 1],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if subs.len() > crate::graph::MAX_BRANCH_SUBSCRIPTIONS {
+        return Err(Error::bad("too many subscriptions"));
+    }
+    Ok(subs)
+}
+
 pub(super) struct Delta {
+    pub skill_epoch: Option<i64>,
     pub payload: Value,
     pub observations: Vec<Observation>,
 }
@@ -142,13 +110,41 @@ fn changed(conn: &Connection, obs: &Observation) -> Result<bool> {
     crate::resources::dependencies_changed(conn, &deps)
 }
 
-pub(super) fn witnesses_current(conn: &Connection, observed: &[Observation]) -> Result<bool> {
-    for obs in observed {
-        if changed(conn, obs)? {
-            return Ok(false);
+pub(super) fn source_error(e: Error) -> Error {
+    if e.is_not_found() {
+        Error::input_changed("source retired")
+    } else {
+        e
+    }
+}
+
+// Edits after capture are observed on the next step. A retired source,
+// however, can no longer authorize new material.
+pub(super) fn check_sources(conn: &Connection, delta: &Delta) -> Result<()> {
+    if let Some(epoch) = delta.skill_epoch
+        && crate::vfs::SkillCache::epoch(conn)? != epoch
+    {
+        return Err(Error::input_changed("skill catalog changed"));
+    }
+    let mut entry = conn.prepare_cached("SELECT 1 FROM entries WHERE id=? AND deleted=0")?;
+    let mut revision=conn.prepare_cached("SELECT 1 FROM entry_revisions r JOIN entries e ON e.id=r.entry_id WHERE r.id=? AND e.deleted=0")?;
+    for obs in &delta.observations {
+        if obs.target_kind != "entry" || obs.seen_revision_id == "deleted" {
+            continue;
+        }
+        if !entry.exists([&obs.target_id])? {
+            return Err(Error::input_changed("entry retired"));
+        }
+        for dep in obs.deps_json.as_array().into_iter().flatten() {
+            if dep["target_kind"] == "revision_bytes"
+                && !dep["hash"].is_null()
+                && !revision.exists([dep["target_id"].as_str().unwrap_or_default()])?
+            {
+                return Err(Error::input_changed("revision retired"));
+            }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 struct DeltaContent {
@@ -174,7 +170,7 @@ impl DeltaContent {
             let len = serde_json::to_vec(&part).map_err(invalid_json)?.len();
             self.bytes += len + usize::from(!self.parts.is_empty());
             if self.bytes > MAX_PENDING_MATERIAL {
-                return Err(Error::bad("resource material exceeds plan byte budget"));
+                return Err(Error::bad("resource material exceeds input byte budget"));
             }
             self.parts.push(part);
         }
@@ -196,6 +192,7 @@ impl DeltaContent {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Materials {
     pub witnesses: Vec<Observation>,
     pub delta: Option<Delta>,
@@ -204,13 +201,23 @@ pub(super) struct Materials {
 pub(super) fn resources(
     conn: &Connection,
     bid: BranchId,
-    baseline: &Baseline,
+    base: &Base,
+    skills: &crate::vfs::SkillCatalog,
 ) -> Result<Materials> {
     let mut known = BTreeMap::new();
+    let mut observation_budget = MAX_INPUT_BYTES;
     let mut stmt=conn.prepare_cached("SELECT target_kind,target_id,seen_revision_id,deps_json,comments_hash FROM branch_observations o WHERE branch_id=?1 AND NOT EXISTS(SELECT 1 FROM branch_subscriptions s WHERE s.branch_id=o.branch_id AND s.target_kind=o.target_kind AND s.target_id=o.target_id AND s.muted=1) AND target_kind IN ('entry','skills_catalog') ORDER BY target_kind,target_id LIMIT 257")?;
     let mut rows = stmt.query([bid])?;
     let mut skills_seen = None;
     while let Some(r) = rows.next()? {
+        observation_budget = observation_budget
+            .checked_sub(
+                r.get_ref(3)?
+                    .as_bytes()
+                    .map_err(rusqlite::Error::from)?
+                    .len(),
+            )
+            .ok_or_else(|| Error::bad("observations exceed input budget"))?;
         let obs = Observation {
             target_kind: r.get(0)?,
             target_id: r.get(1)?,
@@ -224,28 +231,33 @@ pub(super) fn resources(
             known.insert(obs.target_id.clone(), Some(obs));
         }
     }
-    let mut sub=conn.prepare_cached("SELECT target_id FROM branch_subscriptions WHERE branch_id=? AND target_kind='entry' AND muted=0 LIMIT ?")?;
-    for id in sub.query_map(
-        params![bid, crate::graph::MAX_BRANCH_SUBSCRIPTIONS as i64 + 1],
-        |r| r.get::<_, String>(0),
-    )? {
-        known.entry(id?).or_insert(None);
+    for (kind, id, muted) in &base.subscriptions {
+        if kind == "entry" && !muted {
+            known.entry(id.clone()).or_insert(None);
+        }
     }
     // The inbox is folded into the preview in delivery order. This prevents a pending tool
     // observation from rewinding a newer watermark when consumption finally commits.
     let mut read=conn.prepare_cached("SELECT observations_json FROM inbox WHERE branch_id=? AND id=? AND withdrawn=0 AND consumed_by_message_id IS NULL")?;
-    let mut muted=conn.prepare_cached("SELECT 1 FROM branch_subscriptions WHERE branch_id=? AND target_kind='entry' AND target_id=? AND muted=1")?;
-    for id in &baseline.base.inbox {
+    for id in &base.inbox {
         let data: String = read.query_row((bid, id), |r| r.get(0))?;
+        observation_budget = observation_budget
+            .checked_sub(data.len())
+            .ok_or_else(|| Error::bad("observations exceed input budget"))?;
         let observed: Vec<Observation> = serde_json::from_str(&data).map_err(invalid_json)?;
         for obs in observed {
-            if obs.target_kind == "entry" && !muted.exists((bid, &obs.target_id))? {
+            if obs.target_kind == "entry"
+                && !base
+                    .subscriptions
+                    .iter()
+                    .any(|(kind, id, muted)| *muted && kind == "entry" && *id == obs.target_id)
+            {
                 known.insert(obs.target_id.clone(), Some(obs));
             }
         }
     }
     if known.len() > MAX_OBS {
-        return Err(Error::bad("too many observed resources for one input plan"));
+        return Err(Error::bad("too many observed resources for one input"));
     }
     let mut observations = Vec::new();
     let mut witnesses = Vec::new();
@@ -280,14 +292,15 @@ pub(super) fn resources(
         witnesses.push(obs.clone());
         observations.push(obs);
     }
-    if skills_seen.as_deref() != Some(&baseline.base.skills_stamp)
-        && (skills_seen.is_some()
-            || !baseline.skills.skills.is_empty()
-            || !baseline.skills.conflicts.is_empty())
+    let mut skill_epoch = None;
+    if !base.skills_muted()
+        && skills_seen.as_deref() != Some(&skills.fingerprint)
+        && (skills_seen.is_some() || !skills.skills.is_empty() || !skills.conflicts.is_empty())
     {
+        skill_epoch = Some(skills.epoch);
         let mut text = String::from("<skills_catalog>\n");
         use std::fmt::Write;
-        for issue in &baseline.skills.conflicts {
+        for issue in &skills.conflicts {
             writeln!(
                 &mut text,
                 "- Unavailable: {} ({}): {}",
@@ -295,7 +308,7 @@ pub(super) fn resources(
             )
             .unwrap();
         }
-        for skill in &baseline.skills.skills {
+        for skill in &skills.skills {
             writeln!(
                 &mut text,
                 "- {} ({}): {}",
@@ -303,7 +316,7 @@ pub(super) fn resources(
             )
             .unwrap();
             if content.bytes + text.len() > MAX_PENDING_MATERIAL {
-                return Err(Error::bad("skill catalog exceeds plan byte budget"));
+                return Err(Error::bad("skill catalog exceeds input byte budget"));
             }
         }
         text.push_str("</skills_catalog>");
@@ -311,7 +324,7 @@ pub(super) fn resources(
         observations.push(Observation {
             target_kind: "skills_catalog".into(),
             target_id: "/skills".into(),
-            seen_revision_id: baseline.base.skills_stamp.clone(),
+            seen_revision_id: skills.fingerprint.clone(),
             deps_json: json!([]),
             comments_hash: String::new(),
         });
@@ -319,6 +332,7 @@ pub(super) fn resources(
     Ok(Materials {
         witnesses,
         delta: (!content.parts.is_empty()).then(|| Delta {
+            skill_epoch,
             payload: Value::Object(serde_json::Map::from_iter([(
                 "content".into(),
                 Value::Array(content.parts),
@@ -328,8 +342,8 @@ pub(super) fn resources(
     })
 }
 
-type RawRow = (String, String, String, Option<RunId>, bool);
-fn decode_rows(raw: Vec<RawRow>) -> Result<Vec<SourceRow>> {
+pub(super) type RawRow = (String, String, String, Option<RunId>, bool);
+pub(super) fn decode_rows(raw: Vec<RawRow>) -> Result<Vec<SourceRow>> {
     raw.into_iter()
         .map(|(id, mut kind, data, run_id, send)| {
             let mut payload: Value = serde_json::from_str(&data).map_err(invalid_json)?;
@@ -377,7 +391,7 @@ pub(super) async fn history(
                 "SELECT message_id FROM branch_context WHERE branch_id=? AND position=?",
             )?.query_row((bid, end), |r| r.get(0)).optional()?;
             if tip != Some(head) {
-                return Err(drift("head"));
+                return Err(Error::input_changed("head"));
             }
             let mut stmt = s.conn.prepare_cached(
                 "SELECT m.id,m.kind,m.payload_json,m.run_id,m.send_to_llm
@@ -391,7 +405,7 @@ pub(super) async fn history(
                 let payload = r.get_ref(2)?.as_str().map_err(|e| Error::internal(e.to_string()))?;
                 let len = payload.len() + 128;
                 if total + size + len > MAX_INPUT_BYTES {
-                    return Err(Error::bad("model history exceeds plan text budget"));
+                    return Err(Error::bad("model history exceeds input text budget"));
                 }
                 if !batch.is_empty() && size + len > 256 * 1024 {
                     break;
@@ -402,7 +416,7 @@ pub(super) async fn history(
             Ok((batch, size))
         }).await?;
         if raw.is_empty() {
-            return Err(drift("incomplete history"));
+            return Err(Error::input_changed("incomplete history"));
         }
         total += bytes;
         after += raw.len() as i64;
@@ -424,30 +438,39 @@ pub(super) async fn history(
     Ok(rows)
 }
 
-pub(super) fn pending(conn: &Connection, bid: BranchId, ids: &[InboxId]) -> Result<Vec<SourceRow>> {
-    let mut read=conn.prepare_cached("SELECT kind,payload_json FROM inbox WHERE branch_id=? AND id=? AND withdrawn=0 AND consumed_by_message_id IS NULL")?;
+pub(super) fn pending(conn: &Connection, bid: BranchId, ids: &[InboxId]) -> Result<Vec<RawRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut read=conn.prepare_cached("SELECT CASE WHEN kind='user' THEN kind ELSE 'external_event' END,payload_json FROM inbox WHERE branch_id=? AND id=? AND withdrawn=0 AND consumed_by_message_id IS NULL")?;
     let mut total = 0;
     let mut raw = Vec::new();
     for id in ids {
         let (kind, data): (String, String) = read
             .query_row((bid, id), |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
-            .ok_or_else(|| drift("inbox"))?;
+            .ok_or_else(|| Error::input_changed("inbox"))?;
         total += data.len() + 128;
         if total > MAX_INPUT_BYTES {
-            return Err(Error::bad("pending input exceeds plan text budget"));
+            return Err(Error::bad("pending input exceeds input text budget"));
         }
         raw.push((id.to_string(), kind, data, None, true));
     }
-    decode_rows(raw)
+    Ok(raw)
 }
 
-pub(super) fn media_inputs(conn: &Connection, parts: &[Value]) -> Result<MediaInputs> {
+pub(super) fn media_inputs(
+    conn: &Connection,
+    parts: &[Part],
+) -> Result<(MediaInputs, BTreeSet<[u8; 32]>)> {
+    let mut missing = BTreeSet::new();
     let mut media = MediaInputs::default();
-    for p in parts {
+    for Part { value: p, .. } in parts {
         media.capture_part(p, || -> Result<_> {
-            let reference = crate::media::resolve_replay_part(conn, p)?;
-            blobs::require_ready(conn, &reference.hash, reference.byte_len)?;
+            let reference = crate::media::resolve_replay_part(conn, p).map_err(source_error)?;
+            if !blobs::blob_present(conn, &reference.hash, Some(reference.byte_len))? {
+                missing.insert(reference.hash);
+            }
             let vfs_path = p
                 .get("vfs_path")
                 .and_then(Value::as_str)
@@ -459,5 +482,5 @@ pub(super) fn media_inputs(conn: &Connection, parts: &[Value]) -> Result<MediaIn
             })
         })?;
     }
-    Ok(media)
+    Ok((media, missing))
 }

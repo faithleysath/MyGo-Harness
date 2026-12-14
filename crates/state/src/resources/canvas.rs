@@ -198,7 +198,11 @@ fn placement_row(row: &Row<'_>) -> rusqlite::Result<PlacementView> {
     Ok(PlacementView {
         id: row.get(0)?,
         directory_id: row.get(1)?,
-        target_kind: row.get(2)?,
+        target_kind: match row.get_ref(2)?.as_str()? {
+            "entry" => "entry".into(),
+            "branch" => "branch".into(),
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
         target_id: row.get(3)?,
         x: row.get(4)?,
         y: row.get(5)?,
@@ -344,12 +348,6 @@ pub(crate) fn create_placement(tx: &mut DbTx<'_>, input: &PlacementInput) -> Res
     let lookup = match input.target_kind.as_str() {
         "entry" => "SELECT 1 FROM entries WHERE id=?1 AND deleted=0",
         "branch" => "SELECT 1 FROM branches WHERE id=?1 AND deleted=0",
-        "revision" => {
-            "SELECT 1 FROM entry_revisions r JOIN entries e ON e.id=r.entry_id WHERE r.id=?1 AND e.deleted=0"
-        }
-        "run" => {
-            "SELECT 1 FROM runs r JOIN branches b ON b.id=r.branch_id WHERE r.id=?1 AND b.deleted=0"
-        }
         _ => return Err(Error::bad("unsupported placement target_kind")),
     };
     if !tx.prepare_cached(lookup)?.exists([&input.target_id])? {

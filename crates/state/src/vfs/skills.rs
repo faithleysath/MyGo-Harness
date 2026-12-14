@@ -14,11 +14,12 @@ pub struct SkillCatalog {
     pub skills: Vec<SkillSummary>,
     pub conflicts: Vec<SkillIssue>,
     pub fingerprint: String,
-    missing: Vec<(RevisionId, [u8; 32])>,
+    pub(crate) missing: Vec<(RevisionId, [u8; 32])>,
+    pub(crate) epoch: i64,
 }
 
 #[derive(Default)]
-pub(crate) struct SkillCache(RefCell<Option<(i64, Arc<SkillCatalog>)>>);
+pub(crate) struct SkillCache(RefCell<Option<Arc<SkillCatalog>>>);
 
 impl SkillCache {
     pub(crate) fn install(conn: &Connection) -> Result<Self> {
@@ -39,18 +40,22 @@ impl SkillCache {
         Ok(Self::default())
     }
 
+    pub(crate) fn epoch(conn: &Connection) -> Result<i64> {
+        Ok(conn
+            .prepare_cached("SELECT value FROM temp.skill_epoch")?
+            .query_row([], |r| r.get(0))?)
+    }
+
     pub(crate) fn get(&self, conn: &Connection) -> Result<Arc<SkillCatalog>> {
         crate::media::require_workspace_read(conn, crate::principal::LOCAL_PRINCIPAL)?;
-        let epoch = conn
-            .prepare_cached("SELECT value FROM temp.skill_epoch")?
-            .query_row([], |r| r.get(0))?;
-        if let Some((_, catalog)) = self.0.borrow().as_ref().filter(|(n, _)| *n == epoch) {
+        let epoch = Self::epoch(conn)?;
+        if let Some(catalog) = self.0.borrow().as_ref().filter(|c| c.epoch == epoch) {
             return Ok(catalog.clone());
         }
-        let catalog = Arc::new(list_skills(conn)?);
+        let catalog = Arc::new(list_skills(conn, epoch)?);
         // A rolled-back savepoint can reuse its epoch. Only publish committed reads.
         if conn.is_autocommit() {
-            self.0.replace(Some((epoch, catalog.clone())));
+            self.0.replace(Some(catalog.clone()));
         }
         Ok(catalog)
     }
@@ -178,7 +183,7 @@ fn summarize(
     }))
 }
 
-fn list_skills(conn: &Connection) -> Result<SkillCatalog> {
+fn list_skills(conn: &Connection, epoch: i64) -> Result<SkillCatalog> {
     let mut groups: BTreeMap<String, Vec<VfsEntryInfo>> = BTreeMap::new();
     for e in list(conn, "/skills", true)? {
         if e.entry_type != "file" {
@@ -248,6 +253,7 @@ fn list_skills(conn: &Connection) -> Result<SkillCatalog> {
     }
     let fingerprint = skills_catalog_fingerprint(&out, &conflicts);
     Ok(SkillCatalog {
+        epoch,
         skills: out,
         conflicts,
         fingerprint,
@@ -326,12 +332,22 @@ impl Db {
         if !self.presence.has_null_attachments() {
             return Ok(());
         }
-        for (rev, hash) in self.missing_skill_manifests(principal.to_owned()).await? {
-            if let Err(err) = self.hydrate(hash).await {
-                tracing::debug!(%rev,error=%err,"skill manifest bytes unavailable");
-            }
-        }
+        let missing = self.missing_skill_manifests(principal.to_owned()).await?;
+        self.fetch_skill_manifests(missing).await;
         Ok(())
+    }
+
+    pub(crate) async fn fetch_skill_manifests(&self, missing: Vec<(RevisionId, [u8; 32])>) {
+        // Discovery is optional. One shared deadline bounds latency even if
+        // every holder is offline. Unavailable manifests remain in the catalog.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            for (rev, hash) in missing {
+                if let Err(err) = self.hydrate(hash).await {
+                    tracing::debug!(%rev,error=%err,"skill manifest bytes unavailable");
+                }
+            }
+        })
+        .await;
     }
 
     async fn missing_skill_manifests(&self, actor: String) -> Result<Vec<(RevisionId, [u8; 32])>> {

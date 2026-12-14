@@ -82,7 +82,6 @@ pub(crate) struct DbTx<'a> {
     pub(crate) ceiling: &'a LocalCapCeiling,
     pub hlc: &'a mut HlcClock,
     pub staged: &'a mut CommitSignals,
-    pub(crate) skill_cache: &'a crate::vfs::SkillCache,
 }
 
 impl Deref for DbTx<'_> {
@@ -151,7 +150,6 @@ impl DbTx<'_> {
                 ceiling: self.ceiling,
                 hlc: self.hlc,
                 staged: &mut child_staged,
-                skill_cache: self.skill_cache,
             };
             f(&mut child)
         }
@@ -296,7 +294,7 @@ pub trait BlobFetch: Send + Sync {
 
 #[derive(Clone)]
 pub struct Db {
-    plan_staged: Arc<tokio::sync::Notify>,
+    retirement_ready: Arc<tokio::sync::Notify>,
     pub(crate) presence: Arc<PresenceState>,
     fetch: Arc<std::sync::OnceLock<std::sync::Weak<dyn BlobFetch>>>,
     tx: mpsc::Sender<Command>,
@@ -384,7 +382,7 @@ pub use runtime::Control;
 use runtime::RuntimeState;
 
 pub(crate) struct Store {
-    plan_staged: Arc<tokio::sync::Notify>,
+    retirement_ready: Arc<tokio::sync::Notify>,
     pub(crate) conn: Connection,
     db_path: PathBuf,
     last_marked_changes: u64,
@@ -490,7 +488,6 @@ impl Db {
                 ceiling: &ceiling,
                 hlc: &mut hlc,
                 staged: &mut startup_staged,
-                skill_cache: &skill_cache,
             };
             let now = mygo_base::utc::now_ms();
             loop {
@@ -545,14 +542,14 @@ impl Db {
         let runtime = tokio::runtime::Handle::current();
         let store_key = node_key.clone();
         let db_presence = presence.clone();
-        let plan_staged = Arc::new(tokio::sync::Notify::new());
-        let plan_trigger = plan_staged.clone();
+        let retirement_ready = Arc::new(tokio::sync::Notify::new());
+        let retirement_trigger = retirement_ready.clone();
         thread::Builder::new()
             .name("sqlite".into())
             .spawn(move || {
                 let _entered = runtime.enter();
                 let mut store = Store {
-                    plan_staged: plan_trigger,
+                    retirement_ready: retirement_trigger,
                     runtime: RuntimeState::default(),
                     conn,
                     db_path: store_db_path,
@@ -604,7 +601,7 @@ impl Db {
             })?;
         let db = Self {
             presence: db_presence,
-            plan_staged,
+            retirement_ready,
             fetch: Default::default(),
             tx: sender,
             db_path,
@@ -783,7 +780,6 @@ impl Store {
             ceiling: &self.ceiling,
             hlc: &mut self.hlc,
             staged: &mut staged,
-            skill_cache: &self.skill_cache,
         });
         result
             .and_then(|value| {
@@ -838,8 +834,8 @@ impl Store {
     }
 
     fn update_presence(&self, staged: &CommitSignals) {
-        if staged.plan_staged || staged.retired {
-            self.plan_staged.notify_one();
+        if staged.retired {
+            self.retirement_ready.notify_one();
         }
         if staged.attachment_presence_changed
             || staged.catalog
@@ -946,7 +942,6 @@ impl Store {
                             node_id: local_node_id,
                             ceiling,
                             hlc,
-                            skill_cache: &self.skill_cache,
                             staged,
                         }),
                         active,
@@ -1344,9 +1339,7 @@ pub(crate) fn needs_model(conn: &Connection, bid: BranchId) -> Result<bool> {
     let Some(head) = crate::graph::single_head(conn, bid)? else {
         return Ok(false);
     };
-    Ok(!conn
-        .prepare_cached("SELECT 1 FROM turn_settled WHERE message_id=?")?
-        .exists([head])?)
+    Ok(crate::graph::pending_head(conn, head)?.is_some())
 }
 
 pub(crate) fn mark_settled(tx: &mut DbTx<'_>, bid: BranchId, head: MessageId) -> Result<()> {
@@ -1369,7 +1362,6 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
         "SELECT max(id) FROM mcp_servers",
         "SELECT max(id) FROM branches",
         "SELECT max(id) FROM runs",
-        "SELECT max(id) FROM input_plans",
         "SELECT max(id) FROM inbox",
         "SELECT max(id) FROM messages",
         "SELECT max(id) FROM entries",
@@ -1391,7 +1383,7 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

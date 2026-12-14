@@ -1,5 +1,5 @@
 use super::{Control, Db, DbTx, RunInput, Store, branch};
-use crate::{Error, Result, calls, graph::loop_guard, plans::Frozen};
+use crate::{Error, Result, calls, graph::loop_guard};
 use mygo_model::Report;
 use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES;
 use mygo_trust::delegation::DelegationContext;
@@ -148,7 +148,7 @@ fn tool_pause_reason(conn: &rusqlite::Connection, bid: BranchId) -> Result<Optio
 }
 
 impl Db {
-    pub async fn needs_run_input(&self, bid: BranchId, control: &Control) -> Result<bool> {
+    pub(crate) async fn needs_run_input(&self, bid: BranchId, control: &Control) -> Result<bool> {
         let run_gen = control.run_gen;
         let soft = control.soft.clone();
         self.write_for_run(
@@ -176,22 +176,23 @@ impl Db {
         .await
     }
 
-    pub async fn begin_run_attempt(
+    pub(crate) async fn begin_run_attempt(
         &self,
         bid: BranchId,
         control: &Control,
-        frozen: Frozen,
+        input: crate::input::Authorized,
         principal: String,
     ) -> Result<RunInput> {
         let soft = control.soft.clone();
+        let hard = control.hard.clone();
         self.write_for_run(
             bid,
             control.run_gen,
             move |tx| {
-                if soft.is_cancelled() {
+                if soft.is_cancelled() || hard.is_cancelled() {
                     return Err(Error::conflict("paused"));
                 }
-                crate::plans::begin_attempt(tx, bid, frozen, tx.ceiling, &principal)
+                crate::input::begin_attempt(tx, bid, input, &principal)
             },
             move |s, (input, saved)| {
                 s.publish_saved(bid, saved);

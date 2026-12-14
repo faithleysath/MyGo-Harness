@@ -58,7 +58,7 @@ export function LiveNodeCard({ card, selected, dragging, compact, canReference, 
   const doc = !!entry && classifyVfsEntry(entry).category === "markdown";
   const canMerge = heads.length > 1 && (doc || card.kind === "branch");
   const kind = directory ? (zh ? "文件夹" : "Folder") : doc ? t("Doc") : card.kind === "branch" ? t("Branch") : entry?.entry_type === "file" ? (zh ? "文件" : "File") : card.kind;
-  const open = card.kind === "branch" || card.kind === "run" || (entry && (directory || entry.entry_type === "file"));
+  const open = card.kind === "branch" || (entry && (directory || entry.entry_type === "file"));
   const menu: ActionMenuItem[] = [];
   if (open) menu.push({ label: t("Open"), icon: "arrowRight", onClick: () => act("open") });
   if (canPlace) menu.push({ label: zh ? "布局…" : "Layout…", icon: "layout", onClick: () => act("layout") }, { label: zh ? "连接到…" : "Connect to…", icon: "link", onClick: () => act("connect") });

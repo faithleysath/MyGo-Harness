@@ -15,7 +15,6 @@ import {
 } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
-import { useAppSelector } from "./appStore.ts";
 import { SavePart } from "./MessagePart.tsx";
 import { CopyBtn, MenuSelect, Spinner, useImeGuard } from "./ui.tsx";
 import type { MenuSelectOption } from "./ui.tsx";
@@ -170,7 +169,6 @@ export function Composer({
   const [candidates, setCandidates] = useState<MentionOption[]>([]);
   const [mentionError, setMentionError] = useState("");
   const [mentionLoading, setMentionLoading] = useState(false);
-  const frozenPlan = useAppSelector((s) => s.frozenPlans[branch.id]);
   const dragDepthRef = useRef(0);
   const fileRef = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -665,9 +663,6 @@ export function Composer({
       )}
 
       {error && <div class="composer-err" role="alert">{error}</div>}
-      {frozenPlan && <button type="button" class="btn-ghost btn-xs" onClick={onOpenContextXRay}>
-        <Icon n="eye" s={12} /> {locale === "zh" ? "已冻结输入" : "Frozen input"} · {frozenPlan}
-      </button>}
 
       <div
         class={`composer-box ${dragging ? "dragging" : ""}`}
@@ -817,7 +812,7 @@ export function Composer({
               <button
                 type="button"
                 class="composer-icon-btn"
-                title={locale === "zh" ? "预览或冻结下一次模型输入" : "Preview or freeze the next model input"}
+                title={locale === "zh" ? "预览当前上下文" : "Preview current context"}
                 aria-label={locale === "zh" ? "上下文透视" : "Context X-Ray"}
                 onClick={onOpenContextXRay}
               >
@@ -981,7 +976,7 @@ export function Composer({
               <button
                 type="button"
                 class="send-circle"
-                disabled={busy || (!frozenPlan && branch.status !== "paused" && queuedCount === 0 && !hasUnansweredUserInput)}
+                disabled={busy || (branch.status !== "paused" && queuedCount === 0 && !hasUnansweredUserInput)}
                 title={branch.status === "paused" ? t("Resume") : t("Run")}
                 aria-label={branch.status === "paused" ? t("Resume") : t("Run")}
                 onClick={() => onSubmit(branch.id, true)}
@@ -1073,18 +1068,12 @@ export function Composer({
 
                     {cb.cache_breaks.length > 0 && (() => {
                       const lastBreak = cb.cache_breaks[cb.cache_breaks.length - 1];
-                      const attr = lastBreak.attribution
-                        ? `, ${lastBreak.attribution}${lastBreak.first_diff_position != null ? ` @#${lastBreak.first_diff_position}` : ""}`
-                        : "";
                       return (
                         <div class="obs-warn-row xs">
                           <Icon n="alert" s={12} />
                           <span>
                             {t("Prompt cache breaks")}:{" "}
-                            <strong class="mono">{cb.cache_breaks.length}</strong> (last pos #
-                            {lastBreak.input_end_position ?? "?"}, prev cached{" "}
-                            {formatTokens(lastBreak.prev_cache_read_tokens)}
-                            {attr})
+                            <strong class="mono">{cb.cache_breaks.length}</strong> ({locale === "zh" ? "最近位置" : "Last position"} #{lastBreak.input_end_position}, {locale === "zh" ? "上次命中" : "Previously cached"} {formatTokens(lastBreak.prev_cache_read_tokens)} tok)
                           </span>
                         </div>
                       );

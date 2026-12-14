@@ -22,7 +22,7 @@ pub(crate) enum Proof {
     Run,
 }
 
-pub(crate) const RUN_FIELDS: &str = "id,branch_id,plan_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics";
+pub(crate) const RUN_FIELDS: &str = "id,branch_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics";
 impl Proof {
     fn table(self) -> &'static str {
         match self {
@@ -420,16 +420,13 @@ fn verify_run_wire(conn: &Connection, row: &Value, ceiling: &LocalCapCeiling) ->
         || !row["branch_id"]
             .as_str()
             .is_some_and(|s| s.parse::<mygo_types::id::BranchId>().is_ok())
-        || !row["plan_id"]
-            .as_str()
-            .is_some_and(|s| s.parse::<mygo_types::id::PlanId>().is_ok())
+        || row["input_end_position"].as_i64().is_none_or(|n| n < 1)
         || !row["model_id"]
             .as_str()
             .is_some_and(|s| s.parse::<mygo_types::id::ModelId>().is_ok())
-        || !(row["input_head_message_id"].is_null()
-            || row["input_head_message_id"]
-                .as_str()
-                .is_some_and(|s| s.parse::<mygo_types::id::MessageId>().is_ok()))
+        || !row["input_head_message_id"]
+            .as_str()
+            .is_some_and(|s| s.parse::<mygo_types::id::MessageId>().is_ok())
     {
         return Err(Error::bad("invalid signed run identity or outcome"));
     }
@@ -437,7 +434,6 @@ fn verify_run_wire(conn: &Connection, row: &Value, ceiling: &LocalCapCeiling) ->
         let text = matches!(
             col,
             "id" | "branch_id"
-                | "plan_id"
                 | "delegation_json"
                 | "input_head_message_id"
                 | "origin_node_id"
@@ -490,7 +486,6 @@ pub(crate) fn accept_run(
     };
     for col in [
         "branch_id",
-        "plan_id",
         "delegation_json",
         "attempt_no",
         "input_end_position",

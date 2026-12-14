@@ -197,8 +197,14 @@ impl Change {
             Self::Message(m) => return m.apply(tx, ceiling),
             Self::Inbox(i) => return i.apply(tx, writer, ceiling),
             Self::Settled(id) => {
-                if !dialogue::requires_message(tx, id)? {
-                    return Ok(false);
+                match tx
+                    .prepare_cached("SELECT kind='merge_import' FROM messages WHERE id=?")?
+                    .query_row([id], |r| r.get::<_, bool>(0))
+                    .optional()?
+                {
+                    None => return Ok(false),
+                    Some(true) => return Err(Error::bad("an import cannot settle the target")),
+                    Some(false) => (),
                 }
                 tx.execute("INSERT INTO turn_settled(message_id) VALUES(?) ON CONFLICT(message_id) DO NOTHING",[id])?;
             }

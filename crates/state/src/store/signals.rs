@@ -5,7 +5,6 @@ pub(crate) struct CommitSignals {
     pub graph: bool,
     pub peers_changed: bool,
     pub attachment_presence_changed: bool,
-    pub plan_staged: bool,
     pub retired: bool,
 }
 
@@ -32,7 +31,6 @@ impl CommitSignals {
         self.graph |= other.graph;
         self.peers_changed |= other.peers_changed;
         self.attachment_presence_changed |= other.attachment_presence_changed;
-        self.plan_staged |= other.plan_staged;
         self.retired |= other.retired;
     }
 
@@ -46,7 +44,6 @@ impl CommitSignals {
         self.graph = false;
         self.peers_changed = false;
         self.attachment_presence_changed = false;
-        self.plan_staged = false;
         self.retired = false;
     }
 }

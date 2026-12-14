@@ -2,6 +2,7 @@
 
 mod history;
 pub(crate) mod loop_guard;
+pub(crate) mod pending;
 mod validation;
 
 use mygo_types::id::{BranchId, InboxId, MessageId, RunId};
@@ -97,6 +98,10 @@ pub(crate) fn single_head(conn: &Connection, bid: BranchId) -> Result<Option<Mes
         ));
     }
     Ok(first)
+}
+
+pub(crate) fn pending_head(conn: &Connection, head: MessageId) -> Result<Option<MessageId>> {
+    pending::Pending::default().resolve(conn, head)
 }
 
 fn prefix(conn: &Connection, head: MessageId) -> Result<Vec<MessageId>> {
@@ -311,11 +316,27 @@ pub(crate) fn append_prepared(
     let observations = encode_observations(msg.observations)?;
     let origins = serde_json::to_string(msg.origins).map_err(|e| Error::internal(e.to_string()))?;
     let (depth, inherited_turn): (i64, Option<MessageId>) = match parent {
-        Some(id) => tx.prepare_cached(
-            "SELECT depth+1,CASE WHEN NOT EXISTS(SELECT 1 FROM turn_settled WHERE message_id=?1)
+        Some(id) => {
+            let (depth, imported, turn) = tx.prepare_cached(
+                "SELECT depth+1,kind='merge_import',CASE WHEN NOT EXISTS(SELECT 1 FROM turn_settled WHERE message_id=?1)
                                 THEN turn_id END
-             FROM messages WHERE id=?1",
-        )?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?,
+                 FROM messages WHERE id=?1",
+            )?.query_row([id], |r| Ok((r.get(0)?, r.get::<_,bool>(1)?, r.get(2)?)))?;
+            // Keep imported turn IDs intact, but attach a continuation to the
+            // unfinished input it answers, skipping any completed imports.
+            if imported && msg.turn_id.is_none() && msg.kind != "merge_import" {
+                let pending = pending_head(tx, id)?;
+                let inherited = match pending {
+                    Some(mid) => tx
+                        .prepare_cached("SELECT turn_id FROM messages WHERE id=?")?
+                        .query_row([mid], |r| r.get(0))?,
+                    None => None,
+                };
+                (depth, inherited)
+            } else {
+                (depth, turn)
+            }
+        }
         None => (0, None),
     };
     let turn = msg.turn_id.or(inherited_turn).unwrap_or(msg.id);

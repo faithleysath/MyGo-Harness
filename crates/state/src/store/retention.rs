@@ -1,9 +1,8 @@
-//! Immutable plans and snapshots retain their children before the body arrives.
+//! Immutable snapshots retain their children before the body arrives.
 //! The ordered pairs are accounting metadata only. Readers verify them against
 //! the decoded body before using any media or file.
 use super::{DbTx, Error, Result};
 use crate::blobs;
-use rusqlite::OptionalExtension;
 
 const WIDTH: usize = 36;
 pub(crate) type Part = ([u8; 32], i64);
@@ -79,32 +78,6 @@ pub(crate) fn snapshot(tx: &mut DbTx<'_>, id: &str) -> Result<()> {
     blobs::acquire(tx, &hash, len)?;
     for ((hash, len), count) in counts(children(&files)) {
         blobs::acquire_count(tx, &hash, len, count)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn plan_held(tx: &DbTx<'_>, id: &str) -> Result<bool> {
-    Ok(tx
-        .prepare_cached("SELECT 1 FROM input_plans WHERE id=? AND state<>'expired'")?
-        .exists([id])?)
-}
-
-pub(crate) fn plan(tx: &mut DbTx<'_>, id: &str, was_held: bool) -> Result<()> {
-    let row: Option<([u8; 32], i64, Vec<u8>)> = tx
-        .prepare_cached(
-            "SELECT segments_blob_hash,segments_byte_len,media_blobs FROM input_plans
-        WHERE id=? AND (state<>'expired')<>?",
-        )?
-        .query_row((id, was_held), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-    if let Some((hash, len, media)) = row {
-        for ((hash, len), count) in counts(std::iter::once((hash, len)).chain(children(&media))) {
-            if was_held {
-                blobs::release(tx, &hash, len, count)?;
-            } else {
-                blobs::acquire_count(tx, &hash, len, count)?;
-            }
-        }
     }
     Ok(())
 }

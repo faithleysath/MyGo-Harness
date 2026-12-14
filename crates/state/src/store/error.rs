@@ -12,8 +12,20 @@ pub struct Error(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ErrorKind {
     MembershipChanged,
+    InputChanged,
 }
 impl Error {
+    pub(crate) fn input_changed(what: &str) -> Self {
+        Self(
+            StatusCode::CONFLICT,
+            format!("input changed during compilation: {what}"),
+            None,
+            Some(ErrorKind::InputChanged),
+        )
+    }
+    pub(crate) fn is_input_changed(&self) -> bool {
+        self.3 == Some(ErrorKind::InputChanged)
+    }
     pub(crate) fn membership_changed() -> Self {
         Self(
             StatusCode::CONFLICT,
@@ -21,9 +33,6 @@ impl Error {
             None,
             Some(ErrorKind::MembershipChanged),
         )
-    }
-    pub(crate) fn is_conflict(&self) -> bool {
-        self.0 == StatusCode::CONFLICT
     }
     pub(crate) fn is_not_found(&self) -> bool {
         self.0 == StatusCode::NOT_FOUND

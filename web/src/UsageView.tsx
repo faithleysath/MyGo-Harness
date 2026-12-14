@@ -36,7 +36,6 @@ export interface UsageViewProps {
   branchFilter: string;
   onChangeBranchFilter: (branchId: string) => void;
   onOpenBranch?: (branchId: string) => void;
-  onInspectRun: (branchId: string, runId: string) => void;
 }
 
 export function UsageView({
@@ -46,7 +45,6 @@ export function UsageView({
   branchFilter,
   onChangeBranchFilter,
   onOpenBranch,
-  onInspectRun,
 }: UsageViewProps) {
   const { locale, t } = useI18n();
   const [summary, setSummary] = useState<CallsSummary | null>(null);
@@ -339,16 +337,11 @@ export function UsageView({
                       <div class="call-head-metrics mono">
                         <div>{formatCost(c.cost_nano_usd)}</div>
                         <div class="muted small">
-                          {formatTokens(totalInputTokens(c))} → {formatTokens(c.output_tokens)}
+                          {c.input_uncached_tokens == null ? "—" : formatTokens(totalInputTokens(c))} → {c.output_tokens == null ? "—" : formatTokens(c.output_tokens)}
                         </div>
                       </div>
                     </button>
-                    {expanded && <>
-                      {c.branch_id && <button class="btn-ghost btn-xs" onClick={() => onInspectRun(c.branch_id!, c.id)}>
-                        <Icon n="eye" s={13} />{locale === "zh" ? "查看本次实际输入" : "Inspect sent input"}
-                      </button>}
-                      <CallTelemetryDetail call={c} nodeNameById={nodeNameById} showRawJson />
-                    </>}
+                    {expanded && <CallTelemetryDetail call={c} nodeNameById={nodeNameById} showRawJson />}
                   </div>
                 );
               })

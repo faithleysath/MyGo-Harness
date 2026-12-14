@@ -128,7 +128,7 @@ export function CanvasActionDialog({ dialog, cards, data, persist, onClose, onCh
         await vfsApi.deleteVfsEntry(entry.path, entry.entry_type === "dir");
       } else if (dialog.type === "merge") {
         if (dialog.card.kind === "branch") {
-          await branchesApi.mergeBranch(dialog.card.target, { target_head: targetHead, source_head: sourceHead });
+          await branchesApi.mergeBranch(dialog.card.target, { target_head: targetHead, source_head: sourceHead, source_branch_id: dialog.card.target });
         } else {
           await vfsApi.mergeEntryText(dialog.card.target, { parent_ids: [targetHead, sourceHead] });
         }

@@ -14,9 +14,9 @@ import {
 } from "./api.ts";
 import { useDraft } from "./appStore.ts";
 import { BranchHistoryControls, useHeadHistory } from "./BranchHistory.tsx";
-import { ContextXRayModal } from "./ContextXRay.tsx";
+
 import { MessagePart, type ImagePreview } from "./MessagePart.tsx";
-import { CallTelemetryDetail } from "./CallTelemetry.tsx";
+import { CallTelemetryDetail, RunDialog } from "./CallTelemetry.tsx";
 import { HighlightedCode } from "./highlight.tsx";
 import { formatShortTimeLoc, type Locale, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
@@ -64,13 +64,12 @@ export function extractReasoningText(p: HistoryPayload): string {
 
 const InspectRun = createContext<((id: string) => void) | null>(null);
 
-function RunPlanButton({ id, call }: { id: string | null; call?: LlmCallInfo }) {
+function RunButton({ id }: { id: string | null }) {
   const inspect = useContext(InspectRun);
   const { locale } = useI18n();
   if (!id || !inspect) return null;
-  return <button type="button" class="btn-ghost btn-xs" title={call?.plan_id || id} onClick={() => inspect(id)}>
-    <Icon n="eye" s={12} /> {locale === "zh" ? "历史输入" : "Historical X-Ray"}
-    {call && <span class="mono"> · #{call.attempt_no} · {call.outcome}</span>}
+  return <button type="button" class="btn-ghost btn-xs" title={id} onClick={() => inspect(id)}>
+    <Icon n="eye" s={12} /> {locale === "zh" ? "调用详情" : "Call details"}
   </button>;
 }
 
@@ -177,7 +176,7 @@ function MessageDetails({ item, onPreview, onFork }: { item: HistoryItem; onPrev
       : <pre class="code-box">{JSON.stringify(inner, null, 2)}</pre>}
     <div class="row gap-2 small"><span class="mono muted">{item.id}{item.parent_id && " ← " + item.parent_id}</span>
       {onFork && !item.inbox_id && <button class="btn-ghost btn-xs" onClick={() => onFork(item.id)}>{zh ? "从此处分叉" : "Fork from here"}</button>}
-      <RunPlanButton id={item.run_id} /></div>
+      <RunButton id={item.run_id} /></div>
   </>;
 }
 
@@ -405,7 +404,7 @@ function ToolCard({
           ) : (
             <div class="muted small">{t("No arguments")}</div>
           )}
-          <RunPlanButton id={callItem.run_id} />
+          <RunButton id={callItem.run_id} />
           {outputItem && (
             <SummaryBody
               itemId={outputItem?.id}
@@ -496,7 +495,7 @@ function ReasoningBlock({
       {open && (
         <div class="thought-body no-scrollbar" ref={bodyRef} onScroll={onBodyScroll}>
           <Markdown text={body} />
-          {item && <RunPlanButton id={item.run_id} />}
+          {item && <RunButton id={item.run_id} />}
         </div>
       )}
     </details>
@@ -540,7 +539,7 @@ function EventCard({
       </summary>
       {open && (
         <div class="card-body">
-          <RunPlanButton id={item.run_id} />
+          <RunButton id={item.run_id} />
           {evSummary ? (
             <SummaryBody
               itemId={item.id}
@@ -833,7 +832,7 @@ function AssistantMetaFooter({
 }) {
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
-  const callTokens = call ? totalCallTokens(call) : 0;
+  const callTokens = call?.input_uncached_tokens != null && call.output_tokens != null ? totalCallTokens(call) : null;
   const ts = call ? call.finished_at || call.started_at : item.created_at;
   const callTime = ts ? formatShortTimeLoc(ts, locale) : "";
   const originLabel =
@@ -869,7 +868,7 @@ function AssistantMetaFooter({
             </button>
           )}
         </span>
-        <RunPlanButton id={item.run_id} call={call} />
+        {!call && <RunButton id={item.run_id} />}
         {call && (
           <button
             type="button"
@@ -879,7 +878,7 @@ function AssistantMetaFooter({
             onClick={() => setOpen((v) => !v)}
           >
             <Icon n="database" s={12} />
-            <span class="mono">{t("Usage")} {formatTokens(callTokens)} tok</span>
+            <span class="mono">{t("Usage")} {callTokens == null ? "—" : formatTokens(callTokens)} tok</span>
             {call.net_tps != null && call.net_tps > 0 && (
               <span class="mono muted hide-mobile">{formatTps(call.net_tps)}</span>
             )}
@@ -924,7 +923,6 @@ export interface TimelineProps {
   onWithdraw: (mid: string) => void;
   onOpenSettings?: () => void;
   onOpenContextXRay?: () => void;
-  onOpenBlock?: (entryId: string) => void;
   onForkFromItem?: (itemId: string) => void;
   onPinToCanvas?: (text: string) => void;
   onToast?: (text: string, tone?: "default" | "ok" | "danger") => void;
@@ -949,7 +947,6 @@ export function Timeline({
   onWithdraw,
   onOpenSettings,
   onOpenContextXRay,
-  onOpenBlock,
   onForkFromItem,
   onPinToCanvas,
   onToast,
@@ -1561,8 +1558,7 @@ export function Timeline({
         </button>
       )}
 
-      {inspection && inspection.bid === branch?.id && <ContextXRayModal branchId={inspection.bid} runId={inspection.rid}
-        onOpenBlock={onOpenBlock ? (id) => { setInspection(null); onOpenBlock(id); } : undefined} onClose={() => setInspection(null)} />}
+      {inspection && inspection.bid === branch?.id && <RunDialog key={inspection.rid} id={inspection.rid} nodeNameById={nodeNameById} onClose={() => setInspection(null)} />}
       <Lightbox directSrc={lightbox} onClose={closeLightbox} />
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </div></InspectRun.Provider>

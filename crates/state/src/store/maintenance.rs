@@ -2,8 +2,6 @@ use super::Db;
 use crate::{Result, blobs};
 
 impl Db {
-    // Staged plans can arrive with less than a full TTL left. Recompute the
-    // deadline on commit, without polling or waking GC for every upload.
     pub async fn wait_for_reap(&self) {
         loop {
             let deadline = self
@@ -12,12 +10,7 @@ impl Db {
                         return Ok(Some(0));
                     }
                     Ok(s.conn
-                        .prepare_cached(
-                            "SELECT min(expiry) FROM (
-                       SELECT min(expires_at) AS expiry FROM input_plans WHERE state='staged'
-                       UNION ALL SELECT min(expires_at) FROM blob_staging
-                     )",
-                        )?
+                        .prepare_cached("SELECT min(expires_at) FROM blob_staging")?
                         .query_row([], |r| r.get::<_, Option<i64>>(0))?)
                 })
                 .await;
@@ -30,7 +23,7 @@ impl Db {
             };
             tokio::select! {
                 _=tokio::time::sleep(std::time::Duration::from_millis(millis as u64))=>return,
-                _=self.plan_staged.notified()=>()
+                _=self.retirement_ready.notified()=>()
             }
         }
     }
@@ -43,13 +36,9 @@ impl Db {
         self.write(
             move |tx| {
                 let more = super::retirement::drain(tx)?;
-                let expired_plans = crate::plans::expire_staged(tx, mygo_base::utc::now_ms(), 8)?;
                 let (removed, next) = blobs::gc_batch(tx, cutoff, cursor, 64)?;
                 let receipts = crate::vfs::reap_receipts(tx, mygo_base::utc::now_ms())?;
-                Ok((
-                    more || expired_plans == 8 || removed >= 64 || receipts == 64,
-                    next,
-                ))
+                Ok((more || removed >= 64 || receipts == 64, next))
             },
             |_, result| Ok(result),
         )

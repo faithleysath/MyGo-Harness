@@ -147,7 +147,7 @@ export interface ContextPreviewSegment {
   wire: string;
 }
 
-export interface PlanDependency {
+export interface ContextDependency {
   target_kind: string;
   target_id: string;
   seen_revision_id: string;
@@ -159,30 +159,16 @@ export interface ContextPreviewResp {
   branch_id: string;
   head_message_id: string | null;
   inbox_ids: string[];
-  plan_id: string | null;
-  state: "preview" | "staged" | "committed" | "expired";
-  preview_fingerprint: string;
-  expires_at: number | null;
   model_id: string;
   protocol: string;
-  renderer_version: number;
+  est_input_cost_nano_usd: number | null;
   est_input_tokens: number;
   wire_bytes: number;
   segments: ContextPreviewSegment[];
   media: { blob_hash: string; filename: string; mime_type: string; byte_len: number }[];
-  dependencies: PlanDependency[];
+  dependencies: ContextDependency[];
   system_sources: unknown[];
-  local_prefix: { plan_id: string | null; proven_bytes: number };
   protocol_breakpoints: number[];
-  upstream_receipt: {
-    run_id: string;
-    attempt_no: number;
-    outcome: RunOutcome;
-    cache_read_tokens: number | null;
-    cache_write_tokens: number | null;
-    cache_write_1h_tokens: number | null;
-    input_uncached_tokens: number | null;
-  } | null;
 }
 
 export interface BranchInfo {
@@ -612,7 +598,8 @@ export interface CallRetryRecord {
   attempt: number;
   http_status?: number | null;
   reason: string;
-  wait_ms: number;
+  elapsed_ms: number;
+  backoff_ms: number;
 }
 
 export interface CallUpstreamInfo {
@@ -659,12 +646,12 @@ export interface LlmCallInfo {
   origin_node_id: string;
   reasoning_effort: string | null;
   cache_ttl: string | null;
-  input_end_position: number | null;
+  input_end_position: number;
   started_at: number;
   finished_at: number | null;
   duration_ms: number | null;
   outcome: RunOutcome;
-  plan_id: string;
+  input_head_message_id: string;
   attempt_no: number;
   upstream_response_id: string | null;
   http_status: number | null;
@@ -717,6 +704,7 @@ export type HistoryPayload = {
   arguments?: string;
   output?: string | ContentBlock[];
   summary?: string | Array<{ text?: string }>;
+  source_branch_id?: string;
   source_head?: string;
   source_message_id?: string;
   kind?: string;
@@ -905,7 +893,6 @@ export interface RuntimeSnapshot {
       branches: number;
       messages: number;
       inbox: number;
-      input_plans: number;
       runs: number;
       blobs: number;
     };
@@ -976,16 +963,13 @@ export interface TopContextItemDiag {
 }
 
 export interface CacheBreakDiag {
-  plan_id: string;
+  input_head_message_id: string;
   run_id: string;
   started_at: number;
-  input_end_position: number | null;
-  prev_input_end_position: number | null;
+  input_end_position: number;
+  prev_input_end_position: number;
   prev_cache_read_tokens: number;
   input_uncached_tokens: number;
-  attribution?: string;
-  first_diff_position?: number;
-  idle_ms?: number;
 }
 
 
@@ -1223,7 +1207,7 @@ export interface ClusterJoinResult {
 export interface Placement {
   id: string;
   directory_id: string;
-  target_kind: "entry" | "branch" | "revision" | "run";
+  target_kind: "entry" | "branch";
   target_id: string;
   x: number;
   y: number;

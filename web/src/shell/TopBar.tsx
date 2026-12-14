@@ -302,7 +302,7 @@ export function TopBar() {
               <button
                 type="button"
                 class="btn-icon"
-                title={zh ? "上下文透视 (查看模型实际可见的全部内容)" : "Context X-Ray (0% Black-Box)"}
+                title={zh ? "预览当前上下文" : "Preview current context"}
                 aria-label={zh ? "上下文透视" : "Context X-Ray"}
                 onClick={onOpenContextXRay}
               >

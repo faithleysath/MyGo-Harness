@@ -14,7 +14,7 @@ impl std::error::Error for PairError {}
 pub struct ToolPairs<T = String>(HashSet<T>);
 
 impl<T: Borrow<str> + Eq + Hash> ToolPairs<T> {
-    // Streaming readers own IDs, while a frozen input can borrow them from its rows.
+    // Streaming readers own IDs, while the compiler can borrow them from its rows.
     pub fn visit<'a>(&mut self, kind: &str, call: Option<&'a str>) -> Result<(), PairError>
     where
         T: From<&'a str>,

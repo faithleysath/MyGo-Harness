@@ -216,7 +216,6 @@ async fn runtime_snapshot(State(app): State<App>) -> ApiResult<Json<Value>> {
             "branches": counts.branches,
             "messages": counts.messages,
             "inbox": counts.inbox,
-            "input_plans": counts.plans,
             "runs": counts.runs,
             "blobs": counts.blobs,
         },

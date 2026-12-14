@@ -386,7 +386,7 @@ async fn start_daemon_components(
     let app = {
         let make_client = || {
             reqwest::Client::builder()
-                // Record each attempt against the frozen input plan.
+                // Record each upstream attempt independently.
                 .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())

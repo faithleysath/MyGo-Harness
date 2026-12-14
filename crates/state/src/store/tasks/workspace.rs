@@ -201,7 +201,7 @@ impl Db {
                     )?;
                     let resource = resources::render_resource(&s.conn, id, revision)?;
                     let missing =
-                        crate::media::missing_resources(&s.conn, &[resource.observation()], false)?;
+                        crate::media::missing_resources(&s.conn, &[resource.observation()])?;
                     Ok((resource, missing))
                 })
                 .await?;

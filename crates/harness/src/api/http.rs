@@ -106,6 +106,19 @@ where
     }
 }
 
+/// Opt in only where positional struct decoding is not part of the HTTP contract.
+pub(crate) struct JsonObject<T>(pub T);
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonObject<T> {
+    type Rejection = Response;
+    async fn from_request(req: Request, _state: &S) -> std::result::Result<Self, Self::Rejection> {
+        let bytes = read_json_body(req).await.map_err(|e| *e)?;
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(ApiError(Error::bad("expected a JSON object")).into_response());
+        }
+        Ok(Self(decode_json_bytes(&bytes).map_err(|e| *e)?))
+    }
+}
+
 impl<T, S> OptionalFromRequest<S> for Json<T>
 where
     T: DeserializeOwned,

@@ -3,7 +3,7 @@ use crate::{
     store::{self, branch},
 };
 use mygo_types::Protocol;
-use mygo_types::id::{BranchId, InboxId, MessageId, PlanId, ProviderId, RunId};
+use mygo_types::id::{BranchId, InboxId, MessageId, ProviderId, RunId};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -65,7 +65,7 @@ fn preview_item(kind: &str, payload: &Value) -> String {
     mygo_base::truncate_utf8(&clean, 140)
 }
 
-// Diagnostics examine a bounded recent window of this branch. Frozen run plans provide exact historical inputs.
+// Diagnostics examine a bounded recent window of this branch.
 const CONTEXT_SAMPLE: i64 = 128;
 const CONTEXT_SAMPLE_BYTES: i64 = 16 * 1024 * 1024;
 
@@ -155,27 +155,24 @@ fn context_breakdown(
 }
 
 fn cache_breaks(conn: &Connection, bid: BranchId) -> Result<Vec<Value>> {
-    let mut stmt = conn.prepare_cached("WITH recent AS (SELECT id,plan_id,started_at,outcome,input_end_position,
-        input_uncached_tokens,cache_read_tokens,metrics FROM runs WHERE branch_id=? ORDER BY id DESC LIMIT 128)
-        SELECT id,plan_id,started_at,input_end_position,input_uncached_tokens,cache_read_tokens,
-        substr(json_extract(metrics,'$.cache_diff.reason'),1,256),json_extract(metrics,'$.cache_diff.first_diff_pos'),
-        json_extract(metrics,'$.cache_diff.idle_ms') FROM recent WHERE outcome='ok' AND input_uncached_tokens IS NOT NULL
+    let mut stmt = conn.prepare_cached("WITH recent AS (SELECT id,input_head_message_id,started_at,outcome,input_end_position,
+        input_uncached_tokens,cache_read_tokens FROM runs WHERE branch_id=? ORDER BY id DESC LIMIT 128)
+        SELECT id,input_head_message_id,started_at,input_end_position,input_uncached_tokens,cache_read_tokens FROM recent WHERE outcome='ok' AND input_uncached_tokens IS NOT NULL
         AND cache_read_tokens IS NOT NULL ORDER BY id")?;
     let mut rows = stmt.query([bid])?;
-    let mut previous: Option<(Option<i64>, i64)> = None;
+    let mut previous: Option<(i64, i64)> = None;
     let mut breaks = Vec::new();
     while let Some(r) = rows.next()? {
-        let pos: Option<i64> = r.get(3)?;
+        let pos: i64 = r.get(3)?;
         let cached: i64 = r.get(5)?;
         if let Some((prev_pos, prev_cached)) = previous
             && prev_cached > 0
             && cached == 0
-            && pos.zip(prev_pos).is_none_or(|(now, old)| now >= old)
+            && pos >= prev_pos
         {
-            breaks.push(json!({"run_id":r.get::<_,RunId>(0)?,"plan_id":r.get::<_,PlanId>(1)?,"started_at":r.get::<_,i64>(2)?,
+            breaks.push(json!({"run_id":r.get::<_,RunId>(0)?,"input_head_message_id":r.get::<_,MessageId>(1)?,"started_at":r.get::<_,i64>(2)?,
                 "input_end_position":pos,"prev_input_end_position":prev_pos,"prev_cache_read_tokens":prev_cached,
-                "input_uncached_tokens":r.get::<_,i64>(4)?,"attribution":r.get::<_,Option<String>>(6)?,
-                "first_diff_position":r.get::<_,Option<i64>>(7)?,"idle_ms":r.get::<_,Option<i64>>(8)?}));
+                "input_uncached_tokens":r.get::<_,i64>(4)?}));
         }
         previous = Some((pos, cached));
     }

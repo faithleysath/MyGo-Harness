@@ -5,7 +5,7 @@ use crate::{
     store::{DbTx, retention},
 };
 use mygo_trust::acl::LocalCapCeiling;
-use mygo_types::id::{BranchId, CommentId, LinkId, PlacementId, PlanId, RunId, SnapshotId};
+use mygo_types::id::{BranchId, CommentId, EntryId, LinkId, PlacementId, RunId, SnapshotId};
 use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 
@@ -35,6 +35,11 @@ impl RowChange {
         let valid = match projection.table {
             "placements" => {
                 id.parse::<PlacementId>().is_ok()
+                    && match (row["target_kind"].as_str(), row["target_id"].as_str()) {
+                        (Some("entry"), Some(id)) => id.parse::<EntryId>().is_ok(),
+                        (Some("branch"), Some(id)) => id.parse::<BranchId>().is_ok(),
+                        _ => false,
+                    }
                     && row["w"].as_f64().is_some_and(|v| v > 0.0)
                     && row["h"].as_f64().is_some_and(|v| v > 0.0)
                     && row["color"]
@@ -46,18 +51,6 @@ impl RowChange {
             }
             "canvas_links" => id.parse::<LinkId>().is_ok(),
             "comments" => id.parse::<CommentId>().is_ok(),
-            "input_plans" => {
-                id.parse::<PlanId>().is_ok()
-                    && row["segments_byte_len"].as_u64().is_some_and(|len| {
-                        (1..=crate::plans::MAX_DOCUMENT_BYTES as u64).contains(&len)
-                    })
-                    && row["media_blobs"].is_string()
-                    && match row["state"].as_str() {
-                        Some("staged" | "expired") => row["expires_at"].as_i64().is_some(),
-                        Some("committed") => row["expires_at"].is_null(),
-                        _ => false,
-                    }
-            }
             "snapshots" => id.parse::<SnapshotId>().is_ok() && row["file_blobs"].is_string(),
             "runs" => id.parse::<RunId>().is_ok(),
             "branch_subscriptions" => row["branch_id"]
@@ -94,24 +87,10 @@ impl RowChange {
         }
         let table = self.projection.table;
         let id = self.row["id"].as_str().unwrap_or_default();
-        let was_held = table == "input_plans" && retention::plan_held(tx, id)?;
         let mut values = Vec::new();
         let mut updates = Vec::new();
         for col in self.projection.columns.split(',') {
             let val = match &self.row[col] {
-                Value::String(s)
-                    if table == "input_plans"
-                        && col == "state"
-                        && s == "staged"
-                        && self.row["expires_at"]
-                            .as_i64()
-                            .is_some_and(|deadline| deadline <= mygo_base::utc::now_ms()) =>
-                {
-                    SqlValue::Text("expired".into())
-                }
-                Value::String(s) if col == "media_blobs" => {
-                    SqlValue::Blob(retention::decode(s, mygo_model::input::MAX_MEDIA)?)
-                }
                 Value::String(s) if col == "file_blobs" => {
                     let bytes = retention::decode(s, crate::vfs::MAX_ENTRIES)?;
                     retention::check_snapshot(
@@ -130,7 +109,7 @@ impl RowChange {
                     SqlValue::Blob(bytes)
                 }
                 Value::Null => SqlValue::Null,
-                Value::String(s) if matches!(col, "segments_blob_hash" | "manifest_blob_hash") => {
+                Value::String(s) if col == "manifest_blob_hash" => {
                     SqlValue::Blob(blobs::hex_decode_32(s)?.to_vec())
                 }
                 Value::String(s) => SqlValue::Text(s.to_owned()),
@@ -160,15 +139,12 @@ impl RowChange {
                 });
             }
         }
-        if matches!(self.policy, MergePolicy::Immutable | MergePolicy::Plan) {
-            self.check_frozen_fields(tx, &values)?;
+        if self.policy == MergePolicy::Immutable {
+            self.check_immutable_fields(tx, &values)?;
         }
         let condition = match self.policy {
             MergePolicy::Tombstone => "excluded.hlc_ts>hlc_ts OR excluded.deleted>deleted",
             MergePolicy::Clock => "excluded.hlc_ts>hlc_ts",
-            MergePolicy::Plan => {
-                "(state='staged' AND excluded.state='expired') OR (state<>'committed' AND excluded.state='committed')"
-            }
             MergePolicy::SignedRun => {
                 "origin_node_id=excluded.origin_node_id AND outcome='running' AND excluded.outcome<>'running'"
             }
@@ -191,36 +167,20 @@ impl RowChange {
         let changed = tx
             .prepare_cached(&sql)?
             .execute(rusqlite::params_from_iter(&values))?;
-        if changed != 0 {
-            match table {
-                "input_plans" => {
-                    retention::plan(tx, id, was_held)?;
-                    tx.staged.plan_staged |= self.row["state"] == "staged";
-                }
-                "snapshots" => retention::snapshot(tx, id)?,
-                _ => (),
-            }
+        if changed != 0 && table == "snapshots" {
+            retention::snapshot(tx, id)?;
         }
         Ok(true)
     }
 
-    fn check_frozen_fields(&self, tx: &DbTx<'_>, values: &[SqlValue]) -> Result<()> {
-        // Both record types have an immutable body. A committed plan clears its staging deadline.
+    fn check_immutable_fields(&self, tx: &DbTx<'_>, values: &[SqlValue]) -> Result<()> {
         let fields = self
             .projection
             .columns
             .split(',')
             .enumerate()
-            .filter_map(|(index, col)| {
-                let n = index + 1;
-                match col {
-                    "id" | "state" => None,
-                    "expires_at" => Some(format!(
-                        "(expires_at IS NULL OR ?{n} IS NULL OR expires_at IS ?{n})"
-                    )),
-                    _ => Some(format!("{col} IS ?{n}")),
-                }
-            })
+            .skip(1)
+            .map(|(index, col)| format!("{col} IS ?{}", index + 1))
             .collect::<Vec<_>>()
             .join(" AND ");
         let sql = format!(

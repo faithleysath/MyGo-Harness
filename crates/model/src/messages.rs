@@ -287,7 +287,7 @@ impl Messages {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "encodes a typed message with its frozen model and media context"
+        reason = "encodes a typed message with its selected model and media context"
     )]
     pub(super) fn item(
         &mut self,

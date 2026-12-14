@@ -99,7 +99,6 @@ export interface AppState {
   composers: Record<string, ComposerDraft>;
   uploadingByBid: Record<string, number>;
   sendingByBid: Record<string, boolean>;
-  frozenPlans: Record<string, string>;
   systemInfo: SystemInfo | null;
   updateCheck: UpdateCheck | null;
   updateChecking: boolean;
@@ -139,7 +138,6 @@ function initialState(): AppState {
     composers: {},
     uploadingByBid: {},
     sendingByBid: {},
-    frozenPlans: {},
     systemInfo: null,
     updateCheck: null,
     updateChecking: false,
@@ -264,14 +262,6 @@ export function useAppSelector<T>(selector: (store: AppState) => T): T {
   return value;
 }
 
-export function selectFrozenPlan(bid: string, planId: string | null): void {
-  if (!state.branches.some((b) => b.id === bid)) return;
-  const next = { ...state.frozenPlans };
-  if (planId) next[bid] = planId;
-  else delete next[bid];
-  patchState({ frozenPlans: next });
-}
-
 export function setStoreLocale(locale: Locale): void {
   currentLocale = locale;
 }
@@ -303,11 +293,6 @@ function updateComposer(sid: string, fn: (cur: ComposerDraft) => ComposerDraft):
 }
 
 function cleanupComposer(sid: string): void {
-  if (state.frozenPlans[sid]) {
-    const next = { ...state.frozenPlans };
-    delete next[sid];
-    patchState({ frozenPlans: next });
-  }
   const existing = state.composers[sid];
   if (!existing) return;
   revokeAttachments(existing.attachments);
@@ -888,6 +873,7 @@ function startActiveBranch(bid: string | null): void {
         const ev = data as { id: string; inbox_id: string; view?: string };
         inboxVersion++;
         sync.onWithdrawal(ev.id, ev.view);
+        publishWorkspace("branch.input", { branch_id: bid });
         const remaining = new Set(state.queuedIds);
         remaining.delete(ev.inbox_id);
         patchState({ queuedIds: remaining, itemsState: { bid, list: state.itemsState.list.filter((row) => row.id !== ev.id) } });
@@ -1167,7 +1153,6 @@ export function setAuthed(authed: boolean): void {
       itemsState: { bid: null, list: EMPTY_ITEMS },
       retryNotice: null,
       queuedIds: new Set(),
-      frozenPlans: {},
       tasks: [],
       summary: null,
       hasMore: false,
@@ -1381,11 +1366,6 @@ export function withdrawActiveMsg(inboxId: string): void {
 }
 
 export function resumeBranch(bid: string): void {
-  const reviewed = state.frozenPlans[bid];
-  if (reviewed) {
-    void sendFrozenPlan(bid, reviewed).catch((e) => setBannerErr(errorMessage(e)));
-    return;
-  }
   const targetNode = state.runNodeByBid[bid];
   void branchesApi.postBranchRun(bid, targetNode ? { node: targetNode } : {}).catch((e) => setBannerErr(errorMessage(e)));
 }
@@ -1519,14 +1499,6 @@ export async function onUploadFiles(
   }
 }
 
-export async function sendFrozenPlan(bid: string, planId: string): Promise<void> {
-  const node = state.runNodeByBid[bid];
-  const version = globalSync?.getBranchVersion(bid) ?? 0;
-  const updated = await branchesApi.postBranchRun(bid, { plan_id: planId, ...(node ? { node } : {}) });
-  globalSync?.onLocalPatch(updated, version);
-  if (state.frozenPlans[bid] === planId) selectFrozenPlan(bid, null);
-}
-
 export async function onSubmitComposer(bid: string, startRun: boolean): Promise<boolean> {
   if (state.sendingByBid[bid] || state.uploadingByBid[bid]) return false;
   const branch = state.branches.find((b) => b.id === bid);
@@ -1536,13 +1508,6 @@ export async function onSubmitComposer(bid: string, startRun: boolean): Promise<
   const entryIds = (draft.nodeRefs || []).map((n) => n.id);
   const hasInput = Boolean(content.length || entryIds.length);
   if (!hasInput && !startRun) return false;
-  const reviewed = state.frozenPlans[bid];
-  if (startRun && reviewed && hasInput) {
-    updateComposer(bid, (c) => ({ ...c, error: currentLocale === "zh"
-      ? "请在上下文透视中发送已冻结的输入，或返回实时预览后再提交新草稿。"
-      : "Open Context X-Ray to send the frozen input or return to live preview before submitting this draft." }));
-    return false;
-  }
   const stillExists = () => state.branches.some((b) => b.id === bid);
   patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [bid]: true } }));
   updateComposer(bid, (c) => ({ ...c, error: "" }));
@@ -1567,11 +1532,8 @@ export async function onSubmitComposer(bid: string, startRun: boolean): Promise<
       });
     }
     if (startRun) {
-      if (reviewed) await sendFrozenPlan(bid, reviewed);
-      else {
-        const node = state.runNodeByBid[bid];
-        await branchesApi.postBranchRun(bid, node ? { node } : {});
-      }
+      const node = state.runNodeByBid[bid];
+      await branchesApi.postBranchRun(bid, node ? { node } : {});
     }
     return true;
   } catch (err) {

@@ -94,7 +94,7 @@ export function GeneralTab({
 
       <SettingRow
         title={t("Storage maintenance")}
-        desc={locale === "zh" ? "服务会自动回收过期的上传、输入计划和超过宽限期的无引用文件内容。" : "The daemon automatically cleans up expired uploads and staged plans, and reclaims unreferenced file data after a grace period."}
+        desc={locale === "zh" ? "服务会自动回收过期的上传和超过宽限期的无引用文件内容。" : "The daemon automatically cleans up expired uploads and reclaims unreferenced file data after a grace period."}
       >
         <button type="button" class="btn-ghost btn-sm" onClick={onOpenStorage}>
           <Icon n="layers" s={13} />

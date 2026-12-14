@@ -29,7 +29,7 @@ import { useShellControls } from "./context.ts";
 export function ChatStage({ isDrawer }: { isDrawer: boolean }) {
   const {
     openLiveXRay, highlightItem, openModelsSettings, openUsageForBranch, handleForkFromItem,
-    handlePinToCanvas, handleOpenEntry, activeBranch
+    handlePinToCanvas, activeBranch
   } = useShellControls();
   const nodeNameById = useNodeNames();
   const itemsState = useAppSelector(s => s.itemsState);
@@ -114,7 +114,6 @@ export function ChatStage({ isDrawer }: { isDrawer: boolean }) {
         onWithdraw={withdrawActiveMsg}
         onOpenSettings={openModelsSettings}
         onOpenContextXRay={openLiveXRay}
-        onOpenBlock={handleOpenEntry}
         onForkFromItem={handleForkFromItem}
         onPinToCanvas={handlePinToCanvas}
         onToast={showToast}

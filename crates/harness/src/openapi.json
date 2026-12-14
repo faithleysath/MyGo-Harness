@@ -737,7 +737,7 @@
             }
           }
         },
-        "description": "Checks execution ownership and active tasks. Shared message history and retained plans remain readable through their handles."
+        "description": "Checks execution ownership and active tasks. Shared messages remain readable through their handles."
       }
     },
     "/branches/{bid}/context": {
@@ -1498,28 +1498,10 @@
             "$ref": "#/components/responses/Error404"
           },
           "409": {
-            "description": "Expired plan, stale inputs or incompatible branch state. A fingerprint mismatch identifies the changed inputs.",
+            "description": "Incompatible branch state or execution conflict.",
             "content": {
               "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/PlanDriftError"
-                    },
-                    {
-                      "allOf": [
-                        {
-                          "$ref": "#/components/schemas/ErrorBody"
-                        }
-                      ],
-                      "not": {
-                        "required": [
-                          "previous_fingerprint"
-                        ]
-                      }
-                    }
-                  ]
-                }
+                "schema": { "$ref": "#/components/schemas/ErrorBody" }
               }
             }
           },
@@ -1556,7 +1538,7 @@
             "$ref": "#/components/responses/Error504"
           }
         },
-        "description": "Start or resume with current inputs, a reviewed preview fingerprint, or a frozen plan ID. Reviewed input runs on its originating node. A committed plan may retry an error, cancelled or unknown attempt if its inputs still match.",
+        "description": "Start or resume execution on the selected node. Each step compiles the current branch history and eligible queued inputs.",
         "operationId": "post_branch_run"
       },
       "delete": {
@@ -2212,7 +2194,7 @@
             }
           }
         },
-        "description": "Automatic sends leave the input in the inbox until the plan and run are sealed. With auto_run=false the submitted input is appended immediately. Repeating a pending automatic send can resume it.",
+        "description": "Automatic sends queue the input until compilation succeeds and an attempt opens. With auto_run=false the submitted input is appended immediately. Repeating a pending automatic send can resume it.",
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -7388,10 +7370,10 @@
     "/branches/{bid}/context-preview": {
       "get": {
         "tags": [
-          "Input plans"
+          "Branches"
         ],
         "summary": "Preview the next model input",
-        "description": "Read the current draft without consuming inbox messages.",
+        "description": "Read-only preview of current history and deliverable inbox inputs. Unqueued drafts are excluded. Execution recompiles current inputs.",
         "operationId": "preview_branch_context",
         "parameters": [
           {
@@ -7410,28 +7392,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/PlanView"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "state": {
-                          "const": "preview"
-                        },
-                        "plan_id": {
-                          "type": "null"
-                        },
-                        "expires_at": {
-                          "type": "null"
-                        },
-                        "upstream_receipt": {
-                          "type": "null"
-                        }
-                      }
-                    }
-                  ]
+                  "$ref": "#/components/schemas/ContextPreview"
                 }
               }
             },
@@ -7922,318 +7883,7 @@
         }
       }
     },
-    "/branches/{bid}/plans": {
-      "post": {
-        "tags": [
-          "Input plans"
-        ],
-        "summary": "Freeze a branch input plan",
-        "description": "Seal the protocol input and its media references for review. A staged plan expires after 15 minutes. Supply the preview fingerprint to detect changed inputs.",
-        "operationId": "stage_branch_plan",
-        "parameters": [
-          {
-            "name": "bid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^brn_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-            }
-          }
-        ],
-        "responses": {
-          "201": {
-            "description": "Freeze a branch input plan",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/PlanView"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "state": {
-                          "const": "staged"
-                        },
-                        "plan_id": {
-                          "type": "string",
-                          "pattern": "^pln_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-                        },
-                        "expires_at": {
-                          "type": "integer",
-                          "minimum": 0
-                        },
-                        "upstream_receipt": {
-                          "type": "null"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "schema": {
-                  "type": "string",
-                  "const": "no-store"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "description": "Expired plan, stale inputs or incompatible branch state. A fingerprint mismatch identifies the changed inputs.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/PlanDriftError"
-                    },
-                    {
-                      "allOf": [
-                        {
-                          "$ref": "#/components/schemas/ErrorBody"
-                        }
-                      ],
-                      "not": {
-                        "required": [
-                          "previous_fingerprint"
-                        ]
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "429": {
-            "description": "Concurrent X-Ray response capacity exhausted.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          }
-        },
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StagePlanRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/plans/{pid}": {
-      "get": {
-        "tags": [
-          "Input plans"
-        ],
-        "summary": "Read a frozen input plan",
-        "description": "Read the stored segments and the latest attempt receipt, when an attempt exists.",
-        "operationId": "get_input_plan",
-        "parameters": [
-          {
-            "name": "pid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^pln_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Read a frozen input plan",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/PlanView"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "state": {
-                          "enum": [
-                            "staged",
-                            "committed"
-                          ]
-                        },
-                        "plan_id": {
-                          "type": "string",
-                          "pattern": "^pln_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "schema": {
-                  "type": "string",
-                  "const": "no-store"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "429": {
-            "description": "Concurrent X-Ray response capacity exhausted.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          }
-        }
-      }
-    },
-    "/runs/{rid}/plan": {
-      "get": {
-        "tags": [
-          "Input plans"
-        ],
-        "summary": "Read the input used by a run attempt",
-        "description": "Read the sealed input and the receipt for the selected attempt.",
-        "operationId": "get_run_plan",
-        "parameters": [
-          {
-            "name": "rid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^run_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Read the input used by a run attempt",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/PlanView"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "state": {
-                          "const": "committed"
-                        },
-                        "plan_id": {
-                          "type": "string",
-                          "pattern": "^pln_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-                        },
-                        "upstream_receipt": {
-                          "$ref": "#/components/schemas/PlanReceipt"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            },
-            "headers": {
-              "Cache-Control": {
-                "schema": {
-                  "type": "string",
-                  "const": "no-store"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "429": {
-            "description": "Concurrent X-Ray response capacity exhausted.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          }
-        }
-      }
-    },
+
     "/uploads": {
       "post": {
         "tags": [
@@ -12271,7 +11921,8 @@
         "tags": [
           "Branches"
         ],
-        "summary": "Import a frozen source prefix",
+        "summary": "Import a source message prefix",
+        "description": "Specify the target head when the target branch has several heads and the source branch when the source head is ambiguous. Imports preserve provenance, skip previously imported origins and require complete tool interactions. Only newly imported unfinished inputs add work and retain the execution restrictions of their selected source prefix. Completed history adds context without settling outstanding target inputs.",
         "responses": {
           "200": {
             "description": "Resulting target head and number of appended imports.",
@@ -12416,7 +12067,6 @@
             }
           }
         },
-        "description": "The target head must be explicit when a branch has several heads. Imports preserve provenance, skip previously imported origins and require complete tool interactions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -12967,41 +12617,6 @@
                 "type": "null"
               }
             ]
-          },
-          "plan_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "pattern": "^pln_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "preview_fingerprint": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PlanFingerprint"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "not": {
-          "required": [
-            "plan_id",
-            "preview_fingerprint"
-          ],
-          "properties": {
-            "plan_id": {
-              "type": "string"
-            },
-            "preview_fingerprint": {
-              "type": "string"
-            }
           }
         },
         "additionalProperties": false
@@ -13052,33 +12667,16 @@
           "run_id": {
             "$ref": "#/components/schemas/RunId"
           },
-          "plan_id": {
-            "$ref": "#/components/schemas/PlanId"
-          },
           "started_at": {
             "type": "integer"
           },
           "input_end_position": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "type": "integer",
+            "minimum": 1
           },
           "prev_input_end_position": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "type": "integer",
+            "minimum": 1
           },
           "prev_cache_read_tokens": {
             "type": "integer",
@@ -13088,48 +12686,18 @@
             "type": "integer",
             "minimum": 0
           },
-          "attribution": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "first_diff_position": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "idle_ms": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "input_head_message_id": {
+            "$ref": "#/components/schemas/MessageId"
           }
         },
         "required": [
           "run_id",
-          "plan_id",
+          "input_head_message_id",
           "started_at",
           "input_end_position",
           "prev_input_end_position",
           "prev_cache_read_tokens",
-          "input_uncached_tokens",
-          "attribution",
-          "first_diff_position",
-          "idle_ms"
+          "input_uncached_tokens"
         ],
         "additionalProperties": false
       },
@@ -14565,7 +14133,7 @@
           },
           "run": {
             "type": "boolean",
-            "description": "参与分支执行和占用探测。远程开跑核对来源委托、目标节点、待执行输入、模型目的端及已应用水位。已审阅计划指定其他节点时返回 409。"
+            "description": "参与分支执行和占用探测。远程开跑核对来源委托、目标节点、待执行输入、模型目的端及已应用水位。"
           }
         }
       },
@@ -17148,10 +16716,6 @@
                     "type": "integer",
                     "minimum": 0
                   },
-                  "input_plans": {
-                    "type": "integer",
-                    "minimum": 0
-                  },
                   "runs": {
                     "type": "integer",
                     "minimum": 0
@@ -17165,7 +16729,6 @@
                   "branches",
                   "messages",
                   "inbox",
-                  "input_plans",
                   "runs",
                   "blobs"
                 ],
@@ -18505,7 +18068,7 @@
           "cache_ttl",
           "cache_write_1h_tokens",
           "branch_id",
-          "plan_id",
+          "input_head_message_id",
           "attempt_no",
           "outcome"
         ],
@@ -18558,12 +18121,8 @@
             "pattern": "^run_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
           },
           "input_end_position": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Sealed branch context position at the start of this attempt."
+            "type": "integer",
+            "minimum": 1
           },
           "input_uncached_tokens": {
             "type": [
@@ -18761,16 +18320,15 @@
               }
             ]
           },
-          "plan_id": {
-            "type": "string",
-            "pattern": "^pln_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-          },
           "attempt_no": {
             "type": "integer",
             "minimum": 1
           },
           "outcome": {
             "$ref": "#/components/schemas/RunOutcome"
+          },
+          "input_head_message_id": {
+            "$ref": "#/components/schemas/MessageId"
           }
         }
       },
@@ -18864,7 +18422,8 @@
           },
           "retry_count": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "Number of attempts in this result with attempt_no greater than one."
           },
           "total_request_bytes": {
             "type": "integer",
@@ -18899,11 +18458,7 @@
           }
         }
       },
-      "PlanFingerprint": {
-        "type": "string",
-        "pattern": "^[0-9a-fA-F]{64}(\\.[0-9a-fA-F]{64}){6}$"
-      },
-      "PlanSegment": {
+      "ContextSegment": {
         "type": "object",
         "required": [
           "source",
@@ -18980,7 +18535,7 @@
           }
         }
       },
-      "PlanMedia": {
+      "ContextMedia": {
         "type": "object",
         "required": [
           "blob_hash",
@@ -19006,7 +18561,7 @@
           }
         }
       },
-      "PlanObservation": {
+      "ContextObservation": {
         "type": "object",
         "required": [
           "target_kind",
@@ -19036,118 +18591,24 @@
           }
         }
       },
-      "PlanReceipt": {
+      "ContextPreview": {
         "type": "object",
         "required": [
-          "run_id",
-          "attempt_no",
-          "outcome",
-          "cache_read_tokens",
-          "cache_write_tokens",
-          "cache_write_1h_tokens",
-          "input_uncached_tokens"
-        ],
-        "properties": {
-          "run_id": {
-            "type": "string",
-            "pattern": "^run_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-          },
-          "attempt_no": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "outcome": {
-            "$ref": "#/components/schemas/RunOutcome"
-          },
-          "cache_read_tokens": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "cache_write_tokens": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "cache_write_1h_tokens": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "input_uncached_tokens": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        }
-      },
-      "PlanView": {
-        "type": "object",
-        "required": [
-          "plan_id",
-          "state",
           "branch_id",
           "head_message_id",
           "inbox_ids",
           "model_id",
           "protocol",
-          "renderer_version",
-          "preview_fingerprint",
-          "expires_at",
           "est_input_tokens",
           "wire_bytes",
           "segments",
           "media",
           "dependencies",
           "system_sources",
-          "local_prefix",
           "protocol_breakpoints",
-          "upstream_receipt"
+          "est_input_cost_nano_usd"
         ],
         "properties": {
-          "plan_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "pattern": "^pln_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "preview",
-              "staged",
-              "committed"
-            ]
-          },
           "branch_id": {
             "type": "string",
             "pattern": "^brn_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
@@ -19177,28 +18638,10 @@
           "protocol": {
             "$ref": "#/components/schemas/ProviderProtocol"
           },
-          "renderer_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "preview_fingerprint": {
-            "$ref": "#/components/schemas/PlanFingerprint"
-          },
-          "expires_at": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0,
-                "description": "Staged plan expiration in Unix milliseconds."
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "est_input_tokens": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Estimated text tokens, excluding inline media."
           },
           "wire_bytes": {
             "type": "integer",
@@ -19207,19 +18650,19 @@
           "segments": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/PlanSegment"
+              "$ref": "#/components/schemas/ContextSegment"
             }
           },
           "media": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/PlanMedia"
+              "$ref": "#/components/schemas/ContextMedia"
             }
           },
           "dependencies": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/PlanObservation"
+              "$ref": "#/components/schemas/ContextObservation"
             }
           },
           "system_sources": {
@@ -19250,30 +18693,6 @@
               }
             }
           },
-          "local_prefix": {
-            "type": "object",
-            "required": [
-              "plan_id",
-              "proven_bytes"
-            ],
-            "properties": {
-              "plan_id": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^pln_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "proven_bytes": {
-                "type": "integer",
-                "minimum": 0
-              }
-            }
-          },
           "protocol_breakpoints": {
             "type": "array",
             "items": {
@@ -19282,66 +18701,15 @@
               "description": "Zero-based index into segments."
             }
           },
-          "upstream_receipt": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PlanReceipt"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "est_input_cost_nano_usd": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Estimated uncached text input at current UTC rates, excluding media and output. Null when unpriced."
           }
         }
-      },
-      "PlanDriftError": {
-        "type": "object",
-        "required": [
-          "error",
-          "previous_fingerprint",
-          "current_fingerprint",
-          "changed_dependencies"
-        ],
-        "properties": {
-          "error": {
-            "type": "string"
-          },
-          "previous_fingerprint": {
-            "$ref": "#/components/schemas/PlanFingerprint"
-          },
-          "current_fingerprint": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PlanFingerprint"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "changed_dependencies": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "StagePlanRequest": {
-        "type": "object",
-        "properties": {
-          "preview_fingerprint": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PlanFingerprint"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "additionalProperties": false
       },
       "UploadReceipt": {
         "type": "object",
@@ -19650,12 +19018,7 @@
         "maxLength": 30,
         "pattern": "^msg_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
       },
-      "ResourceRunId": {
-        "type": "string",
-        "minLength": 30,
-        "maxLength": 30,
-        "pattern": "^run_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$"
-      },
+
       "ResourcePlacementId": {
         "type": "string",
         "minLength": 30,
@@ -19732,9 +19095,7 @@
             "type": "string",
             "enum": [
               "entry",
-              "branch",
-              "revision",
-              "run"
+              "branch"
             ]
           },
           "target_id": {
@@ -19744,12 +19105,6 @@
               },
               {
                 "$ref": "#/components/schemas/ResourceBranchId"
-              },
-              {
-                "$ref": "#/components/schemas/ResourceRevisionId"
-              },
-              {
-                "$ref": "#/components/schemas/ResourceRunId"
               }
             ]
           },
@@ -19827,26 +19182,6 @@
                 "$ref": "#/components/schemas/ResourceBranchId"
               }
             }
-          },
-          {
-            "properties": {
-              "target_kind": {
-                "const": "revision"
-              },
-              "target_id": {
-                "$ref": "#/components/schemas/ResourceRevisionId"
-              }
-            }
-          },
-          {
-            "properties": {
-              "target_kind": {
-                "const": "run"
-              },
-              "target_id": {
-                "$ref": "#/components/schemas/ResourceRunId"
-              }
-            }
           }
         ]
       },
@@ -19868,9 +19203,7 @@
             "type": "string",
             "enum": [
               "entry",
-              "branch",
-              "revision",
-              "run"
+              "branch"
             ]
           },
           "target_id": {
@@ -19880,12 +19213,6 @@
               },
               {
                 "$ref": "#/components/schemas/ResourceBranchId"
-              },
-              {
-                "$ref": "#/components/schemas/ResourceRevisionId"
-              },
-              {
-                "$ref": "#/components/schemas/ResourceRunId"
               }
             ]
           },
@@ -19953,26 +19280,6 @@
               },
               "target_id": {
                 "$ref": "#/components/schemas/ResourceBranchId"
-              }
-            }
-          },
-          {
-            "properties": {
-              "target_kind": {
-                "const": "revision"
-              },
-              "target_id": {
-                "$ref": "#/components/schemas/ResourceRevisionId"
-              }
-            }
-          },
-          {
-            "properties": {
-              "target_kind": {
-                "const": "run"
-              },
-              "target_id": {
-                "$ref": "#/components/schemas/ResourceRunId"
               }
             }
           }
@@ -22917,6 +22224,10 @@
           "source_message_id": {
             "$ref": "#/components/schemas/MessageId"
           },
+          "source_branch_id": {
+            "$ref": "#/components/schemas/BranchId",
+            "description": "Branch whose execution restrictions apply to the selected source prefix."
+          },
           "kind": {
             "type": "string",
             "enum": [
@@ -22934,6 +22245,7 @@
         "required": [
           "source_head",
           "source_message_id",
+          "source_branch_id",
           "kind",
           "payload"
         ],
@@ -23041,6 +22353,10 @@
       "DialogueMergeRequest": {
         "type": "object",
         "properties": {
+          "source_branch_id": {
+            "$ref": "#/components/schemas/BranchId",
+            "description": "Selects the branch for a current or historical head. Required when the source head is ambiguous."
+          },
           "source_head": {
             "$ref": "#/components/schemas/MessageId"
           },
@@ -24402,12 +23718,7 @@
         "minLength": 30,
         "maxLength": 30
       },
-      "PlanId": {
-        "type": "string",
-        "pattern": "^pln_[0-7][0123456789abcdefghjkmnpqrstvwxyz]{25}$",
-        "minLength": 30,
-        "maxLength": 30
-      },
+
       "ProviderId": {
         "type": "string",
         "pattern": "^prv_[0-7][0123456789abcdefghjkmnpqrstvwxyz]{25}$",

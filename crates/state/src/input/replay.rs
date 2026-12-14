@@ -1,4 +1,4 @@
-use super::{Bytes, Db, PlanId, RunInput, Wire};
+use super::{Bytes, RunId, RunInput, Wire};
 use crate::{Result, media::MediaBlob};
 use std::sync::Arc;
 
@@ -17,18 +17,20 @@ pub enum ReplayFrame {
     Media(usize),
 }
 
-// Keep the plan ID and the validated wire together for lazy media lookups.
 #[derive(Clone)]
 pub struct Replay {
-    pid: PlanId,
+    run: RunId,
+    sources: Arc<Vec<super::MessageMedia>>,
+    authority: Arc<mygo_trust::delegation::DelegationContext>,
     wire: Arc<Wire>,
 }
 
 impl RunInput {
     pub fn replay(&self) -> Result<Replay> {
-        self.wire.validate()?;
         Ok(Replay {
-            pid: self.plan_id,
+            run: self.call_id,
+            authority: crate::delegation::current()?,
+            sources: self.sources.clone(),
             wire: self.wire.clone(),
         })
     }
@@ -58,7 +60,15 @@ impl Replay {
         frames
     }
 
-    pub async fn media(self, db: &Db, idx: usize) -> Result<MediaBlob> {
-        db.open_plan_media(self.pid, idx, self.wire).await
+    pub fn media(&self, idx: usize) -> Result<MediaBlob> {
+        let slot = self
+            .sources
+            .get(idx)
+            .ok_or_else(|| crate::Error::internal("invalid media slot"))?;
+        Ok(MediaBlob::for_replay(
+            self.run,
+            self.authority.clone(),
+            slot.clone(),
+        ))
     }
 }

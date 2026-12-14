@@ -483,8 +483,8 @@ function RuntimePanel() {
                   />
                   <Kv label={locale === "zh" ? "分支 / 消息 / 收件箱" : "Branches / messages / inbox"}
                     value={`${rt.storage.rows.branches} / ${rt.storage.rows.messages} / ${rt.storage.rows.inbox}`} />
-                  <Kv label={locale === "zh" ? "输入计划 / 运行" : "Input plans / runs"}
-                    value={`${rt.storage.rows.input_plans} / ${rt.storage.rows.runs}`} />
+                  <Kv label={locale === "zh" ? "运行记录" : "Runs"}
+                    value={`${rt.storage.rows.runs}`} />
                   <Kv label={locale === "zh" ? "本地对象 / 缺失对象" : "Local blobs / missing blobs"}
                     value={`${rt.storage.rows.blobs} / ${rt.storage.missing_blobs}`} />
                   <Kv label={locale === "zh" ? "对象存储用量" : "Blob storage"} value={formatBytesCompact(rt.storage.blob_bytes)} />

@@ -549,7 +549,7 @@ impl InboxRecord {
         Ok(true)
     }
 }
-pub(super) fn requires_message(conn: &Connection, id: MessageId) -> Result<bool> {
+fn requires_message(conn: &Connection, id: MessageId) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM messages WHERE id=?")?
         .exists([id])?)

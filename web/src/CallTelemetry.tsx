@@ -1,5 +1,6 @@
-import { useMemo } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import {
+  errorMessage,
   formatAbsTime,
   formatBytesCompact,
   formatCost,
@@ -11,7 +12,8 @@ import {
 } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import type { Msg } from "./i18n.ts";
-import { CopyBtn } from "./ui.tsx";
+import { getRun } from "./api/branches.ts";
+import { CopyBtn, ModalDialog } from "./ui.tsx";
 import { Icon } from "./Icons.tsx";
 import type { LlmCallInfo } from "./types.ts";
 
@@ -68,16 +70,7 @@ export function CallTelemetryDetail({
 
   const rawJsonText = useMemo(() => {
     if (!showRawJson) return "";
-    return JSON.stringify(
-      {
-        id: call.id,
-        metrics: call.metrics ?? null,
-        raw_usage: call.raw_usage ?? null,
-        pricing_snapshot: call.pricing_snapshot ?? null,
-      },
-      null,
-      2
-    );
+    return JSON.stringify(call, null, 2);
   }, [showRawJson, call]);
 
   const ratelimitEntries = m?.upstream?.ratelimit
@@ -86,6 +79,13 @@ export function CallTelemetryDetail({
 
   return (
     <div class="call-detail small">
+      <div class="meta-inline mono">
+        <strong>{t("Attempt")} #{call.attempt_no}</strong>
+        <span>{call.outcome}</span>
+        <span>{formatCost(call.cost_nano_usd)}</span>
+        <span>{t("Input head")} #{call.input_end_position} {call.input_head_message_id}</span>
+      </div>
+      {call.error_summary && <p class="err-inline">{call.error_summary}</p>}
       {stages.length > 0 && stageTotal > 0 && (
         <div class="obs-section">
           <div class="obs-sec-head">
@@ -171,9 +171,9 @@ export function CallTelemetryDetail({
       </div>
 
       <div class="meta-inline mono muted">
-        <span>{t("Uncached")} {formatTokens(call.input_uncached_tokens ?? 0)}</span>
+        <span>{t("Uncached")} {call.input_uncached_tokens == null ? "—" : formatTokens(call.input_uncached_tokens)}</span>
         <span>
-          {t("Cache read")} {formatTokens(call.cache_read_tokens ?? 0)}
+          {t("Cache read")} {call.cache_read_tokens == null ? "—" : formatTokens(call.cache_read_tokens)}
           {cachePct != null ? ` (${cachePct}%)` : ""}
         </span>
         {(call.cache_write_tokens ?? 0) > 0 && (
@@ -183,7 +183,7 @@ export function CallTelemetryDetail({
           </span>
         )}
         <span>
-          {t("Output")} {formatTokens(call.output_tokens ?? 0)}
+          {t("Output")} {call.output_tokens == null ? "—" : formatTokens(call.output_tokens)}
           {(call.reasoning_tokens ?? 0) > 0 ? ` (${t("reasoning")} ${formatTokens(call.reasoning_tokens)})` : ""}
         </span>
         {(call.cache_saved_nano_usd ?? 0) > 0 && (
@@ -246,7 +246,7 @@ export function CallTelemetryDetail({
             <div key={r.attempt} class="obs-retry-row mono xs">
               <span class="pill pill-paused">#{r.attempt}</span>
               {r.http_status != null && <span>HTTP {r.http_status}</span>}
-              <span>{formatDuration(r.wait_ms)}</span>
+              <span>{formatDuration(r.elapsed_ms)} / {t("Backoff")} {formatDuration(r.backoff_ms)}</span>
               <span class="muted truncate">{r.reason}</span>
             </div>
           ))}
@@ -269,4 +269,28 @@ export function CallTelemetryDetail({
       )}
     </div>
   );
+}
+
+export function RunDialog({ id, onClose, nodeNameById }: {
+  id: string; onClose: () => void; nodeNameById?: Map<string, string>;
+}) {
+  const { t } = useI18n();
+  const [call, setCall] = useState<LlmCallInfo | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const ctrl = new AbortController();
+    getRun(id, { signal: ctrl.signal }).then((v) => {
+      if (!ctrl.signal.aborted) setCall(v);
+    }).catch((e) => { if (!ctrl.signal.aborted) setError(errorMessage(e)); });
+    return () => ctrl.abort();
+  }, [id]);
+  return <ModalDialog open className="modal xray-modal" ariaLabel={t("Call details")} onClose={onClose}>
+    <div class="modal-head"><h3>{t("Call details")}</h3>
+      <button class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}><Icon n="x" s={15} /></button></div>
+    <div class="modal-body">
+      {error ? <div role="alert" class="err-box">{error}</div>
+        : call ? <CallTelemetryDetail call={call} nodeNameById={nodeNameById} showRawJson />
+        : <p role="status">{t("Loading…")}</p>}
+    </div>
+  </ModalDialog>;
 }

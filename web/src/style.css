@@ -7387,7 +7387,7 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   overflow: auto;
 }
 
-/* Context X-Ray Modal (0% Black-Box Wire Inspector) */
+/* Read-only context preview */
 .xray-modal {
   width: min(920px, 94vw);
   max-width: 94vw;

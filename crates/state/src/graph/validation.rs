@@ -1,4 +1,4 @@
-use mygo_types::id::{MessageId, ProviderId};
+use mygo_types::id::{BranchId, MessageId, ProviderId};
 use serde_json::Value;
 
 use crate::{Error, Result};
@@ -229,7 +229,12 @@ fn validate(kind: &str, p: &Value, receipt: bool) -> Result<()> {
         }
         "context_delta" => parts(&p["content"], true, false),
         "merge_import" => {
-            if !message_id(p, "source_head") || !message_id(p, "source_message_id") {
+            if !message_id(p, "source_head")
+                || !message_id(p, "source_message_id")
+                || p["source_branch_id"]
+                    .as_str()
+                    .is_none_or(|id| id.parse::<BranchId>().is_err())
+            {
                 return Err(Error::bad("invalid import provenance"));
             }
             let (inner, body) = replay_message(kind, p)?;

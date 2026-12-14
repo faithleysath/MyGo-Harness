@@ -13,7 +13,7 @@ mod internal;
 mod mcp;
 mod media;
 pub(crate) mod observability;
-mod plans;
+mod preview;
 mod principal;
 mod resources;
 pub(crate) mod system;
@@ -82,7 +82,7 @@ pub fn routes(app: App) -> Router {
         .merge(resources::routes())
         .merge(media::routes())
         .merge(calls::routes())
-        .merge(plans::routes());
+        .merge(preview::routes());
     Domain::Workspace
         .protect(workspace)
         .route(

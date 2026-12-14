@@ -10,11 +10,10 @@ import { Icon } from "./Icons.tsx";
 import { LiveNodeCard } from "./LiveNodeCard.tsx";
 import type { CardAction } from "./LiveNodeCard.tsx";
 import type { BranchInfo, VfsEntryInfo } from "./types.ts";
-import { EmptyState, ModalDialog, Spinner } from "./ui.tsx";
+import { EmptyState, Spinner } from "./ui.tsx";
 import { classifyVfsEntry } from "./vfsUtils.ts";
 import { listenWorkspace } from "./eventsBus.ts";
 import * as resourcesApi from "./api/resources.ts";
-import * as branchesApi from "./api/branches.ts";
 
 export interface CanvasViewProps {
   canvasId: string | null;
@@ -55,7 +54,6 @@ function DirectoryCanvas({ canvasId, branches, focusTarget, onEnterCanvas, onOpe
   const [data, setData] = useState<CanvasData | null>(null);
   const [error, setError] = useState("");
   const [dialog, setDialog] = useState<CanvasDialog | null>(null);
-  const [runPlan, setRunPlan] = useState<unknown>(null);
   const [selected, setSelected] = useState("");
   const [camera, setCamera] = useState<Camera>({ x: 32, y: 36, scale: 1 });
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -172,10 +170,7 @@ function DirectoryCanvas({ canvasId, branches, focusTarget, onEnterCanvas, onOpe
   async function act(action: CardAction, card: CanvasCard) {
     try {
       if (action === "open" && card.kind === "branch") onOpenBranchChat(card.target);
-      else if (action === "open" && card.kind === "run") {
-        const plan = await branchesApi.getRunPlan(card.target, { signal: life.current.signal });
-        if (!life.current.signal.aborted) setRunPlan(plan);
-      } else if (action === "open" && card.entry) {
+      else if (action === "open" && card.entry) {
         const e = card.entry;
         if (e.entry_type === "dir" && e.entry_id) onEnterCanvas(e.entry_id);
         else if (e.entry_type === "dir") openList(e.path);
@@ -284,6 +279,5 @@ function DirectoryCanvas({ canvasId, branches, focusTarget, onEnterCanvas, onOpe
       </div>
     </div>
     {dialog && data && <CanvasActionDialog dialog={dialog} cards={cards} data={data} persist={persist} onOpenDoc={onOpenDoc} onChanged={reload} onClose={() => setDialog(null)} />}
-    {runPlan && <ModalDialog open ariaLabel={zh ? "执行计划" : "Run plan"} onClose={() => setRunPlan(null)} className="modal"><div class="modal-body"><pre>{JSON.stringify(runPlan, null, 2)}</pre><button class="btn-ghost btn-sm" onClick={() => setRunPlan(null)}>{t("Close")}</button></div></ModalDialog>}
   </div>;
 }

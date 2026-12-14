@@ -96,7 +96,7 @@ export function useShell() {
   const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readRightDrawerWidth);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const docReturnRoute = useRef<WorkspaceRoute>("canvas");
-  const [xray, setXRay] = useState<{ branchId: string; runId?: string } | null>(null);
+  const [xray, setXRay] = useState<{ branchId: string } | null>(null);
   const openLiveXRay = () => { if (activeId) setXRay({ branchId: activeId }); };
   const [highlightItem, setHighlightItem] = useState<{ id: string; nonce: number } | null>(null);
   const [embedLightbox, setEmbedLightbox] = useState<{ url: string; alt?: string } | null>(null);

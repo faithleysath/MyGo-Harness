@@ -46,7 +46,7 @@ impl Candidate {
             "model.upsert" | "branch.upsert" => 1,
             "inbox.upsert" => 2,
             "entry.revision" | "message.append" => 3,
-            "plan.upsert" | "snapshot.create" | "placement.upsert" => 4,
+            "snapshot.create" | "placement.upsert" => 4,
             "branch.head_add" | "branch.head_remove" | "turn.settled" => 6,
             _ => 5,
         };

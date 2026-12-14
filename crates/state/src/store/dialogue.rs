@@ -253,8 +253,7 @@ impl Db {
                         return Ok(std::collections::BTreeSet::new());
                     }
                     let observations = render_references(&s.conn, &mut parts, entries, &principal)?;
-                    let mut missing =
-                        crate::media::missing_resources(&s.conn, &observations, false)?;
+                    let mut missing = crate::media::missing_resources(&s.conn, &observations)?;
                     if let Some(parts) = parts.as_array() {
                         for (hash, len) in crate::media::input_parts(&s.conn, parts, &principal)? {
                             if !crate::blobs::blob_present(&s.conn, &hash, Some(len))? {

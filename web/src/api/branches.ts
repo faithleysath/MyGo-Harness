@@ -20,24 +20,12 @@ export function getMessage(id: string, options: RequestOptions = {}) {
   return apiFetch<HistoryItem>(`/messages/${encodeURIComponent(id)}`, options);
 }
 
-export function mergeBranch(bid: string, body: { source_head: string; target_head?: string | null }) {
+export function mergeBranch(bid: string, body: { source_branch_id?: string; source_head: string; target_head?: string | null }) {
   return apiFetch<HeadChange>(`/branches/${encodeURIComponent(bid)}/merge`, { method: "POST", body });
 }
 
-export function getRunPlan(rid: string, options: RequestOptions = {}) {
-  return apiFetch<ContextPreviewResp>(`/runs/${encodeURIComponent(rid)}/plan`, options);
-}
-
-export function stageBranchPlan(
-  bid: string,
-  body: { preview_fingerprint?: string | null },
-  options: RequestOptions = {},
-) {
-  return apiFetch<ContextPreviewResp>(`/branches/${encodeURIComponent(bid)}/plans`, {
-    ...options,
-    method: "POST",
-    body,
-  });
+export function getRun(rid: string, options: RequestOptions = {}) {
+  return apiFetch<LlmCallInfo>(`/runs/${encodeURIComponent(rid)}`, options);
 }
 
 export function summarizeRuns(query: string | URLSearchParams, options: RequestOptions = {}) {
@@ -102,7 +90,7 @@ export function withdrawBranchInput(bid: string, iid: string) {
 
 export function postBranchRun(
   bid: string,
-  body: { node?: string | null; plan_id?: string | null; preview_fingerprint?: string | null },
+  body: { node?: string | null },
   options: RequestOptions = {},
 ) {
   return apiFetch<BranchInfo>(`/branches/${encodeURIComponent(bid)}/run`, {
@@ -132,10 +120,6 @@ export function enqueueBranchInput(bid: string, body: InboxInput, options: Reque
     method: "POST",
     body,
   });
-}
-
-export function getPlan(id: string, options: RequestOptions = {}) {
-  return apiFetch<ContextPreviewResp>(`/plans/${encodeURIComponent(id)}`, options);
 }
 
 export function previewBranchContext(bid: string, options: RequestOptions = {}) {

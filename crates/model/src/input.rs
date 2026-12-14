@@ -3,17 +3,15 @@ use mygo_types::{
     Protocol,
     id::{ModelId, ProviderId, RunId},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 pub const MAX_ROWS: usize = 16_384;
 pub const MAX_MEDIA: usize = 256;
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, PartialEq)]
 pub struct Settings {
     pub model_id: ModelId,
     pub provider_id: ProviderId,
-    pub endpoint_fingerprint: String,
-    pub model_fingerprint: String,
     pub protocol: Protocol,
     pub model: String,
     pub effort: Option<String>,
@@ -48,7 +46,7 @@ impl SourceRow {
     }
     pub fn resource_delta(payload: Value) -> Result<Self> {
         let byte_len = serde_json::to_vec(&payload)
-            .map_err(|e| Error::conflict(format!("invalid frozen input: {e}")))?
+            .map_err(|e| Error::conflict(format!("invalid input: {e}")))?
             .len()
             + 128;
         Ok(Self {
@@ -58,7 +56,7 @@ impl SourceRow {
         })
     }
 
-    pub fn media_parts(&self) -> impl Iterator<Item = &Value> {
+    pub fn media_parts(&self) -> impl Iterator<Item = (usize, &Value)> {
         self.payload
             .get(if self.kind == "tool_result" {
                 "output"
@@ -68,7 +66,8 @@ impl SourceRow {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|p| media_kind(p).is_some())
+            .enumerate()
+            .filter(|(_, p)| media_kind(p).is_some())
     }
 }
 
