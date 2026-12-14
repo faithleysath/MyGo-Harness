@@ -66,6 +66,7 @@ struct Frame<'a> {
     message: Option<String>,
     code: Option<Value>,
     error: Option<Value>,
+    usage: Option<Value>,
     response: Option<ResponseMetadata>,
 }
 
@@ -86,13 +87,24 @@ fn borrow_delta<'de, D: serde::Deserializer<'de>>(
 }
 impl Frame<'_> {
     fn observe(&mut self, report: &mut Report) {
-        if let Some(r) = &mut self.response {
-            if let Some(id) = r.id.take() {
-                report.response_id = Some(id);
-            }
-            if let Some(usage) = r.usage.take() {
-                report.usage = Some(usage);
-            }
+        if let Some(id) = self.response.as_mut().and_then(|r| r.id.take()) {
+            report.response_id = Some(id);
+        }
+        let nested = |e: &mut Value| {
+            e.get_mut("usage")
+                .filter(|v| v.is_object())
+                .map(Value::take)
+        };
+        let usage = self
+            .response
+            .as_mut()
+            .and_then(|r| r.usage.take())
+            .filter(Value::is_object)
+            .or_else(|| self.usage.take().filter(Value::is_object))
+            .or_else(|| self.response.as_mut()?.error.as_mut().and_then(nested))
+            .or_else(|| self.error.as_mut().and_then(nested));
+        if let Some(usage) = usage {
+            report.usage = Some(usage);
         }
     }
 }

@@ -270,7 +270,7 @@ impl Engine {
             let retry_after = is_transient
                 .then(|| parse_retry_after(header, mygo_base::utc::now_ms()))
                 .flatten();
-            let detail = read_error_detail(res).await;
+            let detail = read_error_detail(res, &mut out.report, &telemetry.response_bytes).await;
             telemetry.write_to(&mut out.report, None);
             let kind = custom_kind
                 .map(str::to_owned)
@@ -294,7 +294,7 @@ impl Engine {
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
             })
         {
-            let detail = read_error_detail(res).await;
+            let detail = read_error_detail(res, &mut out.report, &telemetry.response_bytes).await;
             telemetry.write_to(&mut out.report, None);
             return Err(upstream_error(
                 &format!("expected a {} event stream", protocol.as_str()),

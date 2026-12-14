@@ -405,6 +405,7 @@ impl Decoder {
         let mut event: Value =
             serde_json::from_str(data).map_err(|_| fatal("invalid model event JSON"))?;
         if !event["error"].is_null() || event["type"] == "error" {
+            report.observe_error(&mut event);
             let error = &event["error"];
             let transient = super::is_transient_upstream_error(error);
             return Err(upstream_error(

@@ -97,30 +97,17 @@ pub fn upstream_error_with_retry(
     }
 }
 
-pub fn error_detail(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(bytes);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-        && let Some(msg) = val
-            .get("error")
-            .and_then(|e| {
-                e.get("message")
-                    .and_then(Value::as_str)
-                    .or_else(|| e.as_str())
-            })
-            .or_else(|| val.get("message").and_then(Value::as_str))
-            .or_else(|| val.get("detail").and_then(Value::as_str))
-        && !msg.trim().is_empty()
-    {
-        return Some(msg.trim().to_owned());
-    }
-    Some(trimmed.to_owned())
+pub fn error_message(val: &Value) -> Option<&str> {
+    val.get("error")
+        .and_then(|e| {
+            e.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| e.as_str())
+        })
+        .or_else(|| val.get("message").and_then(Value::as_str))
+        .or_else(|| val.get("detail").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
 }
 
 pub const MAX_RETRIES: u32 = 3;

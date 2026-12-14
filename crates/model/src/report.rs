@@ -28,6 +28,32 @@ pub struct Report {
 }
 
 impl Report {
+    /// A gateway may repeat the same counters in multiple envelopes. Prefer
+    /// the provider's response, then the outer usage, then nested errors.
+    pub fn observe_error(&mut self, body: &mut Value) {
+        for path in [
+            "/response/usage",
+            "/usage",
+            "/response/error/usage",
+            "/error/usage",
+        ] {
+            if let Some(value) = body.pointer_mut(path).filter(|v| v.is_object()) {
+                self.observe_usage(value.take());
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn observe_usage(&mut self, usage: Value) {
+        if let Value::Object(mut counters) = usage {
+            if let Some(saved) = self.usage.as_mut().and_then(Value::as_object_mut) {
+                saved.append(&mut counters);
+            } else {
+                self.usage = Some(Value::Object(counters));
+            }
+        }
+    }
+
     pub fn attach_retries(&mut self, retries: &[RetryRecord]) {
         self.retry_count = i64::try_from(retries.len()).unwrap_or(i64::MAX);
         if retries.is_empty() {
