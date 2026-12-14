@@ -15,7 +15,6 @@ const DEFAULT_P2P_PORT_ATTEMPTS: u16 = 50;
 
 use mygo_engine::LocalNodePolicy;
 use mygo_events::Hub;
-use mygo_types::{BlobOwnerKind, id::BranchId};
 use std::{
     borrow::Borrow,
     collections::BTreeMap,
@@ -337,6 +336,8 @@ impl Cluster {
             start.signal,
             policy.clone(),
         );
+        let fetch: Arc<dyn mygo_state::store::BlobFetch> = sync.clone();
+        start.db.attach_blob_fetch(Arc::downgrade(&fetch));
         let handler: Arc<dyn net::SyncHandler> = sync.clone();
         net.attach_handler(Arc::downgrade(&handler));
         if bind_on_start {
@@ -1056,20 +1057,8 @@ impl Cluster {
     }
 }
 
-impl mygo_engine::Attachments for SyncEngine {
-    fn ensure_blob_ref<'a>(
-        &'a self,
-        kind: BlobOwnerKind,
-        owner: &'a str,
-        slot: &'a str,
-        hash: [u8; 32],
-    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
-        Box::pin(self.ensure_blob_ref(kind, owner, slot, hash))
-    }
-    fn ensure_branch_blobs(
-        &self,
-        bid: BranchId,
-    ) -> futures_util::future::BoxFuture<'_, Result<()>> {
-        Box::pin(self.ensure_branch_blobs(bid))
+impl mygo_state::store::BlobFetch for SyncEngine {
+    fn fetch(&self, hash: [u8; 32]) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        Box::pin(self.ensure_blob(hash))
     }
 }

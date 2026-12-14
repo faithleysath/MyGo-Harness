@@ -440,7 +440,8 @@ pub(super) fn materialize(
                     json!({"type":kind,"upload_id":id})
                 }
             };
-            media::resolve_part(tx, &block, &principal)?;
+            let r = media::resolve_part(tx, &block, &principal)?;
+            crate::blobs::require_ready(tx, &r.hash, r.byte_len)?;
             content.push(block);
         }
         let mut observations = reads.to_vec();

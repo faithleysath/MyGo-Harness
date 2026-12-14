@@ -3050,7 +3050,7 @@
             }
           },
           "409": {
-            "description": "同步期间成员关系或权限发生变化，对端已离线，或来源引用所需的字节暂时不可用。",
+            "description": "同步期间成员关系或权限发生变化，对端已离线，或所需字节暂时不可用。",
             "content": {
               "application/json": {
                 "schema": {
@@ -8708,7 +8708,7 @@
         ],
         "operationId": "download_message_part",
         "summary": "Download a message part",
-        "description": "Reads the exact immutable part of a visible message. Peer callers require sessions_read on both nodes. Missing workspace bytes can be fetched using the authorized source.",
+        "description": "Reads an immutable message part by message ID and part index, including after branch deletion. Peer callers require sessions_read on both nodes. Missing bytes are fetched on demand.",
         "parameters": [
           {
             "name": "id",
@@ -8820,7 +8820,7 @@
             }
           },
           "403": {
-            "description": "The request supplied a bare digest in place of a message source, governance denies workspace reads, or the source proof changed during retrieval.",
+            "description": "The request supplied a bare digest in place of a message source or governance denies workspace reads.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14146,7 +14146,7 @@
             "minLength": 30,
             "maxLength": 30,
             "pattern": "^brn_[0-7][0-9a-hjkmnp-tv-z]{25}$",
-            "description": "可选分支。完成节点同步后检查本地活动分支，并按消息部位的来源引用补齐当前上下文中的缺失字节。"
+            "description": "可选分支。完成节点同步后，按内容哈希补齐当前上下文及可投递收件箱中的缺失附件。"
           }
         },
         "additionalProperties": false
@@ -14522,7 +14522,7 @@
           },
           "sessions_read": {
             "type": "boolean",
-            "description": "读取工作区数据。远端读取修订或消息媒体时会校验双方的有效权限，并按 owner_kind、owner_id、slot 查找活动来源。消息部位使用 msg_ ID 和十进制字符串下标，修订使用 rev_ ID 和空字符串槽位。补块还校验权限域、字节长度与 BLAKE3。"
+            "description": "读取工作区数据。远端读取修订或消息媒体时会校验双方的有效权限。消息附件按消息 ID 和部件下标读取，分支删除后仍可读取。补块按内容哈希复用，并校验同步域权限、成员代次、字节长度与 BLAKE3。"
           },
           "sessions_write": {
             "type": "boolean",
@@ -23201,33 +23201,10 @@
               "audio",
               "file"
             ]
-          },
-          "source": {
-            "type": "object",
-            "properties": {
-              "owner_kind": {
-                "const": "message_part"
-              },
-              "owner_id": {
-                "$ref": "#/components/schemas/MessageId"
-              },
-              "slot": {
-                "type": "string",
-                "pattern": "^(0|[1-9][0-9]*)$",
-                "maxLength": 20
-              }
-            },
-            "required": [
-              "owner_kind",
-              "owner_id",
-              "slot"
-            ],
-            "additionalProperties": false
           }
         },
         "required": [
           "type",
-          "source",
           "blob_hash",
           "byte_len",
           "mime_type",
@@ -23673,55 +23650,7 @@
           }
         ]
       },
-      "DialoguePendingMediaPart": {
-        "type": "object",
-        "properties": {
-          "blob_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-          "byte_len": { "type": "integer", "minimum": 0 },
-          "mime_type": { "type": "string" },
-          "filename": { "type": "string" },
-          "type": {
-            "type": "string",
-            "enum": [
-              "image",
-              "video",
-              "audio",
-              "file"
-            ]
-          },
-          "source": {
-            "type": "object",
-            "properties": {
-              "owner_kind": {
-                "const": "inbox_part"
-              },
-              "owner_id": {
-                "$ref": "#/components/schemas/InboxId"
-              },
-              "slot": {
-                "type": "string",
-                "pattern": "^(0|[1-9][0-9]*)$",
-                "maxLength": 20
-              }
-            },
-            "required": [
-              "owner_kind",
-              "owner_id",
-              "slot"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "required": [
-          "type",
-          "source",
-          "blob_hash",
-          "byte_len",
-          "mime_type",
-          "filename"
-        ],
-        "additionalProperties": false
-      },
+      "DialoguePendingMediaPart": { "$ref": "#/components/schemas/DialogueMessageMediaPart" },
       "DialoguePendingTaskEventPayload": {
         "type": "object",
         "properties": {
@@ -24224,81 +24153,7 @@
           }
         ]
       },
-      "DialogueStoredMediaPart": {
-        "type": "object",
-        "properties": {
-          "blob_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-          "byte_len": { "type": "integer", "minimum": 0 },
-          "mime_type": { "type": "string" },
-          "filename": { "type": "string" },
-          "type": {
-            "type": "string",
-            "enum": [
-              "image",
-              "video",
-              "audio",
-              "file"
-            ]
-          },
-          "source": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "owner_kind": {
-                    "const": "message_part"
-                  },
-                  "owner_id": {
-                    "$ref": "#/components/schemas/MessageId"
-                  },
-                  "slot": {
-                    "type": "string",
-                    "pattern": "^(0|[1-9][0-9]*)$",
-                    "maxLength": 20
-                  }
-                },
-                "required": [
-                  "owner_kind",
-                  "owner_id",
-                  "slot"
-                ],
-                "additionalProperties": false
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "owner_kind": {
-                    "const": "inbox_part"
-                  },
-                  "owner_id": {
-                    "$ref": "#/components/schemas/InboxId"
-                  },
-                  "slot": {
-                    "type": "string",
-                    "pattern": "^(0|[1-9][0-9]*)$",
-                    "maxLength": 20
-                  }
-                },
-                "required": [
-                  "owner_kind",
-                  "owner_id",
-                  "slot"
-                ],
-                "additionalProperties": false
-              }
-            ]
-          }
-        },
-        "required": [
-          "type",
-          "source",
-          "blob_hash",
-          "byte_len",
-          "mime_type",
-          "filename"
-        ],
-        "additionalProperties": false
-      },
+      "DialogueStoredMediaPart": { "$ref": "#/components/schemas/DialogueMessageMediaPart" },
       "DialogueStoredTaskEventPayload": {
         "type": "object",
         "properties": {

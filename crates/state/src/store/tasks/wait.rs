@@ -140,6 +140,9 @@ impl Db {
         running: bool,
         outcome: Option<Delivery>,
     ) -> Result<WaitPoll> {
+        if let Some(result) = &outcome {
+            let _ = result.hydrate(self, wait.call.id).await;
+        }
         self.call(move |s| wait.poll(s, had_tasks, running, outcome))
             .await
     }

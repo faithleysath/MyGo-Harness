@@ -16,7 +16,7 @@ use mygo_trust::acl::{LocalCapCeiling, NodeSelector};
 use mygo_types::id::{BranchId, InboxId, MessageId, ModelId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +63,13 @@ impl BranchRecord {
         ] {
             tx.observe_hlc(ts)?;
         }
+        if self.deleted == 1
+            && tx
+                .prepare_cached("SELECT 1 FROM branches WHERE id=? AND deleted=0")?
+                .exists([self.id])?
+        {
+            crate::store::retirement::branch(tx, self.id)?;
+        }
         tx.execute("INSERT INTO branches(id,directory_id,directory_ts,title,title_ts,model_id,reasoning_effort,cache_ttl,selection_ts,status,last_error,status_ts,created_at,updated_at,deleted,deleted_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
         directory_id=CASE WHEN excluded.directory_ts>directory_ts THEN excluded.directory_id ELSE directory_id END,directory_ts=max(directory_ts,excluded.directory_ts),
         title=CASE WHEN excluded.title_ts>title_ts THEN excluded.title ELSE title END,title_ts=max(title_ts,excluded.title_ts),
@@ -94,6 +101,21 @@ pub struct MessageRecord {
     send_to_llm: i64,
     created_at: i64,
 }
+/// Only the blocking verifier can construct a message change. Keep its checked
+/// slot list and exact signed body together through the SQLite commit.
+pub struct VerifiedMessage {
+    record: MessageRecord,
+    raw: String,
+    attachments: Vec<crate::store::retention::Part>,
+}
+impl VerifiedMessage {
+    pub(super) fn apply(self, tx: &mut DbTx<'_>, ceiling: &LocalCapCeiling) -> Result<bool> {
+        tx.savepoint("signed_message", |tx| {
+            self.record.merge(tx, self.raw, &self.attachments, ceiling)
+        })
+    }
+}
+
 impl MessageRecord {
     pub fn body_hash(&self) -> Result<[u8; 32]> {
         if self.payload_source != self.id || !(1..=8 * 1024 * 1024).contains(&self.payload_bytes) {
@@ -102,10 +124,11 @@ impl MessageRecord {
         crate::blobs::hex_decode_32(&self.payload_hash)
     }
 
-    pub fn verify_body(self, bytes: Vec<u8>, hash: [u8; 32]) -> Result<(Self, String)> {
+    pub fn verify_body(self, bytes: Vec<u8>) -> Result<VerifiedMessage> {
         let kind = &self.kind;
-        let id = self.id;
-        if blake3::hash(&bytes).as_bytes() != &hash {
+        if bytes.len() != self.payload_bytes
+            || blake3::hash(&bytes).as_bytes() != &self.body_hash()?
+        {
             return Err(Error::bad("message body differs from its declared digest"));
         }
         let raw =
@@ -113,26 +136,12 @@ impl MessageRecord {
         let payload: Value =
             serde_json::from_str(&raw).map_err(|_| Error::bad("invalid message body"))?;
         crate::graph::validate_prepared_message(kind, &payload)?;
-        let (kind, body) = crate::graph::replay_message(kind, &payload)?;
-        let field = if kind == "tool_result" {
-            "output"
-        } else {
-            "content"
-        };
-        if let Some(parts) = body[field].as_array() {
-            for (i, p) in parts.iter().enumerate() {
-                if matches!(
-                    p["type"].as_str(),
-                    Some("image" | "video" | "file" | "audio")
-                ) && (p["source"]["owner_kind"] != "message_part"
-                    || p["source"]["owner_id"] != id.as_str()
-                    || p["source"]["slot"].as_str() != Some(i.to_string().as_str()))
-                {
-                    return Err(Error::forbidden("message media lacks its own source"));
-                }
-            }
-        }
-        Ok((self, raw))
+        let attachments = crate::media::attachments(kind, &payload)?;
+        Ok(VerifiedMessage {
+            record: self,
+            raw,
+            attachments,
+        })
     }
 
     pub async fn prepare(self, db: &Db, peer: &str, mgen: i64) -> Result<Option<Self>> {
@@ -147,22 +156,14 @@ impl MessageRecord {
     fn ready(&self, conn: &Connection) -> Result<bool> {
         Ok(conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM branches WHERE id=?1) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=?2)) AND (?3 IS NULL OR EXISTS(SELECT 1 FROM inbox WHERE id=?3))")?.query_row(params![self.branch_origin_id,self.parent_id,self.inbox_id], |r|r.get(0))?)
     }
-    pub(super) fn apply(
+    fn merge(
         self,
         tx: &mut DbTx<'_>,
         raw: String,
+        attachments: &[crate::store::retention::Part],
         ceiling: &LocalCapCeiling,
     ) -> Result<bool> {
-        tx.savepoint("signed_message", |tx| self.merge(tx, raw, ceiling))
-    }
-    fn merge(self, tx: &mut DbTx<'_>, raw: String, ceiling: &LocalCapCeiling) -> Result<bool> {
-        if self.id != self.payload_source
-            || self.payload_bytes != raw.len()
-            || self.payload_bytes > 8 * 1024 * 1024
-            || self.payload_hash != blake3::hash(raw.as_bytes()).to_hex().as_str()
-            || self.parent_id == Some(self.id)
-            || !matches!(self.send_to_llm, 0 | 1)
-        {
+        if self.parent_id == Some(self.id) || !matches!(self.send_to_llm, 0 | 1) {
             return Err(Error::bad("invalid message metadata"));
         }
         if !tx
@@ -216,6 +217,23 @@ impl MessageRecord {
             &self.origin_sig,
             ceiling,
         )?;
+        // The first consumer takes over the identical signed slots. Concurrent
+        // consumers, including a late delivery after withdrawal, add new holds.
+        if added != 0 && !attachments.is_empty() {
+            let acquire = match self.inbox_id {
+                Some(id) => {
+                    crate::store::retirement::inbox_offset(tx, id)?.unwrap_or(attachments.len())
+                }
+                None => attachments.len(),
+            };
+            // A partially drained inbox transfers only its remaining slots.
+            crate::media::acquire_parts(
+                tx,
+                attachments
+                    .get(..acquire)
+                    .ok_or_else(|| Error::conflict("invalid inbox transfer cursor"))?,
+            )?;
+        }
         if added == 0 {
             tx.prepare_cached("UPDATE messages SET origin_sig=?2 WHERE id=?1 AND (origin_sig>?2 OR substr(origin_sig,1,instr(origin_sig,'.'))<>substr(?2,1,instr(?2,'.')))")?.execute((self.id,&self.origin_sig))?;
         }
@@ -223,7 +241,6 @@ impl MessageRecord {
             // Concurrent consumers retain their own message on each branch head. The inbox API
             // exposes one stable representative; the messages themselves keep every consumption.
             tx.prepare_cached("UPDATE inbox SET consumed_by_message_id=?2,terminal_reserved=CASE WHEN json_extract(payload_json,'$.event')='completed' THEN 0 ELSE terminal_reserved END WHERE id=?1 AND (consumed_by_message_id IS NULL OR consumed_by_message_id>?2)")?.execute((inbox,self.id))?;
-            crate::media::release_inbox_parts(tx, inbox)?;
         }
         Ok(true)
     }
@@ -235,7 +252,7 @@ impl MessageRecord {
         ceiling: &LocalCapCeiling,
     ) -> Result<()> {
         let author = Proof::Inbox.verify(tx, inbox.as_str(), ceiling)?;
-        let (bid, kind, mut payload, obs, metadata): (BranchId,String,Value,String,Value) = tx.prepare_cached("SELECT branch_id,kind,payload_json,observations_json,delegation_json FROM inbox WHERE id=?")?.query_row([inbox], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        let (bid, kind, payload, obs, metadata): (BranchId,String,Value,String,Value) = tx.prepare_cached("SELECT branch_id,kind,payload_json,observations_json,delegation_json FROM inbox WHERE id=?")?.query_row([inbox], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         proofs::check_delegation(tx, &metadata, &author)?;
         let targets: NodeSelector = serde_json::from_value(metadata["targets"].clone())
             .map_err(|_| Error::forbidden("invalid consumed input targets"))?;
@@ -280,18 +297,6 @@ impl MessageRecord {
                 .ok_or_else(|| Error::bad("missing receipt call identity"))?;
             if !tx.prepare_cached("SELECT 1 FROM messages WHERE id=? AND run_id=? AND branch_origin_id=? AND kind='tool_call'")?.exists((call,run,bid))? {
                 return Err(Error::forbidden("delivery names a different issuing attempt"));
-            }
-        }
-        if let Some(parts) = crate::graph::message_parts_mut(message_kind, &mut payload)
-            .and_then(Value::as_array_mut)
-        {
-            for (index, part) in parts.iter_mut().enumerate() {
-                if matches!(
-                    part["type"].as_str(),
-                    Some("image" | "audio" | "video" | "file")
-                ) {
-                    part["source"] = json!(crate::blobs::BlobSource::message_part(self.id, index));
-                }
             }
         }
         let body: Value =
@@ -431,7 +436,7 @@ impl InboxRecord {
         let obs: Vec<crate::graph::Observation> = serde_json::from_str(&self.observations_json)
             .map_err(|_| Error::bad("invalid inbox observations"))?;
         crate::graph::encode_observations(&obs)?;
-        let mut payload: Value = serde_json::from_str(&self.payload_json)
+        let payload: Value = serde_json::from_str(&self.payload_json)
             .map_err(|_| Error::bad("invalid inbox content"))?;
         let kind = match self.kind.as_str() {
             "user" => "user",
@@ -499,34 +504,13 @@ impl InboxRecord {
         } else if reserved.is_some() {
             return Err(Error::forbidden("reserved inbox receipt namespace"));
         }
-        let mut media = 0;
-        if let Some(parts) =
-            crate::graph::message_parts_mut(kind, &mut payload).and_then(|v| v.as_array())
-        {
-            for (i, p) in parts.iter().enumerate() {
-                if !matches!(
-                    p["type"].as_str(),
-                    Some("image" | "audio" | "video" | "file")
-                ) {
-                    continue;
-                }
-                media += 1;
-                if p["source"] != json!(crate::blobs::BlobSource::inbox_part(self.id, i))
-                    || p["blob_hash"]
-                        .as_str()
-                        .is_none_or(|s| crate::blobs::hex_decode_32(s).is_err())
-                    || p["byte_len"]
-                        .as_i64()
-                        .is_none_or(|n| !(0..=mygo_types::MAX_BLOB_BYTES as i64).contains(&n))
-                    || !p["filename"].is_string()
-                    || !p["mime_type"].is_string()
-                {
-                    return Err(Error::forbidden(
-                        "inbox media lacks a signed source binding",
-                    ));
-                }
-            }
-        }
+        let attachments = crate::media::attachments(kind, &payload)?;
+        let media = attachments.len() as i64;
+        let held = if media > 0 {
+            crate::store::retirement::inbox_offset(tx, self.id)?
+        } else {
+            None
+        };
         if metadata["media_parts"].as_i64() != Some(media) {
             return Err(Error::bad("invalid inbox attachment count"));
         }
@@ -552,9 +536,15 @@ impl InboxRecord {
             {
                 Proof::Withdrawal.verify_signature(tx, self.id.as_str(), &author, &sig, ceiling)?;
                 tx.prepare_cached("UPDATE inbox SET withdrawn=1,withdrawn_by=?2,withdrawal_sig=?3,terminal_reserved=0 WHERE id=?1 AND (withdrawn=0 OR (withdrawn_by,withdrawal_sig)>(?2,?3) OR substr(withdrawal_sig,1,instr(withdrawal_sig,'.'))<>substr(?3,1,instr(?3,'.')))")?.execute(params![self.id,author,sig])?;
-                crate::media::release_inbox_parts(tx, self.id)?;
             }
             _ => return Err(Error::bad("invalid inbox withdrawal")),
+        }
+        if media > 0 {
+            match (held, crate::store::retirement::inbox_offset(tx, self.id)?) {
+                (None, Some(0)) => crate::media::acquire_parts(tx, &attachments)?,
+                (Some(start), None) => crate::media::release_parts(tx, &attachments, start)?,
+                _ => (),
+            }
         }
         Ok(true)
     }

@@ -1,5 +1,5 @@
 use mygo_types::{
-    BlobOwnerKind, BlobScope, ResolvedBlobRef,
+    ResolvedBlobRef,
     id::{EntryId, RevisionId},
 };
 use std::collections::HashSet;
@@ -41,7 +41,7 @@ pub const MAX_VFS_FILE_BYTES: usize = mygo_types::MAX_BLOB_BYTES;
 pub const MAX_PATH: usize = 4096;
 pub const MAX_ENTRIES: usize = 4096;
 pub const MAX_TREE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_METADATA: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_METADATA: usize = 8 * 1024 * 1024;
 pub const MAX_HEADS: usize = 64;
 
 #[derive(Serialize, Default)]
@@ -159,13 +159,14 @@ fn info(conn: &Connection, loc: Location, path: String) -> Result<VfsEntryInfo> 
         updated_at: 0,
     };
     let Some(id) = loc.id() else { return Ok(out) };
-    let mut stmt = conn.prepare_cached("SELECT e.parent_id,e.kind,e.place_ts,e.updated_at,e.mime_type,CASE WHEN length(CAST(e.meta_json AS BLOB))<=65536 THEN e.meta_json END,h.revision_id,r.blob_hash,r.byte_len,r.mime_type,EXISTS(SELECT 1 FROM blob_refs proof JOIN blobs b ON b.content_hash=proof.blob_hash AND b.byte_len=proof.byte_len WHERE proof.owner_kind='revision' AND proof.owner_id=r.id AND proof.slot='' AND proof.scope='workspace' AND proof.blob_hash=r.blob_hash AND proof.byte_len=r.byte_len) FROM entries e LEFT JOIN entry_heads h ON h.entry_id=e.id LEFT JOIN entry_revisions r ON r.id=h.revision_id AND r.entry_id=e.id WHERE e.id=?1 AND e.deleted=0 ORDER BY h.revision_id LIMIT ?2")?;
+    let mut stmt = conn.prepare_cached("SELECT e.parent_id,e.kind,e.place_ts,e.updated_at,e.mime_type,CASE WHEN length(CAST(e.meta_json AS BLOB))<=65536 THEN e.meta_json END,h.revision_id,r.blob_hash,r.byte_len,r.mime_type,EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len AND b.ready=1) FROM entries e LEFT JOIN entry_heads h ON h.entry_id=e.id LEFT JOIN entry_revisions r ON r.id=h.revision_id AND r.entry_id=e.id WHERE e.id=?1 AND e.deleted=0 ORDER BY h.revision_id LIMIT ?2")?;
     let mut rows = stmt.query(params![id, MAX_HEADS as i64 + 1])?;
     let r = rows
         .next()?
         .ok_or_else(|| Error::not_found("VFS entry missing"))?;
     out.parent_id = r.get(0)?;
     out.entry_type = r.get(1)?;
+    out.local_present = out.entry_type == "dir";
     out.place_ts = r.get(2)?;
     out.updated_at = r.get(3)?;
     out.mime_type = r.get(4)?;
@@ -351,33 +352,26 @@ pub(crate) fn mkdir(tx: &mut DbTx<'_>, raw: &str) -> Result<VfsEntryInfo> {
     info(tx.conn, loc, path)
 }
 
-fn read_revision(
-    conn: &Connection,
-    entry: EntryId,
-    rev: RevisionId,
-) -> Result<(Option<ResolvedBlobRef>, Value)> {
-    let (hash,payload):(Option<[u8;32]>,Option<String>)=conn.prepare_cached("SELECT blob_hash,CASE WHEN length(CAST(payload_json AS BLOB))<=65536 THEN payload_json END FROM entry_revisions WHERE id=? AND entry_id=?")?.query_row(params![rev,entry],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let reference = if let Some(hash) = hash {
-        Some(
-            blobs::lookup_ref(conn, BlobOwnerKind::Revision, rev.as_str(), "")?
-                .filter(|b| b.hash == hash)
-                .ok_or_else(|| Error::conflict("revision blob reference missing"))?,
-        )
-    } else {
-        None
-    };
+fn revision_payload(conn: &Connection, entry: EntryId, rev: RevisionId) -> Result<Value> {
+    let payload: Option<String> = conn
+        .prepare_cached(
+            "SELECT CASE WHEN length(CAST(payload_json AS BLOB))<=65536 THEN payload_json END
+         FROM entry_revisions WHERE id=? AND entry_id=?",
+        )?
+        .query_row((rev, entry), |r| r.get(0))?;
     let payload = serde_json::from_str(
         &payload.ok_or_else(|| Error::bad("revision payload exceeds 64 KiB"))?,
     )
     .map_err(|_| Error::conflict("invalid revision payload"))?;
-    Ok((reference, payload))
+    Ok(payload)
 }
 
 pub(crate) struct RevisionRow<'a> {
     pub id: RevisionId,
     pub entry: EntryId,
     pub parents: &'a [RevisionId],
-    pub hash: Option<&'a [u8; 32]>,
+    pub hash: &'a [u8; 32],
+    pub filename: &'a str,
     pub byte_len: i64,
     pub mime: &'a str,
     pub payload: &'a str,
@@ -386,10 +380,18 @@ pub(crate) struct RevisionRow<'a> {
 }
 
 impl RevisionRow<'_> {
-    pub(crate) fn append(self, tx: &DbTx<'_>) -> Result<()> {
+    pub(crate) fn append(self, tx: &mut DbTx<'_>) -> Result<()> {
+        validate_name(self.filename)?;
+        crate::mime_types::any_concrete_mime(self.mime)?;
         let mut parents = self.parents.to_vec();
         parents.sort_unstable();
-        tx.prepare_cached("INSERT INTO entry_revisions(id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,payload_json,author_principal,created_at) VALUES(?,?,?,?,?,?,?,?,?)")?.execute(params![self.id,self.entry,json!(parents),self.hash,self.byte_len,self.mime,self.payload,self.author,self.created_at])?;
+        tx.prepare_cached("INSERT INTO entry_revisions(id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,filename,payload_json,author_principal,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")?.execute(params![self.id,self.entry,json!(parents),self.hash,self.byte_len,self.mime,self.filename,self.payload,self.author,self.created_at])?;
+        if tx
+            .prepare_cached("SELECT 1 FROM entries WHERE id=? AND deleted=0")?
+            .exists([self.entry])?
+        {
+            blobs::acquire(tx, self.hash, self.byte_len)?;
+        }
         for parent in parents {
             tx.prepare_cached("DELETE FROM entry_heads WHERE entry_id=? AND revision_id=?")?
                 .execute((self.entry, parent))?;
@@ -410,12 +412,14 @@ fn append_file_revision(
     payload: &Value,
     principal: &str,
 ) -> Result<RevisionId> {
+    blobs::require_ready(tx, &blob.hash, blob.byte_len)?;
     let rev = RevisionId::new()?;
     RevisionRow {
         id: rev,
         entry: id,
         parents,
-        hash: Some(&blob.hash),
+        hash: &blob.hash,
+        filename: &blob.filename,
         byte_len: blob.byte_len,
         mime: &blob.mime_type,
         payload: &payload.to_string(),
@@ -423,14 +427,6 @@ fn append_file_revision(
         created_at: mygo_base::utc::now_ms(),
     }
     .append(tx)?;
-    blobs::put_ref(
-        tx,
-        BlobOwnerKind::Revision,
-        rev.as_str(),
-        "",
-        blob,
-        BlobScope::Workspace,
-    )?;
     tx.stage_graph();
     Ok(rev)
 }
@@ -453,8 +449,8 @@ pub(crate) fn write_prepared_as(
         mime_type: mime.unwrap_or_else(|| guess_mime(path)).into(),
         filename: base_name(path),
     };
-    blobs::require_workspace_write(tx, principal)?;
-    blobs::store_prepared(tx.conn, bytes)?;
+    crate::media::require_workspace_write(tx, principal)?;
+    blobs::store_prepared(tx, bytes)?;
     write_file_from_source_as(tx, path, &source, parents, principal)
 }
 
@@ -477,7 +473,7 @@ fn write_file_from_source_as(
     parents: &[RevisionId],
     principal: &str,
 ) -> Result<WrittenFile> {
-    blobs::require_workspace_write(tx, principal)?;
+    crate::media::require_workspace_write(tx, principal)?;
     let path = normalize_path(raw)?;
     if source.byte_len < 0 || source.byte_len as u64 > MAX_VFS_FILE_BYTES as u64 {
         return Err(Error::bad("VFS file exceeds its byte budget"));
@@ -693,8 +689,12 @@ pub(crate) fn remove(tx: &mut DbTx<'_>, raw: &str, recursive: bool) -> Result<us
 
 fn retire_entries(tx: &mut DbTx<'_>, targets: &[EntryId]) -> Result<usize> {
     let ts = tx.tick_hlc()?;
-    let count=tx.prepare_cached("UPDATE entries SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3) WHERE id IN (SELECT value FROM json_each(?1)) AND deleted=0")?
-        .execute(params![json!(targets),ts,mygo_base::utc::now_ms()])?;
+    let count=tx.prepare_cached(
+        "UPDATE entries SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3),
+         release_through=CASE WHEN kind='file' THEN coalesce((SELECT max(local_seq) FROM entry_revisions),0) ELSE 0 END
+         WHERE id IN (SELECT value FROM json_each(?1)) AND deleted=0",
+    )?.execute(params![json!(targets),ts,mygo_base::utc::now_ms()])?;
+    tx.staged.retired |= count > 0;
     tx.stage_graph();
     Ok(count)
 }
@@ -723,19 +723,4 @@ pub(crate) fn move_tree(tx: &mut DbTx<'_>, from: &str, to: &str) -> Result<usize
     let count=tx.prepare_cached("UPDATE entries SET parent_id=?1,name=?2,place_ts=?3,updated_at=max(updated_at,?4) WHERE id=?5 AND deleted=0")?.execute(params![parent.id(),name,ts,mygo_base::utc::now_ms(),id])?;
     tx.stage_graph();
     Ok(count)
-}
-
-pub(crate) fn copy_tree_as(
-    tx: &mut DbTx<'_>,
-    from: &str,
-    to: &str,
-    principal: &str,
-) -> Result<usize> {
-    blobs::require_workspace_read(tx, principal)?;
-    blobs::require_workspace_write(tx, principal)?;
-    let from = normalize_path(from)?;
-    let to = normalize_path(to)?;
-    destination(tx, &from, &to)?;
-    let manifest = snapshot::freeze(tx.conn, &from, false)?;
-    snapshot::apply(tx, &manifest, &to, snapshot::Destination::Vacant, principal)
 }

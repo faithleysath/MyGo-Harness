@@ -10,6 +10,8 @@ mod error;
 pub use error::{Error, Result};
 mod maintenance;
 pub mod principal;
+pub(crate) mod retention;
+pub(crate) mod retirement;
 mod system;
 pub use system::ReleaseSettings;
 mod execution;
@@ -31,7 +33,7 @@ pub use dialogue::{AppendInput, TurnInput, TurnReceipt};
 pub use history::{HistoryPage, HistoryQuery};
 pub(crate) use inbox::Enqueued;
 pub use inbox::ExternalEventInput;
-use inbox::{UserDelivery, enqueue_user_as, insert_external_event_as, withdraw_input};
+use inbox::{UserDelivery, enqueue_user_as, withdraw_input};
 pub(crate) use inbox::{
     consume_inbox, eligible_ids, enqueue_input_as, has_pending, pending_ids, pending_reason,
     stage_tool_result, withdraw_pending,
@@ -286,14 +288,62 @@ pub struct NetworkIdentity {
     pub signer: HandshakeSigner,
 }
 
+// The transport owns a Db handle. Keep only its weak reverse link, and
+// always release the SQLite job before requesting any missing bytes.
+pub trait BlobFetch: Send + Sync {
+    fn fetch(&self, hash: [u8; 32]) -> futures_util::future::BoxFuture<'_, Result<()>>;
+}
+
 #[derive(Clone)]
 pub struct Db {
+    plan_staged: Arc<tokio::sync::Notify>,
+    pub(crate) presence: Arc<PresenceState>,
+    fetch: Arc<std::sync::OnceLock<std::sync::Weak<dyn BlobFetch>>>,
     tx: mpsc::Sender<Command>,
     db_path: Arc<PathBuf>,
     writer: Arc<WriterStats>,
 }
 
 impl Db {
+    pub fn attach_blob_fetch(&self, fetch: std::sync::Weak<dyn BlobFetch>) {
+        let _ = self.fetch.set(fetch);
+    }
+
+    pub async fn hydrate(&self, hash: [u8; 32]) -> Result<()> {
+        let transport = self
+            .fetch
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| Error::conflict("blob transport unavailable"))?;
+        transport.fetch(hash).await
+    }
+
+    pub(crate) async fn hydrate_missing(&self, parts: Vec<([u8; 32], i64)>) -> Result<()> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        for hash in self.missing_hashes(parts).await? {
+            self.hydrate(hash).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn missing_hashes(
+        &self,
+        parts: Vec<([u8; 32], i64)>,
+    ) -> Result<std::collections::BTreeSet<[u8; 32]>> {
+        self.call(move |s| {
+            let mut hashes = std::collections::BTreeSet::new();
+            for (hash, len) in parts {
+                if !crate::blobs::blob_present(&s.conn, &hash, Some(len))? {
+                    hashes.insert(hash);
+                }
+            }
+            Ok(hashes)
+        })
+        .await
+    }
+
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
@@ -334,6 +384,7 @@ pub use runtime::Control;
 use runtime::RuntimeState;
 
 pub(crate) struct Store {
+    plan_staged: Arc<tokio::sync::Notify>,
     pub(crate) conn: Connection,
     db_path: PathBuf,
     last_marked_changes: u64,
@@ -493,11 +544,15 @@ impl Db {
         let (sender, mut receiver) = mpsc::channel::<Command>(64);
         let runtime = tokio::runtime::Handle::current();
         let store_key = node_key.clone();
+        let db_presence = presence.clone();
+        let plan_staged = Arc::new(tokio::sync::Notify::new());
+        let plan_trigger = plan_staged.clone();
         thread::Builder::new()
             .name("sqlite".into())
             .spawn(move || {
                 let _entered = runtime.enter();
                 let mut store = Store {
+                    plan_staged: plan_trigger,
                     runtime: RuntimeState::default(),
                     conn,
                     db_path: store_db_path,
@@ -548,6 +603,9 @@ impl Db {
                 }
             })?;
         let db = Self {
+            presence: db_presence,
+            plan_staged,
+            fetch: Default::default(),
             tx: sender,
             db_path,
             writer,
@@ -729,6 +787,9 @@ impl Store {
         });
         result
             .and_then(|value| {
+                if staged.retired {
+                    staged.retired = retirement::drain(&tx)?;
+                }
                 advance_commit_seq(&tx, before)?;
                 self.workspace_watch.commit(tx, &self.streams)?;
                 Ok((value, staged))
@@ -777,6 +838,9 @@ impl Store {
     }
 
     fn update_presence(&self, staged: &CommitSignals) {
+        if staged.plan_staged || staged.retired {
+            self.plan_staged.notify_one();
+        }
         if staged.attachment_presence_changed
             || staged.catalog
             || self.presence.has_null_attachments()
@@ -916,6 +980,11 @@ impl Store {
                     hlc.invalidate_persisted();
                     savepoint.finish()?;
                 }
+            }
+            // One budget for the whole batch, even when many savepoints
+            // retire trees or branches in the same SQLite transaction.
+            if batch_staged.retired {
+                batch_staged.retired = retirement::drain(&tx)?;
             }
             self.workspace_watch.commit(tx, &self.streams)
         })();
@@ -1309,7 +1378,8 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
         "SELECT max(id) FROM placements",
         "SELECT max(id) FROM canvas_links",
         "SELECT max(id) FROM comments",
-        "SELECT max(owner_id) FROM blob_refs WHERE owner_kind='temp_upload'",
+        "SELECT max(id) FROM blob_staging WHERE kind='temp_upload'",
+        "SELECT max(id) FROM blob_staging WHERE kind='in_flight'",
     ];
     for sql in QUERIES {
         let max_id: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;
@@ -1321,7 +1391,7 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

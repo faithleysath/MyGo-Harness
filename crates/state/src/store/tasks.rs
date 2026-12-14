@@ -69,6 +69,49 @@ impl Delivery {
             _budget: budget,
         }
     }
+    async fn hydrate(&self, db: &Db, origin: MessageId) -> Result<()> {
+        if !db.presence.has_null_attachments() {
+            return Ok(());
+        }
+        use mygo_tools::output::Part;
+        let mut sources = Vec::new();
+        for part in &self.output.parts {
+            let source = match part {
+                Part::VfsRef { kind, vfs_path } => json!({"type":kind,"vfs_path":vfs_path}),
+                Part::EntryRef {
+                    kind,
+                    entry_id,
+                    revision_id,
+                } => {
+                    let mut p = json!({"type":kind,"entry_id":entry_id});
+                    if let Some(rev) = revision_id {
+                        p["revision_id"] = json!(rev);
+                    }
+                    p
+                }
+                Part::BlobRef {
+                    kind,
+                    owner_kind,
+                    owner_id,
+                    slot,
+                    ..
+                } => {
+                    json!({"type":kind,"source":{"owner_kind":owner_kind,"owner_id":owner_id,"slot":slot}})
+                }
+                _ => continue,
+            };
+            sources.push(source);
+        }
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let principal = super::principal::task_media(origin);
+        let parts = db
+            .call(move |s| crate::media::input_parts(&s.conn, &sources, &principal))
+            .await?;
+        db.hydrate_missing(parts).await
+    }
+
     fn blocks(&self) -> &Output<PreparedBlob> {
         &self.output
     }
@@ -279,6 +322,7 @@ impl Db {
         delivery: Delivery,
         dispatch: WakeDispatch,
     ) -> Result<HistoryId> {
+        delivery.hydrate(self, origin).await?;
         self.call(move |s| {
             let blocks = delivery.blocks();
             let task = s
@@ -306,6 +350,7 @@ impl Db {
         delivery: Delivery,
         dispatch: WakeDispatch,
     ) -> Result<Value> {
+        delivery.hydrate(self, origin).await?;
         self.call(move |s| {
             let blocks = delivery.blocks();
             let task = s

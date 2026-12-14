@@ -32,7 +32,7 @@ pub(super) mod oauth;
 mod reconcile;
 use mygo_state::cluster::sync::{
     MAX_CHUNK_BYTES,
-    blob_state::ScopedBlobRef,
+    blob_state::BlobRequest,
     index::{self, Leaf, PrefixSummary, RecordValue, Scope},
 };
 use reconcile::{PullRound, Walk};
@@ -86,10 +86,10 @@ enum RpcReq {
         len: u32,
     },
     HasBlob {
-        proof: ScopedBlobRef,
+        request: BlobRequest,
     },
     GetBlobChunk {
-        proof: ScopedBlobRef,
+        request: BlobRequest,
         offset: u64,
         len: u32,
     },
@@ -911,9 +911,15 @@ impl SyncEngine {
             RpcReq::ReadRecords { scope, leaves } => {
                 self.serve_records(from_peer, conn_gen, scope, leaves).await
             }
-            RpcReq::HasBlob { proof } => self.serve_blob(from_peer, conn_gen, proof, None).await,
-            RpcReq::GetBlobChunk { proof, offset, len } => {
-                self.serve_blob(from_peer, conn_gen, proof, Some((offset, len)))
+            RpcReq::HasBlob { request } => {
+                self.serve_blob(from_peer, conn_gen, request, None).await
+            }
+            RpcReq::GetBlobChunk {
+                request,
+                offset,
+                len,
+            } => {
+                self.serve_blob(from_peer, conn_gen, request, Some((offset, len)))
                     .await
             }
             RpcReq::HasMcpServer { server_id } => {
@@ -1321,7 +1327,7 @@ impl SyncEngine {
         let summary = self.sync_with_peers(None, true).await?;
         if let Some(bid) = branch_id {
             self.db.require_sync_branch(bid).await?;
-            self.ensure_branch_blobs(bid).await?;
+            self.db.ensure_branch_blobs(bid).await?;
         }
         Ok(summary)
     }

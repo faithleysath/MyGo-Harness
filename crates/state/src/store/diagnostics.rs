@@ -81,8 +81,7 @@ fn context_breakdown(
         "length(CAST(m.payload_json AS BLOB))"
     };
     let sql = format!("SELECT c.position,m.id,m.kind,m.created_at,{size},
-        CASE WHEN {size}<=8192 THEN m.payload_json END,
-        (SELECT coalesce(sum(r.byte_len),0) FROM blob_refs r WHERE r.owner_kind='message_part' AND r.owner_id=m.id),
+        m.payload_json,
         CASE WHEN m.kind='reasoning' THEN json_object('protocol',json_extract(m.payload_json,'$.protocol'),
             'provider_id',json_extract(m.payload_json,'$.provider_id'),'model_key',json_extract(m.payload_json,'$.model_key')) END
         FROM branch_context c JOIN messages m ON m.id=c.message_id
@@ -93,7 +92,7 @@ fn context_breakdown(
     let mut ranked = Vec::new();
     let (mut seen, mut payload_bytes, mut media_bytes) = (0, 0, 0);
     let (mut skipped_count, mut skipped_bytes) = (0, 0);
-    let mut first = end + 1;
+    let mut missing = Vec::new();
     while payload_bytes < CONTEXT_SAMPLE_BYTES
         && let Some(r) = rows.next()?
     {
@@ -102,10 +101,26 @@ fn context_breakdown(
         let kind: String = r.get(2)?;
         let created_at: i64 = r.get(3)?;
         let size: i64 = r.get(4)?;
-        let content: Option<Value> = r.get(5)?;
-        let refs: i64 = r.get(6)?;
+        let content: Value = r.get(5)?;
+        let mut refs = 0i64;
+        for (idx, part) in crate::media::stored_parts(&kind, &content)?
+            .iter()
+            .enumerate()
+        {
+            if mygo_model::input::media_kind(part).is_none() {
+                continue;
+            }
+            let hash = crate::blobs::hex_decode_32(part["blob_hash"].as_str().unwrap_or_default())?;
+            let len = part["byte_len"]
+                .as_i64()
+                .ok_or_else(|| crate::Error::conflict("invalid attachment length"))?;
+            refs += len;
+            if missing.len() < 64 && !crate::blobs::blob_present(&s.conn, &hash, Some(len))? {
+                missing.push(json!({"message_id":id,"slot":idx.to_string(),"byte_len":len}));
+            }
+        }
         if let Some((protocol, provider, key)) = model
-            && let Some(identity) = r.get::<_, Option<Value>>(7)?
+            && let Some(identity) = r.get::<_, Option<Value>>(6)?
             && !mygo_model::wire::reasoning_replayable(*protocol, *provider, key, &identity)
         {
             skipped_count += 1;
@@ -117,9 +132,8 @@ fn context_breakdown(
         payload_bytes += size;
         media_bytes += refs;
         seen += 1;
-        first = position;
         let weight = size + refs;
-        let preview = content.as_ref().map(|body| preview_item(&kind, body));
+        let preview = (size <= 8192).then(|| preview_item(&kind, &content));
         ranked.push((
             weight,
             position,
@@ -133,11 +147,6 @@ fn context_breakdown(
         .into_iter()
         .map(|(kind, (count, bytes))| (kind, json!({"count":count,"payload_bytes":bytes})))
         .collect();
-    let missing: Vec<Value> = s.conn.prepare_cached("SELECT r.owner_id,r.slot,r.byte_len FROM branch_context c
-        JOIN blob_refs r ON r.owner_kind='message_part' AND r.owner_id=c.message_id
-        WHERE c.branch_id=?1 AND c.position>=?2 AND NOT EXISTS(SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash)
-        ORDER BY c.position DESC LIMIT 64")?.query_map((bid,first), |r| Ok(json!({"message_id":r.get::<_,MessageId>(0)?,
-            "slot":r.get::<_,String>(1)?,"byte_len":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<_>>()?;
     Ok(
         json!({"total_messages":end,"sampled_messages":seen,"truncated":seen<end,"payload_bytes":payload_bytes,
         "referenced_media_bytes":media_bytes,"missing_parts":missing,"by_kind":by_kind,"skipped_reasoning":{"count":skipped_count,

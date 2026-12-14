@@ -8,8 +8,7 @@ const MAX_PAGE_BYTES: usize = 10 * 1024 * 1024;
 
 // Keep payload encoding in SQLite. json() embeds the stored document without re-serializing it as a string.
 const ROW_JSON: &str = "json_object('id',id,'branch_id',branch_id,'kind',kind,
-    'payload',json(CASE WHEN consumed_by_message_id IS NULL THEN payload_json ELSE
-        (SELECT m.payload_json FROM messages m WHERE m.id=inbox.consumed_by_message_id) END),
+    'payload',json(payload_json),
     'observations',json(observations_json),'created_at',created_at,'consumed_by_message_id',consumed_by_message_id,
     'status',CASE WHEN consumed_by_message_id IS NULL THEN 'queued' ELSE 'consumed' END)";
 

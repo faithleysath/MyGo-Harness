@@ -6,10 +6,7 @@ use axum::{
     extract::{Path, State},
 };
 use mygo_state::vfs::{WrittenFile, prepare_file};
-use mygo_types::{
-    BlobOwnerKind,
-    id::{EntryId, RevisionId},
-};
+use mygo_types::id::{EntryId, RevisionId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -222,17 +219,7 @@ pub(super) async fn merge(
     let (base, mime) = app.db.merge_base(id, tips, principal.0.clone()).await?;
     let mut inputs = [Bytes::new(), Bytes::new(), Bytes::new()];
     for (dest, rev) in inputs.iter_mut().zip([base, tips[0], tips[1]]) {
-        app.db.check_merge_size(id, rev).await?;
-        app.cluster
-            .sync
-            .hydrate_pending_revision(rev, principal.0.clone())
-            .await?;
-        let proof = app.db.merge_input(rev, principal.0.clone()).await?;
-        app.cluster
-            .sync
-            .ensure_blob_ref(BlobOwnerKind::Revision, rev.as_str(), "", proof.hash())
-            .await?;
-        *dest = proof.read(&app.db).await?;
+        *dest = app.db.merge_input(id, rev, principal.0.clone()).await?;
     }
     let bytes =
         tokio::task::spawn_blocking(move || text_merge(inputs, base, tips, req.allow_conflicts))

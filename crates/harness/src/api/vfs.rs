@@ -20,10 +20,7 @@ use mygo_state::vfs::{
     command, current_revision, join, merge_parents, normalize_path, prepare_file, snapshot,
     validate_name,
 };
-use mygo_types::{
-    BlobOwnerKind,
-    id::{BranchId, EntryId, RevisionId, SnapshotId},
-};
+use mygo_types::id::{BranchId, EntryId, RevisionId, SnapshotId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -80,9 +77,13 @@ async fn raw(
 ) -> ApiResult<Response> {
     let id: EntryId = crate::api::media::source_id(&id)?;
     let rev = app.db.file_revision(id, q.rev, principal.0.clone()).await?;
-    crate::api::media::download_source(&app, &blobs::BlobSource::revision(rev), &principal.0)
-        .await
-        .map_err(Into::into)
+    crate::api::media::download_source(
+        &app,
+        &mygo_state::media::BlobSource::revision(rev),
+        &principal.0,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 #[derive(Deserialize)]
@@ -425,41 +426,10 @@ async fn snapshot_file(
     Query(q): Query<ReadQuery>,
 ) -> ApiResult<Response> {
     let limit = preview_limit(q.max_bytes)?;
-    let view = get_snapshot(app.engine.capabilities(), id, &actor.0).await?;
-    let e = view
-        .entries
-        .unwrap()
-        .into_iter()
-        .find(|e| e.path == q.path && e.kind == "file")
-        .ok_or_else(|| Error::not_found("snapshot file missing"))?;
-    let hash = blobs::hex_decode_32(e.content_hash.as_deref().unwrap())?;
-    let revision = e.revision_id.unwrap();
-    let len = e.byte_len;
-    let present = app
-        .db
-        .snapshot_file_present(id, revision, hash, len, actor.0.clone())
-        .await?;
-    if !present {
-        app.cluster
-            .sync
-            .ensure_blob_ref(
-                BlobOwnerKind::Snapshot,
-                id.as_str(),
-                &snapshot::slot(revision),
-                hash,
-            )
-            .await?;
-    }
-    preview(
-        &app,
-        PreviewSource::Snapshot(id, revision),
-        actor,
-        hash,
-        limit,
-        json!(e),
-    )
-    .await
-    .map_err(Into::into)
+    let (e, source, hash) = app.db.snapshot_file(id, &q.path, &actor.0).await?;
+    preview(&app, source, actor, hash, limit, json!(e))
+        .await
+        .map_err(Into::into)
 }
 async fn restore(
     State(app): State<App>,

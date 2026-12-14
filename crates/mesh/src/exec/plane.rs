@@ -661,7 +661,7 @@ impl ExecPlane {
                     true,
                 )
                 .await?;
-            self.sync.ensure_branch_blobs(bid).await?;
+            self.db.ensure_branch_blobs(bid).await?;
             let started = start.local(false).await?;
             let peers = self.net.online_peer_ids();
             if !peers.is_empty()
@@ -749,7 +749,7 @@ impl ExecPlane {
                     .validate_pre_probe_preconditions(bid, purpose, true)
                     .await?;
                 if known_pre > 0 && require_model_caps {
-                    self.sync.ensure_branch_blobs(bid).await?;
+                    self.db.ensure_branch_blobs(bid).await?;
                 }
                 if self.online_exec_run_peers().await.is_empty() {
                     return Ok(ConnectedGate {
@@ -939,7 +939,7 @@ impl ExecPlane {
                 };
                 if require_model_caps && missing_blobs {
                     claim_guard.release_now().await;
-                    self.sync.ensure_branch_blobs(bid).await?;
+                    self.db.ensure_branch_blobs(bid).await?;
                     if attempt + 1 < max_attempts {
                         continue;
                     }
@@ -1064,7 +1064,7 @@ impl ExecPlane {
                 p.get("upload_id").is_some()
                     || matches!(
                         p.pointer("/source/owner_kind").and_then(Value::as_str),
-                        Some("temp_upload" | "inbox_part" | "in_flight")
+                        Some("temp_upload")
                     )
             })
         }) {

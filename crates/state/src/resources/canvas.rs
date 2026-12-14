@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{directory_key, ensure_directory, entry_heads, next_cursor, page_limit};
 use crate::{
-    Error, Result, blobs,
+    Error, Result,
     store::{Db, DbTx},
     vfs,
 };
@@ -13,7 +13,7 @@ use crate::{
 impl Db {
     pub async fn canvas_page(&self, query: CanvasQuery, principal: String) -> Result<Value> {
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &principal)?;
+            crate::media::require_workspace_read(&s.conn, &principal)?;
             canvas_page(&s.conn, query)
         })
         .await
@@ -26,7 +26,7 @@ impl Db {
     ) -> Result<PlacementView> {
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_workspace_write(tx.conn, &principal)?;
                 create_placement(tx, &input)
             },
             publish_placement,
@@ -42,7 +42,7 @@ impl Db {
     ) -> Result<PlacementView> {
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_workspace_write(tx.conn, &principal)?;
                 let mut p = placement(tx.conn, id)?;
                 p.x = input.x.unwrap_or(p.x);
                 p.y = input.y.unwrap_or(p.y);
@@ -79,7 +79,7 @@ impl Db {
     pub async fn delete_placement(&self, id: PlacementId, principal: String) -> Result<()> {
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_workspace_write(tx.conn, &principal)?;
                 let p = placement(tx.conn, id)?;
                 let ts = tx.tick_hlc()?;
                 tx.prepare_cached(
@@ -99,7 +99,7 @@ impl Db {
         validate_label(&input.label)?;
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_workspace_write(tx.conn, &principal)?;
                 ensure_directory(tx.conn, input.directory_id)?;
                 let dir = directory_key(&input.directory_id);
                 validate_endpoints(tx.conn, dir, input.from_placement_id, input.to_placement_id)?;
@@ -126,7 +126,7 @@ impl Db {
         validate_label(&input.label)?;
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_workspace_write(tx.conn, &principal)?;
                 let mut edge = link(tx.conn, id)?;
                 validate_endpoints(
                     tx.conn,
@@ -151,7 +151,7 @@ impl Db {
     pub async fn delete_link(&self, id: LinkId, principal: String) -> Result<()> {
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_workspace_write(tx.conn, &principal)?;
                 let edge = link(tx.conn, id)?;
                 let ts = tx.tick_hlc()?;
                 tx.prepare_cached(

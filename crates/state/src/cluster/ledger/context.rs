@@ -38,6 +38,7 @@ pub(crate) fn tombstone_branch(tx: &mut DbTx<'_>, bid: BranchId) -> Result<bool>
         .query_row([bid], |r| r.get(0))
         .optional()?;
     if deleted == Some(false) {
+        crate::store::retirement::branch(tx, bid)?;
         let ts = tx.tick_hlc()?;
         tx.prepare_cached(
             "UPDATE branches SET deleted=1,deleted_ts=?2,updated_at=max(updated_at,?3),

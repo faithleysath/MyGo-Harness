@@ -1,23 +1,86 @@
 use super::*;
+use crate::store::retention;
 use mygo_trust::delegation::DelegationContext;
-use mygo_types::{BlobOwnerKind, BlobScope};
 use rusqlite::params;
 
+pub(super) fn media_parts(wire: &Wire) -> Result<Vec<retention::Part>> {
+    wire.media
+        .iter()
+        .map(|m| Ok((blobs::hex_decode_32(&m.blob_hash)?, m.byte_len)))
+        .collect()
+}
+
+// Fetch only the root before reserving parser memory. Re-read the plan
+// (including its expiry and immutable metadata) when the permit is granted.
 pub(super) async fn load(db: &Db, pid: PlanId) -> Result<Frozen> {
-    let _permit = DOCUMENT_READERS
+    if db.presence.has_null_attachments() {
+        let missing = db
+            .call(move |s| {
+                Ok(s.conn
+                    .prepare_cached(
+                        "SELECT p.segments_blob_hash FROM input_plans p
+                 JOIN blobs b ON b.content_hash=p.segments_blob_hash
+                 WHERE p.id=? AND b.ready=0
+                   AND (p.state='committed' OR (p.state='staged' AND p.expires_at>?))",
+                    )?
+                    .query_row((pid, mygo_base::utc::now_ms()), |r| r.get(0))
+                    .optional()?)
+            })
+            .await?;
+        if let Some(hash) = missing {
+            db.hydrate(hash).await?;
+        }
+    }
+    load_local(db, pid).await
+}
+
+pub(super) async fn load_local(db: &Db, pid: PlanId) -> Result<Frozen> {
+    let permit = DOCUMENT_READERS
         .acquire()
         .await
         .map_err(|_| Error::internal("plan reader stopped"))?;
-    let (hash,state,bytes,owner,model,protocol,fp)=db.call(move|s|{
-        let (hash,state,expires,version,owner,model,protocol,fp)=s.conn.prepare_cached(
-            "SELECT segments_blob_hash,state,expires_at,renderer_version,branch_id,model_id,protocol,deps_fingerprint FROM input_plans WHERE id=?",
-        )?.query_row([pid],|r|Ok((r.get::<_,[u8;32]>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,i64>(3)?,r.get::<_,BranchId>(4)?,r.get::<_,ModelId>(5)?,r.get::<_,Protocol>(6)?,r.get::<_,String>(7)?)))?;
-        if state=="expired" || (state=="staged" && expires.is_some_and(|t|t<=mygo_base::utc::now_ms())){return Err(Error::conflict("staged plan expired"));}
-        if version!=VERSION {return Err(Error::conflict("unsupported frozen plan renderer version"));}
-        let root=blobs::lookup_ref(&s.conn,BlobOwnerKind::Plan,pid.as_str(),"segments")?.ok_or_else(||Error::conflict("plan segment root is missing"))?;
-        if root.hash!=hash || root.byte_len<0 || root.byte_len as usize>MAX_DOCUMENT_BYTES{return Err(Error::conflict("invalid plan segment root"));}
-        Ok((hash,state,root.byte_len as usize,owner,model,protocol,fp))
-    }).await?;
+    let (hash, state, bytes, owner, model, protocol, fp, children, present) = db
+        .call(move |s| {
+            let mut stmt = s.conn.prepare_cached(
+                "SELECT segments_blob_hash,state,expires_at,renderer_version,branch_id,model_id,
+                    protocol,deps_fingerprint,segments_byte_len,media_blobs
+             FROM input_plans WHERE id=?",
+            )?;
+            let mut rows = stmt.query([pid])?;
+            let r = rows
+                .next()?
+                .ok_or_else(|| Error::not_found("input plan not found"))?;
+            let state: String = r.get(1)?;
+            let expires: Option<i64> = r.get(2)?;
+            if state == "expired"
+                || (state == "staged" && expires.is_none_or(|t| t <= mygo_base::utc::now_ms()))
+            {
+                return Err(Error::conflict("staged plan expired"));
+            }
+            if r.get::<_, i64>(3)? != VERSION {
+                return Err(Error::conflict("unsupported frozen plan renderer version"));
+            }
+            let hash = r.get(0)?;
+            let len: i64 = r.get(8)?;
+            if !(1..=MAX_DOCUMENT_BYTES as i64).contains(&len) {
+                return Err(Error::conflict("invalid plan length"));
+            }
+            Ok((
+                hash,
+                state,
+                len as usize,
+                r.get::<_, BranchId>(4)?,
+                r.get::<_, ModelId>(5)?,
+                r.get::<_, Protocol>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Vec<u8>>(9)?,
+                blobs::blob_present(&s.conn, &hash, Some(len))?,
+            ))
+        })
+        .await?;
+    if !present {
+        return Err(Error::conflict("plan body unavailable locally"));
+    }
     let mut buf = Vec::with_capacity(bytes);
     while buf.len() < bytes {
         let offset = buf.len();
@@ -32,12 +95,14 @@ pub(super) async fn load(db: &Db, pid: PlanId) -> Result<Frozen> {
         buf.extend_from_slice(&chunk);
     }
     let doc = blocking(move || {
+        let _reader = permit;
         if blake3::hash(&buf).as_bytes() != &hash {
             return Err(Error::conflict("corrupt plan segment blob"));
         }
         let doc: Document = serde_json::from_slice(&buf).map_err(invalid_json)?;
         doc.wire.validate()?;
-        if doc.branch_id != owner
+        if retention::pack(&media_parts(&doc.wire)?)? != children
+            || doc.branch_id != owner
             || doc.settings.model_id != model
             || doc.settings.protocol != protocol
             || doc.fingerprint != fp
@@ -77,32 +142,41 @@ pub(super) fn insert_plan(
         .as_ref()
         .ok_or_else(|| Error::internal("missing compiled segments"))?;
     let hash = blobs::store_prepared(tx, blob)?;
-    tx.prepare_cached("INSERT INTO input_plans(id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,deps_fingerprint,est_input_tokens,state,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![frozen.id,bid,d.base.head,json!(d.base.inbox),d.settings.model_id,d.settings.protocol,VERSION,hash.as_slice(),d.fingerprint,d.wire.est_tokens() as i64,if expires.is_some(){"staged"}else{"committed"},expires,now])?;
-    tx.stage_graph();
-    let root = mygo_types::ResolvedBlobRef {
+    let children = retention::pack(&media_parts(&d.wire)?)?;
+    tx.prepare_cached(
+        "INSERT INTO input_plans(id,branch_id,head_message_id,inbox_ids_json,model_id,
+         protocol,renderer_version,segments_blob_hash,segments_byte_len,media_blobs,
+         deps_fingerprint,est_input_tokens,state,expires_at,created_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )?
+    .execute(params![
+        frozen.id,
+        bid,
+        d.base.head,
+        json!(d.base.inbox),
+        d.settings.model_id,
+        d.settings.protocol,
+        VERSION,
         hash,
-        byte_len: blob.len() as i64,
-        mime_type: "application/json".into(),
-        filename: "segments.json".into(),
-    };
-    blobs::put_ref(
-        tx,
-        BlobOwnerKind::Plan,
-        frozen.id.as_str(),
-        "segments",
-        &root,
-        BlobScope::Workspace,
-    )?;
-    for (i, r) in d.wire.media.iter().enumerate() {
-        blobs::put_ref(
-            tx,
-            BlobOwnerKind::Plan,
-            frozen.id.as_str(),
-            &format!("media:{i}"),
-            media.root(r)?,
-            BlobScope::Workspace,
-        )?;
+        blob.len() as i64,
+        children,
+        d.fingerprint,
+        d.wire.est_tokens() as i64,
+        if expires.is_some() {
+            "staged"
+        } else {
+            "committed"
+        },
+        expires,
+        now,
+    ])?;
+    tx.stage_graph();
+    for m in &d.wire.media {
+        let r = media.root(m)?;
+        blobs::require_ready(tx, &r.hash, r.byte_len)?;
     }
+    retention::plan(tx, frozen.id.as_str(), false)?;
+    tx.staged.plan_staged |= expires.is_some();
     Ok(())
 }
 
@@ -111,8 +185,7 @@ pub(crate) fn expire_staged(tx: &mut DbTx<'_>, now: i64, limit: usize) -> Result
     for id in &ids {
         tx.prepare_cached("UPDATE input_plans SET state='expired' WHERE id=? AND state='staged'")?
             .execute([id])?;
-        tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='plan' AND owner_id=?")?
-            .execute([id])?;
+        retention::plan(tx, id.as_str(), true)?;
     }
     if !ids.is_empty() {
         tx.stage_graph();
@@ -221,7 +294,7 @@ pub(crate) fn begin_attempt(
         let mid = MessageId::new()?;
         let mut body = delta.payload.clone();
         if let Some(parts) = body.get_mut("content") {
-            crate::media::bind_message_parts(tx, mid, parts, crate::principal::LOCAL_PRINCIPAL)?;
+            crate::media::bind_parts(tx, parts, crate::principal::LOCAL_PRINCIPAL)?;
         }
         crate::graph::append_prepared(
             tx,
@@ -249,6 +322,10 @@ pub(crate) fn begin_attempt(
 
 pub async fn retry(db: &Db, bid: BranchId, pid: PlanId, generation: u64) -> Result<RunInput> {
     let frozen = load(db, pid).await?;
+    if frozen.doc.branch_id != bid {
+        return Err(Error::not_found("plan not found for this branch"));
+    }
+    db.hydrate_missing(media_parts(&frozen.doc.wire)?).await?;
     db.write_for_run(
         bid,
         generation,

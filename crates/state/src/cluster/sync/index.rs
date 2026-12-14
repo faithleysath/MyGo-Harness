@@ -47,7 +47,7 @@ impl Candidate {
             "inbox.upsert" => 2,
             "entry.revision" | "message.append" => 3,
             "plan.upsert" | "snapshot.create" | "placement.upsert" => 4,
-            "blob.ref" | "branch.head_add" | "branch.head_remove" | "turn.settled" => 6,
+            "branch.head_add" | "branch.head_remove" | "turn.settled" => 6,
             _ => 5,
         };
         (rank, self.value["depth"].as_i64().unwrap_or(0), self.leaf.0)

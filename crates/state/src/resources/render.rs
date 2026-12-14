@@ -12,12 +12,7 @@ use super::{
     comments, entry_heads,
     references::{self, Reference},
 };
-use crate::{
-    Error, Result,
-    blobs::{self, BlobSource},
-    principal::LOCAL_PRINCIPAL,
-    vfs,
-};
+use crate::{Error, Result, blobs, media::BlobSource, principal::LOCAL_PRINCIPAL, vfs};
 
 const TEXT_PREFIX: usize = 48 * 1024;
 const DIRECTORY_LIMIT: usize = 48;
@@ -232,17 +227,18 @@ fn directory_members(
     Ok((members, more, hasher.finalize().to_hex().to_string()))
 }
 
-// The trusted revision handle is resolved before inspecting local bytes. A missing owner or
-// pending blob_refs row is observable, so delivery of the missing metadata can cause a delta.
+// Track availability separately so a later download can cause a delta.
+
 fn byte_source(
     conn: &Connection,
     id: RevisionId,
 ) -> Result<(Option<ResolvedBlobRef>, ResourceDependency)> {
-    let reference = match blobs::resolve_source(conn, &BlobSource::revision(id), LOCAL_PRINCIPAL) {
-        Ok(reference) => Some(reference),
-        Err(error) if error.is_not_found() => None,
-        Err(error) => return Err(error),
-    };
+    let reference =
+        match crate::media::resolve_source(conn, &BlobSource::revision(id), LOCAL_PRINCIPAL) {
+            Ok(reference) => Some(reference),
+            Err(error) if error.is_not_found() => None,
+            Err(error) => return Err(error),
+        };
     let local_present = if let Some(r) = &reference {
         blobs::blob_present(conn, &r.hash, Some(r.byte_len))?
     } else {

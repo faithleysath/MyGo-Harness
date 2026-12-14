@@ -87,7 +87,7 @@ impl Db {
     }
 
     pub async fn require_workspace_write(&self, actor: String) -> Result<()> {
-        self.call(move |s| crate::blobs::require_workspace_write(&s.conn, &actor))
+        self.call(move |s| crate::media::require_workspace_write(&s.conn, &actor))
             .await
     }
 

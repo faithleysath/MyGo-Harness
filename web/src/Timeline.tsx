@@ -116,10 +116,13 @@ function isContextEnvelopeText(text: string): boolean {
 }
 
 export function ContentBlocks({
+  itemId, offset = 0,
   blocks,
   markdown = false,
   onPreviewImage,
 }: {
+  itemId?: string;
+  offset?: number;
   blocks: string | ContentBlock[] | undefined;
   markdown?: boolean;
   onPreviewImage?: ImagePreview;
@@ -153,7 +156,7 @@ export function ContentBlocks({
           );
         }
         if (b.type === "file" || b.type === "image" || b.type === "audio" || b.type === "video") {
-          return <MessagePart key={i} block={b} onPreview={onPreviewImage} />;
+          return <MessagePart key={i} itemId={itemId} index={offset + i} block={b} onPreview={onPreviewImage} />;
         }
         return <pre key={i} class="plain-pre">{JSON.stringify(b, null, 2)}</pre>;
       })}
@@ -170,7 +173,7 @@ function MessageDetails({ item, onPreview, onFork }: { item: HistoryItem; onPrev
     {p.source_head && <p class="mono small">{zh ? "来源头" : "Source head"} · {p.source_head}</p>}
     {p.source_message_id && <p class="mono small">{zh ? "原始消息" : "Original message"} · {p.source_message_id} · {p.kind}</p>}
     {typeof inner.summary === "string" ? <Markdown text={inner.summary} />
-      : inner.content != null || inner.output != null ? <ContentBlocks blocks={inner.content ?? inner.output} markdown onPreviewImage={onPreview} />
+      : inner.content != null || inner.output != null ? <ContentBlocks itemId={item.id} blocks={inner.content ?? inner.output} markdown onPreviewImage={onPreview} />
       : <pre class="code-box">{JSON.stringify(inner, null, 2)}</pre>}
     <div class="row gap-2 small"><span class="mono muted">{item.id}{item.parent_id && " ← " + item.parent_id}</span>
       {onFork && !item.inbox_id && <button class="btn-ghost btn-xs" onClick={() => onFork(item.id)}>{zh ? "从此处分叉" : "Fork from here"}</button>}
@@ -193,11 +196,13 @@ function tryJson(str: unknown): Record<string, unknown> | null {
 const OMIT_SUMMARY_KEYS = new Set(["id", "status", "duration_ms", "error", "output"]);
 
 function SummaryBody({
+  itemId,
   summary,
   extraBlocks,
   rawOut,
   onPreviewImage,
 }: {
+  itemId?: string;
   summary: Record<string, unknown> | null;
   extraBlocks: ContentBlock[] | null;
   rawOut: unknown;
@@ -234,7 +239,7 @@ function SummaryBody({
         </div>
       )}
       {outText && <pre class="code-box">{outText}</pre>}
-      {hasExtra && <ContentBlocks blocks={extraBlocks ?? undefined} onPreviewImage={onPreviewImage} />}
+      {hasExtra && <ContentBlocks itemId={itemId} offset={summary ? 1 : 0} blocks={extraBlocks ?? undefined} onPreviewImage={onPreviewImage} />}
       {restJson && (
         <pre class="code-box">
           <code><HighlightedCode code={restJson} lang="json" /></code>
@@ -403,6 +408,7 @@ function ToolCard({
           <RunPlanButton id={callItem.run_id} />
           {outputItem && (
             <SummaryBody
+              itemId={outputItem?.id}
               summary={summary}
               extraBlocks={extraBlocks}
               rawOut={rawOut}
@@ -537,13 +543,14 @@ function EventCard({
           <RunPlanButton id={item.run_id} />
           {evSummary ? (
             <SummaryBody
+              itemId={item.id}
               summary={evSummary}
               extraBlocks={evExtraBlocks}
               rawOut={content}
               onPreviewImage={onPreviewImage}
             />
           ) : (
-            <ContentBlocks blocks={content} onPreviewImage={onPreviewImage} />
+            <ContentBlocks itemId={item.id} blocks={content} onPreviewImage={onPreviewImage} />
           )}
         </div>
       )}
@@ -1259,7 +1266,7 @@ export function Timeline({
               }}
             >
               <div class="user-bubble">
-                <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightbox} />
+                <ContentBlocks itemId={item.id} blocks={item.payload?.content} markdown onPreviewImage={setLightbox} />
               </div>
               {(isQueued || msgText || canFork || userTime) && (
                 <div class="msg-foot">
@@ -1346,7 +1353,7 @@ export function Timeline({
                 setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: t("Context menu"), items: menuItems });
               }}
             >
-              <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightbox} />
+              <ContentBlocks itemId={item.id} blocks={item.payload?.content} markdown onPreviewImage={setLightbox} />
               {(msgText || call || onForkFromItem || onPinToCanvas || item.created_at) && (
                 <AssistantMetaFooter
                   item={item}

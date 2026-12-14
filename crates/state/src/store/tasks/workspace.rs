@@ -192,8 +192,27 @@ impl Db {
         id: EntryId,
         revision: Option<RevisionId>,
     ) -> crate::Result<resources::RenderedResource> {
-        self.call(move |s| resources::render_resource(&s.conn, id, revision))
-            .await
+        for _ in 0..3 {
+            let (rendered, missing) = self
+                .call(move |s| {
+                    crate::media::require_workspace_read(
+                        &s.conn,
+                        crate::principal::LOCAL_PRINCIPAL,
+                    )?;
+                    let resource = resources::render_resource(&s.conn, id, revision)?;
+                    let missing =
+                        crate::media::missing_resources(&s.conn, &[resource.observation()], false)?;
+                    Ok((resource, missing))
+                })
+                .await?;
+            if missing.is_empty() {
+                return Ok(rendered);
+            }
+            for hash in missing {
+                self.hydrate(hash).await?;
+            }
+        }
+        Err(crate::Error::conflict("resource changed while loading"))
     }
     pub async fn stat_task_file(&self, path: String) -> crate::Result<Option<vfs::VfsEntryInfo>> {
         self.call(move |s| vfs::stat(&s.conn, &path)).await
@@ -243,25 +262,14 @@ impl Db {
         from: String,
         to: String,
         moving: bool,
+        cancel: CancellationToken,
     ) -> crate::Result<usize> {
-        self.write(
-            move |tx| {
-                let n = if moving {
-                    vfs::move_tree(tx, &from, &to)?
-                } else {
-                    vfs::copy_tree_as(tx, &from, &to, crate::principal::LOCAL_PRINCIPAL)?
-                };
-                Ok((n, from, to))
-            },
-            move |s, (n, from, to)| {
-                if n > 0 {
-                    if moving {
-                        changed(s, &from, "move");
-                    }
-                    changed(s, &to, if moving { "move" } else { "copy" });
-                }
-                Ok(n)
-            },
+        self.transfer_checked(
+            from,
+            to,
+            moving,
+            crate::principal::LOCAL_PRINCIPAL.to_owned(),
+            Some(cancel),
         )
         .await
     }

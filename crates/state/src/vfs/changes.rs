@@ -1,5 +1,33 @@
 use super::*;
 use crate::store::Db;
+use tokio_util::sync::CancellationToken;
+
+fn check_transfer(
+    conn: &Connection,
+    ceiling: &mygo_trust::acl::LocalCapCeiling,
+    actor: &str,
+    moving: bool,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    if let Some(token) = cancel {
+        if token.is_cancelled() {
+            return Err(Error::conflict("task cancelled"));
+        }
+        let mut ctx = (*crate::delegation::current()?).clone();
+        crate::delegation::refresh(&mut ctx, conn, ceiling)?;
+        ctx.require_exec()?;
+        if !ctx.data_scopes.sessions_write || (!moving && !ctx.data_scopes.sessions_read) {
+            return Err(Error::forbidden(
+                "workspace transfer outside delegated scope",
+            ));
+        }
+    }
+    crate::media::require_workspace_write(conn, actor)?;
+    if !moving {
+        crate::media::require_workspace_read(conn, actor)?;
+    }
+    Ok(())
+}
 
 pub(super) fn changed(s: &crate::store::Store, path: &str, op: &str, mut event: Value) {
     event["path"] = json!(path);
@@ -15,7 +43,7 @@ impl Db {
         let path = normalize_path(&path)?;
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx, &actor)?;
+                crate::media::require_workspace_write(tx, &actor)?;
                 let n = remove(tx, &path, recursive)?;
                 Ok((n, path))
             },
@@ -32,7 +60,7 @@ impl Db {
     pub async fn create_directory(&self, path: String, actor: String) -> Result<VfsEntryInfo> {
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx, &actor)?;
+                crate::media::require_workspace_write(tx, &actor)?;
                 mkdir(tx, &path)
             },
             |s, e| {
@@ -50,15 +78,50 @@ impl Db {
         moving: bool,
         actor: String,
     ) -> Result<usize> {
+        self.transfer_checked(from, to, moving, actor, None).await
+    }
+
+    pub(crate) async fn transfer_checked(
+        &self,
+        from: String,
+        to: String,
+        moving: bool,
+        actor: String,
+        cancel: Option<CancellationToken>,
+    ) -> Result<usize> {
         let from = normalize_path(&from)?;
         let to = normalize_path(&to)?;
+        let expected = if !moving && self.presence.has_null_attachments() {
+            let (source, dest, reader, token) =
+                (from.clone(), to.clone(), actor.clone(), cancel.clone());
+            let (entries, parts) = self
+                .call(move |s| {
+                    check_transfer(&s.conn, &s.ceiling, &reader, false, token.as_ref())?;
+                    if locate(&s.conn, &dest)?.is_some() {
+                        return Err(Error::conflict("destination already exists"));
+                    }
+                    let entries = snapshot::freeze(&s.conn, &source, false)?;
+                    let parts = snapshot::file_parts(&entries)?;
+                    Ok((entries, parts))
+                })
+                .await?;
+            self.hydrate_missing(parts).await?;
+            Some(entries)
+        } else {
+            None
+        };
         self.write(
             move |tx| {
+                check_transfer(tx, tx.ceiling, &actor, moving, cancel.as_ref())?;
                 let n = if moving {
-                    blobs::require_workspace_write(tx, &actor)?;
                     move_tree(tx, &from, &to)?
                 } else {
-                    copy_tree_as(tx, &from, &to, &actor)?
+                    destination(tx, &from, &to)?;
+                    let manifest = snapshot::freeze(tx, &from, false)?;
+                    if expected.is_some_and(|before| before != manifest) {
+                        return Err(Error::conflict("copy source changed during preparation"));
+                    }
+                    snapshot::apply(tx, &manifest, &to, snapshot::Destination::Vacant, &actor)?
                 };
                 Ok((n, from, to))
             },

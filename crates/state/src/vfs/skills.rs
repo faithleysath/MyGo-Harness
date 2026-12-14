@@ -23,30 +23,24 @@ pub(crate) struct SkillCache(RefCell<Option<(i64, Arc<SkillCatalog>)>>);
 impl SkillCache {
     pub(crate) fn install(conn: &Connection) -> Result<Self> {
         conn.execute_batch("CREATE TEMP TABLE skill_epoch(value INTEGER NOT NULL); INSERT INTO skill_epoch VALUES(0)")?;
-        for table in [
-            "entries",
-            "entry_heads",
-            "entry_revisions",
-            "blob_refs",
-            "blobs",
-        ] {
+        for table in ["entries", "entry_heads", "entry_revisions"] {
             for action in ["INSERT", "UPDATE", "DELETE"] {
-                let row = if action == "DELETE" { "OLD" } else { "NEW" };
-                let condition = match table {
-                    "blob_refs" => format!("WHEN {row}.owner_kind='revision'"),
-                    "blobs" => format!(
-                        "WHEN EXISTS(SELECT 1 FROM blob_refs WHERE blob_hash={row}.content_hash AND owner_kind='revision')"
-                    ),
-                    _ => String::new(),
+                let condition = if table == "entries" && action == "UPDATE" {
+                    "WHEN OLD.deleted<>NEW.deleted OR OLD.release_through=NEW.release_through"
+                } else {
+                    ""
                 };
                 conn.execute_batch(&format!("CREATE TEMP TRIGGER skill_{table}_{action} AFTER {action} ON main.{table} {condition} BEGIN UPDATE skill_epoch SET value=value+1; END"))?;
             }
         }
+        conn.execute_batch("CREATE TEMP TRIGGER skill_ready AFTER UPDATE OF ready ON main.blobs
+            WHEN OLD.ready=0 AND NEW.ready=1 AND EXISTS(SELECT 1 FROM entry_revisions WHERE blob_hash=NEW.content_hash)
+            BEGIN UPDATE skill_epoch SET value=value+1; END")?;
         Ok(Self::default())
     }
 
     pub(crate) fn get(&self, conn: &Connection) -> Result<Arc<SkillCatalog>> {
-        blobs::require_workspace_read(conn, crate::principal::LOCAL_PRINCIPAL)?;
+        crate::media::require_workspace_read(conn, crate::principal::LOCAL_PRINCIPAL)?;
         let epoch = conn
             .prepare_cached("SELECT value FROM temp.skill_epoch")?
             .query_row([], |r| r.get(0))?;
@@ -165,16 +159,13 @@ fn summarize(
     if max > *remaining {
         return Err(Error::bad("skill catalog exceeds its read budget"));
     }
-    let bytes = if md.local_present {
-        let source = blobs::resolve_source(
-            conn,
-            &blobs::BlobSource::revision(current_revision(md)?),
-            crate::principal::LOCAL_PRINCIPAL,
-        )?;
-        blobs::read_prefix(conn, &source.hash, PREFIX)?.map_or_else(Bytes::new, |(b, _)| b)
-    } else {
-        Bytes::new()
-    };
+    let source = crate::media::resolve_source(
+        conn,
+        &crate::media::BlobSource::revision(current_revision(md)?),
+        crate::principal::LOCAL_PRINCIPAL,
+    )?;
+    let (bytes, _) = blobs::read_prefix(conn, &source.hash, PREFIX)?
+        .ok_or_else(|| Error::conflict("skill manifest unavailable locally"))?;
     *remaining = remaining.saturating_sub(bytes.len());
     let (display_name, description) = meta(&String::from_utf8_lossy(&bytes), &name);
     Ok(Some(SkillSummary {
@@ -333,12 +324,21 @@ async fn prepare_files(files: BTreeMap<String, String>) -> Result<BTreeMap<Strin
 }
 
 impl Db {
-    pub async fn missing_skill_manifests(
-        &self,
-        actor: String,
-    ) -> Result<Vec<(RevisionId, [u8; 32])>> {
+    pub async fn ensure_skills(&self, principal: &str) -> Result<()> {
+        if !self.presence.has_null_attachments() {
+            return Ok(());
+        }
+        for (rev, hash) in self.missing_skill_manifests(principal.to_owned()).await? {
+            if let Err(err) = self.hydrate(hash).await {
+                tracing::debug!(%rev,error=%err,"skill manifest bytes unavailable");
+            }
+        }
+        Ok(())
+    }
+
+    async fn missing_skill_manifests(&self, actor: String) -> Result<Vec<(RevisionId, [u8; 32])>> {
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_workspace_read(&s.conn, &actor)?;
             Ok(s.skill_cache.get(&s.conn)?.missing.clone())
         })
         .await
@@ -346,7 +346,7 @@ impl Db {
 
     pub async fn skill_catalog(&self, actor: String) -> Result<Arc<SkillCatalog>> {
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_workspace_read(&s.conn, &actor)?;
             s.skill_cache.get(&s.conn)
         })
         .await
@@ -355,7 +355,7 @@ impl Db {
     pub async fn skill_details(&self, name: String, actor: String) -> Result<Value> {
         validate_skill_name(&name)?;
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_workspace_read(&s.conn, &actor)?;
             let root = format!("/skills/{name}");
             let entries = list(&s.conn, &root, true)?;
             let skill = one(&s.conn, &root, &entries)?;
@@ -363,7 +363,7 @@ impl Db {
             let mut budget = 1024 * 1024;
             for e in entries.iter().filter(|e| e.entry_type == "file") {
                 let prefix = if let Some(rev) = e.revision_id {
-                    let source = blobs::resolve_source(&s.conn, &blobs::BlobSource::revision(rev), &actor)?;
+                    let source = crate::media::resolve_source(&s.conn, &crate::media::BlobSource::revision(rev), &actor)?;
                     blobs::read_prefix(&s.conn, &source.hash, PREFIX.min(budget))?
                 } else { None };
                 let (text, truncated) = if let Some((bytes, truncated)) = prefix {
@@ -396,7 +396,7 @@ impl Db {
         let root = format!("/skills/{}", req.name);
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx, &actor)?;
+                crate::media::require_workspace_write(tx, &actor)?;
                 if locate(tx.conn, &root)?.is_some() {
                     return Err(Error::conflict("skill directory already exists"));
                 }
@@ -427,8 +427,8 @@ impl Db {
         let root = format!("/skills/{name}");
         self.write(
             move |tx| {
-                blobs::require_workspace_read(tx, &actor)?;
-                blobs::require_workspace_write(tx, &actor)?;
+                crate::media::require_workspace_read(tx, &actor)?;
+                crate::media::require_workspace_write(tx, &actor)?;
                 if !stat(tx.conn, &root)?.is_some_and(|e| e.entry_type == "dir") {
                     return Err(Error::not_found("skill directory missing"));
                 }
@@ -473,7 +473,7 @@ impl Db {
         let root = format!("/skills/{name}");
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx, &actor)?;
+                crate::media::require_workspace_write(tx, &actor)?;
                 remove(tx, &root, true)
             },
             move |s, n| {

@@ -20,7 +20,7 @@ use mygo_state::{
 };
 use mygo_tools::{HostError, Reply};
 use mygo_trust::{acl::LocalCapCeiling, delegation::DelegationContext, identity::PeerInfo};
-use mygo_types::{BlobOwnerKind, Branch, id::BranchId};
+use mygo_types::Branch;
 pub use native_ops::{CapabilityContext, PreparedCommand};
 use serde_json::Value;
 use std::sync::{Arc, Weak};
@@ -38,17 +38,6 @@ pub trait Coordinator: Send + Sync {
         start: &'a Start<'_>,
         node: Option<String>,
     ) -> BoxFuture<'a, Result<Branch>>;
-}
-
-pub trait Attachments: Send + Sync {
-    fn ensure_blob_ref<'a>(
-        &'a self,
-        kind: BlobOwnerKind,
-        owner: &'a str,
-        slot: &'a str,
-        hash: [u8; 32],
-    ) -> BoxFuture<'a, Result<()>>;
-    fn ensure_branch_blobs(&self, bid: BranchId) -> BoxFuture<'_, Result<()>>;
 }
 
 pub trait Nodes: Send + Sync {
@@ -107,7 +96,6 @@ pub struct Capabilities {
     native: Environment,
     mcp: Arc<mygo_mcp::Mcp>,
     nodes: Arc<dyn Nodes>,
-    attachments: Arc<dyn Attachments>,
     internal: Weak<dyn InternalApi>,
 }
 impl Capabilities {
@@ -117,7 +105,6 @@ impl Capabilities {
         native: Environment,
         mcp: Arc<mygo_mcp::Mcp>,
         nodes: Arc<dyn Nodes>,
-        attachments: Arc<dyn Attachments>,
         internal: Weak<dyn InternalApi>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -126,7 +113,6 @@ impl Capabilities {
             native,
             mcp,
             nodes,
-            attachments,
             internal,
         })
     }

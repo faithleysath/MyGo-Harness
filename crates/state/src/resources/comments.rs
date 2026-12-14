@@ -25,7 +25,7 @@ impl Db {
             validate_status(status)?;
         }
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &principal)?;
+            crate::media::require_workspace_read(&s.conn, &principal)?;
             entry_kind(&s.conn, id)?;
             let mut comments = s.conn.prepare_cached(
                 "SELECT id,entry_id,revision_id,anchor_json,author,body,status,reply,resolved_by_message_id,created_at,updated_at,hlc_ts
@@ -51,11 +51,33 @@ impl Db {
         if author.trim().is_empty() || author.len() > 256 || author.chars().any(char::is_control) {
             return Err(Error::bad("invalid comment author"));
         }
+        let anchor = input
+            .anchor
+            .unwrap_or_else(|| Anchor::Whole(WholeRevision::default()));
+        let anchor = if matches!(anchor, Anchor::Range(_)) && self.presence.has_null_attachments() {
+            let actor = principal.clone();
+            let (anchor, missing) = self
+                .call(move |s| {
+                    crate::media::require_workspace_write(&s.conn, &actor)?;
+                    entry_kind(&s.conn, entry)?;
+                    let missing =
+                        validate_anchor(&s.conn, entry, input.revision_id, &anchor, &actor)?;
+                    Ok((anchor, missing))
+                })
+                .await?;
+            if let Some(hash) = missing {
+                self.hydrate(hash).await?;
+            }
+            anchor
+        } else {
+            anchor
+        };
         self.write(move |tx| {
-            blobs::require_workspace_write(tx.conn, &principal)?;
+            crate::media::require_workspace_write(tx.conn, &principal)?;
             entry_kind(tx.conn, entry)?;
-            let anchor = input.anchor.unwrap_or_else(|| Anchor::Whole(WholeRevision::default()));
-            validate_anchor(tx.conn, entry, input.revision_id, &anchor, &principal)?;
+            if validate_anchor(tx.conn,entry,input.revision_id,&anchor,&principal)?.is_some() {
+                return Err(Error::conflict("revision bytes are unavailable locally"));
+            }
             let anchor = serde_json::to_string(&anchor).map_err(|e| Error::internal(e.to_string()))?;
             let id = CommentId::new()?;
             let ts = tx.tick_hlc()?;
@@ -78,7 +100,7 @@ impl Db {
     ) -> Result<Comment> {
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_workspace_write(tx.conn, &principal)?;
                 update_comment(tx, id, patch)
             },
             publish_comment,
@@ -89,7 +111,7 @@ impl Db {
     pub async fn delete_comment(&self, id: CommentId, principal: String) -> Result<()> {
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_workspace_write(tx.conn, &principal)?;
                 let c = comment(tx.conn, id)?;
                 let ts = tx.tick_hlc()?;
                 tx.prepare_cached(
@@ -134,7 +156,7 @@ fn validate_anchor(
     revision: RevisionId,
     anchor: &Anchor,
     principal: &str,
-) -> Result<()> {
+) -> Result<Option<[u8; 32]>> {
     let (hash, length): (Option<[u8; 32]>, i64) = conn
         .prepare_cached(
             "SELECT blob_hash,byte_len FROM entry_revisions WHERE id=?1 AND entry_id=?2",
@@ -144,7 +166,7 @@ fn validate_anchor(
         .ok_or_else(|| Error::not_found("revision does not belong to this entry"))?;
     let length = usize::try_from(length).map_err(|_| Error::conflict("invalid revision length"))?;
     let Anchor::Range(range) = anchor else {
-        return Ok(());
+        return Ok(None);
     };
     let hash = hash.ok_or_else(|| Error::bad("a byte-range anchor requires a file revision"))?;
     if range.quote.len() > 4096 || range.prefix.len() > 256 || range.suffix.len() > 256 {
@@ -161,12 +183,16 @@ fn validate_anchor(
             "anchor byte range does not match revision length or quote",
         ));
     }
-    let source = blobs::resolve_source(conn, &blobs::BlobSource::revision(revision), principal)?;
+    let source = crate::media::resolve_source(
+        conn,
+        &crate::media::BlobSource::revision(revision),
+        principal,
+    )?;
     if source.hash != hash || usize::try_from(source.byte_len).ok() != Some(length) {
         return Err(Error::conflict("revision byte reference is inconsistent"));
     }
     if !blobs::blob_present(conn, &hash, Some(source.byte_len))? {
-        return Err(Error::conflict("revision bytes are unavailable locally"));
+        return Ok(Some(hash));
     }
     // Read only the selected UTF-8 bytes and adjacent supplied context. An empty quote
     // still needs one byte of lookahead to reject a caret inside a multibyte character.
@@ -186,7 +212,7 @@ fn validate_anchor(
             "anchor quote or adjacent UTF-8 context differs from its revision",
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 #[derive(Serialize)]

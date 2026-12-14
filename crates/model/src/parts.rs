@@ -121,8 +121,7 @@ impl Page {
             let input = inputs.resolve(part)?;
             let r = &input.reference;
             let mime = r.mime_type.split(';').next().unwrap_or(&r.mime_type).trim();
-            if !input.available || !can_send_inline_media(protocol, modalities, kind, mime) {
-                self.degraded_missing_blob |= !input.available;
+            if !can_send_inline_media(protocol, modalities, kind, mime) {
                 let placeholder = file_placeholder(r, input.vfs_path.as_deref());
                 return self.protocol_text_block(protocol, &placeholder);
             }

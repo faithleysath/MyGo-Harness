@@ -59,7 +59,8 @@ fn parts(value: &Value, allow_media: bool, allow_empty: bool) -> bool {
                         part["type"].as_str(),
                         Some("image" | "video" | "audio" | "file")
                     )
-                    && (part["source"].is_object()
+                    && (part["blob_hash"].is_string()
+                        || part["source"].is_object()
                         || part["entry_id"].is_string()
                         || part["vfs_path"].is_string()
                         || part["upload_id"].is_string())
@@ -129,15 +130,17 @@ fn validate(kind: &str, p: &Value, receipt: bool) -> Result<()> {
         if parts.len() > 1024 {
             return Err(Error::bad("too many message parts"));
         }
-        if parts.iter().any(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("image" | "audio" | "video" | "file")
-            ) && part.get("blob_hash").is_some()
-                && ["source", "upload_id", "entry_id", "vfs_path"]
-                    .iter()
-                    .all(|key| part.get(*key).is_none())
-        }) {
+        if !receipt
+            && parts.iter().any(|part| {
+                matches!(
+                    part["type"].as_str(),
+                    Some("image" | "audio" | "video" | "file")
+                ) && part.get("blob_hash").is_some()
+                    && ["source", "upload_id", "entry_id", "vfs_path"]
+                        .iter()
+                        .all(|key| part.get(*key).is_none())
+            })
+        {
             return Err(Error::forbidden(
                 "a digest does not grant access to a media source",
             ));

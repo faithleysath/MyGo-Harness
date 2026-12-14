@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 mod attachments;
-pub(super) use attachments::{LIVE_REFS, PENDING_REVISIONS, missing_blob_counts};
+pub(super) use attachments::missing_blob_counts;
 mod index;
 pub(crate) use index::{leaves, summary};
 
@@ -43,7 +43,7 @@ macro_rules! project {
     (@merge) => { None };
     (@merge $policy:ident) => { Some(MergePolicy::$policy) };
 }
-static PROJECTIONS: [Projection; 20] = [
+static PROJECTIONS: [Projection; 19] = [
     project!(
         "workspace",
         "entries",
@@ -56,7 +56,7 @@ static PROJECTIONS: [Projection; 20] = [
         "workspace",
         "entry_revisions",
         "entry.revision",
-        "id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,payload_json,author_principal,created_at",
+        "id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,filename,payload_json,author_principal,created_at",
         "id",
         "1"
     ),
@@ -64,7 +64,7 @@ static PROJECTIONS: [Projection; 20] = [
         "workspace",
         "snapshots",
         "snapshot.create",
-        "id,root_entry_id,root_path_hint,root_kind,branch_id,label,manifest_blob_hash,file_count,created_at",
+        "id,root_entry_id,root_path_hint,root_kind,branch_id,label,manifest_blob_hash,manifest_byte_len,file_blobs,file_count,created_at",
         "id",
         "1",
         Immutable
@@ -157,18 +157,10 @@ static PROJECTIONS: [Projection; 20] = [
         "workspace",
         "input_plans",
         "plan.upsert",
-        "id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,deps_fingerprint,est_input_tokens,state,expires_at,created_at",
+        "id,branch_id,head_message_id,inbox_ids_json,model_id,protocol,renderer_version,segments_blob_hash,segments_byte_len,media_blobs,deps_fingerprint,est_input_tokens,state,expires_at,created_at",
         "id",
         "1",
         Plan
-    ),
-    project!(
-        "workspace",
-        "blob_refs",
-        "blob.ref",
-        "owner_kind,owner_id,slot,blob_hash,byte_len,mime_type,filename,created_at",
-        "owner_kind,owner_id,slot",
-        "scope='workspace' AND owner_kind IN ('snapshot','plan','message_part','inbox_part') AND expires_at IS NULL"
     ),
     project!(
         "catalog",
@@ -383,22 +375,10 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
         match p.table {
             "mcp_servers" => columns.push_str(",shared"),
             "llm_providers" if p.scope == "secrets" => columns.push_str(",key_known"),
-            "blob_refs" => columns.push_str(",scope,expires_at"),
             _ => (),
         }
         install_triggers(conn, id, p.table, p.keys, &columns)?;
         install_owner_guard(conn, id, p)?;
-        if p.table == "blob_refs" {
-            // Media refs can be inserted before their message or inbox row in the same transaction.
-            // When the owner inherits privacy, cover those earlier refs as well.
-            let refs = "FROM blob_refs WHERE owner_id=json_extract(NEW.item_key,'$[1]') AND
-                owner_kind=CASE json_extract(NEW.item_key,'$[0]') WHEN 'messages' THEN 'message_part'
-                    WHEN 'inbox' THEN 'inbox_part' WHEN 'input_plans' THEN 'plan' WHEN 'snapshots' THEN 'snapshot' END";
-            conn.execute_batch(&format!("CREATE TEMP TRIGGER sync_private_media AFTER INSERT ON main.sync_excluded
-                WHEN NEW.scope='workspace' AND json_extract(NEW.item_key,'$[0]') IN ('messages','inbox','input_plans','snapshots') BEGIN
-                INSERT INTO sync_dirty SELECT {id},json_array(owner_kind,owner_id,slot) {refs} ON CONFLICT DO NOTHING;
-                INSERT INTO sync_excluded SELECT 'workspace',json_array('blob_refs',owner_kind,owner_id,slot) {refs} ON CONFLICT DO NOTHING; END"))?;
-        }
         if p.table == "mcp_servers" {
             install_triggers(
                 conn,
@@ -432,9 +412,6 @@ fn install_owner_guard(conn: &Connection, id: usize, p: &Projection) -> Result<(
             "json_array('branches',NEW.branch_id),json_array('messages',NEW.message_id)"
         }
         "turn_settled" => "json_array('messages',NEW.message_id)",
-        "blob_refs" => {
-            "json_array(CASE NEW.owner_kind WHEN 'plan' THEN 'input_plans' WHEN 'message_part' THEN 'messages' WHEN 'inbox_part' THEN 'inbox' WHEN 'snapshot' THEN 'snapshots' END,NEW.owner_id)"
-        }
         "llm_models" => "json_array('llm_providers',NEW.provider_id)",
         _ => return Ok(()),
     };
@@ -450,7 +427,13 @@ fn install_owner_guard(conn: &Connection, id: usize, p: &Projection) -> Result<(
         .collect::<Vec<_>>()
         .join(",");
     for event in ["INSERT", "UPDATE"] {
-        conn.execute_batch(&format!("CREATE TEMP TRIGGER sync_private_{id}_{event} AFTER {event} ON main.{table} WHEN EXISTS(SELECT 1 FROM sync_excluded WHERE scope='{scope}' AND item_key IN ({owners})) BEGIN
+        // Local retirement progress cannot change publication ownership.
+        let action = if event == "UPDATE" && matches!(p.table, "entries" | "branches") {
+            format!("UPDATE OF {}", p.columns)
+        } else {
+            event.into()
+        };
+        conn.execute_batch(&format!("CREATE TEMP TRIGGER sync_private_{id}_{event} AFTER {action} ON main.{table} WHEN EXISTS(SELECT 1 FROM sync_excluded WHERE scope='{scope}' AND item_key IN ({owners})) BEGIN
             INSERT INTO sync_excluded VALUES('{domain}',json_array('{table}',{keys})) ON CONFLICT DO NOTHING;
             INSERT INTO sync_dirty VALUES({id},json_array({keys})) ON CONFLICT DO NOTHING; END",table=p.table,domain=p.scope))?;
     }

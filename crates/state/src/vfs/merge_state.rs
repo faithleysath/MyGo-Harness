@@ -48,21 +48,6 @@ fn common_base(conn: &Connection, entry: EntryId, tips: [RevisionId; 2]) -> Resu
     Ok(*lowest.iter().next().unwrap())
 }
 
-pub struct MergeInput([u8; 32]);
-
-impl MergeInput {
-    pub fn hash(&self) -> [u8; 32] {
-        self.0
-    }
-    pub async fn read(self, db: &Db) -> Result<Bytes> {
-        db.call(move |s| {
-            blobs::read_exact_bounded(&s.conn, &self.0, MAX_INPUT)?
-                .ok_or_else(|| Error::conflict("required merge bytes are unavailable"))
-        })
-        .await
-    }
-}
-
 impl Db {
     pub async fn merge_base(
         &self,
@@ -74,7 +59,7 @@ impl Db {
             return Err(Error::bad("merge parents must be distinct"));
         }
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_workspace_read(&s.conn, &actor)?;
             let entry = stat_by_id(&s.conn, id)?
                 .filter(|e| e.entry_type == "file")
                 .ok_or_else(|| Error::not_found("file not found"))?;
@@ -94,31 +79,31 @@ impl Db {
         .await
     }
 
-    pub async fn check_merge_size(&self, id: EntryId, rev: RevisionId) -> Result<()> {
-        let size: i64 = self
-            .call(move |s| {
-                Ok(s.conn.query_row(
-                    "SELECT byte_len FROM entry_revisions WHERE id=? AND entry_id=?",
-                    (rev, id),
-                    |r| r.get(0),
-                )?)
-            })
+    pub async fn merge_input(&self, id: EntryId, rev: RevisionId, actor: String) -> Result<Bytes> {
+        let source = crate::media::BlobSource::revision(rev);
+        let (reference, present) = self
+            .download_source_info(source.clone(), actor.clone())
             .await?;
-        if size > MAX_INPUT as i64 {
+        if reference.byte_len > MAX_INPUT as i64 {
             return Err(Error::bad("text merge input exceeds 1 MiB"));
         }
-        Ok(())
-    }
-
-    pub async fn merge_input(&self, rev: RevisionId, actor: String) -> Result<MergeInput> {
-        let source = blobs::BlobSource::revision(rev);
-        let proof = self
-            .call(move |s| blobs::resolve_source(&s.conn, &source, &actor))
-            .await?;
-        if proof.byte_len > MAX_INPUT as i64 {
-            return Err(Error::bad("text merge input exceeds 1 MiB"));
+        if !present {
+            self.hydrate(reference.hash).await?;
         }
-        Ok(MergeInput(proof.hash))
+        self.call(move |s| {
+            let current = crate::media::resolve_source(&s.conn, &source, &actor)?;
+            if current != reference
+                || !s
+                    .conn
+                    .prepare_cached("SELECT 1 FROM entry_revisions WHERE id=? AND entry_id=?")?
+                    .exists((rev, id))?
+            {
+                return Err(Error::conflict("merge revision changed"));
+            }
+            blobs::read_exact_bounded(&s.conn, &reference.hash, MAX_INPUT)?
+                .ok_or_else(|| Error::conflict("required merge bytes are unavailable"))
+        })
+        .await
     }
 
     pub async fn commit_merge(

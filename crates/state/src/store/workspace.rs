@@ -119,7 +119,11 @@ impl Watch {
             watch(
                 "branches",
                 action,
-                "1",
+                if action == "UPDATE" {
+                    "OLD.deleted<>NEW.deleted OR (OLD.release_through=NEW.release_through AND OLD.release_skip=NEW.release_skip)"
+                } else {
+                    "1"
+                },
                 &format!("SELECT 'branch' AS kind,{row}.id AS key"),
             )?;
             for table in ["inbox", "runs", "branch_subscriptions"] {
@@ -164,13 +168,12 @@ impl Watch {
                     &format!("SELECT 'branch' AS kind,{row}.branch_origin_id AS key"),
                 )?;
             }
-            watch("blob_refs", action, &format!("{row}.owner_kind='revision'"), &format!(
-                "SELECT 'entry' AS kind,r.entry_id AS key FROM entry_revisions r JOIN entry_heads h ON h.entry_id=r.entry_id AND h.revision_id=r.id WHERE r.id={row}.owner_id
-                 UNION ALL SELECT 'directory',e.parent_id FROM entry_revisions r JOIN entry_heads h ON h.entry_id=r.entry_id AND h.revision_id=r.id JOIN entries e ON e.id=r.entry_id WHERE r.id={row}.owner_id"))?;
-            watch("blob_refs", action, &format!("{row}.owner_kind='snapshot'"), &format!(
-                "SELECT 'snapshot_entry' AS kind,root_entry_id AS key FROM snapshots WHERE id={row}.owner_id
-                 UNION ALL SELECT 'snapshot_path',root_path_hint FROM snapshots WHERE id={row}.owner_id"))?;
         }
+        watch("blobs","UPDATE OF ready","OLD.ready=0 AND NEW.ready=1",
+            "SELECT 'entry' AS kind,r.entry_id AS key FROM entry_revisions r JOIN entry_heads h ON h.entry_id=r.entry_id AND h.revision_id=r.id WHERE r.blob_hash=NEW.content_hash
+             UNION ALL SELECT 'directory',e.parent_id FROM entry_revisions r JOIN entry_heads h ON h.entry_id=r.entry_id AND h.revision_id=r.id JOIN entries e ON e.id=r.entry_id WHERE r.blob_hash=NEW.content_hash
+             UNION ALL SELECT 'snapshot_entry',root_entry_id FROM snapshots WHERE manifest_blob_hash=NEW.content_hash
+             UNION ALL SELECT 'snapshot_path',root_path_hint FROM snapshots WHERE manifest_blob_hash=NEW.content_hash")?;
         tx.commit()?;
         self.0 = true;
         Ok(())

@@ -447,7 +447,7 @@ pub(super) fn media_inputs(conn: &Connection, parts: &[Value]) -> Result<MediaIn
     for p in parts {
         media.capture_part(p, || -> Result<_> {
             let reference = crate::media::resolve_replay_part(conn, p)?;
-            let available = blobs::blob_present(conn, &reference.hash, Some(reference.byte_len))?;
+            blobs::require_ready(conn, &reference.hash, reference.byte_len)?;
             let vfs_path = p
                 .get("vfs_path")
                 .and_then(Value::as_str)
@@ -455,7 +455,6 @@ pub(super) fn media_inputs(conn: &Connection, parts: &[Value]) -> Result<MediaIn
                 .map(str::to_owned);
             Ok(wire::MediaInput {
                 reference,
-                available,
                 vfs_path,
             })
         })?;

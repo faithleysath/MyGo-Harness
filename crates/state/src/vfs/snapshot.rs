@@ -1,13 +1,10 @@
-use mygo_types::{
-    BlobOwnerKind, BlobScope,
-    id::{BranchId, SnapshotId},
-};
+use mygo_types::id::{BranchId, SnapshotId};
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
-use crate::store::Db;
+use crate::store::{Db, retention};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotEntry {
     pub path: String,
     pub entry_id: Option<EntryId>,
@@ -87,11 +84,7 @@ pub(super) fn freeze(
         };
         if record.kind != "dir" {
             let rev = current_revision(&e)?;
-            let (b, payload) = read_revision(conn, e.entry_id.unwrap(), rev)?;
-            if record.kind == "file" && b.is_none() {
-                return Err(Error::conflict("file revision has no source"));
-            }
-            record.payload_json = payload;
+            record.payload_json = revision_payload(conn, e.entry_id.unwrap(), rev)?;
             if !(0..=MAX_VFS_FILE_BYTES as i64).contains(&record.byte_len) {
                 return Err(Error::bad("invalid revision byte length"));
             }
@@ -124,8 +117,29 @@ fn entry_ref(entry: &SnapshotEntry) -> Result<Option<ResolvedBlobRef>> {
         .transpose()
 }
 
-pub fn slot(rev: RevisionId) -> String {
-    format!("entry:{rev}")
+pub(super) fn file_parts(entries: &[SnapshotEntry]) -> Result<Vec<retention::Part>> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            e.content_hash
+                .as_deref()
+                .map(|hex| Ok((blobs::hex_decode_32(hex)?, e.byte_len)))
+        })
+        .collect()
+}
+
+async fn freeze_ready(db: &Db, path: String, actor: String) -> Result<Vec<SnapshotEntry>> {
+    let (entries, parts) = db
+        .call(move |s| {
+            crate::media::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_workspace_write(&s.conn, &actor)?;
+            let entries = freeze(&s.conn, &path, true)?;
+            let parts = file_parts(&entries)?;
+            Ok((entries, parts))
+        })
+        .await?;
+    db.hydrate_missing(parts).await?;
+    Ok(entries)
 }
 
 pub async fn create_as(
@@ -139,15 +153,7 @@ pub async fn create_as(
         return Err(Error::bad("snapshot label exceeds 1024 bytes"));
     }
     let root_path = normalize_path(raw)?;
-    let read_path = root_path.clone();
-    let reader = principal.to_owned();
-    let entries = db
-        .call(move |s| {
-            blobs::require_workspace_read(&s.conn, &reader)?;
-            blobs::require_workspace_write(&s.conn, &reader)?;
-            freeze(&s.conn, &read_path, true)
-        })
-        .await?;
+    let entries = freeze_ready(db, root_path.clone(), principal.to_owned()).await?;
     let (entries, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
         let bytes = serde_json::to_vec(&entries).map_err(|e| Error::internal(e.to_string()))?;
         let files_bytes = entries.iter().map(|e| e.byte_len as usize).sum::<usize>();
@@ -161,31 +167,74 @@ pub async fn create_as(
     let prepared = prepare_file(bytes).await?;
     let label = label.trim().to_owned();
     let principal = principal.to_owned();
-    db.write(move |tx|{
-        blobs::require_workspace_read(tx, &principal)?;
-        blobs::require_workspace_write(tx, &principal)?;
-        if let Some(bid)=branch_id && !tx.prepare_cached("SELECT 1 FROM branches WHERE id=? AND deleted=0")?.exists([bid])? {
-            return Err(Error::not_found("snapshot branch missing"));
-        }
-        let id = SnapshotId::new()?;
-        let now = mygo_base::utc::now_ms();
-        let count = entries.iter().filter(|e| e.kind == "file").count();
-        let hash = blobs::store_prepared(tx.conn, &prepared)?;
-        tx.prepare_cached("INSERT INTO snapshots(id, root_entry_id, root_path_hint, root_kind, branch_id, label, manifest_blob_hash, file_count, created_at) VALUES(?,?,?,?,?,?,?,?,?)")?
-            .execute(params![id, entries[0].entry_id, root_path, entries[0].kind, branch_id, label, hash, count as i64, now])?;
-        let manifest=ResolvedBlobRef {
-            hash, byte_len: prepared.len() as i64, mime_type: "application/json".into(), filename: "manifest.json".into(),
-        };
-        blobs::put_ref(tx,BlobOwnerKind::Snapshot,id.as_str(),"manifest",&manifest,BlobScope::Workspace)?;
-        for e in &entries {
-            if let Some(mut b)=entry_ref(e)? {
-                if e.path.is_empty(){b.filename=base_name(&root_path);}
-                blobs::put_ref(tx,BlobOwnerKind::Snapshot,id.as_str(),&slot(e.revision_id.unwrap()),&b,BlobScope::Workspace)?;
+    db.write(
+        move |tx| {
+            crate::media::require_workspace_read(tx, &principal)?;
+            crate::media::require_workspace_write(tx, &principal)?;
+            if let Some(bid) = branch_id
+                && !tx
+                    .prepare_cached("SELECT 1 FROM branches WHERE id=? AND deleted=0")?
+                    .exists([bid])?
+            {
+                return Err(Error::not_found("snapshot branch missing"));
             }
-        }
-        tx.stage_graph();
-        Ok(VfsSnapshotView{id,root_entry_id:entries[0].entry_id,root_path,root_kind:entries[0].kind.clone(),branch_id,label,file_count:count,created_at:now,entries:Some(entries)})
-    },|s,snap|{s.publish_global("vfs.updated",json!({"path":snap.root_path,"op":"snapshot","snapshot_id":snap.id}));Ok(snap)}).await
+            if freeze(tx, &root_path, true)? != entries {
+                return Err(Error::conflict(
+                    "snapshot source changed during preparation",
+                ));
+            }
+            let files = file_parts(&entries)?;
+            for (hash, len) in &files {
+                blobs::require_ready(tx, hash, *len)?;
+            }
+            let id = SnapshotId::new()?;
+            let now = mygo_base::utc::now_ms();
+            let count = files.len();
+            let hash = blobs::store_prepared(tx, &prepared)?;
+            let packed = retention::pack(&files)?;
+            tx.prepare_cached(
+                "INSERT INTO snapshots(id,root_entry_id,root_path_hint,root_kind,branch_id,label,
+                 manifest_blob_hash,manifest_byte_len,file_blobs,file_count,created_at)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            )?
+            .execute(params![
+                id,
+                entries[0].entry_id,
+                root_path,
+                entries[0].kind,
+                branch_id,
+                label,
+                hash,
+                prepared.len() as i64,
+                packed,
+                count as i64,
+                now,
+            ])?;
+            retention::snapshot(tx, id.as_str())?;
+            tx.stage_graph();
+            Ok(VfsSnapshotView {
+                id,
+                root_entry_id: entries[0].entry_id,
+                root_path,
+                root_kind: entries[0].kind.clone(),
+                branch_id,
+                label,
+                file_count: count,
+                created_at: now,
+                entries: Some(entries),
+            })
+        },
+        |s, snap| {
+            s.publish_global(
+                "vfs.updated",
+                json!({
+                    "path":snap.root_path,"op":"snapshot","snapshot_id":snap.id
+                }),
+            );
+            Ok(snap)
+        },
+    )
+    .await
 }
 
 const COLUMNS: &str = "SELECT id,root_entry_id,root_path_hint,root_kind,branch_id,label,file_count,created_at FROM snapshots";
@@ -284,8 +333,10 @@ fn validate_manifest(
 
 pub struct SnapshotManifest {
     view: VfsSnapshotView,
-    pub hash: [u8; 32],
-    pub present: bool,
+    hash: [u8; 32],
+    len: i64,
+    files: Vec<u8>,
+    present: bool,
 }
 
 impl Db {
@@ -296,7 +347,7 @@ impl Db {
         actor: String,
     ) -> Result<Value> {
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_workspace_read(&s.conn, &actor)?;
             let views = match (entry_id, path) {
                 (Some(_), Some(_)) => return Err(Error::bad("supply entry_id or path")),
                 (Some(id), None) => list_by_entry(&s.conn, id)?,
@@ -314,22 +365,21 @@ impl Db {
     ) -> Result<SnapshotManifest> {
         let reader = principal.to_owned();
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &reader)?;
+            crate::media::require_workspace_read(&s.conn, &reader)?;
             let view = s
                 .conn
                 .prepare_cached(&format!("{COLUMNS} WHERE id=?"))?
                 .query_row([id], summary)?;
-            let hash: [u8; 32] = s
-                .conn
-                .prepare_cached("SELECT manifest_blob_hash FROM snapshots WHERE id=?")?
-                .query_row([id], |r| r.get(0))?;
-            let b = blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), "manifest")?
-                .filter(|b| b.hash == hash && (0..=MAX_METADATA as i64).contains(&b.byte_len))
-                .ok_or_else(|| Error::conflict("missing or invalid snapshot manifest reference"))?;
+            let (hash,len,files) = s.conn.prepare_cached(
+                "SELECT manifest_blob_hash,manifest_byte_len,file_blobs FROM snapshots WHERE id=?",
+            )?.query_row([id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            let present = blobs::blob_present(&s.conn, &hash, Some(len))?;
             Ok(SnapshotManifest {
                 view,
                 hash,
-                present: blobs::blob_present(&s.conn, &hash, Some(b.byte_len))?,
+                len,
+                files,
+                present,
             })
         })
         .await
@@ -338,25 +388,35 @@ impl Db {
 
 impl SnapshotManifest {
     pub async fn load(self, db: &Db, principal: &str) -> Result<VfsSnapshotView> {
-        let Self { view, hash, .. } = self;
-        let id = view.id;
+        let Self {
+            view,
+            hash,
+            len,
+            files,
+            present,
+        } = self;
+        if !present {
+            db.hydrate(hash).await?;
+        }
         let reader = principal.to_owned();
         let bytes = db
             .call(move |s| {
-                blobs::require_workspace_read(&s.conn, &reader)?;
-                let manifest =
-                    blobs::lookup_ref(&s.conn, BlobOwnerKind::Snapshot, id.as_str(), "manifest")?;
-                if !manifest.is_some_and(|r| r.hash == hash) {
-                    return Err(Error::conflict("snapshot manifest source changed"));
-                }
+                crate::media::require_workspace_read(&s.conn, &reader)?;
+                blobs::require_ready(&s.conn, &hash, len)?;
                 blobs::read_exact_bounded(&s.conn, &hash, MAX_METADATA)?
                     .ok_or_else(|| Error::conflict("snapshot manifest unavailable"))
             })
             .await?;
         tokio::task::spawn_blocking(move || {
+            if blake3::hash(&bytes).as_bytes() != &hash {
+                return Err(Error::conflict("corrupt snapshot manifest"));
+            }
             let entries = serde_json::from_slice::<Vec<SnapshotEntry>>(&bytes)
                 .map_err(|_| Error::conflict("invalid snapshot manifest"))?;
             validate_manifest(&view, &entries, bytes.len())?;
+            if retention::pack(&file_parts(&entries)?)? != files {
+                return Err(Error::conflict("snapshot file list mismatch"));
+            }
             Ok(VfsSnapshotView {
                 entries: Some(entries),
                 ..view
@@ -457,7 +517,7 @@ pub(super) fn apply(
                 }
                 if o.content_hash == e.content_hash
                     && o.mime_type == e.mime_type
-                    && read_revision(tx.conn, id, current)?.1 == e.payload_json
+                    && revision_payload(tx.conn, id, current)? == e.payload_json
                 {
                     continue;
                 }
@@ -486,14 +546,15 @@ pub async fn materialize(
     principal: &str,
 ) -> Result<(VfsSnapshotView, usize)> {
     let view = manifest.load(db, principal).await?;
-    let id = view.id;
+    db.hydrate_missing(file_parts(view.entries.as_deref().unwrap())?)
+        .await?;
     let principal = principal.to_owned();
     let dest = dest.map(normalize_path).transpose()?;
     db
         .write(
             move |tx| {
-                blobs::require_workspace_read(tx, &principal)?;
-                blobs::require_workspace_write(tx, &principal)?;
+                crate::media::require_workspace_read(tx, &principal)?;
+                crate::media::require_workspace_write(tx, &principal)?;
                 let path = match dest {
                     Some(p) => p,
                     None => view
@@ -505,26 +566,6 @@ pub async fn materialize(
                         .unwrap_or_else(|| view.root_path.clone()),
                 };
                 let entries = view.entries.as_deref().unwrap();
-                for e in entries {
-                    if let Some(b) = entry_ref(e)? {
-                        let retained = blobs::lookup_ref(
-                            tx.conn,
-                            BlobOwnerKind::Snapshot,
-                            id.as_str(),
-                            &slot(e.revision_id.unwrap()),
-                        )?
-                        .filter(|r| {
-                            r.hash == b.hash
-                                && r.byte_len == b.byte_len
-                                && r.mime_type == b.mime_type
-                        });
-                        if retained.is_none() {
-                            return Err(Error::conflict(
-                                "snapshot file reference missing or mismatched",
-                            ));
-                        }
-                    }
-                }
                 let count = apply(tx, entries, &path, destination, &principal)?;
                 Ok((view, count, path))
             },

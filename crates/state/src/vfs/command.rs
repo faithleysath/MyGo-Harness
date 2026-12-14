@@ -80,7 +80,7 @@ impl FileCommand {
         bytes: &PreparedBlob,
         principal: &str,
     ) -> Result<FileCommit> {
-        blobs::require_workspace_write(tx, principal)?;
+        crate::media::require_workspace_write(tx, principal)?;
         let hash = mygo_base::hex_encode(bytes.hash());
         let fingerprint = self.command_id.as_ref().map(|_| {
             // An accompanying path is only a hint for an ID-bound edit. A rename cannot change its identity.

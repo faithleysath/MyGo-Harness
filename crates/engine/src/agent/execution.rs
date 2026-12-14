@@ -86,16 +86,8 @@ impl Engine {
                 return Ok(None);
             }
             if self.presence.has_null_attachments() {
-                self.capabilities()
-                    .attachments
-                    .ensure_branch_blobs(bid)
-                    .await?;
+                self.db().ensure_branch_blobs(bid).await?;
             }
-            crate::vfs::ensure_skills(
-                self.capabilities(),
-                mygo_state::store::principal::LOCAL_PRINCIPAL,
-            )
-            .await?;
             let direct = mygo_state::plans::Selection::default();
             let mut round = 0;
             loop {

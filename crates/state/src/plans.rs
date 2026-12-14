@@ -21,7 +21,7 @@ use tokio_util::bytes::Bytes;
 
 use mygo_model::input::{MAX_INPUT_BYTES, MAX_MEDIA, MAX_ROWS, Settings, SourceRow};
 use mygo_model::wire::{self, MediaInputs, Wire};
-const MAX_DOCUMENT_BYTES: usize = 40 * 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 40 * 1024 * 1024;
 const VERSION: i64 = 1;
 const TTL: i64 = 15 * 60 * 1000;
 static DOCUMENT_READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -174,6 +174,7 @@ pub struct Frozen {
 }
 
 struct Captured {
+    permit: tokio::sync::SemaphorePermit<'static>,
     baseline: source::Baseline,
     materials: source::Materials,
     rows: Vec<SourceRow>,
@@ -197,10 +198,9 @@ impl Frozen {
     }
 }
 async fn capture_row_media(
-    db: &Db,
     build_rows: impl FnOnce() -> Result<Vec<SourceRow>> + Send + 'static,
-) -> Result<(Vec<SourceRow>, Vec<Value>, MediaInputs)> {
-    let (rows, parts) = blocking(move || {
+) -> Result<(Vec<SourceRow>, Vec<Value>)> {
+    blocking(move || {
         let rows = build_rows()?;
         let mut seen = BTreeSet::new();
         let mut parts = Vec::new();
@@ -225,45 +225,106 @@ async fn capture_row_media(
         }
         Ok((rows, parts))
     })
-    .await?;
-    let (parts, media) = db
-        .call(move |s| {
-            let media = source::media_inputs(&s.conn, &parts)?;
-            Ok((parts, media))
-        })
-        .await?;
-    Ok((rows, parts, media))
+    .await
 }
 
-async fn capture(db: &Db, bid: BranchId) -> Result<Captured> {
-    let (baseline, materials, pending) = db
-        .call(move |s| {
-            let base = source::baseline(&s.conn, &s.skill_cache, bid, &s.ceiling)?;
-            let materials = source::resources(&s.conn, bid, &base)?;
-            let pending = source::pending(&s.conn, bid, &base.base.inbox)?;
-            Ok((base, materials, pending))
+// Keep large captured inputs bounded. On a miss discard the draft and release
+// its slot before any network wait, then capture a fresh, consistent baseline.
+async fn capture(db: &Db, bid: BranchId, compare: bool) -> Result<Captured> {
+    db.ensure_skills(crate::principal::LOCAL_PRINCIPAL).await?;
+    let mut compare = compare;
+    for _ in 0..6 {
+        let permit = COMPILERS
+            .acquire()
+            .await
+            .map_err(|_| Error::internal("plan compiler stopped"))?;
+        let (baseline, materials, pending, missing, previous) = db
+            .call(move |s| {
+                let base = source::baseline(&s.conn, &s.skill_cache, bid, &s.ceiling)?;
+                let materials = source::resources(&s.conn, bid, &base)?;
+                let missing =
+                    crate::media::missing_resources(&s.conn, &materials.witnesses, false)?;
+                let previous = if compare
+                    && s.presence.has_null_attachments()
+                    && let Some(pid) = base.base.previous
+                {
+                    s.conn
+                        .prepare_cached(
+                            "SELECT p.segments_blob_hash FROM input_plans p
+                     JOIN blobs b ON b.content_hash=p.segments_blob_hash
+                     WHERE p.id=? AND p.state='committed' AND b.ready=0",
+                        )?
+                        .query_row([pid], |r| r.get(0))
+                        .optional()?
+                } else {
+                    None
+                };
+                let pending = source::pending(&s.conn, bid, &base.base.inbox)?;
+                Ok((base, materials, pending, missing, previous))
+            })
+            .await?;
+        if !missing.is_empty() || previous.is_some() {
+            drop((baseline, materials, pending, permit));
+            for hash in missing {
+                db.hydrate(hash).await?;
+            }
+            if let Some(hash) = previous {
+                // Prefix comparison is optional and must not delay local work indefinitely.
+                compare = false;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), db.hydrate(hash)).await;
+            }
+            continue;
+        }
+        let history = source::history(db, bid, &baseline.base).await?;
+        let delta = materials.delta.as_ref().map(|d| d.payload.clone());
+        let (rows, parts) = capture_row_media(move || {
+            let mut rows = Arc::try_unwrap(history).unwrap_or_else(|h| (*h).clone());
+            rows.extend(pending);
+            if let Some(payload) = delta {
+                rows.push(SourceRow::resource_delta(payload)?);
+            }
+            Ok(rows)
         })
         .await?;
-    let history = source::history(db, bid, &baseline.base).await?;
-    let delta = materials.delta.as_ref().map(|d| d.payload.clone());
-    let (rows, parts, media) = capture_row_media(db, move || {
-        let mut rows = Arc::try_unwrap(history).unwrap_or_else(|h| (*h).clone());
-        rows.extend(pending);
-        if let Some(payload) = delta {
-            rows.push(SourceRow::resource_delta(payload)?);
-        }
-        Ok(rows)
-    })
-    .await?;
-    let fingerprint = fingerprint(&baseline.base, &materials.witnesses, &media)?;
-    Ok(Captured {
-        baseline,
-        materials,
-        rows,
-        media,
-        parts,
-        fingerprint,
-    })
+        let (parts, media, missing) = db
+            .call(move |s| {
+                let mut missing = BTreeSet::new();
+                if s.presence.has_null_attachments() {
+                    for part in &parts {
+                        let r = crate::media::resolve_replay_part(&s.conn, part)?;
+                        if !blobs::blob_present(&s.conn, &r.hash, Some(r.byte_len))? {
+                            missing.insert(r.hash);
+                        }
+                    }
+                }
+                let media = if missing.is_empty() {
+                    Some(source::media_inputs(&s.conn, &parts)?)
+                } else {
+                    None
+                };
+                Ok((parts, media, missing))
+            })
+            .await?;
+        let Some(media) = media else {
+            drop((rows, parts, materials, baseline, permit));
+            for hash in missing {
+                db.hydrate(hash).await?;
+            }
+            continue;
+        };
+        let fingerprint = fingerprint(&baseline.base, &materials.witnesses, &media)?;
+        return Ok(Captured {
+            permit,
+            baseline,
+            materials,
+            rows,
+            parts,
+            media,
+            fingerprint,
+        });
+    }
+    Err(drift("resource revisions or media"))
 }
 
 // Reconstruct the actual current draft after a rejected transaction. No encoder or hook is
@@ -272,10 +333,7 @@ pub async fn drift_details(db: &Db, bid: BranchId, prior: &str, err: Error) -> E
     if !is_drift(&err) {
         return err;
     }
-    let Ok(_permit) = COMPILERS.acquire().await else {
-        return err;
-    };
-    match capture(db, bid).await {
+    match capture(db, bid, false).await {
         Ok(current) => check(prior, &current.fingerprint).err().unwrap_or(err),
         Err(_) => Error::conflict_details(
             &err.1,
@@ -289,13 +347,14 @@ pub async fn drift_details(db: &Db, bid: BranchId, prior: &str, err: Error) -> E
 }
 async fn compile(db: &Db, bid: BranchId, preview: bool, expected: Option<&str>) -> Result<Frozen> {
     let Captured {
+        permit,
         baseline: base,
         materials,
         rows,
         parts,
         media,
         fingerprint: preview_fp,
-    } = capture(db, bid).await?;
+    } = capture(db, bid, true).await?;
     if let Some(expected) = expected {
         check(expected, &preview_fp)?;
     }
@@ -305,12 +364,12 @@ async fn compile(db: &Db, bid: BranchId, preview: bool, expected: Option<&str>) 
         ..
     } = materials;
     let prev = if let Some(pid) = base.base.previous {
-        Some(storage::load(db, pid).await?.doc)
+        storage::load_local(db, pid).await.ok().map(|old| old.doc)
     } else {
         None
     };
     let id = PlanId::new()?;
-    let doc = blocking(move || {
+    let (doc, _permit) = blocking(move || {
         let wire = wire::compile(
             &base.settings,
             bid,
@@ -324,17 +383,20 @@ async fn compile(db: &Db, bid: BranchId, preview: bool, expected: Option<&str>) 
             Some(old) => wire.common_prefix(&old.wire)?,
             None => 0,
         };
-        Ok(Arc::new(Document {
-            branch_id: bid,
-            base: base.base,
-            settings: base.settings,
-            delta,
-            dependencies: witness,
-            media_sources: parts,
-            fingerprint: preview_fp,
-            local_prefix_bytes: prefix,
-            wire: Arc::new(wire),
-        }))
+        Ok((
+            Arc::new(Document {
+                branch_id: bid,
+                base: base.base,
+                settings: base.settings,
+                delta,
+                dependencies: witness,
+                media_sources: parts,
+                fingerprint: preview_fp,
+                local_prefix_bytes: prefix,
+                wire: Arc::new(wire),
+            }),
+            permit,
+        ))
     })
     .await?;
     let blob = if preview {
@@ -362,15 +424,23 @@ async fn compile(db: &Db, bid: BranchId, preview: bool, expected: Option<&str>) 
 pub async fn prepare(db: &Db, bid: BranchId, selection: &Selection) -> Result<Frozen> {
     if let Some(pid) = selection.plan_id {
         let frozen = storage::load(db, pid).await?;
-        if frozen.state.as_deref() == Some("expired") {
-            return Err(Error::conflict("staged plan expired"));
+        if frozen.doc.branch_id != bid {
+            return Err(Error::not_found("plan not found for this branch"));
         }
+        if frozen.state.as_deref() == Some("staged") && db.presence.has_null_attachments() {
+            db.ensure_skills(crate::principal::LOCAL_PRINCIPAL).await?;
+            let doc = frozen.doc.clone();
+            let missing = db
+                .call(move |s| crate::media::missing_resources(&s.conn, &doc.dependencies, true))
+                .await?;
+            for hash in missing {
+                db.hydrate(hash).await?;
+            }
+        }
+        db.hydrate_missing(storage::media_parts(&frozen.doc.wire)?)
+            .await?;
         return Ok(frozen);
     }
-    let _permit = COMPILERS
-        .acquire()
-        .await
-        .map_err(|_| Error::internal("plan compiler stopped"))?;
     compile(db, bid, false, selection.preview_fingerprint.as_deref()).await
 }
 
@@ -390,15 +460,33 @@ pub use storage::retry;
 pub(crate) use storage::{begin_attempt, expire_staged};
 
 pub async fn require_read(db: &Db, principal: String) -> Result<()> {
-    db.call(move |s| blobs::require_workspace_read(&s.conn, &principal))
+    db.call(move |s| crate::media::require_workspace_read(&s.conn, &principal))
         .await
 }
 
-pub async fn preview(db: &Db, bid: BranchId) -> Result<Vec<u8>> {
-    let _permit = COMPILERS
-        .acquire()
-        .await
-        .map_err(|_| Error::internal("plan compiler stopped"))?;
+// Charge the encoded body through the last HTTP frame, but never reserve
+// response memory for a draft still waiting on another machine.
+static XRAY_RESPONSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+type ResponseSlot = tokio::sync::SemaphorePermit<'static>;
+struct XrayBody {
+    bytes: Vec<u8>,
+    _permit: ResponseSlot,
+}
+impl AsRef<[u8]> for XrayBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+fn xray_slot() -> Result<ResponseSlot> {
+    XRAY_RESPONSES.try_acquire().map_err(|_| {
+        Error::new(
+            ::http::StatusCode::TOO_MANY_REQUESTS,
+            "context X-Ray response capacity exhausted".into(),
+        )
+    })
+}
+
+pub async fn preview(db: &Db, bid: BranchId) -> Result<Bytes> {
     for _ in 0..3 {
         let frozen = match compile(db, bid, true, None).await {
             Err(e) if is_drift(&e) => continue,
@@ -415,12 +503,12 @@ pub async fn preview(db: &Db, bid: BranchId) -> Result<Vec<u8>> {
             Err(e) if is_drift(&e) => continue,
             x => x?,
         };
-        return view(frozen.doc, None, bid, None, None).await;
+        return view(frozen.doc, None, bid, None, None, xray_slot()?).await;
     }
     Err(drift("branch changed during preview"))
 }
 
-pub async fn stage(db: &Db, bid: BranchId, preview_fingerprint: Option<String>) -> Result<Vec<u8>> {
+pub async fn stage(db: &Db, bid: BranchId, preview_fingerprint: Option<String>) -> Result<Bytes> {
     let selection = Selection {
         plan_id: None,
         preview_fingerprint,
@@ -430,6 +518,8 @@ pub async fn stage(db: &Db, bid: BranchId, preview_fingerprint: Option<String>) 
             Err(e) if is_drift(&e) && !selection.reviewed() => continue,
             x => x?,
         };
+        // A capacity error must precede the durable insert.
+        let slot = xray_slot()?;
         let id = frozen.id;
         let doc = frozen.doc.clone();
         let result = db
@@ -446,10 +536,11 @@ pub async fn stage(db: &Db, bid: BranchId, preview_fingerprint: Option<String>) 
         match result {
             Err(e) if is_drift(&e) && !selection.reviewed() => continue,
             Err(e) if is_drift(&e) => {
+                drop(slot);
                 return Err(drift_details(db, bid, &doc.fingerprint, e).await);
             }
             x => {
-                return view(doc, Some((id, "staged".into())), bid, Some(x?), None).await;
+                return view(doc, Some((id, "staged".into())), bid, Some(x?), None, slot).await;
             }
         }
     }
@@ -465,7 +556,7 @@ pub async fn run_plan(db: &Db, rid: RunId) -> Result<PlanId> {
     .await
 }
 
-pub async fn historical(db: &Db, pid: PlanId, rid: Option<RunId>) -> Result<Vec<u8>> {
+pub async fn historical(db: &Db, pid: PlanId, rid: Option<RunId>) -> Result<Bytes> {
     let frozen = storage::load(db, pid).await?;
     let (bid, expires, receipt) = db.call(move |s| {
         let (bid, expires): (BranchId, Option<i64>) = s.conn
@@ -493,6 +584,7 @@ pub async fn historical(db: &Db, pid: PlanId, rid: Option<RunId>) -> Result<Vec<
         bid,
         expires,
         receipt,
+        xray_slot()?,
     )
     .await
 }
@@ -503,7 +595,8 @@ async fn view(
     bid: BranchId,
     expires: Option<i64>,
     receipt: Option<Value>,
-) -> Result<Vec<u8>> {
+    slot: ResponseSlot,
+) -> Result<Bytes> {
     #[derive(Serialize)]
     struct View<'a> {
         plan_id: Option<PlanId>,
@@ -550,6 +643,7 @@ async fn view(
             protocol_breakpoints: breakpoints,
             upstream_receipt: receipt,
         };
-        serde_json::to_vec(&v).map_err(invalid_json)
+        let bytes=serde_json::to_vec(&v).map_err(invalid_json)?;
+        Ok(Bytes::from_owner(XrayBody{bytes,_permit:slot}))
     }).await
 }

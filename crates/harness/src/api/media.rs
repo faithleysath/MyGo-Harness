@@ -7,15 +7,15 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::StreamExt;
-use mygo_types::{BlobOwnerKind, id::RevisionId};
+use mygo_types::id::RevisionId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::api::http::{ApiResult, Json, Query};
 use crate::{Error, Result, daemon::App};
-use mygo_state::blobs::{self, BlobSource};
 use mygo_state::mime_types::any_concrete_mime;
+use mygo_state::{blobs, media::BlobSource};
 use mygo_tools::limits::MAX_ATTACHMENT_BYTES;
 
 use crate::api::principal::MediaPrincipal;
@@ -175,24 +175,12 @@ async fn message_raw(
 }
 
 pub async fn download_source(app: &App, source: &BlobSource, principal: &str) -> Result<Response> {
-    if source.owner_kind == BlobOwnerKind::Revision && source.slot.is_empty() {
-        app.cluster
-            .sync
-            .hydrate_pending_revision(
-                source.owner_id.parse().map_err(Error::bad)?,
-                principal.to_owned(),
-            )
-            .await?;
-    }
     let (r, present) = app
         .db
         .download_source_info(source.clone(), principal.to_owned())
         .await?;
     if !present {
-        app.cluster
-            .sync
-            .ensure_blob_ref(source.owner_kind, &source.owner_id, &source.slot, r.hash)
-            .await?;
+        app.cluster.sync.ensure_blob(r.hash).await?;
     }
     let stream = app
         .db

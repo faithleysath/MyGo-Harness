@@ -702,7 +702,8 @@ export interface ContentBlock {
   text?: string;
   refusal?: string;
   upload_id?: string;
-  source?: { owner_kind: string; owner_id: string; slot: string };
+  blob_hash?: string;
+  byte_len?: number;
   filename?: string;
   mime_type?: string;
   [k: string]: unknown;

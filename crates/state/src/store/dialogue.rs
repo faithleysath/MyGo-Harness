@@ -51,7 +51,7 @@ fn render_references(
     let mut authorized = false;
     let mut authorize = || -> Result<()> {
         if !authorized {
-            crate::blobs::require_workspace_read(conn, principal)?;
+            crate::media::require_workspace_read(conn, principal)?;
             authorized = true;
         }
         Ok(())
@@ -149,6 +149,24 @@ struct UserInput {
 }
 
 impl UserInput {
+    async fn ready(self, db: &Db) -> Result<Self> {
+        if !db.presence.has_null_attachments() {
+            return Ok(self);
+        }
+        let actor = self.principal.clone();
+        let bid = self.bid;
+        let key = self.key.clone();
+        let digest = self.digest.clone();
+        db.prepare_content(
+            self.content.clone(),
+            self.entry_ids.clone(),
+            actor,
+            Some((bid, key, digest)),
+        )
+        .await?;
+        Ok(self)
+    }
+
     fn insert(
         mut self,
         tx: &mut DbTx<'_>,
@@ -212,6 +230,51 @@ pub struct TurnReceipt {
 }
 
 impl Db {
+    // Only run the extra read while the store has placeholders. The final
+    // write resolves the client handles again, including any changed path.
+    async fn prepare_content(
+        &self,
+        content: Value,
+        ids: Vec<EntryId>,
+        actor: String,
+        op: Option<(BranchId, Option<String>, Option<String>)>,
+    ) -> Result<()> {
+        for _ in 0..3 {
+            let mut parts = content.clone();
+            let entries = ids.clone();
+            let principal = actor.clone();
+            let operation = op.clone();
+            let missing = self
+                .call(move |s| {
+                    if let Some((bid, key, digest)) = operation
+                        && existing_input(&s.conn, bid, key.as_deref(), digest.as_deref())?
+                            .is_some()
+                    {
+                        return Ok(std::collections::BTreeSet::new());
+                    }
+                    let observations = render_references(&s.conn, &mut parts, entries, &principal)?;
+                    let mut missing =
+                        crate::media::missing_resources(&s.conn, &observations, false)?;
+                    if let Some(parts) = parts.as_array() {
+                        for (hash, len) in crate::media::input_parts(&s.conn, parts, &principal)? {
+                            if !crate::blobs::blob_present(&s.conn, &hash, Some(len))? {
+                                missing.insert(hash);
+                            }
+                        }
+                    }
+                    Ok(missing)
+                })
+                .await?;
+            if missing.is_empty() {
+                return Ok(());
+            }
+            for hash in missing {
+                self.hydrate(hash).await?;
+            }
+        }
+        Err(Error::conflict("input sources changed while fetching"))
+    }
+
     pub async fn append_message(
         &self,
         bid: BranchId,
@@ -219,6 +282,24 @@ impl Db {
         input: AppendInput,
         author: String,
     ) -> Result<MessageId> {
+        if self.presence.has_null_attachments() {
+            if input.kind == "user" {
+                self.prepare_content(
+                    input.payload["content"].clone(),
+                    input.entry_ids.clone(),
+                    author.clone(),
+                    None,
+                )
+                .await?;
+            } else {
+                let parts = crate::media::stored_parts(&input.kind, &input.payload)?.to_vec();
+                let actor = author.clone();
+                let refs = self
+                    .call(move |s| crate::media::input_parts(&s.conn, &parts, &actor))
+                    .await?;
+                self.hydrate_missing(refs).await?;
+            }
+        }
         self.write(
             move |tx| {
                 let AppendInput {
@@ -283,7 +364,9 @@ impl Db {
             key,
             digest,
             principal,
-        };
+        }
+        .ready(self)
+        .await?;
         self.write(
             move |tx| {
                 branch(tx, bid)?;
@@ -351,7 +434,9 @@ impl Db {
             key,
             digest,
             principal,
-        };
+        }
+        .ready(self)
+        .await?;
         let target = req.node;
         self.write(
             move |tx| {
@@ -424,8 +509,81 @@ impl Db {
         principal: String,
         wake: Option<super::WakeDispatch>,
     ) -> Result<(bool, InboxId)> {
+        let mut input = input;
+        let key = input.idempotency_key.take();
+        let payload = super::inbox::event_payload(input)?;
+        let check = move |conn: &Connection, actor: &str, payload: &Value| -> Result<()> {
+            crate::media::require_workspace_write(conn, actor)?;
+            if payload["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    mygo_model::input::media_kind(p).is_some()
+                        && p.get("upload_id").is_none()
+                        && p.pointer("/source/owner_kind").and_then(Value::as_str)
+                            != Some("temp_upload")
+                })
+            }) {
+                crate::media::require_workspace_read(conn, actor)?;
+            }
+            branch(conn, bid)?;
+            Ok(())
+        };
+        let mut failed = None;
+        let payload = if self.presence.has_null_attachments() && payload["content"].is_array() {
+            let actor = principal.clone();
+            let token = key.clone();
+            let (payload, refs) = self
+                .call(move |s| {
+                    check(&s.conn, &actor, &payload)?;
+                    let refs = if super::inbox::event_receipt(
+                        &s.conn,
+                        bid,
+                        &payload,
+                        token.as_deref(),
+                        &actor,
+                    )?
+                    .is_none()
+                    {
+                        crate::media::input_parts(
+                            &s.conn,
+                            payload["content"].as_array().unwrap(),
+                            &actor,
+                        )?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((payload, refs))
+                })
+                .await?;
+            failed = self.hydrate_missing(refs).await.err();
+            payload
+        } else {
+            payload
+        };
         self.write(
-            move |tx| super::insert_external_event_as(tx, bid, input, &principal),
+            move |tx| {
+                check(tx, &principal, &payload)?;
+                // A concurrent request can win while the fetch is in flight.
+                if let Some(error) = failed {
+                    return super::inbox::event_receipt(
+                        tx,
+                        bid,
+                        &payload,
+                        key.as_deref(),
+                        &principal,
+                    )?
+                    .map(Enqueued::Existing)
+                    .ok_or(error);
+                }
+                super::enqueue_input_as(
+                    tx,
+                    bid,
+                    "external_event",
+                    &payload,
+                    &[],
+                    key.as_deref(),
+                    &principal,
+                )
+            },
             move |s, saved| {
                 let id = match saved {
                     Enqueued::Created(id) => id,

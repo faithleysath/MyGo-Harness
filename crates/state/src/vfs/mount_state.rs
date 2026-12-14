@@ -34,15 +34,31 @@ impl BaselineEntry {
             .hash
             .ok_or_else(|| Error::bad("mount entry is a directory"))?;
         let n = self.len.saturating_sub(offset).min(SLICE);
-        db.call(move |s| blobs::read_slice(&s.conn, &hash, offset, n))
-            .await
+        let rev = self
+            .revision
+            .ok_or_else(|| Error::bad("mount entry has no revision"))?;
+        db.call(move |s| {
+            let reference = crate::media::resolve_source(
+                &s.conn,
+                &crate::media::BlobSource::revision(rev),
+                crate::principal::LOCAL_PRINCIPAL,
+            )?;
+            if reference.hash != hash {
+                return Err(Error::conflict("mount revision changed"));
+            }
+            blobs::read_slice(&s.conn, &hash, offset, n)
+        })
+        .await
     }
 }
 
 impl Db {
     pub async fn mount_baseline(&self, path: String) -> Result<MountBaseline> {
-        self.call(move |s| collect_tree_for_export(&s.conn, &path))
-            .await
+        self.call(move |s| {
+            crate::media::require_workspace_read(&s.conn, crate::principal::LOCAL_PRINCIPAL)?;
+            collect_tree_for_export(&s.conn, &path)
+        })
+        .await
     }
 
     pub async fn publish_mount_sync(
@@ -189,7 +205,7 @@ impl MountWriteback {
     pub fn new(baseline: MountBaseline) -> Result<Self> {
         Ok(Self {
             baseline,
-            stage: format!("mount:{}", EntryId::new()?),
+            stage: EntryId::new()?.to_string(),
             changed: BTreeMap::new(),
         })
     }
@@ -213,19 +229,9 @@ impl MountWriteback {
         let (rel, reference) = db
             .write(
                 move |tx| {
-                    blobs::store_prepared(tx.conn, &b)?;
+                    blobs::store_prepared(tx, &b)?;
                     let expires = mygo_base::utc::now_ms() + 86_400_000;
-                    blobs::insert_ref(
-                        tx,
-                        BlobOwnerKind::InFlight,
-                        &owner,
-                        &rel,
-                        &source,
-                        BlobScope::Local,
-                        Some(expires),
-                        &owner,
-                        None,
-                    )?;
+                    blobs::stage(tx, "in_flight", &owner, &rel, &source, &owner, expires)?;
                     Ok((rel, source))
                 },
                 |_, v| Ok(v),
@@ -249,11 +255,12 @@ impl MountWriteback {
         } = self;
         db.write(
             move |tx| {
+                crate::media::require_workspace_write(tx, &author)?;
+                let expected = changed.len();
                 let report = apply_scan(tx, path, baseline, scan, changed, &author)?;
-                tx.prepare_cached(
-                    "DELETE FROM blob_refs WHERE owner_kind='in_flight' AND owner_id=?",
-                )?
-                .execute([stage])?;
+                if blobs::unstage(tx, "in_flight", &stage, &stage)? != expected {
+                    return Err(Error::conflict("mount writeback staging expired"));
+                }
                 Ok(report)
             },
             |_, r| Ok(r),

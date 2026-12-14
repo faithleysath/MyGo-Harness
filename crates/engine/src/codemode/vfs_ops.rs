@@ -209,7 +209,7 @@ async fn dispatch(
             let moving = op == "vfs.move";
             let count = services
                 .db
-                .transfer_task_path(from, to, moving)
+                .transfer_task_path(from, to, moving, host.cap.cancel.clone())
                 .await
                 .map_err(api_error)?;
             Ok(Reply::value(json!({"count":count})))

@@ -437,14 +437,12 @@ impl Messages {
                     }
                     let input = inputs.resolve(part).map_err(|e| at_part(i, e))?;
                     let kind = part["type"].as_str().unwrap_or("");
-                    if !input.available
-                        || !can_send_inline_media(
-                            self.protocol,
-                            modalities,
-                            kind,
-                            &input.reference.mime_type,
-                        )
-                    {
+                    if !can_send_inline_media(
+                        self.protocol,
+                        modalities,
+                        kind,
+                        &input.reference.mime_type,
+                    ) {
                         continue;
                     }
                     if !opened {
@@ -478,14 +476,12 @@ impl Messages {
                 } else {
                     let pkind = part["type"].as_str().unwrap_or("");
                     let input = inputs.resolve(part).map_err(|e| at_part(i, e))?;
-                    if input.available
-                        && can_send_inline_media(
-                            self.protocol,
-                            modalities,
-                            pkind,
-                            &input.reference.mime_type,
-                        )
-                    {
+                    if can_send_inline_media(
+                        self.protocol,
+                        modalities,
+                        pkind,
+                        &input.reference.mime_type,
+                    ) {
                         has_inline_media = true;
                         page.fragment("[Media in the following message for this tool call.]")?;
                     } else {

@@ -1,10 +1,6 @@
-use crate::{
-    Error, Result,
-    blobs::{self, BlobSource},
-    store::Db,
-};
+use crate::{Error, Result, blobs, media::BlobSource, store::Db};
 use bytes::Bytes;
-use mygo_model::wire::{MediaRef, Wire};
+use mygo_model::wire::Wire;
 use mygo_types::{BlobOwnerKind, ResolvedBlobRef, id::PlanId};
 use rusqlite::Connection;
 use std::sync::Arc;
@@ -23,7 +19,7 @@ impl Db {
         actor: String,
     ) -> Result<(ResolvedBlobRef, bool)> {
         self.call(move |s| {
-            let r = blobs::resolve_source(&s.conn, &handle, &actor)?;
+            let r = crate::media::resolve_source(&s.conn, &handle, &actor)?;
             let present = blobs::blob_present(&s.conn, &r.hash, Some(r.byte_len))?;
             Ok((r, present))
         })
@@ -38,7 +34,7 @@ impl Db {
         expected: ResolvedBlobRef,
     ) -> Result<MediaBlob> {
         self.call(move |s| {
-            let current = blobs::resolve_source(&s.conn, &handle, &actor)?;
+            let current = crate::media::resolve_source(&s.conn, &handle, &actor)?;
             if current != expected {
                 return Err(Error::conflict("media source changed during fetch"));
             }
@@ -54,20 +50,23 @@ impl Db {
         wire: Arc<Wire>,
     ) -> Result<MediaBlob> {
         self.call(move |s| {
-            let r = blobs::lookup_ref(
-                &s.conn,
-                BlobOwnerKind::Plan,
-                pid.as_str(),
-                &format!("media:{idx}"),
-            )?
-            .ok_or_else(|| Error::conflict("frozen plan media root missing"))?;
+            if !s
+                .conn
+                .prepare_cached("SELECT 1 FROM input_plans WHERE id=? AND state='committed'")?
+                .exists([pid])?
+            {
+                return Err(Error::conflict("committed plan unavailable"));
+            }
             let expected = wire
                 .media
                 .get(idx)
-                .ok_or_else(|| Error::conflict("frozen plan media root missing"))?;
-            if MediaRef::from(&r) != *expected {
-                return Err(Error::conflict("frozen plan media root changed"));
-            }
+                .ok_or_else(|| Error::conflict("invalid frozen media index"))?;
+            let r = ResolvedBlobRef {
+                hash: blobs::hex_decode_32(&expected.blob_hash)?,
+                byte_len: expected.byte_len,
+                mime_type: expected.mime_type.clone(),
+                filename: expected.filename.clone(),
+            };
             MediaBlob::from_resolved(&s.conn, r, None)
         })
         .await
@@ -101,8 +100,13 @@ impl MediaBlob {
         let len = self.reference.byte_len;
         let handle = self.source.clone();
         db.call(move |s| {
-            if let Some(handle) = handle {
-                let r = blobs::resolve_source(&s.conn, &handle.0, &handle.1)?;
+            if let Some(handle) = handle.as_ref()
+                && handle.0.owner_kind == BlobOwnerKind::MessagePart
+            {
+                // The message was resolved at open and is immutable, even after branch retirement.
+                super::require_workspace_read(&s.conn, &handle.1)?;
+            } else if let Some(handle) = handle {
+                let r = crate::media::resolve_source(&s.conn, &handle.0, &handle.1)?;
                 if r.hash != hash || r.byte_len != len {
                     return Err(Error::conflict("media source changed"));
                 }

@@ -42,13 +42,11 @@ export function SavePart({ path, filename }: { path: string; filename: string })
   </span>;
 }
 
-export function MessagePart({ block, onPreview }: { block: ContentBlock; onPreview?: ImagePreview }) {
+export function MessagePart({ block, itemId, index, onPreview }: { block: ContentBlock; itemId?: string; index: number; onPreview?: ImagePreview }) {
   const { locale, t } = useI18n();
   const zh = locale === "zh";
-  const src = block.source;
-  const mid = src?.owner_kind === "message_part" ? src.owner_id : "";
-  const index = src && /^(0|[1-9]\d*)$/.test(src.slot) ? Number(src.slot) : -1;
-  const upload = block.upload_id || (src?.owner_kind === "temp_upload" ? src.owner_id : "");
+  const mid = itemId?.startsWith("msg_") ? itemId : "";
+  const upload = block.upload_id || "";
   const path = mid && Number.isSafeInteger(index) && index >= 0 ? `/messages/${encodeURIComponent(mid)}/parts/${index}`
     : upload ? `/uploads/${encodeURIComponent(upload)}` : "";
   const [media, setMedia] = useState<{ path: string; url: string; mimeType: string } | null>(null);
@@ -71,7 +69,7 @@ export function MessagePart({ block, onPreview }: { block: ContentBlock; onPrevi
     return () => { alive = false; release?.(); };
   }, [path, block.type, retry]);
   if (!path) return <div class="md-embed-card"><Icon n="paperclip" s={14} />
-    {title} · {src?.owner_kind === "inbox_part" ? (zh ? "投递后可下载" : "Available after delivery") : (zh ? "来源不可用" : "Source unavailable")}</div>;
+    {title} · {itemId && !mid ? (zh ? "投递后可下载" : "Available after delivery") : (zh ? "来源不可用" : "Source unavailable")}</div>;
   const ready = media?.path === path ? media : null;
   return <div class="blocks">
     {ready && block.type === "image" && ["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif", "image/bmp"].includes(ready.mimeType) &&

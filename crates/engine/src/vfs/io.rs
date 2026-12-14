@@ -4,22 +4,11 @@ use mygo_state::vfs::{
     VfsEntryInfo, current_revision,
     snapshot::{self, Destination, VfsSnapshotView},
 };
-use mygo_types::{
-    BlobOwnerKind,
-    id::{BranchId, SnapshotId},
-};
+use mygo_types::id::{BranchId, SnapshotId};
 
 pub async fn hydrate(services: &Capabilities, entry: &VfsEntryInfo, hash: [u8; 32]) -> Result<()> {
     if !entry.local_present {
-        services
-            .attachments
-            .ensure_blob_ref(
-                BlobOwnerKind::Revision,
-                current_revision(entry)?.as_str(),
-                "",
-                hash,
-            )
-            .await?;
+        services.db.hydrate(hash).await?;
     }
     Ok(())
 }
@@ -66,19 +55,7 @@ pub(super) async fn ensure_manifest(
     id: SnapshotId,
     principal: &str,
 ) -> Result<snapshot::SnapshotManifest> {
-    let manifest = services.db.snapshot_manifest(id, principal).await?;
-    if !manifest.present {
-        services
-            .attachments
-            .ensure_blob_ref(
-                BlobOwnerKind::Snapshot,
-                id.as_str(),
-                "manifest",
-                manifest.hash,
-            )
-            .await?;
-    }
-    Ok(manifest)
+    services.db.snapshot_manifest(id, principal).await
 }
 
 pub async fn get_snapshot(

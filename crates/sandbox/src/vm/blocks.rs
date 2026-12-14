@@ -207,7 +207,6 @@ fn try_parse_block<'js, B: OutputBlob>(
                         owner_id.parse::<MessageId>().is_ok()
                             && slot.parse::<usize>().is_ok_and(|n| n.to_string() == slot)
                     }
-                    _ => false,
                 };
                 if !valid {
                     return reject("invalid blob source handle");

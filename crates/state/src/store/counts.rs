@@ -35,10 +35,9 @@ fn logical_counts(s: &mut Store) -> Result<LogicalCounts> {
                 (SELECT count(*) FROM inbox),
                 (SELECT count(*) FROM input_plans),
                 (SELECT count(*) FROM runs),
-                (SELECT count(*) FROM blobs),
-                (SELECT coalesce(sum(byte_len),0) FROM blobs),
-                (SELECT count(*) FROM (SELECT DISTINCT r.blob_hash FROM blob_refs r
-                    WHERE NOT EXISTS (SELECT 1 FROM blobs b WHERE b.content_hash=r.blob_hash))),
+                (SELECT count(*) FROM blobs WHERE ready=1),
+                (SELECT coalesce(sum(byte_len),0) FROM blobs WHERE ready=1),
+                (SELECT count(*) FROM blobs WHERE ready=0 AND ref_count>0),
                 count(*), coalesce(sum(enabled=1),0)
          FROM mcp_servers WHERE deleted=0",
         )?

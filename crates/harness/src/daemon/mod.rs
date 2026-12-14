@@ -448,7 +448,6 @@ async fn start_daemon_components(
             native,
             mcp.clone(),
             cluster.clone(),
-            cluster.sync.clone(),
             internal,
         );
         let engine = mygo_engine::Engine::new(

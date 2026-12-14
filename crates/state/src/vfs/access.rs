@@ -19,8 +19,11 @@ pub struct ListQuery {
 
 pub enum PreviewSource {
     Revision(RevisionId),
-    Snapshot(SnapshotId, RevisionId),
+    Snapshot(SnapshotFile),
 }
+
+// Only produced from a validated immutable manifest.
+pub struct SnapshotFile(ResolvedBlobRef);
 
 impl Db {
     pub async fn resolve_host_file_peer(
@@ -89,7 +92,7 @@ impl Db {
     pub async fn vfs_index(&self, q: ListQuery, actor: String) -> Result<Value> {
         self.call(move |s| {
             let conn = &s.conn;
-            blobs::require_workspace_read(conn, &actor)?;
+            crate::media::require_workspace_read(conn, &actor)?;
             if q.directory_index {
                 if q.directory_id.is_some() || q.path.is_some() || q.recursive || q.glob.is_some() {
                     return Err(Error::bad("directory_index cannot be combined with a directory, path, recursive listing or glob"));
@@ -124,7 +127,7 @@ impl Db {
 
     pub async fn vfs_entry(&self, id: EntryId, actor: String) -> Result<Value> {
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_workspace_read(&s.conn, &actor)?;
             let entry =
                 stat_by_id(&s.conn, id)?.ok_or_else(|| Error::not_found("entry not found"))?;
             let mut view = json!(entry);
@@ -141,7 +144,7 @@ impl Db {
         reader: String,
     ) -> Result<RevisionId> {
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &reader)?;
+            crate::media::require_workspace_read(&s.conn, &reader)?;
             if let Some(rev) = rev {
                 let ok = s.conn.prepare_cached("SELECT 1 FROM entries e JOIN entry_revisions r ON r.entry_id=e.id WHERE e.id=? AND r.id=? AND e.kind='file' AND e.deleted=0")?.exists(params![id, rev])?;
                 if !ok {
@@ -167,7 +170,7 @@ impl Db {
         let actor = principal.to_owned();
         let e = self
             .call(move |s| {
-                blobs::require_workspace_read(&s.conn, &actor)?;
+                crate::media::require_workspace_read(&s.conn, &actor)?;
                 stat(&s.conn, &path)?.ok_or_else(|| Error::not_found("VFS file not found"))
             })
             .await?;
@@ -189,9 +192,10 @@ impl Db {
         hash: [u8; 32],
         max_bytes: usize,
     ) -> Result<Bytes> {
-        let source = blobs::BlobSource::revision(rev);
+        let source = crate::media::BlobSource::revision(rev);
         self.call(move |s| {
-            let bound = blobs::resolve_source(&s.conn, &source, crate::principal::LOCAL_PRINCIPAL)?;
+            let bound =
+                crate::media::resolve_source(&s.conn, &source, crate::principal::LOCAL_PRINCIPAL)?;
             if bound.hash != hash {
                 return Err(Error::conflict("file reference changed"));
             }
@@ -201,27 +205,36 @@ impl Db {
         .await
     }
 
-    pub async fn snapshot_file_present(
+    pub async fn snapshot_file(
         &self,
         id: SnapshotId,
-        revision: RevisionId,
-        hash: [u8; 32],
-        len: i64,
-        reader: String,
-    ) -> Result<bool> {
-        self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &reader)?;
-            blobs::lookup_ref(
-                &s.conn,
-                BlobOwnerKind::Snapshot,
-                id.as_str(),
-                &snapshot::slot(revision),
-            )?
-            .filter(|b| b.hash == hash && b.byte_len == len)
-            .ok_or_else(|| Error::conflict("snapshot file reference missing"))?;
-            blobs::blob_present(&s.conn, &hash, Some(len))
-        })
-        .await
+        path: &str,
+        reader: &str,
+    ) -> Result<(snapshot::SnapshotEntry, PreviewSource, [u8; 32])> {
+        let view = self
+            .snapshot_manifest(id, reader)
+            .await?
+            .load(self, reader)
+            .await?;
+        let entry = view
+            .entries
+            .unwrap()
+            .into_iter()
+            .find(|e| e.path == path && e.kind == "file")
+            .ok_or_else(|| Error::not_found("snapshot file missing"))?;
+        let hash = blobs::hex_decode_32(entry.content_hash.as_deref().unwrap())?;
+        self.hydrate_missing(vec![(hash, entry.byte_len)]).await?;
+        let reference = ResolvedBlobRef {
+            hash,
+            byte_len: entry.byte_len,
+            mime_type: entry.mime_type.clone(),
+            filename: base_name(path),
+        };
+        Ok((
+            entry,
+            PreviewSource::Snapshot(SnapshotFile(reference)),
+            hash,
+        ))
     }
 
     pub async fn preview_file(
@@ -232,18 +245,14 @@ impl Db {
         limit: usize,
     ) -> Result<(Bytes, bool)> {
         self.call(move |s| {
-            blobs::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_workspace_read(&s.conn, &actor)?;
             let reference = match source {
-                PreviewSource::Revision(rev) => {
-                    blobs::resolve_source(&s.conn, &blobs::BlobSource::revision(rev), &actor)?
-                }
-                PreviewSource::Snapshot(id, revision) => blobs::lookup_ref(
+                PreviewSource::Revision(rev) => crate::media::resolve_source(
                     &s.conn,
-                    BlobOwnerKind::Snapshot,
-                    id.as_str(),
-                    &snapshot::slot(revision),
-                )?
-                .ok_or_else(|| Error::conflict("snapshot file reference missing"))?,
+                    &crate::media::BlobSource::revision(rev),
+                    &actor,
+                )?,
+                PreviewSource::Snapshot(SnapshotFile(reference)) => reference,
             };
             if reference.hash != hash {
                 return Err(Error::conflict("preview source changed"));

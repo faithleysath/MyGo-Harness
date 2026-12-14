@@ -4,7 +4,7 @@ use crate::cluster::sync::{
     metadata,
 };
 use crate::{
-    Error, Result, blobs,
+    Error, Result,
     cluster::{ledger::McpChange, records},
     store::{Db, DbTx},
 };
@@ -154,7 +154,8 @@ pub struct Revision {
     id: RevisionId,
     entry_id: EntryId,
     parent_ids_json: String,
-    pub blob_hash: Option<String>,
+    pub blob_hash: String,
+    filename: String,
     byte_len: i64,
     mime_type: String,
     payload_json: String,
@@ -182,25 +183,23 @@ impl Revision {
 }
 pub enum Change {
     Metadata(metadata::RowChange),
-    Reference(metadata::Reference, blobs::PreparedBlob),
     Config(Box<config_records::ConfigRecord>),
     Branch(dialogue::BranchRecord),
     Head(dialogue::HeadChange, bool),
-    Message(dialogue::MessageRecord, String),
+    Message(dialogue::VerifiedMessage),
     Inbox(dialogue::InboxRecord),
     Settled(mygo_types::id::MessageId),
     Entry(Entry),
-    Revision(Revision, Option<[u8; 32]>),
+    Revision(Revision, [u8; 32]),
 }
 impl Change {
     fn apply(self, tx: &mut DbTx<'_>, writer: &str, ceiling: &LocalCapCeiling) -> Result<bool> {
         match self {
             Self::Metadata(r) => return r.apply(tx, writer, ceiling),
-            Self::Reference(r, b) => return r.apply(tx, b),
             Self::Config(c) => return c.apply(tx),
             Self::Branch(b) => return b.apply(tx),
             Self::Head(h, removed) => return h.apply(tx, removed),
-            Self::Message(m, raw) => return m.apply(tx, raw, ceiling),
+            Self::Message(m) => return m.apply(tx, ceiling),
             Self::Inbox(i) => return i.apply(tx, writer, ceiling),
             Self::Settled(id) => {
                 if !dialogue::requires_message(tx, id)? {
@@ -223,22 +222,26 @@ impl Change {
                 }
                 // Directory placement already projects missing parents and cycles. Requiring
                 // the current parent here would deadlock two concurrently moved directories.
-                let kind: Option<String> = tx
-                    .prepare_cached("SELECT kind FROM entries WHERE id=?")?
-                    .query_row([e.id], |r| r.get(0))
+                let kind: Option<(String, bool)> = tx
+                    .prepare_cached("SELECT kind,deleted FROM entries WHERE id=?")?
+                    .query_row([e.id], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()?;
-                if kind.is_some_and(|k| k != e.kind) {
+                if kind.as_ref().is_some_and(|(k, _)| *k != e.kind) {
                     return Err(Error::conflict("entry identity changed kind"));
+                }
+                if e.deleted == 1 && e.kind == "file" && matches!(kind, Some((_, false))) {
+                    tx.prepare_cached("UPDATE entries SET release_through=coalesce((SELECT max(local_seq) FROM entry_revisions),0) WHERE id=?")?.execute([e.id])?;
+                    tx.staged.retired = true;
                 }
                 tx.execute("INSERT INTO entries(id,kind,parent_id,name,place_ts,mime_type,meta_json,meta_ts,created_at,updated_at,deleted,deleted_ts) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(id) DO UPDATE SET parent_id=CASE WHEN excluded.place_ts>place_ts THEN excluded.parent_id ELSE parent_id END,name=CASE WHEN excluded.place_ts>place_ts THEN excluded.name ELSE name END,place_ts=max(place_ts,excluded.place_ts),mime_type=CASE WHEN excluded.meta_ts>meta_ts THEN excluded.mime_type ELSE mime_type END,meta_json=CASE WHEN excluded.meta_ts>meta_ts THEN excluded.meta_json ELSE meta_json END,meta_ts=max(meta_ts,excluded.meta_ts),updated_at=max(updated_at,excluded.updated_at),deleted=max(deleted,excluded.deleted),deleted_ts=max(deleted_ts,excluded.deleted_ts)",params![e.id,e.kind,e.parent_id,e.name,e.place_ts,e.mime_type,e.meta_json,e.meta_ts,e.created_at,e.updated_at,e.deleted,e.deleted_ts])?;
             }
             Self::Revision(r, hash) => {
                 let parents = r.parents()?;
-                let entry: Option<(String, String)> = tx
-                    .prepare_cached("SELECT kind,name FROM entries WHERE id=?")?
-                    .query_row([r.entry_id], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .optional()?;
-                let Some((kind, name)) = entry else {
+                let Some(kind) = tx
+                    .prepare_cached("SELECT kind FROM entries WHERE id=?")?
+                    .query_row([r.entry_id], |row| row.get::<_, String>(0))
+                    .optional()?
+                else {
                     return Ok(false);
                 };
                 let mut parent_exists =
@@ -249,14 +252,14 @@ impl Change {
                     }
                 }
                 drop(parent_exists);
-                if (kind == "file") != hash.is_some() || kind == "dir" {
+                if kind != "file" {
                     return Err(Error::bad("revision kind differs from entry"));
                 }
                 if tx
                     .prepare_cached("SELECT 1 FROM entry_revisions WHERE id=?")?
                     .exists([r.id])?
                 {
-                    let same=tx.prepare_cached("SELECT 1 FROM entry_revisions WHERE id=? AND entry_id=? AND parent_ids_json=? AND blob_hash IS ? AND byte_len=? AND mime_type=? AND payload_json=? AND author_principal=? AND created_at=?")?.exists(params![r.id,r.entry_id,r.parent_ids_json,hash,r.byte_len,r.mime_type,r.payload_json,r.author_principal,r.created_at])?;
+                    let same=tx.prepare_cached("SELECT 1 FROM entry_revisions WHERE id=? AND entry_id=? AND parent_ids_json=? AND blob_hash IS ? AND byte_len=? AND mime_type=? AND filename=? AND payload_json=? AND author_principal=? AND created_at=?")?.exists(params![r.id,r.entry_id,r.parent_ids_json,hash,r.byte_len,r.mime_type,r.filename,r.payload_json,r.author_principal,r.created_at])?;
                     if same {
                         return Ok(true);
                     }
@@ -266,7 +269,8 @@ impl Change {
                     id: r.id,
                     entry: r.entry_id,
                     parents: &parents,
-                    hash: hash.as_ref(),
+                    hash: &hash,
+                    filename: &r.filename,
                     byte_len: r.byte_len,
                     mime: &r.mime_type,
                     payload: &r.payload_json,
@@ -274,10 +278,6 @@ impl Change {
                     created_at: r.created_at,
                 }
                 .append(tx)?;
-                if let Some(hash) = hash {
-                    tx.execute("INSERT INTO pending_revision_bytes(revision_id,source_node_id,blob_hash,byte_len,mime_type,filename) VALUES(?,?,?,?,?,?)",params![r.id,writer,hash,r.byte_len,r.mime_type,name])?;
-                    tx.staged.attachment_presence_changed = true;
-                }
             }
         }
         Ok(true)

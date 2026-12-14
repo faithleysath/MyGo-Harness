@@ -10,8 +10,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    MAX_PREFIX, NewMessage, Observation, append_prepared, message_parts_mut, prefix,
-    replay_message, restore_projection, single_head,
+    MAX_PREFIX, NewMessage, Observation, append_prepared, prefix, replay_message,
+    restore_projection, single_head,
 };
 use crate::{
     Error, Result,
@@ -174,7 +174,7 @@ fn append_copy(
         record.id
     };
     let (kind, body) = replay_message(&record.kind, &record.payload)?;
-    let (kind, mut body) = if kind == "reasoning"
+    let (kind, body) = if kind == "reasoning"
         && target_model.is_some_and(|(protocol, provider, model)| {
             body["protocol"].as_str() != Some(protocol)
                 || body["provider_id"].as_str() != Some(provider)
@@ -200,9 +200,6 @@ fn append_copy(
         (kind, body.clone())
     };
     let id = MessageId::new()?;
-    if let Some(parts) = message_parts_mut(kind, &mut body) {
-        crate::media::bind_message_parts(tx, id, parts, crate::principal::LOCAL_PRINCIPAL)?;
-    }
     let payload =
         json!({"source_head":source_head,"source_message_id":original,"kind":kind,"payload":body});
     let id = append_prepared(

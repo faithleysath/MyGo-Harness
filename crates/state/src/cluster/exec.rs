@@ -275,15 +275,9 @@ impl Db {
                     "branch needs a single fully materialized message head",
                 ));
             }
-            Ok(s.conn
-                .prepare_cached(
-                    "SELECT 1 FROM branch_context c JOIN blob_refs r
-                    ON r.owner_kind='message_part' AND r.owner_id=c.message_id
-                    WHERE c.branch_id=?1 AND NOT EXISTS(SELECT 1 FROM blobs b
-                        WHERE b.content_hash=r.blob_hash AND b.byte_len=r.byte_len) LIMIT 1",
-                )?
-                .exists([bid])?)
+            Ok(())
         })
-        .await
+        .await?;
+        self.branch_missing(bid).await
     }
 }

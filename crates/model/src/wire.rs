@@ -23,7 +23,6 @@ pub struct MediaInputs(BTreeMap<String, MediaInput>);
 
 pub struct MediaInput {
     pub reference: ResolvedBlobRef,
-    pub available: bool,
     pub vfs_path: Option<String>,
 }
 
@@ -61,7 +60,7 @@ impl MediaInputs {
     pub fn fingerprint(&self) -> String {
         let mut hasher = blake3::Hasher::new();
         for (key, item) in &self.0 {
-            let dep = serde_json::to_vec(&(key, &item.reference, item.available, &item.vfs_path))
+            let dep = serde_json::to_vec(&(key, &item.reference, &item.vfs_path))
                 .expect("media metadata is serializable");
             hasher.update(&dep);
         }
@@ -72,7 +71,6 @@ impl MediaInputs {
 pub(super) struct Page {
     pub(super) json: Vec<u8>,
     pub(super) blobs: Vec<(usize, ResolvedBlobRef)>,
-    pub(super) degraded_missing_blob: bool,
     pub(super) defer_cache_marks: bool,
     pub(super) cache_marks: Vec<usize>,
     pub(super) last_mark_suffix_len: usize,
@@ -82,7 +80,6 @@ impl Page {
         Self {
             json: Vec::new(),
             blobs: Vec::new(),
-            degraded_missing_blob: false,
             defer_cache_marks: false,
             cache_marks: Vec::new(),
             last_mark_suffix_len: 0,
@@ -423,9 +420,6 @@ impl Wire {
             let index = self.media_index(&item.reference)?;
             if !media_sources.contains(&index) {
                 media_sources.push(index)
-            }
-            if !item.available {
-                reason = Some("media bytes unavailable locally");
             }
         }
         let mut insertions = Vec::with_capacity(page.blobs.len());

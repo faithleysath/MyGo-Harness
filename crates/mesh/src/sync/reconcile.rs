@@ -602,8 +602,8 @@ impl SyncEngine {
         peer: &str,
         mgen: i64,
         m: dialogue::MessageRecord,
-    ) -> Result<(dialogue::MessageRecord, String)> {
-        let hash = m.body_hash()?;
+    ) -> Result<dialogue::VerifiedMessage> {
+        m.body_hash()?;
         let units =
             (m.payload_bytes + m.payload_bytes.min(RPC_BODY_MAX)).div_ceil(RPC_BYTE_UNIT) as u32;
         let _permit = self.acquire_staging_budget(units, "message").await?;
@@ -634,8 +634,7 @@ impl SyncEngine {
             }
             bytes.extend_from_slice(&body);
         }
-        self.run_blocking(move || m.verify_body(bytes, hash))
-            .await?
+        self.run_blocking(move || m.verify_body(bytes)).await?
     }
 
     async fn prepare_change(
@@ -662,8 +661,7 @@ impl SyncEngine {
                 let Some(message) = message.prepare(&self.db, peer, mgen).await? else {
                     return Ok(None);
                 };
-                let (message, raw) = self.fetch_message(peer, mgen, message).await?;
-                Change::Message(message, raw)
+                Change::Message(self.fetch_message(peer, mgen, message).await?)
             }
             (Scope::Workspace, "inbox.upsert") => Change::Inbox(decode(value)?),
             (Scope::Workspace, "turn.settled") => {
@@ -672,20 +670,8 @@ impl SyncEngine {
             (Scope::Workspace, "entry.upsert") => Change::Entry(decode(value)?),
             (Scope::Workspace, "entry.revision") => {
                 let r: Revision = decode(value)?;
-                let hash = r
-                    .blob_hash
-                    .as_deref()
-                    .map(blobs::hex_decode_32)
-                    .transpose()?;
+                let hash = blobs::hex_decode_32(&r.blob_hash)?;
                 Change::Revision(r, hash)
-            }
-            (Scope::Workspace, "blob.ref") => {
-                let r: metadata::Reference = decode(value)?;
-                let Some((r, proof)) = r.prepare(&self.db, mgen).await? else {
-                    return Ok(None);
-                };
-                let bytes = self.verify_source_bytes(peer, mgen, proof).await?;
-                Change::Reference(r, bytes)
             }
             _ => {
                 let Some(row) = metadata::RowChange::decode(kind, value, scope)? else {
@@ -699,12 +685,10 @@ impl SyncEngine {
 }
 
 fn charge_content(budget: &mut Budget, kind: &str, value: &Value) {
-    let field = match kind {
-        "message.append" => "payload_bytes",
-        "blob.ref" => "byte_len",
-        _ => return,
-    };
-    let bytes = value[field]
+    if kind != "message.append" {
+        return;
+    }
+    let bytes = value["payload_bytes"]
         .as_u64()
         .unwrap_or(0)
         .min(mygo_types::MAX_BLOB_BYTES as u64);

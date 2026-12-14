@@ -1,10 +1,13 @@
+mod source;
+pub use source::BlobSource;
+pub(crate) use source::{require_workspace_read, require_workspace_write, resolve_source};
 mod reader;
 mod stream;
 mod validation;
 use mygo_model::input::media_kind;
 use mygo_types::{
-    BlobOwnerKind, BlobScope, ResolvedBlobRef,
-    id::{EntryId, InboxId, MessageId, RevisionId, UploadId},
+    BlobOwnerKind, ResolvedBlobRef,
+    id::{EntryId, InboxId, RevisionId, UploadId},
 };
 pub(crate) use reader::MediaBlob;
 use rusqlite::Connection;
@@ -15,7 +18,7 @@ pub use validation::filename;
 
 use crate::{
     Error, Result,
-    blobs::{self, BlobSource, PreparedBlob},
+    blobs::{self, PreparedBlob},
     mime_types::any_concrete_mime,
     store::{Db, DbTx},
 };
@@ -64,10 +67,18 @@ impl Db {
         base_revision: Option<RevisionId>,
         principal: String,
     ) -> Result<crate::vfs::VfsEntryInfo> {
+        if source.owner_kind != BlobOwnerKind::TempUpload {
+            let (r, present) = self
+                .download_source_info(source.clone(), principal.clone())
+                .await?;
+            if !present {
+                self.hydrate(r.hash).await?;
+            }
+        }
         self.write(
             move |tx| {
-                blobs::require_workspace_write(tx, &principal)?;
-                let r = blobs::resolve_source(tx, &source, &principal)?;
+                crate::media::require_workspace_write(tx, &principal)?;
+                let r = crate::media::resolve_source(tx, &source, &principal)?;
                 crate::vfs::write_file_from_source(tx, &path, &r, base_revision.as_slice())
             },
             |s, entry| {
@@ -98,7 +109,7 @@ fn new_upload(
     if blob.is_empty() || principal.is_empty() {
         return Err(Error::bad("an upload requires nonempty bytes and a caller"));
     }
-    blobs::require_active_caller(tx, principal)?;
+    source::require_active_caller(tx, principal)?;
     let mime = any_concrete_mime(mime)?;
     let mime = mime.essence_str();
     validation::check_signature(mime, &blob.prefix(SIGNATURE_BYTES))?;
@@ -110,16 +121,14 @@ fn new_upload(
     };
     let id = UploadId::new()?;
     let expires = mygo_base::utc::now_ms() + UPLOAD_TTL_MS;
-    blobs::insert_ref(
+    blobs::stage(
         tx,
-        BlobOwnerKind::TempUpload,
+        "temp_upload",
         id.as_str(),
         "",
         &reference,
-        BlobScope::Local,
-        Some(expires),
         principal,
-        None,
+        expires,
     )?;
     Ok((id, reference, expires))
 }
@@ -284,9 +293,64 @@ fn check_part_reference(conn: &Connection, part: &Value, r: &ResolvedBlobRef) ->
 
 fn input_source(conn: &Connection, part: &Value, principal: &str) -> Result<BlobSource> {
     if part.get("vfs_path").is_some() || part.get("entry_id").is_some() {
-        blobs::require_workspace_read(conn, principal)?;
+        crate::media::require_workspace_read(conn, principal)?;
     }
     source_for_part(conn, part)
+}
+
+// A resource can contain a text prefix and links to other files. Resolve the
+// revision again instead of taking a digest from a replicated observation.
+pub(crate) fn missing_resources(
+    conn: &Connection,
+    observed: &[crate::graph::Observation],
+    expected_present: bool,
+) -> Result<BTreeSet<[u8; 32]>> {
+    let mut hashes = BTreeSet::new();
+    if !blobs::has_missing_blobs(conn)? {
+        return Ok(hashes);
+    }
+    for obs in observed {
+        for dep in obs.deps_json.as_array().into_iter().flatten() {
+            if dep["target_kind"] != "revision_bytes"
+                || dep["local_present"] != expected_present
+                || dep["hash"].is_null()
+            {
+                continue;
+            }
+            let rev = dep["target_id"]
+                .as_str()
+                .ok_or_else(|| Error::bad("invalid revision dependency"))?
+                .parse()
+                .map_err(Error::bad)?;
+            let r = match resolve_source(conn, &BlobSource::revision(rev), LOCAL_PRINCIPAL) {
+                Err(e) if e.is_not_found() => continue,
+                x => x?,
+            };
+            if !blobs::blob_present(conn, &r.hash, Some(r.byte_len))? {
+                hashes.insert(r.hash);
+            }
+        }
+    }
+    Ok(hashes)
+}
+
+pub(crate) fn input_parts(
+    conn: &Connection,
+    parts: &[Value],
+    principal: &str,
+) -> Result<Vec<crate::store::retention::Part>> {
+    if parts.len() > MAX_PARTS {
+        return Err(Error::bad("too many media parts"));
+    }
+    let mut refs = Vec::new();
+    for part in parts
+        .iter()
+        .filter(|p| media_kind(p).is_some() && p.get("upload_id").is_none())
+    {
+        let r = resolve_part(conn, part, principal)?;
+        refs.push((r.hash, r.byte_len));
+    }
+    Ok(refs)
 }
 
 pub(crate) fn resolve_part(
@@ -295,57 +359,84 @@ pub(crate) fn resolve_part(
     principal: &str,
 ) -> Result<ResolvedBlobRef> {
     let source = input_source(conn, part, principal)?;
-    let reference = blobs::resolve_source(conn, &source, principal)?;
+    let reference = crate::media::resolve_source(conn, &source, principal)?;
     check_part_reference(conn, part, &reference)?;
     Ok(reference)
 }
 
-fn replay_inbox_ref(conn: &Connection, source: &BlobSource) -> Result<ResolvedBlobRef> {
-    let id = source.owner_id.parse::<InboxId>().map_err(Error::bad)?;
-    let idx = source
-        .slot
-        .parse::<usize>()
-        .map_err(|_| Error::bad("invalid inbox part index"))?;
-    if idx.to_string() != source.slot
-        || !conn
-            .prepare_cached("SELECT 1 FROM inbox WHERE id=?1 AND withdrawn=0 AND consumed_by_message_id IS NULL")?
-            .exists([id])?
-    {
-        return Err(Error::conflict("inbox media pin has expired"));
-    }
-    blobs::lookup_ref(conn, BlobOwnerKind::InboxPart, id.as_str(), &source.slot)?
-        .ok_or_else(|| Error::conflict("missing inbox media pin"))
-}
-
-/// The encoder calls this only on a stored message, a live inbox row or a server-rendered revision.
-/// In particular, an external client cannot borrow another inbox's private staging pin.
+// Only database records and the internal resource renderer reach this path.
+// All client inputs must go through input_source and resolve_source first.
 pub(crate) fn resolve_replay_part(conn: &Connection, part: &Value) -> Result<ResolvedBlobRef> {
-    let source = source_for_part(conn, part)?;
-    let r = match source.owner_kind.as_str() {
-        "inbox_part" => replay_inbox_ref(conn, &source)?,
-        "message_part" | "revision" => blobs::resolve_source(conn, &source, LOCAL_PRINCIPAL)?,
-        _ => return Err(Error::conflict("model media needs an immutable source pin")),
+    let r = if let Some(raw) = part.get("source") {
+        let source = source_object(raw)?;
+        if source.owner_kind != BlobOwnerKind::Revision {
+            return Err(Error::bad("invalid rendered media source"));
+        }
+        resolve_source(conn, &source, LOCAL_PRINCIPAL)?
+    } else {
+        stored_reference(part)?
     };
     check_part_reference(conn, part, &r)?;
     Ok(r)
 }
 
-#[derive(Clone, Copy)]
-enum Owner {
-    Message(MessageId),
-    Inbox(InboxId),
+pub(crate) fn stored_parts<'a>(kind: &'a str, payload: &'a Value) -> Result<&'a [Value]> {
+    let (kind, body) = crate::graph::replay_message(kind, payload)?;
+    let field = if kind == "tool_result"
+        || (kind == "codemode_event" && body["type"] == "function_call_output")
+    {
+        "output"
+    } else {
+        "content"
+    };
+    Ok(body[field].as_array().map_or(&[], Vec::as_slice))
 }
 
-impl Owner {
-    fn source(self, index: usize) -> BlobSource {
-        match self {
-            Self::Message(id) => BlobSource::message_part(id, index),
-            Self::Inbox(id) => BlobSource::inbox_part(id, index),
-        }
+fn stored_reference(part: &Value) -> Result<ResolvedBlobRef> {
+    let invalid = || Error::bad("invalid stored media metadata");
+    let kind = media_kind(part).ok_or_else(invalid)?;
+    let mime_type = part["mime_type"].as_str().ok_or_else(invalid)?;
+    let filename = part["filename"].as_str().ok_or_else(invalid)?;
+    let byte_len = part["byte_len"].as_i64().ok_or_else(invalid)?;
+    if part.as_object().is_none_or(|m| m.len() != 5)
+        || !(0..=mygo_types::MAX_BLOB_BYTES as i64).contains(&byte_len)
+        || filename.len() > 255
+        || filename.chars().any(char::is_control)
+        || mime_type.len() > 255
+    {
+        return Err(invalid());
     }
+    let mime = any_concrete_mime(mime_type)?;
+    if kind != "file" && (byte_len == 0 || mime.type_().as_str() != kind) {
+        return Err(invalid());
+    }
+    Ok(ResolvedBlobRef {
+        hash: blobs::hex_decode_32(part["blob_hash"].as_str().ok_or_else(invalid)?)?,
+        byte_len,
+        mime_type: mime_type.into(),
+        filename: filename.into(),
+    })
 }
 
-fn bind_parts(tx: &mut DbTx<'_>, owner: Owner, content: &mut Value, principal: &str) -> Result<()> {
+pub(crate) fn attachments(kind: &str, payload: &Value) -> Result<Vec<([u8; 32], i64)>> {
+    stored_parts(kind, payload)?
+        .iter()
+        .filter(|p| media_kind(p).is_some())
+        .map(|p| {
+            let r = stored_reference(p)?;
+            Ok((r.hash, r.byte_len))
+        })
+        .collect()
+}
+
+pub(crate) fn acquire_parts(tx: &mut DbTx<'_>, parts: &[([u8; 32], i64)]) -> Result<()> {
+    for ((hash, len), count) in crate::store::retention::counts(parts.iter().copied()) {
+        blobs::acquire_count(tx, &hash, len, count)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn bind_parts(tx: &mut DbTx<'_>, content: &mut Value, principal: &str) -> Result<()> {
     let Some(parts) = content.as_array_mut() else {
         return Ok(());
     };
@@ -353,7 +444,7 @@ fn bind_parts(tx: &mut DbTx<'_>, owner: Owner, content: &mut Value, principal: &
         return Err(Error::bad("too many message parts"));
     }
     if parts.iter().any(|p| media_kind(p).is_some()) {
-        blobs::require_workspace_write(tx, principal)?;
+        require_workspace_write(tx, principal)?;
     }
     let mut uploads = BTreeSet::new();
     for (index, part) in parts.iter_mut().enumerate() {
@@ -361,89 +452,37 @@ fn bind_parts(tx: &mut DbTx<'_>, owner: Owner, content: &mut Value, principal: &
             continue;
         };
         let source = input_source(tx, part, principal).map_err(|e| at_part(index, e))?;
-        let r = blobs::resolve_source(tx, &source, principal).map_err(|e| at_part(index, e))?;
+        let r = resolve_source(tx, &source, principal).map_err(|e| at_part(index, e))?;
+        blobs::require_ready(tx, &r.hash, r.byte_len)?;
         check_part_reference(tx, part, &r).map_err(|e| at_part(index, e))?;
-        let pin = owner.source(index);
-        blobs::put_ref(
-            tx,
-            pin.owner_kind,
-            &pin.owner_id,
-            &pin.slot,
-            &r,
-            BlobScope::Workspace,
-        )?;
         if source.owner_kind == BlobOwnerKind::TempUpload {
             uploads.insert(source.owner_id);
         }
-        *part = json!({"type":kind,"source":pin,"blob_hash":mygo_base::hex_encode(&r.hash),"byte_len":r.byte_len,"mime_type":r.mime_type,"filename":r.filename});
+        *part = json!({"type":kind,"blob_hash":mygo_base::hex_encode(&r.hash),"byte_len":r.byte_len,"mime_type":r.mime_type,"filename":r.filename});
     }
-    // An upload may appear in several slots of one message. Consume it after all pins exist.
     for id in uploads {
-        tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='temp_upload' AND owner_id=?1 AND slot='' AND created_by=?2")?.execute((id, principal))?;
+        if blobs::unstage(tx, "temp_upload", &id, principal)? != 1 {
+            return Err(Error::conflict("upload expired"));
+        }
     }
     Ok(())
 }
 
-pub(crate) fn bind_message_parts(
-    tx: &mut DbTx<'_>,
-    id: MessageId,
-    content: &mut Value,
-    principal: &str,
-) -> Result<()> {
-    bind_parts(tx, Owner::Message(id), content, principal)
+pub(crate) fn inbox_holds(conn: &Connection, id: InboxId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM inbox i JOIN branches b ON b.id=i.branch_id
+        WHERE i.id=? AND b.deleted=0 AND i.withdrawn=0 AND i.consumed_by_message_id IS NULL",
+        )?
+        .exists([id])?)
 }
 
-pub(crate) fn bind_inbox_parts(
-    tx: &mut DbTx<'_>,
-    id: InboxId,
-    content: &mut Value,
-    principal: &str,
-) -> Result<()> {
-    bind_parts(tx, Owner::Inbox(id), content, principal)
-}
-
-pub(crate) fn consume_inbox_parts(
-    tx: &mut DbTx<'_>,
-    inbox: InboxId,
-    message: MessageId,
-    content: &mut Value,
-) -> Result<()> {
-    if let Some(parts) = content.as_array_mut() {
-        if parts.len() > MAX_PARTS {
-            return Err(Error::bad("too many message parts"));
-        }
-        for (index, part) in parts.iter_mut().enumerate() {
-            if media_kind(part).is_none() {
-                continue;
-            }
-            let source = source_for_part(tx, part)?;
-            if source.owner_kind != BlobOwnerKind::InboxPart
-                || source.owner_id != inbox.as_str()
-                || source.slot != index.to_string()
-            {
-                return Err(Error::conflict(
-                    "media slot does not belong to the consumed inbox row",
-                ));
-            }
-            let r = replay_inbox_ref(tx, &source)?;
-            check_part_reference(tx, part, &r)?;
-            let pin = BlobSource::message_part(message, index);
-            blobs::put_ref(
-                tx,
-                BlobOwnerKind::MessagePart,
-                message.as_str(),
-                &pin.slot,
-                &r,
-                BlobScope::Workspace,
-            )?;
-            part["source"] = json!(pin);
-        }
+pub(crate) fn release_parts(tx: &DbTx<'_>, parts: &[([u8; 32], i64)], start: usize) -> Result<()> {
+    let parts = parts
+        .get(start..)
+        .ok_or_else(|| Error::conflict("invalid inbox retirement cursor"))?;
+    for ((hash, len), count) in crate::store::retention::counts(parts.iter().copied()) {
+        blobs::release(tx, &hash, len, count)?;
     }
-    release_inbox_parts(tx, inbox)
-}
-
-pub(crate) fn release_inbox_parts(tx: &mut DbTx<'_>, inbox: InboxId) -> Result<()> {
-    tx.prepare_cached("DELETE FROM blob_refs WHERE owner_kind='inbox_part' AND owner_id=?1")?
-        .execute([inbox])?;
     Ok(())
 }

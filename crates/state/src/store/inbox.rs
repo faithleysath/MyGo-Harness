@@ -60,8 +60,6 @@ fn pending_batch(
             }
             let author = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
             let metadata: Value = row.get(4)?;
-            let media = metadata["media_parts"].as_i64().unwrap_or(0);
-            if media > 0 && !conn.prepare_cached("SELECT count(*)=?2 FROM blob_refs WHERE owner_kind='inbox_part' AND owner_id=?1")?.query_row((row.get::<_,InboxId>(0)?,media), |r| r.get::<_,bool>(0))? { continue; }
             match proofs::effective_authority(conn, &metadata, author, ceiling) {
                 Err(e) if e.is_forbidden() => continue,
                 result => {
@@ -212,6 +210,43 @@ struct Input<'a> {
     turn: Option<UserDelivery<'a>>,
 }
 
+// Digest the original payload before resolving or consuming any source.
+fn input_receipt(
+    conn: &Connection,
+    bid: BranchId,
+    kind: &str,
+    payload: &Value,
+    key: Option<&str>,
+    principal: &str,
+) -> Result<(Option<String>, Option<InboxId>)> {
+    if principal.is_empty()
+        || principal.len() > 1024
+        || key.is_some_and(|s| s.is_empty() || s.len() > 256 || s.contains('\0'))
+    {
+        return Err(Error::bad("invalid inbox principal or idempotency key"));
+    }
+    let digest = if let Some(key) = key {
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, &(principal, kind, payload))
+            .map_err(|e| Error::bad(e.to_string()))?;
+        let digest = hash.finalize().to_hex().to_string();
+        let existing: Option<(InboxId,Option<String>)> = conn.prepare_cached("SELECT id,CASE WHEN withdrawn=0 THEN json_extract(delegation_json,'$.payload_hash') END FROM inbox WHERE branch_id=? AND idempotency_key=? ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1")?.query_row((bid,key),|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((id, saved)) = existing {
+            if saved.as_ref() != Some(&digest) {
+                return Err(Error::conflict(
+                    "idempotency key reused for a different input",
+                ));
+            }
+            return Ok((None, Some(id)));
+        }
+        Some(digest)
+    } else {
+        None
+    };
+
+    Ok((digest, None))
+}
+
 fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     let Input {
         bid,
@@ -232,30 +267,10 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
             "idempotency key uses a reserved tool receipt namespace",
         ));
     }
-    if principal.is_empty()
-        || principal.len() > 1024
-        || key.is_some_and(|s| s.is_empty() || s.len() > 256 || s.contains('\0'))
-    {
-        return Err(Error::bad("invalid inbox principal or idempotency key"));
+    let (digest, existing) = input_receipt(tx, bid, kind, payload, key, principal)?;
+    if let Some(id) = existing {
+        return Ok(Enqueued::Existing(id));
     }
-    let digest = if let Some(key) = key {
-        let mut hash = blake3::Hasher::new();
-        serde_json::to_writer(&mut hash, &(principal, kind, payload))
-            .map_err(|e| Error::bad(e.to_string()))?;
-        let digest = hash.finalize().to_hex().to_string();
-        let existing: Option<(InboxId,Option<String>)> = tx.prepare_cached("SELECT id,CASE WHEN withdrawn=0 THEN json_extract(delegation_json,'$.payload_hash') END FROM inbox WHERE branch_id=? AND idempotency_key=? ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1")?.query_row((bid,key),|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((id, saved)) = existing {
-            if saved.as_ref() != Some(&digest) {
-                return Err(Error::conflict(
-                    "idempotency key reused for a different input",
-                ));
-            }
-            return Ok(Enqueued::Existing(id));
-        }
-        Some(digest)
-    } else {
-        None
-    };
     let model: ModelId = tx
         .prepare_cached("SELECT model_id FROM branches WHERE id=? AND deleted=0")?
         .query_row([bid], |r| r.get(0))?;
@@ -319,21 +334,10 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     let id = InboxId::new()?;
     let mut payload = payload.clone();
     if let Some(parts) = graph::message_parts_mut(message_kind, &mut payload) {
-        media::bind_inbox_parts(tx, id, parts, principal)?;
+        media::bind_parts(tx, parts, principal)?;
     }
-    let media_parts = graph::message_parts_mut(message_kind, &mut payload)
-        .and_then(|v| v.as_array())
-        .map_or(0, |parts| {
-            parts
-                .iter()
-                .filter(|p| {
-                    matches!(
-                        p["type"].as_str(),
-                        Some("image" | "video" | "audio" | "file")
-                    )
-                })
-                .count()
-        });
+    let attachments = media::attachments(message_kind, &payload)?;
+    let media_parts = attachments.len();
     let body = serde_json::to_string(&payload).map_err(|e| Error::bad(e.to_string()))?;
     if body.len() > PAYLOAD_LIMIT {
         return Err(Error::bad("inbox payload exceeds storage budget"));
@@ -385,6 +389,9 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
         "INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id,terminal_reserved)
          VALUES(?1,?2,?3,?4,?5,?6,?7,max(?8,coalesce((SELECT max(created_at) FROM inbox WHERE branch_id=?2),?8)),?9,?10)",
     )?.execute(params![id,bid,kind,key,body,observations,delegation,now,tx.node_id,reserve])?;
+    if media_parts > 0 && media::inbox_holds(tx, id)? {
+        media::acquire_parts(tx, &attachments)?;
+    }
     Proof::Inbox.sign_bound(tx, id.as_str(), origin_cluster.as_deref())?;
     tx.prepare_cached("UPDATE branches SET updated_at=max(updated_at,?2) WHERE id=?1")?
         .execute((bid, now))?;
@@ -422,7 +429,7 @@ pub(super) fn consume_one(
     parent: Option<MessageId>,
     tool_run: Option<RunId>,
 ) -> Result<MessageId> {
-    let (inbox_kind, mut payload, raw, new_turn): (String, Value, String, bool) = tx.prepare_cached(
+    let (inbox_kind, payload, raw, new_turn): (String, Value, String, bool) = tx.prepare_cached(
         "SELECT kind,payload_json,observations_json,json_extract(delegation_json,'$.new_turn') IS 1
          FROM inbox WHERE id=?1 AND branch_id=?2 AND withdrawn=0 AND consumed_by_message_id IS NULL",
     )?.query_row((id,bid),|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
@@ -449,8 +456,8 @@ pub(super) fn consume_one(
         crate::graph::validate_transition(tx, parent, kind, &payload)?;
     }
     let mid = MessageId::new()?;
-    if let Some(parts) = graph::message_parts_mut(kind, &mut payload) {
-        media::consume_inbox_parts(tx, id, mid, parts)?;
+    if !media::inbox_holds(tx, id)? {
+        return Err(Error::conflict("branch retired"));
     }
     graph::append_prepared(
         tx,
@@ -491,12 +498,19 @@ pub(super) fn withdraw_input(tx: &mut DbTx<'_>, bid: BranchId, id: InboxId) -> R
 }
 
 pub(crate) fn withdraw_pending(tx: &mut DbTx<'_>, id: InboxId) -> Result<()> {
+    let held = super::retirement::inbox_offset(tx, id)?;
     let changed = tx.prepare_cached("UPDATE inbox SET withdrawn=1,withdrawn_by=?2,terminal_reserved=0 WHERE id=?1 AND withdrawn=0 AND consumed_by_message_id IS NULL")?.execute((id,tx.node_id))?;
     if changed != 1 {
         return Err(Error::conflict("input was withdrawn or already consumed"));
     }
     Proof::Withdrawal.sign(tx, id.as_str())?;
-    media::release_inbox_parts(tx, id)?;
+    if let Some(start) = held {
+        let (kind, payload): (String, Value) = tx
+            .prepare_cached("SELECT kind,payload_json FROM inbox WHERE id=?")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let parts = media::attachments(&kind, &payload)?;
+        media::release_parts(tx, &parts, start)?;
+    }
     tx.stage_graph();
     Ok(())
 }
@@ -557,12 +571,7 @@ pub struct ExternalEventInput {
     pub idempotency_key: Option<String>,
 }
 
-pub(super) fn insert_external_event_as(
-    tx: &mut DbTx<'_>,
-    bid: BranchId,
-    input: ExternalEventInput,
-    principal: &str,
-) -> Result<Enqueued> {
+pub(super) fn event_payload(input: ExternalEventInput) -> Result<Value> {
     for name in [&input.source, &input.event_type] {
         if name.trim().is_empty() || name.len() > 128 || name.contains('\0') {
             return Err(Error::bad("invalid external event source or type"));
@@ -595,13 +604,21 @@ pub(super) fn insert_external_event_as(
     if let Some(meta) = input.metadata {
         payload["metadata"] = meta;
     }
-    enqueue_input_as(
-        tx,
-        bid,
-        "external_event",
-        &payload,
-        &[],
-        input.idempotency_key.as_deref(),
-        principal,
-    )
+    graph::validate_message("external_event", &payload)?;
+    Ok(payload)
+}
+
+pub(super) fn event_receipt(
+    conn: &Connection,
+    bid: BranchId,
+    payload: &Value,
+    key: Option<&str>,
+    principal: &str,
+) -> Result<Option<InboxId>> {
+    if key.is_some_and(|k| k.starts_with("tool:") || k.starts_with("cm:")) {
+        return Err(Error::bad(
+            "idempotency key uses a reserved tool receipt namespace",
+        ));
+    }
+    Ok(input_receipt(conn, bid, "external_event", payload, key, principal)?.1)
 }

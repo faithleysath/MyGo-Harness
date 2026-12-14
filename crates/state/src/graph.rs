@@ -296,7 +296,7 @@ pub(crate) struct NewMessage<'a> {
     pub send_to_llm: bool,
 }
 
-/// Caller owns the parent selection and media pins. The SQLite write transaction owns both.
+/// Each new message retains its own attachments, independent of branch projections.
 pub(crate) fn append_prepared(
     tx: &mut DbTx<'_>,
     bid: BranchId,
@@ -340,6 +340,11 @@ pub(crate) fn append_prepared(
         msg.inbox_id,
         tx.node_id,
     ])?;
+    // A live inbox delivery transfers the same immutable slots without
+    // rewriting the physical rows just to decrement and increment them.
+    if msg.inbox_id.is_none() {
+        crate::media::acquire_parts(tx, &crate::media::attachments(msg.kind, msg.payload)?)?;
+    }
     crate::cluster::proofs::Proof::Message.sign(tx, msg.id.as_str())?;
     tx.stage_graph();
     tx.prepare_cached(
@@ -400,7 +405,7 @@ pub(crate) fn append_message_as(
     let id = MessageId::new()?;
     let mut payload = payload.clone();
     if let Some(parts) = message_parts_mut(kind, &mut payload) {
-        crate::media::bind_message_parts(tx, id, parts, principal)?;
+        crate::media::bind_parts(tx, parts, principal)?;
     }
     append_prepared(
         tx,

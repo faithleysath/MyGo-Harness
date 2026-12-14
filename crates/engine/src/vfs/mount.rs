@@ -7,7 +7,6 @@ use mygo_state::vfs::{
     mount_state::{MountWriteback, SLICE, Scan, host_name},
     normalize_path,
 };
-use mygo_types::BlobOwnerKind;
 use std::{fs::File, io::Read, path::Path};
 use tokio::{
     io::AsyncWriteExt,
@@ -32,15 +31,7 @@ pub async fn export_mount(services: &Capabilities, raw: &str, dir: &Path) -> Res
         let dest = dir.join(rel);
         if let Some(hash) = e.hash {
             if !e.present {
-                services
-                    .attachments
-                    .ensure_blob_ref(
-                        BlobOwnerKind::Revision,
-                        e.revision.unwrap().as_str(),
-                        "",
-                        hash,
-                    )
-                    .await?;
+                services.db.hydrate(hash).await?;
             }
             let mut file = tokio::fs::OpenOptions::new()
                 .write(true)

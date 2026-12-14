@@ -252,6 +252,8 @@ impl Db {
         dispatch: WakeDispatch,
         result: Arc<Delivery>,
     ) -> Result<()> {
+        // The delivery transaction converts unavailable sources to a failed receipt.
+        let _ = result.hydrate(self, id).await;
         self.call(move |s| complete(s, &dispatch, id, &result))
             .await
     }
