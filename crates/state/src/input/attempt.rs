@@ -1,9 +1,7 @@
 use super::*;
-use crate::graph::pending::{self, Point};
 use crate::store::delegation;
-use mygo_trust::delegation::DelegationContext;
+use mygo_trust::delegation::AccessScope;
 use rusqlite::params;
-use std::collections::HashSet;
 
 impl Retry {
     pub(super) fn check(
@@ -33,18 +31,12 @@ impl Retry {
     }
 }
 
-fn require_execution(ctx: &DelegationContext, node: &str) -> Result<()> {
-    ctx.require_target(node)?;
-    ctx.require_exec()?;
-    Ok(())
-}
-
 // The verified worker delegation follows the upload even when the HTTP client
 // polls it outside the worker task. Check current grants on each bounded read.
 pub(crate) fn check_media_authority(
     s: &crate::store::Store,
     run: RunId,
-    mut ctx: DelegationContext,
+    ctx: AccessScope,
 ) -> Result<()> {
     if !s
         .conn
@@ -56,264 +48,13 @@ pub(crate) fn check_media_authority(
     {
         return Err(Error::forbidden("upload attempt no longer active"));
     }
-    delegation::refresh(&mut ctx, &s.conn, &s.ceiling)?;
-    require_execution(&ctx, &s.local_node_id)
-}
-
-// Receipt membership is scoped to a branch and immutable message head.
-// Message authors and deliveries, by contrast, belong to the original row.
-pub(crate) struct HistoryAuthority {
-    context: DelegationContext,
-    membership: i64,
-    governance: i64,
-    last_run: i64,
-    last_settlement: i64,
-    points: HashSet<Point>,
-    messages: HashSet<MessageId>,
-}
-
-impl HistoryAuthority {
-    fn verify(&self, tx: &DbTx<'_>) -> Result<()> {
-        let unchanged = tx
-            .prepare_cached("SELECT membership_gen=?1 AND coalesce((SELECT CASE WHEN conflict_digest IS NULL THEN version ELSE -version END FROM cluster_membership WHERE id=1),0)=?2 FROM local_node WHERE id=1")?
-            .query_row((self.membership, self.governance), |r| r.get::<_, bool>(0))?;
-        if !unchanged {
-            return Err(Error::input_changed("execution authority"));
-        }
-        // Only local insertion order is used. Ignore other branches and any
-        // messages appended after an imported head.
-        let mut runs = tx.prepare_cached(
-            "SELECT branch_id,input_head_message_id FROM runs WHERE rowid>? LIMIT 257",
-        )?;
-        let mut rows = runs.query([self.last_run])?;
-        for i in 0..=256 {
-            let Some(row) = rows.next()? else { break };
-            if self.points.contains(&(row.get(0)?, row.get(1)?)) {
-                return Err(Error::input_changed("execution receipt"));
-            }
-            if i == 256 {
-                // A large unrelated sync batch cannot invalidate this attempt.
-                let mut check=tx.prepare_cached("SELECT 1 FROM runs WHERE branch_id=?1 AND input_head_message_id=?2 AND rowid>?3 LIMIT 1")?;
-                for &(branch, mid) in &self.points {
-                    if check.exists((branch, mid, self.last_run))? {
-                        return Err(Error::input_changed("execution receipt"));
-                    }
-                }
-            }
-        }
-        let mut settlements =
-            tx.prepare_cached("SELECT message_id FROM turn_settled WHERE rowid>? LIMIT 257")?;
-        let mut rows = settlements.query([self.last_settlement])?;
-        for i in 0..=256 {
-            let Some(row) = rows.next()? else { break };
-            if self.messages.contains(&row.get::<_, MessageId>(0)?) {
-                return Err(Error::input_changed("turn settlement"));
-            }
-            if i == 256 {
-                let mut check =
-                    tx.prepare_cached("SELECT 1 FROM turn_settled WHERE message_id=? AND rowid>?")?;
-                for &mid in &self.messages {
-                    if check.exists((mid, self.last_settlement))? {
-                        return Err(Error::input_changed("turn settlement"));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-struct Walk {
-    history: HistoryAuthority,
-    pending: pending::Pending,
-    stack: Vec<Point>,
-    after: Option<(Point, i64)>,
-    runs: HashSet<RunId>,
-    deliveries: HashSet<InboxId>,
-}
-
-impl Walk {
-    fn run(&mut self, s: &crate::store::Store, id: RunId) -> Result<()> {
-        if self.runs.insert(id) {
-            if self.runs.len() > pending::LIMIT {
-                return Err(Error::conflict("too many execution receipts"));
-            }
-            self.history.context.intersect(&delegation::authority(
-                &s.conn,
-                id.as_str(),
-                &s.ceiling,
-            )?)?;
-        }
-        Ok(())
-    }
-
-    fn page(&mut self, s: &crate::store::Store) -> Result<()> {
-        let conn = &s.conn;
-        let mut prior = conn.prepare_cached(
-            "SELECT rowid,id FROM runs WHERE input_head_message_id=?1
-            AND branch_id=?2 AND rowid>?3 AND rowid<=?4 ORDER BY rowid LIMIT 8",
-        )?;
-        for _ in 0..8 {
-            let (point, after) = if let Some(cursor) = self.after.take() {
-                cursor
-            } else {
-                let Some(point @ (branch, mid)) = self.stack.pop() else {
-                    break;
-                };
-                if !self.history.points.insert(point) {
-                    continue;
-                }
-                if self.history.points.len() > pending::LIMIT {
-                    return Err(Error::conflict("execution ancestry exceeds budget"));
-                }
-                let row = pending::link(conn, mid)?;
-                if row.settled {
-                    continue;
-                }
-                if let Some(parent) = row.parent {
-                    self.stack.push((branch, parent));
-                }
-                // Only unfinished source prefixes can contribute authority.
-                // An import may itself have served as input for a target-side
-                // failure even when the imported dialogue was already settled.
-                let mut active = true;
-                if let Some(source) = row.source {
-                    active = self.pending.contributes(conn, source.1, row.original)?;
-                    if active {
-                        self.stack.push(source);
-                    }
-                }
-                if self.history.messages.insert(mid) && active {
-                    let author: String = conn
-                        .prepare_cached("SELECT origin_node_id FROM messages WHERE id=?")?
-                        .query_row([mid], |r| r.get(0))?;
-                    if author != s.local_node_id {
-                        self.history.context.intersect(&delegation::remote(
-                            conn,
-                            &author,
-                            &s.local_node_id,
-                            &s.ceiling,
-                        )?)?;
-                    }
-                    if row.source.is_none() {
-                        let (inbox, run): (Option<InboxId>, Option<RunId>) = conn
-                            .prepare_cached("SELECT inbox_id,run_id FROM messages WHERE id=?")?
-                            .query_row([mid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                        if let Some(id) = inbox
-                            && self.deliveries.insert(id)
-                        {
-                            self.history.context.intersect(&delegation::authority(
-                                conn,
-                                id.as_str(),
-                                &s.ceiling,
-                            )?)?;
-                        }
-                        if let Some(id) = run {
-                            self.run(s, id)?;
-                        }
-                    }
-                }
-                (point, 0)
-            };
-            let mut rows = prior.query(params![point.1, point.0, after, self.history.last_run])?;
-            let mut count = 0;
-            while let Some(row) = rows.next()? {
-                self.run(s, row.get(1)?)?;
-                count += 1;
-                if count == 8 {
-                    self.after = Some((point, row.get(0)?));
-                }
-            }
-            if count > 0 {
-                break;
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(super) async fn history_authority(
-    db: &Db,
-    bid: BranchId,
-    base: &source::Base,
-) -> Result<HistoryAuthority> {
-    let head = base.head;
-    let context = (*delegation::current()?).clone();
-    let mut walk = db
-        .call(move |s| {
-            let (membership, governance, last_run, last_settlement) = s
-                .conn
-                .prepare_cached(
-                    "SELECT membership_gen,coalesce((SELECT CASE WHEN conflict_digest IS NULL THEN version ELSE -version END FROM cluster_membership WHERE id=1),0),(SELECT coalesce(max(rowid),0) FROM runs),
-            (SELECT coalesce(max(rowid),0) FROM turn_settled) FROM local_node WHERE id=1",
-                )?
-                .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-            let mut walk = Walk {
-                history: HistoryAuthority {
-                    context,
-                    membership,
-                    governance,
-                    last_run,
-                    last_settlement,
-                    points: HashSet::new(),
-                    messages: HashSet::new(),
-                },
-                stack: head.map(|id| (bid, id)).into_iter().collect(),
-                pending: pending::Pending::default(),
-                runs: HashSet::new(),
-                deliveries: HashSet::new(),
-                after: None,
-            };
-            walk.page(s)?;
-            Ok(walk)
-        })
-        .await?;
-    while !walk.stack.is_empty() || walk.after.is_some() {
-        walk = db
-            .call(move |s| {
-                walk.page(s)?;
-                Ok(walk)
-            })
-            .await?;
-    }
-    // A settlement may arrive after a source lookup but before its own page.
-    // Keep those reads in the commit check even when that page now stops early.
-    walk.history.messages.extend(walk.pending.dependencies);
-    Ok(walk.history)
-}
-
-fn authority(
-    tx: &DbTx<'_>,
-    bid: BranchId,
-    sample: &Sample,
-    history: HistoryAuthority,
-) -> Result<(i64, Value)> {
-    history.verify(tx)?;
-    let mut ctx = history.context;
-    let base = &sample.base;
-    let no = if let Some(prev) = &sample.retry {
-        let no = prev.check(tx, bid, base.head, base.end, &sample.target, tx.node_id)?;
-        ctx.intersect(&delegation::authority(
-            tx,
-            prev.previous.as_str(),
-            tx.ceiling,
-        )?)?;
-        no
-    } else {
-        for id in &base.inbox {
-            ctx.intersect(&delegation::authority(tx, id.as_str(), tx.ceiling)?)?;
-        }
-        1
-    };
-    delegation::refresh(&mut ctx, tx, tx.ceiling)?;
-    require_execution(&ctx, tx.node_id)?;
-    Ok((no, json!({"context":ctx})))
+    delegation::refresh(&ctx, &s.conn)
 }
 
 pub(crate) fn begin_attempt(
     tx: &mut DbTx<'_>,
     bid: BranchId,
-    (input, history): super::Authorized,
+    input: Compiled,
 ) -> Result<(RunInput, Vec<MessageId>)> {
     let Compiled {
         sample,
@@ -321,11 +62,23 @@ pub(crate) fn begin_attempt(
         slots,
         _permit,
     } = input;
-    sample.verify(tx, bid, tx.ceiling)?;
+    sample.verify(tx, bid)?;
+    delegation::refresh(delegation::current()?.as_ref(), tx)?;
     if sample.base.inbox.is_empty() && !crate::store::needs_model(tx, bid)? {
         return Err(Error::input_changed("no pending model input"));
     }
-    let (no, metadata) = authority(tx, bid, &sample, history)?;
+    let no = if let Some(prev) = &sample.retry {
+        prev.check(
+            tx,
+            bid,
+            sample.base.head,
+            sample.base.end,
+            &sample.target,
+            tx.node_id,
+        )?
+    } else {
+        1
+    };
     let run = RunId::new()?;
     let mut saved = crate::store::consume_inbox(tx, bid, &sample.base.inbox)?;
     if let Some(mut delta) = sample.materials.delta {
@@ -391,9 +144,9 @@ pub(crate) fn begin_attempt(
     let pricing = book
         .as_ref()
         .and_then(|b| mygo_model::pricing::snapshot(b, now));
-    tx.prepare_cached("INSERT INTO runs(id,branch_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,
+    tx.prepare_cached("INSERT INTO runs(id,branch_id,attempt_no,input_end_position,input_head_message_id,origin_node_id,
         outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot)
-        VALUES(?,?,?,?,?,?,?,'running',?,?,?,?,?)")?.execute(params![run,bid,metadata,no,end,head,tx.node_id,settings.model_id,settings.effort,settings.cache_ttl,now,pricing])?;
+        VALUES(?,?,?,?,?,?,'running',?,?,?,?,?)")?.execute(params![run,bid,no,end,head,tx.node_id,settings.model_id,settings.effort,settings.cache_ttl,now,pricing])?;
     tx.stage_graph();
     let retry = Retry {
         previous: run,

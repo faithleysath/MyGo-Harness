@@ -3230,10 +3230,6 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   font-weight: 600;
   box-shadow: var(--shadow-sm);
 }
-.owner-key-panel {
-  border-color: rgba(176, 115, 20, 0.38);
-  background: var(--warn-soft);
-}
 .link-btn {
   background: none;
   border: none;

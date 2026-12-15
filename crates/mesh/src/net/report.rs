@@ -1,13 +1,8 @@
 use super::{ClusterNet, MAX_GLOBAL_INFLIGHT_RPC};
-use iroh::{
-    Endpoint, TransportAddr,
-    endpoint::{Connection, LocalTransportAddr},
-    unstable_net_report::NetReport,
-};
-use mygo_base::net_addr::is_global_ip;
+use iroh::{Endpoint, TransportAddr, endpoint::LocalTransportAddr, unstable_net_report::NetReport};
 use mygo_state::cluster::presence::PeerNetSummary;
 use serde::Serialize;
-use std::{net::SocketAddr, sync::Weak};
+use std::sync::Weak;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SelfNetReport {
@@ -58,43 +53,6 @@ fn format_transport_addr(addr: &TransportAddr) -> (&'static str, String) {
         TransportAddr::Relay(url) => ("relay", url.to_string()),
         _ => ("other", format!("{addr:?}")),
     }
-}
-
-pub(super) fn conn_ip_remote_addr(conn: &Connection, global_only: bool) -> Option<SocketAddr> {
-    let mut fallback = None;
-    for p in conn.paths().iter() {
-        if let TransportAddr::Ip(sa) = p.remote_addr()
-            && (!global_only || is_global_ip(sa.ip()))
-        {
-            if p.is_selected() {
-                return Some(*sa);
-            }
-            fallback.get_or_insert(*sa);
-        }
-    }
-    fallback
-}
-
-pub(super) fn conn_direct_remote_addr(conn: &Connection) -> Option<SocketAddr> {
-    conn_ip_remote_addr(conn, false)
-}
-
-pub(super) fn conn_global_remote_addr(conn: &Connection) -> Option<SocketAddr> {
-    conn_ip_remote_addr(conn, true)
-}
-
-pub(super) fn conn_selected_rtt_ms(conn: &Connection) -> f64 {
-    for p in conn.paths().iter() {
-        if p.is_selected() {
-            return p.stats().rtt.as_secs_f64() * 1000.0;
-        }
-    }
-    let min_ms = conn
-        .paths()
-        .iter()
-        .map(|p| p.stats().rtt.as_secs_f64() * 1000.0)
-        .fold(f64::INFINITY, f64::min);
-    if min_ms.is_finite() { min_ms } else { 150.0 }
 }
 
 pub(super) fn endpoint_udp_ports(endpoint: &Endpoint) -> (Option<u16>, Option<u16>) {

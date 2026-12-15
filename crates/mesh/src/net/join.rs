@@ -1,25 +1,20 @@
 use super::auth::{
     AuthMsg, close_auth_failure, encode_auth, read_auth, read_auth_limit, write_auth,
 };
-use super::report::{conn_direct_remote_addr, conn_global_remote_addr, conn_selected_rtt_ms};
 use super::{ADMISSION_MAX_BYTES, ClusterNet, DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, JOIN_ALPN};
 use crate::{Error, Result};
 use iroh::{
     EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
 };
-use mygo_base::net_addr::is_global_ip;
-use mygo_state::cluster::net::BootstrapPath;
 use mygo_state::{
-    cluster::gov::{self, MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER, TicketWire},
-    cluster::identity::{
-        LocalNode, OccupiedNames, has_direct_ip, sanitize_addrs, self_peer_info, usable_direct_addr,
-    },
+    cluster::gov::{self, TicketWire},
+    cluster::identity::{LocalNode, OccupiedNames, self_peer_info},
 };
 use mygo_trust::crypto::{generate_random_32, ticket_mac, verify_ticket_mac};
 use mygo_trust::gov::Membership;
 use mygo_trust::identity::PeerInfo;
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 // The target signs this domain-separated challenge, including both endpoints and fresh nonces.
 fn pairing_challenge(
@@ -34,17 +29,12 @@ fn pairing_challenge(
     Ok(mygo_trust::crypto::pairing_digest(&raw))
 }
 
-fn encode_admission(
-    membership: Membership,
-    occupied: OccupiedNames,
-    bootstrap_peers: Vec<PeerInfo>,
-) -> Result<Vec<u8>> {
+fn encode_admission(membership: Membership, occupied: OccupiedNames) -> Result<Vec<u8>> {
     let reply = AuthMsg::JoinAdmission {
         ok: true,
         reason: None,
         membership: Some(membership),
         occupied: Some(occupied),
-        bootstrap_peers,
     };
     let frame = encode_auth(&reply)?;
     if frame.len() - 4 > ADMISSION_MAX_BYTES {
@@ -54,112 +44,18 @@ fn encode_admission(
 }
 
 impl ClusterNet {
-    pub(crate) async fn ticket_addrs(self: &Arc<Self>) -> Result<Vec<String>> {
-        let endpoint = self.ensure_endpoint().await?;
-        if !self.config.local_only && endpoint.addr().relay_urls().next().is_none() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
-        }
-        let addr = endpoint.addr();
-        let ips: Vec<_> = self
-            .config
-            .public_addrs
-            .iter()
-            .chain(addr.ip_addrs())
-            .copied()
-            .filter(|sa| usable_direct_addr(*sa))
-            .collect();
-        let mut out = Vec::with_capacity(MAX_TICKET_ADDRS_PER_PEER);
-        if !self.config.local_only
-            && let Some(url) = addr.relay_urls().next()
-        {
-            out.push(format!("relay:{url}"));
-        }
-        let preferred = [
-            ips.iter().find(|sa| is_global_ip(sa.ip())),
-            ips.iter().find(|sa| !is_global_ip(sa.ip())),
-            ips.iter().find(|sa| sa.is_ipv6()),
-            ips.iter().find(|sa| sa.is_ipv4()),
-        ];
-        for sa in preferred.into_iter().flatten().chain(&ips) {
-            let entry = format!("ip:{sa}");
-            if !out.contains(&entry) {
-                out.push(entry);
-            }
-            if out.len() == MAX_TICKET_ADDRS_PER_PEER {
-                break;
-            }
-        }
-        if self.config.local_only && out.is_empty() {
-            return Err(Error::bad("no usable direct IP for local-only ticket"));
-        }
-        Ok(out)
-    }
-    pub(crate) async fn collect_bootstrap_peer_infos(&self, limit: usize) -> Vec<PeerInfo> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        let current_gen = self.membership_gen();
-        let local_only = self.config.local_only;
-        let online_snapshot: HashMap<String, BootstrapPath> = {
-            let peers = self.peers.lock().unwrap();
-            peers
-                .iter()
-                .filter(|(nid, e)| {
-                    *nid != &self.local.node_id
-                        && e.membership_gen == current_gen
-                        && e.conn.close_reason().is_none()
-                })
-                .map(|(nid, e)| {
-                    (
-                        nid.clone(),
-                        BootstrapPath {
-                            addr: if local_only {
-                                conn_direct_remote_addr(&e.conn)
-                            } else {
-                                conn_global_remote_addr(&e.conn)
-                            },
-                            rtt_ms: conn_selected_rtt_ms(&e.conn),
-                        },
-                    )
-                })
-                .collect()
-        };
-        if online_snapshot.is_empty() {
-            return Vec::new();
-        }
-        let Ok(rows) = self.db.bootstrap_candidates(online_snapshot).await else {
-            return Vec::new();
-        };
-        let mut rows = rows;
-        rows.sort_by(|a, b| a.1.rtt_ms.total_cmp(&b.1.rtt_ms));
-        rows.into_iter()
-            .filter_map(|(mut peer, path)| {
-                if let Some(sa) = path.addr
-                    && usable_direct_addr(sa)
-                {
-                    peer.addrs.insert(0, format!("ip:{sa}"));
-                }
-                peer.addrs = sanitize_addrs(&peer.addrs);
-                (has_direct_ip(&peer.addrs)
-                    || (!local_only && peer.addrs.iter().any(|a| a.starts_with("relay:"))))
-                .then_some(peer)
-            })
-            .take(limit.min(MAX_GRANT_BOOTSTRAP_PEERS))
-            .collect()
-    }
-
     pub(crate) async fn request_ticket_admission(
         self: &Arc<Self>,
         ticket: &TicketWire,
-    ) -> Result<(PeerInfo, Vec<PeerInfo>, Membership, OccupiedNames)> {
+    ) -> Result<(PeerInfo, Membership, OccupiedNames)> {
         let cluster_id = ticket.cluster_id()?;
         let issuer_ep = ticket.issuer_endpoint_id()?;
         let issuer_ep_str = issuer_ep.to_string();
         let endpoint = self.ensure_endpoint().await?;
         let local = self.db.local_node().await?;
-        let self_info = self_peer_info(&local, &self.endpoint_addr());
+        let self_info = self_peer_info(&local);
 
-        let addr = self.dial_addr(&ticket.issuer_node_id, &ticket.issuer_addrs)?;
+        let addr = self.dial_addr(&ticket.issuer_node_id)?;
         let unavailable =
             |msg: &str| Error::new(http::StatusCode::SERVICE_UNAVAILABLE, msg.to_owned());
         let conn = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, JOIN_ALPN))
@@ -201,7 +97,7 @@ impl ClusterNet {
         issuer_ep_str: &str,
         local: &LocalNode,
         self_info: &PeerInfo,
-    ) -> Result<(PeerInfo, Vec<PeerInfo>, Membership, OccupiedNames)> {
+    ) -> Result<(PeerInfo, Membership, OccupiedNames)> {
         let client_nonce = *generate_random_32()?;
         write_auth(
             send,
@@ -283,14 +179,8 @@ impl ClusterNet {
                 ok: true,
                 membership: Some(membership),
                 occupied,
-                bootstrap_peers,
                 ..
-            })) if bootstrap_peers.len() <= MAX_GRANT_BOOTSTRAP_PEERS => Ok((
-                issuer_peer,
-                bootstrap_peers,
-                membership,
-                occupied.unwrap_or_default(),
-            )),
+            })) => Ok((issuer_peer, membership, occupied.unwrap_or_default())),
             Ok(Ok(AuthMsg::JoinAdmission { reason, .. })) => {
                 Err(Error::conflict(reason.unwrap_or_else(|| {
                     "ticket issuer could not admit this peer".into()
@@ -334,15 +224,8 @@ impl ClusterNet {
 
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_auth(&mut recv)).await {
             Ok(Ok(init @ AuthMsg::JoinInit { .. })) => {
-                let live_direct = conn_direct_remote_addr(&conn);
                 let ok = self
-                    .admit_joining_peer_from_init(
-                        &mut send,
-                        &mut recv,
-                        remote_ep,
-                        live_direct,
-                        init,
-                    )
+                    .admit_joining_peer_from_init(&mut send, &mut recv, remote_ep, init)
                     .await;
                 if ok {
                     conn.close(0u32.into(), b"admission complete");
@@ -358,7 +241,6 @@ impl ClusterNet {
                         reason: Some("invalid join request".into()),
                         membership: None,
                         occupied: None,
-                        bootstrap_peers: Vec::new(),
                     },
                 )
                 .await;
@@ -374,7 +256,6 @@ impl ClusterNet {
         send: &mut SendStream,
         recv: &mut RecvStream,
         remote_ep: String,
-        live_direct: Option<SocketAddr>,
         init_msg: AuthMsg,
     ) -> bool {
         let (mgen, cluster_id, owner_pubkey, _) = self.auth_context();
@@ -390,7 +271,6 @@ impl ClusterNet {
                     reason: Some(reason.to_owned()),
                     membership: None,
                     occupied: None,
-                    bootstrap_peers: Vec::new(),
                 },
             )
             .await;
@@ -451,7 +331,7 @@ impl ClusterNet {
             return false;
         };
         let server_mac = ticket_mac(&expected_ticket_secret, &ticket_id, &challenge);
-        let self_info = self_peer_info(&local, &self.endpoint_addr());
+        let self_info = self_peer_info(&local);
         if write_auth(
             send,
             &AuthMsg::JoinChallenge {
@@ -492,9 +372,6 @@ impl ClusterNet {
             return reject(send, "enrollment ticket expired or already consumed").await;
         };
 
-        let bootstrap_peers = self
-            .collect_bootstrap_peer_infos(MAX_GRANT_BOOTSTRAP_PEERS)
-            .await;
         let admission = self
             .db
             .admit_ticket(
@@ -505,9 +382,8 @@ impl ClusterNet {
                     next_sig: ticket.next_sig,
                     member: ticket.member,
                     peer: remote_peer,
-                    live_direct,
                 },
-                move |list, names| encode_admission(list, names, bootstrap_peers),
+                encode_admission,
             )
             .await;
         match admission {

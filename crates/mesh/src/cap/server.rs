@@ -198,10 +198,10 @@ impl CapServer {
             ) => {
                 match cluster
                     .db
-                    .authorize_capability(from_peer.clone(), target, ctx, prim)
+                    .authorize_capability(from_peer.clone(), target, ctx)
                     .await
                 {
-                    Ok(Some(ctx)) => Some(ctx),
+                    Ok(ctx) => Some(ctx),
                     _ => {
                         Self::send_err(
                             &mut send,
@@ -212,11 +212,10 @@ impl CapServer {
                     }
                 }
             }
-            (Backend::Worker(w), Authority::Worker { caps, deadline_ms })
+            (Backend::Worker(w), Authority::Worker { deadline_ms })
                 if deadline_ms.is_none_or(|d| d > mygo_base::utc::now_ms())
-                    && caps.allows(prim)
                     && w.caps.allows(prim)
-                    && (prim != mygo_tools::CapPrimitive::Mcp || (caps.proc && w.caps.proc)) =>
+                    && (prim != mygo_tools::CapPrimitive::Mcp || w.caps.proc) =>
             {
                 None
             }
@@ -410,11 +409,10 @@ impl CapServer {
                     let Ok(ctx) = mygo_state::store::delegation::current() else {
                         return;
                     };
-                    let mygo_trust::delegation::OriginPrincipal::RemoteNode { node_id } =
-                        &ctx.origin
-                    else {
+                    if !ctx.is_remote() {
                         return;
-                    };
+                    }
+                    let node_id = &ctx.origin_node_id;
                     if let Err(e) = cluster.sync.catch_up(node_id).await {
                         Self::send_err(&mut send, e.to_string()).await;
                         return;

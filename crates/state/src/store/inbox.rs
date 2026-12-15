@@ -1,4 +1,3 @@
-use mygo_trust::acl::LocalCapCeiling;
 use mygo_types::id::{BranchId, InboxId, MessageId, ModelId, RunId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -24,45 +23,30 @@ pub(crate) enum Enqueued {
     Existing(InboxId),
 }
 
-// A remote start anchor names the shared queue; a local executor selects from that queue under
-// its own current permissions. A temporarily ineligible row is reconsidered on every attempt.
+// The start anchor covers the shared queue. Only the selected executor consumes targeted inputs.
 pub(crate) fn pending_ids(conn: &Connection, bid: BranchId) -> Result<Vec<InboxId>> {
-    pending_batch(conn, bid, None, PENDING_LIMIT).map(|batch| batch.0)
+    pending_batch(conn, bid, false, PENDING_LIMIT).map(|batch| batch.0)
 }
 
-pub(crate) fn eligible_ids(
-    conn: &Connection,
-    bid: BranchId,
-    ceiling: &LocalCapCeiling,
-) -> Result<Vec<InboxId>> {
-    pending_batch(conn, bid, Some(ceiling), PENDING_LIMIT).map(|batch| batch.0)
+pub(crate) fn eligible_ids(conn: &Connection, bid: BranchId) -> Result<Vec<InboxId>> {
+    pending_batch(conn, bid, true, PENDING_LIMIT).map(|batch| batch.0)
 }
 
 fn pending_batch(
     conn: &Connection,
     bid: BranchId,
-    ceiling: Option<&LocalCapCeiling>,
+    eligible: bool,
     limit: usize,
 ) -> Result<(Vec<InboxId>, Option<&'static str>)> {
     let mut stmt = conn.prepare_cached(pending_sql!(
-        "SELECT id,kind,json_extract(delegation_json,'$.payload_bytes'),origin_node_id,delegation_json FROM inbox WHERE branch_id=? AND",
+        "SELECT id,kind,json_extract(metadata_json,'$.payload_bytes') FROM inbox WHERE branch_id=? AND (?2=0 OR json_extract(metadata_json,'$.target_node_id') IS NULL OR json_extract(metadata_json,'$.target_node_id')=(SELECT node_id FROM local_node WHERE id=1)) AND",
         "ORDER BY created_at,id"
     ))?;
-    let mut rows = stmt.query([bid])?;
+    let mut rows = stmt.query((bid, eligible))?;
     let mut ids = Vec::new();
     let mut reason = None;
     let mut remaining = mygo_model::input::MAX_INPUT_BYTES as i64;
     while let Some(row) = rows.next()? {
-        if let Some(ceiling) = ceiling {
-            let author = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
-            let metadata: Value = row.get(4)?;
-            match crate::delegation::effective_authority(conn, &metadata, author, ceiling) {
-                Err(e) if e.is_forbidden() => continue,
-                result => {
-                    result?;
-                }
-            }
-        }
         let bytes: i64 = row.get(2)?;
         if !(0..=PAYLOAD_LIMIT as i64).contains(&bytes) {
             return Err(Error::conflict("invalid stored inbox payload size"));
@@ -90,20 +74,12 @@ fn pending_batch(
     Ok((ids, reason))
 }
 
-pub(crate) fn has_pending(
-    conn: &Connection,
-    bid: BranchId,
-    ceiling: &LocalCapCeiling,
-) -> Result<bool> {
-    Ok(!pending_batch(conn, bid, Some(ceiling), 1)?.0.is_empty())
+pub(crate) fn has_pending(conn: &Connection, bid: BranchId) -> Result<bool> {
+    Ok(!pending_batch(conn, bid, true, 1)?.0.is_empty())
 }
 
-pub(crate) fn pending_reason(
-    conn: &Connection,
-    bid: BranchId,
-    ceiling: &LocalCapCeiling,
-) -> Result<Option<&'static str>> {
-    Ok(pending_batch(conn, bid, Some(ceiling), PENDING_LIMIT)?.1)
+pub(crate) fn pending_reason(conn: &Connection, bid: BranchId) -> Result<Option<&'static str>> {
+    Ok(pending_batch(conn, bid, true, PENDING_LIMIT)?.1)
 }
 
 pub(crate) fn enqueue_input_as(
@@ -226,7 +202,7 @@ fn input_receipt(
         serde_json::to_writer(&mut hash, &(principal, kind, payload))
             .map_err(|e| Error::bad(e.to_string()))?;
         let digest = hash.finalize().to_hex().to_string();
-        let existing: Option<(InboxId,Option<String>)> = conn.prepare_cached("SELECT id,CASE WHEN withdrawn=0 THEN json_extract(delegation_json,'$.payload_hash') END FROM inbox WHERE branch_id=? AND idempotency_key=? ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1")?.query_row((bid,key),|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let existing: Option<(InboxId,Option<String>)> = conn.prepare_cached("SELECT id,CASE WHEN withdrawn=0 THEN json_extract(metadata_json,'$.payload_hash') END FROM inbox WHERE branch_id=? AND idempotency_key=? ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1")?.query_row((bid,key),|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((id, saved)) = existing {
             if saved.as_ref() != Some(&digest) {
                 return Err(Error::conflict(
@@ -338,60 +314,66 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     if body.len() > PAYLOAD_LIMIT {
         return Err(Error::bad("inbox payload exceeds storage budget"));
     }
-    let mut delegation = json!({"payload_bytes":body.len(),"media_parts":media_parts});
+    let mut metadata = json!({"payload_bytes":body.len(),"media_parts":media_parts});
     if let Some(digest) = digest {
-        delegation["payload_hash"] = digest.into();
+        metadata["payload_hash"] = digest.into();
     }
-    let mut ctx: mygo_trust::delegation::DelegationContext = if kind == "codemode_event"
-        && let Some(call) = principal.strip_prefix("codemode:")
-    {
-        // Only the original executor can issue a receipt for its task, including on restart.
-        let saved:Value = tx.prepare_cached("SELECT r.delegation_json FROM messages m JOIN runs r ON r.id=m.run_id WHERE m.id=?1 AND m.branch_origin_id=?2 AND m.kind='tool_call' AND m.origin_node_id=?3 AND r.origin_node_id=?3 AND r.replica_writer=''")?.query_row((call,bid,tx.node_id), |r| r.get(0)).optional()?.ok_or_else(|| Error::conflict("tool receipt requires its original executor"))?;
-        serde::Deserialize::deserialize(&saved["context"])
-            .map_err(|_| Error::forbidden("invalid issuing run delegation"))?
-    } else {
-        (*crate::delegation::current()?).clone()
-    };
-    if ctx.target_node_id != tx.node_id {
-        return Err(Error::forbidden(
-            "queued delegation targets another executor",
-        ));
-    }
-    if kind != "codemode_event" && ctx.require_local_admin().is_err() {
-        ctx.fix_target(tx.node_id)?;
-    }
-    if let Some(target) = turn
-        .as_ref()
-        .and_then(|t| t.target)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        use crate::cluster::identity::{ResolvedNode, resolve_node_target};
-        match resolve_node_target(tx, target)
-            .map_err(|_| Error::bad("unknown or ambiguous execution target"))?
+    if kind == "codemode_event" {
+        let call = principal
+            .strip_prefix("codemode:")
+            .ok_or_else(|| Error::forbidden("missing tool identity"))?;
+        if !tx
+            .prepare_cached(
+                "SELECT 1 FROM messages m JOIN runs r ON r.id=m.run_id
+            WHERE m.id=?1 AND m.branch_origin_id=?2 AND m.kind='tool_call'
+            AND m.origin_node_id=?3 AND r.origin_node_id=?3 AND r.replica_writer=''",
+            )?
+            .exists((call, bid, tx.node_id))?
         {
-            ResolvedNode::Local { .. } => ctx.fix_target(tx.node_id)?,
-            ResolvedNode::Remote(peer) => ctx.fix_target(&peer.node_id)?,
+            return Err(Error::conflict(
+                "tool receipt requires its original executor",
+            ));
+        }
+    } else {
+        let ctx = crate::delegation::current()?;
+        crate::delegation::refresh(&ctx, tx)?;
+        let fixed = ctx.require_local_admin().is_err();
+        if let Some(target) = turn
+            .as_ref()
+            .and_then(|t| t.target)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            use crate::cluster::identity::{ResolvedNode, resolve_node_target};
+            let id = match resolve_node_target(tx, target)
+                .map_err(|_| Error::bad("unknown or ambiguous execution target"))?
+            {
+                ResolvedNode::Local { .. } => tx.node_id.to_owned(),
+                ResolvedNode::Remote(peer) if !fixed => peer.node_id,
+                _ => return Err(Error::forbidden("multi-hop execution denied")),
+            };
+            metadata["target_node_id"] = id.into();
+        } else if fixed {
+            metadata["target_node_id"] = json!(tx.node_id);
         }
     }
-    delegation["context"] = json!(ctx);
     if let Some(turn) = turn {
-        delegation["request_hash"] = json!(turn.request_hash);
-        delegation["new_turn"] = json!(turn.new_turn);
+        metadata["request_hash"] = json!(turn.request_hash);
+        metadata["new_turn"] = json!(turn.new_turn);
     }
-    if serde_json::to_vec(&delegation)
-        .map_err(|_| Error::bad("invalid inbox delegation"))?
+    if serde_json::to_vec(&metadata)
+        .map_err(|_| Error::bad("invalid inbox metadata"))?
         .len()
         > 65536
     {
-        return Err(Error::bad("inbox delegation exceeds storage budget"));
+        return Err(Error::bad("inbox metadata exceeds storage budget"));
     }
     let now = mygo_base::utc::now_ms();
     // Preserve FIFO if the wall clock steps backwards. Locally allocated IDs break ties.
     tx.prepare_cached(
-        "INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id,terminal_reserved)
+        "INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,metadata_json,created_at,origin_node_id,terminal_reserved)
          VALUES(?1,?2,?3,?4,?5,?6,?7,max(?8,coalesce((SELECT max(created_at) FROM inbox WHERE branch_id=?2),?8)),?9,?10)",
-    )?.execute(params![id,bid,kind,key,body,observations,delegation,now,tx.node_id,reserve])?;
+    )?.execute(params![id,bid,kind,key,body,observations,metadata,now,tx.node_id,reserve])?;
     if media_parts > 0 && media::inbox_holds(tx, id)? {
         media::acquire_parts(tx, &attachments)?;
     }
@@ -432,14 +414,10 @@ pub(super) fn consume_one(
     tool_run: Option<RunId>,
 ) -> Result<MessageId> {
     let (inbox_kind, payload, raw, new_turn): (String, Value, String, bool) = tx.prepare_cached(
-        "SELECT kind,payload_json,observations_json,json_extract(delegation_json,'$.new_turn') IS 1
+        "SELECT kind,payload_json,observations_json,json_extract(metadata_json,'$.new_turn') IS 1
          FROM inbox WHERE id=?1 AND branch_id=?2 AND withdrawn=0 AND consumed_by_message_id IS NULL",
     )?.query_row((id,bid),|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
         .optional()?.ok_or_else(|| Error::conflict("input was withdrawn or already consumed"))?;
-    // A tool receipt may be published through restart recovery before the next attempt starts.
-    if tool_run.is_some() {
-        crate::delegation::authority(tx, id.as_str(), tx.ceiling)?;
-    }
     let kind = if tool_run.is_some() {
         if inbox_kind != "codemode_event" || payload["type"] != "function_call_output" {
             return Err(Error::conflict("expected pending tool result"));

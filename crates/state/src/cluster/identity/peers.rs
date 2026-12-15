@@ -1,185 +1,51 @@
-use super::{
-    MAX_CLUSTER_PEERS, has_global_direct_ip, load_local_node, sanitize_addrs, validate_peer_fields,
-};
+use super::{load_local_node, validate_peer_fields};
 use crate::{
     Error, Result,
     cluster::gov,
     store::{Db, DbTx},
 };
-use mygo_base::net_addr::is_global_ip;
-use mygo_trust::{acl::CapPrimitives, crypto::is_valid_node_id, identity::PeerInfo};
+use mygo_trust::identity::PeerInfo;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::net::SocketAddr;
 
 pub(crate) fn upsert_peer(
     tx: &mut DbTx<'_>,
     self_node_id: &str,
     peer: &PeerInfo,
     now: i64,
-    direct: bool,
-) -> Result<bool> {
-    upsert_peer_with_live(tx, self_node_id, peer, now, direct, None)
-}
-
-pub(crate) fn upsert_peer_with_live(
-    tx: &mut DbTx<'_>,
-    self_node_id: &str,
-    peer: &PeerInfo,
-    now: i64,
-    direct: bool,
-    observed_direct: Option<SocketAddr>,
-) -> Result<bool> {
-    let conn = tx.conn;
-    if peer.node_id == self_node_id || !is_valid_node_id(&peer.node_id) {
-        return Ok(false);
+) -> Result<()> {
+    if peer.node_id == self_node_id {
+        return Err(Error::bad("invalid peer"));
     }
-    if !gov::is_active(conn, &peer.node_id)? {
-        return Ok(false);
-    }
-    if validate_peer_fields(peer).is_err() {
-        return Ok(false);
-    }
-    let mut incoming_addrs = peer.addrs.clone();
-    if let Some(sa) = observed_direct
-        && sa.port() > 0
-    {
-        incoming_addrs.push(format!("ip:{sa}"));
-    }
-    let sanitized_addrs = sanitize_addrs(&incoming_addrs);
-
-    let existing: Option<(i64, String, i64)> = conn
-        .prepare_cached("SELECT meta_seq, addrs_json, addrs_ts FROM cluster_peers WHERE node_id=?")?
-        .query_row([&peer.node_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-
-    let incoming_ts = if direct {
-        now
-    } else {
-        peer.addrs_ts.max(0).min(now)
-    };
-    let direct_seen = if direct { now } else { 0 };
-
-    match existing {
-        None => {
-            if !direct {
-                let peer_count: i64 =
-                    conn.query_row("SELECT count(*) FROM cluster_peers", [], |r| r.get(0))?;
-                if peer_count >= MAX_CLUSTER_PEERS as i64 {
-                    return Ok(false);
-                }
-            }
-            let addrs_json = serde_json::to_string(&sanitized_addrs)
-                .map_err(|e| Error::internal(format!("failed to encode peer addrs: {e}")))?;
-            let ts = if sanitized_addrs.is_empty() {
-                0
-            } else {
-                incoming_ts
-            };
-            conn.execute(
-                "INSERT INTO cluster_peers(node_id,name,description,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at)
-                 VALUES(?,?,?,?,?,?,?,?,?)",
-                params![
-                    peer.node_id,
-                    peer.name,
-                    peer.description,
-                    peer.os,
-                    peer.arch,
-                    peer.meta_seq,
-                    addrs_json,
-                    ts,
-                    direct_seen
-                ],
-            )?;
-            tx.stage_peers_changed();
-            Ok(true)
-        }
-        Some((old_seq, old_addrs, old_addrs_ts)) => {
-            let take_addrs = !sanitized_addrs.is_empty()
-                && (direct
-                    || old_addrs == "[]"
-                    || peer.meta_seq > old_seq
-                    || (peer.meta_seq == old_seq && incoming_ts > old_addrs_ts));
-            let merged_addrs_json = if take_addrs {
-                let mut merged = sanitized_addrs;
-                // Preserve cached global direct IPs if the incoming snapshot has none
-                // (e.g. a 1:1 NAT cloud VPS restarted while QAD was unavailable).
-                if !has_global_direct_ip(&merged)
-                    && let Ok(prev_list) = serde_json::from_str::<Vec<String>>(&old_addrs)
-                {
-                    let mut kept = 0usize;
-                    for prev in prev_list {
-                        if let Some(raw) = prev.strip_prefix("ip:")
-                            && let Ok(sa) = raw.parse::<SocketAddr>()
-                            && is_global_ip(sa.ip())
-                        {
-                            merged.push(prev);
-                            kept += 1;
-                            if kept >= 2 {
-                                break;
-                            }
-                        }
-                    }
-                    merged = sanitize_addrs(&merged);
-                }
-                serde_json::to_string(&merged)
-                    .map_err(|e| Error::internal(format!("failed to encode peer addrs: {e}")))?
-            } else {
-                old_addrs.clone()
-            };
-            let next_ts = if take_addrs {
-                incoming_ts.max(old_addrs_ts)
-            } else {
-                old_addrs_ts
-            };
-            if peer.meta_seq > old_seq {
-                conn.execute(
-                    "UPDATE cluster_peers
-                     SET name=?2, description=?3, os=?4, arch=?5, meta_seq=?6, addrs_json=?7, addrs_ts=?8,
-                         last_seen_at=CASE WHEN ?9>0 THEN max(last_seen_at, ?9) ELSE last_seen_at END
-                     WHERE node_id=?1",
-                    params![
-                        peer.node_id,
-                        peer.name,
-                        peer.description,
-                        peer.os,
-                        peer.arch,
-                        peer.meta_seq,
-                        merged_addrs_json,
-                        next_ts,
-                        direct_seen
-                    ],
-                )?;
-                Ok(merged_addrs_json != old_addrs)
-            } else if take_addrs || direct {
-                conn.execute(
-                    "UPDATE cluster_peers
-                     SET addrs_json=?2, addrs_ts=?3,
-                         last_seen_at=CASE WHEN ?4>0 THEN max(last_seen_at, ?4) ELSE last_seen_at END
-                     WHERE node_id=?1",
-                    params![peer.node_id, merged_addrs_json, next_ts, direct_seen],
-                )?;
-                Ok(merged_addrs_json != old_addrs)
-            } else {
-                Ok(false)
-            }
-        }
-    }
+    validate_peer_fields(peer)?;
+    gov::active_peer(tx, &peer.node_id)?;
+    tx.execute(
+        "INSERT INTO cluster_peers(node_id,name,description,os,arch,meta_seq,last_seen_at)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(node_id) DO UPDATE SET
+        name=excluded.name,description=excluded.description,os=excluded.os,arch=excluded.arch,
+        meta_seq=excluded.meta_seq,last_seen_at=max(last_seen_at,excluded.last_seen_at)
+        WHERE excluded.meta_seq>=meta_seq",
+        params![
+            peer.node_id,
+            peer.name,
+            peer.description,
+            peer.os,
+            peer.arch,
+            peer.meta_seq,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
-    let addrs_raw: String = r.get(6)?;
-    let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
     Ok(PeerInfo {
-        access: Default::default(),
         node_id: r.get(0)?,
         name: r.get(1)?,
         description: r.get(2)?,
         os: r.get(3)?,
         arch: r.get(4)?,
         meta_seq: r.get(5)?,
-        addrs,
-        addrs_ts: r.get(7)?,
-        last_seen_at: r.get(8)?,
+        last_seen_at: r.get(6)?,
     })
 }
 
@@ -187,7 +53,7 @@ pub(crate) fn get_peer(conn: &Connection, node_id: &str) -> Result<Option<PeerIn
     Ok(conn
         .prepare_cached(
             "SELECT p.node_id, p.name, p.description, p.os, p.arch, p.meta_seq,
-                    p.addrs_json, p.addrs_ts, p.last_seen_at
+                    p.last_seen_at
              FROM cluster_peers p
              WHERE p.node_id=?1",
         )?
@@ -197,7 +63,7 @@ pub(crate) fn get_peer(conn: &Connection, node_id: &str) -> Result<Option<PeerIn
 
 pub(crate) fn count_peers(conn: &Connection) -> Result<usize> {
     let count: i64 = conn
-        .prepare_cached("SELECT count(*) FROM cluster_peers")?
+        .prepare_cached("SELECT count(*) FROM cluster_membership m,json_each(m.member_ids) j WHERE j.value<>(SELECT node_id FROM local_node WHERE id=1)")?
         .query_row([], |r| r.get(0))?;
     Ok(usize::try_from(count).unwrap_or(0))
 }
@@ -205,7 +71,7 @@ pub(crate) fn count_peers(conn: &Connection) -> Result<usize> {
 pub(crate) fn list_peers(conn: &Connection) -> Result<Vec<PeerInfo>> {
     let mut stmt = conn.prepare_cached(
         "SELECT p.node_id, p.name, p.description, p.os, p.arch, p.meta_seq,
-                p.addrs_json, p.addrs_ts, p.last_seen_at
+                p.last_seen_at
          FROM cluster_peers p
          ORDER BY p.name, p.node_id",
     )?;
@@ -273,7 +139,6 @@ pub struct ClusterNode {
     arch: String,
     role: &'static str,
     exec_run: bool,
-    capabilities: CapPrimitives,
 }
 
 impl Db {
@@ -288,7 +153,6 @@ impl Db {
     pub async fn list_cluster_nodes(&self) -> Result<Vec<ClusterNode>> {
         self.call(|s| {
             let conn = &s.conn;
-            let ceiling = &s.ceiling;
             let local = load_local_node(conn)?;
             let peers = list_peers(conn)?;
             let mut nodes = Vec::with_capacity(1 + peers.len());
@@ -301,7 +165,6 @@ impl Db {
                 arch: std::env::consts::ARCH.into(),
                 role: "local",
                 exec_run: true,
-                capabilities: ceiling.allowed_provide.clone(),
             });
             if gov::is_active(conn, &local.node_id)? {
                 for peer in peers {
@@ -313,8 +176,7 @@ impl Db {
                         os: peer.os,
                         arch: peer.arch,
                         role: "member",
-                        exec_run: false,
-                        capabilities: CapPrimitives::none(),
+                        exec_run: true,
                     });
                 }
             }
@@ -323,37 +185,6 @@ impl Db {
         })
         .await
     }
-}
-
-pub(crate) fn sample_peers_for_pex(mut peers: Vec<PeerInfo>, limit: usize) -> Vec<PeerInfo> {
-    if limit == 0 {
-        peers.clear();
-        return peers;
-    }
-    if peers.len() <= limit {
-        return peers;
-    }
-    peers.sort_by(|a, b| {
-        b.last_seen_at
-            .cmp(&a.last_seen_at)
-            .then_with(|| b.addrs_ts.cmp(&a.addrs_ts))
-            .then_with(|| a.node_id.cmp(&b.node_id))
-    });
-    let recent = limit / 2;
-    let rest = &mut peers[recent..];
-    let need = limit - recent;
-    let mut rand_buf = [0u8; 8];
-    for i in 0..need {
-        let span = rest.len() - i;
-        let offset = if getrandom::fill(&mut rand_buf).is_ok() {
-            (u64::from_le_bytes(rand_buf) as usize) % span
-        } else {
-            0
-        };
-        rest.swap(i, i + offset);
-    }
-    peers.truncate(limit);
-    peers
 }
 
 pub(crate) fn purge_peer_local_records(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool> {

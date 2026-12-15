@@ -216,7 +216,6 @@ fn accept_run(tx: &DbTx<'_>, incoming: &Value, columns: &str) -> Result<bool> {
     };
     for col in [
         "branch_id",
-        "delegation_json",
         "attempt_no",
         "input_end_position",
         "input_head_message_id",

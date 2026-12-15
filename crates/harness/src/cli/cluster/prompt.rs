@@ -20,7 +20,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
 
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        return Err("stdin is not a TTY; pass --owner-key-stdin to read from stdin".into());
+        return Err("stdin is not a TTY; pass --password-stdin to read from stdin".into());
     }
     let orig = tcgetattr(&stdin).map_err(|e| format!("failed to read terminal attributes: {e}"))?;
     let mut noecho = orig.clone();
@@ -61,7 +61,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
 
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        return Err("stdin is not a TTY; pass --owner-key-stdin to read from stdin".into());
+        return Err("stdin is not a TTY; pass --password-stdin to read from stdin".into());
     }
     // SAFETY: `GetStdHandle(STD_INPUT_HANDLE)` returns the process's standard input handle without allocating.
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
@@ -89,8 +89,8 @@ fn read_hidden_line(
     stdin: &io::Stdin,
     mut stderr: io::Stderr,
 ) -> Result<Zeroizing<String>, String> {
-    let mut line = Zeroizing::new(String::new());
-    let read_res = stdin.lock().read_line(&mut line);
+    let mut line = Zeroizing::new(String::with_capacity(1027));
+    let read_res = stdin.lock().take(1027).read_line(&mut line);
     let _ = writeln!(stderr);
     let _ = stderr.flush();
     read_res.map_err(|e| format!("failed to read input: {e}"))?;
@@ -101,24 +101,25 @@ fn read_hidden_line(
     Ok(line)
 }
 
-fn read_secret_from_stdin() -> Result<Zeroizing<String>, String> {
-    let mut raw = Zeroizing::new(String::new());
-    io::stdin()
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("failed to read from stdin: {e}"))?;
-    let trimmed = raw.trim().to_owned();
-    if trimmed.is_empty() {
-        return Err("received empty input from stdin".into());
-    }
-    Ok(Zeroizing::new(trimmed))
-}
-
-pub(super) fn obtain_owner_key(from_stdin: bool) -> Result<Zeroizing<String>, String> {
-    if from_stdin {
-        read_secret_from_stdin()
+pub(super) fn obtain_password(from_stdin: bool, prompt: &str) -> Result<Zeroizing<String>, String> {
+    let raw = if from_stdin {
+        let mut line = Zeroizing::new(String::with_capacity(1026));
+        io::stdin()
+            .lock()
+            .take(1027)
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        while line.ends_with(['\r', '\n']) {
+            line.pop();
+        }
+        line
     } else {
-        read_hidden_tty_line("Owner key: ")
+        read_hidden_tty_line(prompt)?
+    };
+    if raw.is_empty() || raw.len() > 1024 {
+        return Err("password must contain 1 to 1024 bytes".into());
     }
+    Ok(raw)
 }
 fn read_token_from_stdin() -> Result<String, String> {
     let mut buf = String::new();

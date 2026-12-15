@@ -1,33 +1,24 @@
 use super::auth::close_auth_failure;
 use super::control::PeerStream;
-use super::report::conn_direct_remote_addr;
 use super::{
     AuxConnMap, AuxKind, AuxLockMap, AuxPeerEntry, CLUSTER_ALPN, ClusterNet, DIAL_TIMEOUT,
     DialGuard, HANDSHAKE_TIMEOUT, PeerEntry, RECONNECT_INTERVAL,
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, TransportAddr,
+    Endpoint, EndpointAddr,
     endpoint::{Connection, RecvStream, SendStream},
 };
-use mygo_state::cluster::identity::decode_endpoint_addr;
 use mygo_trust::crypto::TaggedPubKey;
 use mygo_trust::identity::PeerInfo;
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Weak, atomic::Ordering},
-};
+use std::sync::{Arc, Weak, atomic::Ordering};
 use tokio_util::sync::CancellationToken;
 
 impl ClusterNet {
-    pub(super) fn dial_addr(&self, id: &str, addrs: &[String]) -> crate::Result<EndpointAddr> {
-        let mut addr = decode_endpoint_addr(id, addrs)?;
-        let trusted = &self.config.relay_urls;
-        if !trusted.is_empty() {
-            addr.addrs.retain(|candidate| match candidate {
-                TransportAddr::Relay(url) => trusted.contains(url),
-                _ => true,
-            });
+    pub(super) fn dial_addr(&self, id: &str) -> crate::Result<EndpointAddr> {
+        let mut addr = EndpointAddr::new(mygo_trust::crypto::node_key(id)?);
+        for relay in &self.config.relay_urls {
+            addr = addr.with_relay_url(relay.clone());
         }
         Ok(addr)
     }
@@ -43,11 +34,6 @@ impl ClusterNet {
             .get(node_id)
             .filter(|e| e.membership_gen == current_gen && e.conn.close_reason().is_none())
             .map(f)
-    }
-
-    pub(crate) fn peer_direct_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
-        self.with_active_peer(node_id, |e| conn_direct_remote_addr(&e.conn))
-            .flatten()
     }
 }
 
@@ -208,10 +194,12 @@ impl ClusterNet {
                 }
                 continue;
             }
-            let peers = match self.db.reconnect_peers().await {
-                Ok(p) => p,
-                Err(_) => break,
-            };
+            let peers = self
+                .db
+                .membership(mgen, None)
+                .await
+                .map(|list| list.members)
+                .unwrap_or_default();
             if gen_cancel.is_cancelled() || self.membership_gen() != mgen {
                 continue;
             }
@@ -259,7 +247,7 @@ impl ClusterNet {
     async fn dial_peer(
         self: &Arc<Self>,
         endpoint: &Endpoint,
-        peer: &PeerInfo,
+        peer: &mygo_trust::gov::Member,
     ) -> Result<(), &'static str> {
         if peer.node_id == self.local.node_id
             || peer.node_id.is_empty()
@@ -271,9 +259,7 @@ impl ClusterNet {
         let Some(owner) = owner_pubkey else {
             return Ok(());
         };
-        let addr = self
-            .dial_addr(&peer.node_id, &peer.addrs)
-            .map_err(|_| "dial")?;
+        let addr = self.dial_addr(&peer.node_id).map_err(|_| "dial")?;
         let conn = tokio::select! {
             _ = gen_cancel.cancelled() => return Ok(()),
             res = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, CLUSTER_ALPN)) => {
@@ -467,9 +453,7 @@ impl ClusterNet {
             return Ok(found);
         }
         let endpoint = self.endpoint().ok_or("cluster endpoint is offline")?;
-        let addr = self
-            .dial_addr(&peer.node_id, &peer.addrs)
-            .map_err(|e| e.to_string())?;
+        let addr = self.dial_addr(&peer.node_id).map_err(|e| e.to_string())?;
         let conn = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("cancelled".into()),
@@ -631,13 +615,8 @@ impl ClusterNet {
             conn.close(2u32.into(), b"cluster changed");
             return;
         }
-        let access = remote_peer.access.clone();
         let remote_id = remote_peer.node_id.clone();
-        let live_direct = conn_direct_remote_addr(&conn);
-        let registered = self
-            .db
-            .register_connected_peer(mgen, remote_peer, live_direct)
-            .await;
+        let registered = self.db.register_connected_peer(mgen, remote_peer).await;
         if let Err(err) = registered {
             if err.1 == "peer revoked" {
                 conn.close(3u32.into(), b"peer revoked");
@@ -675,7 +654,6 @@ impl ClusterNet {
             peers.insert(
                 remote_id.clone(),
                 PeerEntry {
-                    access,
                     conn_id,
                     membership_gen: mgen,
                     conn: conn.clone(),
@@ -687,18 +665,12 @@ impl ClusterNet {
         if let Some(prev) = old {
             prev.conn.close(4u32.into(), b"superseded connection");
         }
-        let peer_count_now = {
-            self.connected_peers
-                .lock()
-                .unwrap()
-                .peers
-                .insert(remote_id.clone());
-            self.peers.lock().unwrap().len()
-        };
+        self.connected_peers
+            .lock()
+            .unwrap()
+            .peers
+            .insert(remote_id.clone());
         self.connect_notify.notify_one();
-        if peer_count_now > 1 {
-            self.signal.notify_self_meta();
-        }
 
         let net = self.clone();
         let reader_remote = remote_id.clone();

@@ -1,6 +1,6 @@
 use super::{Cli, CliArgs};
 use mygo_trust::{
-    acl::{CapPrimitives, RemoteAccess},
+    acl::CapPrimitives,
     crypto::{generate_random_32, is_valid_node_id},
     identity::WorkerTarget,
 };
@@ -15,6 +15,7 @@ use std::{
 pub(crate) struct Options {
     bind: SocketAddr,
     callers: HashSet<String>,
+    owner: Option<mygo_trust::crypto::TaggedPubKey>,
     caps: CapPrimitives,
     stdio: HashMap<String, mygo_tools::StdioConfig>,
     key_stdin: bool,
@@ -27,7 +28,7 @@ pub(crate) fn target(value: &str) -> Result<WorkerTarget, String> {
     }
     Ok(WorkerTarget {
         node_id: id.into(),
-        addr,
+        addrs: vec![addr],
         name: format!("worker-{}", &id[..10]),
     })
 }
@@ -36,6 +37,7 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String>
     let mut options = Options {
         bind: "127.0.0.1:26948".parse().unwrap(),
         callers: HashSet::new(),
+        owner: None,
         caps: CapPrimitives::none(),
         stdio: HashMap::new(),
         key_stdin: false,
@@ -44,10 +46,10 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String>
         match flag.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "mygo worker [--bind IP:PORT] [--caller ID] [--allow fs,proc,http,mcp] [--stdio NAME=PROGRAM] [--key-stdin]"
+                    "mygo worker [--bind IP:PORT] [--owner OWNER_PUBKEY | --caller ID] [--allow fs,proc,http,mcp] [--stdio NAME=PROGRAM] [--key-stdin]"
                 );
                 println!(
-                    "Foreground only. Defaults to 127.0.0.1:26948 with no callers or capabilities. Repeat --caller and --stdio as needed. Stdio requires mcp and proc. Use --key-stdin to supply a stable 32-byte binary seed through a pipe, otherwise the Worker generates an ephemeral key."
+                    "Foreground only. Defaults to 127.0.0.1:26948 with no callers or capabilities. Use --owner for a signed cluster roster or repeat --caller for standalone access. Repeat --stdio as needed. Stdio requires mcp and proc. Use --key-stdin to supply a stable 32-byte binary seed through a pipe, otherwise the Worker generates an ephemeral key."
                 );
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
@@ -58,6 +60,12 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String>
                     .parse()
                     .map_err(|_| "invalid Worker address")?
             }
+            "--owner" => {
+                let id = args.take_str(inline, &flag)?;
+                options.owner = Some(mygo_trust::crypto::TaggedPubKey::new(
+                    mygo_trust::crypto::node_key(&id).map_err(|e| e.to_string())?,
+                ));
+            }
             "--caller" => {
                 let id = args.take_str(inline, &flag)?;
                 if !is_valid_node_id(&id) || options.callers.len() >= 256 {
@@ -66,12 +74,9 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String>
                 options.callers.insert(id);
             }
             "--allow" => {
-                let access = RemoteAccess::parse(&args.take_str(inline, &flag)?)
+                let access = CapPrimitives::parse(&args.take_str(inline, &flag)?)
                     .map_err(|e| e.to_string())?;
-                if access.run_ai || access.caps.mygo_api {
-                    return Err("Worker only supports fs,proc,http,mcp".into());
-                }
-                options.caps = access.caps;
+                options.caps = access;
             }
             "--stdio" => {
                 let value = args.take_str(inline, &flag)?;
@@ -91,6 +96,9 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String>
             }
             _ => return Err("unknown Worker option".into()),
         }
+    }
+    if options.owner.is_some() && !options.callers.is_empty() {
+        return Err("--owner and --caller are mutually exclusive".into());
     }
     Ok(Cli::Worker(options))
 }
@@ -124,6 +132,7 @@ pub(crate) fn run(opts: Options) -> io::Result<()> {
         mygo_mesh::worker::serve(
             runtime,
             opts.callers,
+            opts.owner,
             &seed,
             opts.bind,
             crate::daemon::shutdown_signal()?,

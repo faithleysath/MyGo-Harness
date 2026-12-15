@@ -2,7 +2,6 @@ use super::{Control, Db, DbTx, RunInput, Store, branch};
 use crate::{Error, Result, calls, graph::loop_guard};
 use mygo_model::Report;
 use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES;
-use mygo_trust::delegation::DelegationContext;
 use mygo_types::{
     BranchStatus,
     id::{BranchId, MessageId, RunId},
@@ -96,7 +95,7 @@ impl CommitStep {
             step_head = next_head;
             saved.push(id);
         }
-        let has_pending = super::has_pending(conn, bid, conn.ceiling)?;
+        let has_pending = super::has_pending(conn, bid)?;
         let loop_guard_reason = if tools && !soft.is_cancelled() {
             tool_pause_reason(conn, bid)?
         } else {
@@ -159,7 +158,7 @@ impl Db {
                     return Err(Error::conflict("paused"));
                 }
                 ensure_not_deleted(tx, bid)?;
-                if super::needs_model(tx, bid)? || super::has_pending(tx, bid, tx.ceiling)? {
+                if super::needs_model(tx, bid)? || super::has_pending(tx, bid)? {
                     return Ok(None);
                 }
                 let now = mygo_base::utc::now_ms();
@@ -180,7 +179,7 @@ impl Db {
         &self,
         bid: BranchId,
         control: &Control,
-        input: crate::input::Authorized,
+        input: crate::input::Compiled,
     ) -> Result<RunInput> {
         let soft = control.soft.clone();
         let hard = control.hard.clone();
@@ -199,11 +198,6 @@ impl Db {
             },
         )
         .await
-    }
-
-    pub async fn run_authority(&self, call_id: RunId) -> Result<DelegationContext> {
-        self.call(move |s| crate::delegation::authority(&s.conn, call_id.as_str(), &s.ceiling))
-            .await
     }
 
     pub async fn finish_call(

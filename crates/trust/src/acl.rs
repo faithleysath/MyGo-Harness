@@ -7,20 +7,9 @@ pub struct CapPrimitives {
     pub http: bool,
     pub proc: bool,
     pub mcp: bool,
-    pub mygo_api: bool,
 }
 
 impl CapPrimitives {
-    pub fn all() -> Self {
-        Self {
-            fs: true,
-            http: true,
-            proc: true,
-            mcp: true,
-            mygo_api: true,
-        }
-    }
-
     pub fn none() -> Self {
         Self::default()
     }
@@ -31,85 +20,25 @@ impl CapPrimitives {
             CapPrimitive::Http => self.http,
             CapPrimitive::Proc => self.proc,
             CapPrimitive::Mcp => self.mcp,
-            CapPrimitive::MygoApi => self.mygo_api,
+            CapPrimitive::MygoApi => false,
         }
     }
 
-    pub fn intersect(&self, other: &Self) -> Self {
-        Self {
-            fs: self.fs && other.fs,
-            http: self.http && other.http,
-            proc: self.proc && other.proc,
-            mcp: self.mcp && other.mcp,
-            mygo_api: self.mygo_api && other.mygo_api,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct RemoteAccess {
-    pub run_ai: bool,
-    pub caps: CapPrimitives,
-}
-
-impl RemoteAccess {
     pub fn parse(list: &str) -> Result<Self> {
         let mut access = Self::default();
         for item in list.split(',') {
             match item.trim() {
-                "fs" => access.caps.fs = true,
-                "proc" => access.caps.proc = true,
-                "http" => access.caps.http = true,
-                "mcp" => access.caps.mcp = true,
-                "mygo_api" => access.caps.mygo_api = true,
-                "ai" => access.run_ai = true,
+                "fs" => access.fs = true,
+                "proc" => access.proc = true,
+                "http" => access.http = true,
+                "mcp" => access.mcp = true,
                 _ => {
                     return Err(Error::bad(
-                        "expected a comma-separated list of fs,proc,http,mcp,mygo_api,ai",
+                        "expected a comma-separated list of fs,proc,http,mcp",
                     ));
                 }
             }
         }
         Ok(access)
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct LocalCapCeiling {
-    pub allowed_provide: CapPrimitives,
-    pub remote: RemoteAccess,
-}
-
-impl Default for LocalCapCeiling {
-    fn default() -> Self {
-        Self {
-            allowed_provide: CapPrimitives::all(),
-            remote: RemoteAccess::default(),
-        }
-    }
-}
-
-impl LocalCapCeiling {
-    pub fn parse_deny_list(spec: &str) -> Result<CapPrimitives> {
-        let mut allowed = CapPrimitives::all();
-        for raw in spec.split(',') {
-            let item = raw.trim().to_ascii_lowercase();
-            if item.is_empty() {
-                continue;
-            }
-            match item.as_str() {
-                "fs" => allowed.fs = false,
-                "http" => allowed.http = false,
-                "proc" => allowed.proc = false,
-                "mcp" => allowed.mcp = false,
-                "mygo_api" | "mygo" => allowed.mygo_api = false,
-                other => {
-                    return Err(Error::bad(format!(
-                        "unknown capability in --cap-deny: {other} (expected fs,http,proc,mcp,mygo_api)"
-                    )));
-                }
-            }
-        }
-        Ok(allowed)
     }
 }

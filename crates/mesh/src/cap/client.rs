@@ -485,7 +485,7 @@ async fn execute_remote_proc(
 }
 
 /// Reads bounded raw bytes of a file from a remote cluster peer's host filesystem using
-/// `CapReq::FsReadStream`, enforcing remote `CapPrimitive::Fs` switch and `LocalCapCeiling`.
+/// `CapReq::FsReadStream`.
 /// Never persists host bytes into SQLite.
 async fn read_remote_fs_bytes(
     net: &Arc<ClusterNet>,

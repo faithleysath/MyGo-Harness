@@ -24,16 +24,27 @@ pub(super) fn print_status(st: &Value) {
     );
     println!("{mode}  {}  {}", v_str(me, "name"), v_str(me, "node_id"));
     println!(
-        "UDP {port}  local-only={}  missing={} ({} bytes)",
-        v_bool(me, "local_only"),
-        me["missing_blobs"],
-        me["missing_bytes"]
+        "UDP {port}  missing={} ({} bytes)",
+        me["missing_blobs"], me["missing_bytes"]
     );
     if v_bool(me, "revoked") {
         println!("Device revoked");
     }
     if mode != "cluster" {
         return;
+    }
+    println!(
+        "Owner {}  public key {}",
+        v_str(st, "owner_node_id"),
+        v_str(st, "owner_pubkey")
+    );
+    for w in v_arr(st, "workers") {
+        println!(
+            "Worker {}  {}  {}",
+            v_str(w, "name"),
+            v_str(w, "node_id"),
+            w["addrs"]
+        );
     }
     let peers = v_arr(st, "peers");
     let online = peers.iter().filter(|p| v_bool(p, "online")).count();

@@ -14,10 +14,10 @@ import {
   StandalonePanel,
   type IssuedTokenInfo,
 } from "./cluster/EnrollAndJoin.tsx";
+import { OwnerPanel } from "./cluster/OwnerPanel.tsx";
 import { ClusterPeerRow } from "./cluster/PeerRow.tsx";
 import { refreshClusterAfterMutation, refreshClusterBadge, useAppSelector } from "../app/appStore.ts";
 import {
-  HelpTip,
   Kv,
   formatMs,
   natLabelKey,
@@ -26,6 +26,8 @@ import {
   type ToastFn,
 } from "./cluster/shared.tsx";
 import * as clusterApi from "../api/cluster.ts";
+
+const localAdmin = !PROXIED_NODE_ID && /^(localhost|127(?:\.\d+){3}|\[::1\])$/.test(location.hostname);
 
 function SelfEditForm({
   self,
@@ -46,7 +48,7 @@ function SelfEditForm({
   const patch = {
     ...(name !== original.name && { name }),
     ...(desc !== original.description && { description: desc }),
-    ...(!PROXIED_NODE_ID && eagerSeed !== original.eager_seed && { eager_seed: eagerSeed }),
+    ...(localAdmin && eagerSeed !== original.eager_seed && { eager_seed: eagerSeed }),
   };
   const dirty = Object.keys(patch).length > 0;
 
@@ -79,7 +81,7 @@ function SelfEditForm({
           />
         </label>
       </div>
-      {!PROXIED_NODE_ID && (
+      {localAdmin && (
         <label class="row gap-1">
           <input type="checkbox" checked={eagerSeed} disabled={busy}
             onChange={(e) => setEagerSeed(e.currentTarget.checked)} />
@@ -123,13 +125,12 @@ function SelfDevicePanel({
         <div class="row gap-1" style="flex-wrap:wrap">
           <h4>{status.self.name || t("This Node")}</h4>
           {isClustered ? (
-            <span class="pill pill-succeeded">{t("Member")}</span>
+            <span class="pill pill-succeeded">{status.owner_node_id === status.self.node_id ? t("Owner") : t("Member")}</span>
           ) : (
             <span class="pill">{t("Standalone")}</span>
           )}
-          {status.self.local_only && <span class="pill">{t("Local-only")}</span>}
         </div>
-        <div class="row gap-1">
+        {localAdmin && <div class="row gap-1">
           {isClustered && (
             <button type="button" class="btn-ghost btn-xs" disabled={busySync} onClick={onSync}>
               <Icon n="refresh" s={12} />
@@ -143,7 +144,7 @@ function SelfDevicePanel({
           >
             {editingSelf ? t("Cancel") : t("Edit")}
           </button>
-        </div>
+        </div>}
       </div>
 
       <div class="meta-inline xs muted">
@@ -191,9 +192,9 @@ function SelfDevicePanel({
           <Icon n="chevron" s={12} cls="chev" />
           <span>{t("Network & IDs")}</span>
           <span style="margin-left:auto" class="row gap-1" onClick={(e) => e.stopPropagation()}>
-            <button type="button" class="btn-ghost btn-xs" onClick={onCopyMyIdentity}>
+            {localAdmin && <button type="button" class="btn-ghost btn-xs" onClick={onCopyMyIdentity}>
               {t("Copy this device's ID code")}
-            </button>
+            </button>}
           </span>
         </summary>
         <div class="obs-detail-stack small" style="padding-top:8px">
@@ -214,9 +215,6 @@ function SelfDevicePanel({
             )}
             {status.self.bound_addrs.length > 0 && (
               <Kv label={t("Bound UDP")}><span>{status.self.bound_addrs.join(", ")}</span></Kv>
-            )}
-            {status.self.public_addrs.length > 0 && (
-              <Kv label={t("Public addrs")}><span>{status.self.public_addrs.join(", ")}</span></Kv>
             )}
             {status.self.net && (() => {
               const net = status.self.net;
@@ -273,7 +271,6 @@ export function ClusterTab({
   const { locale, t } = useI18n();
   const clusterError = useAppSelector(s => s.clusterError);
   const status = useAppSelector(s => s.clusterStatus);
-  const [createdOwnerKey, setCreatedOwnerKey] = useState("");
   const [showAddDevice, setShowAddDevice] = useState(false);
   const [issued, setIssued] = useState<IssuedTokenInfo | null>(null);
   const [showSwitchBox, setShowSwitchBox] = useState(false);
@@ -326,11 +323,12 @@ export function ClusterTab({
       );
     });
 
-  const leaveCluster = () =>
-    runBusy(
+  const leaveCluster = () => {
+    if (isOwner && !window.confirm(t("Destroy the local Owner vault permanently? Transfer ownership or export a backup first. Without a backup, ownership cannot be recovered."))) return;
+    return runBusy(
       "leave",
       async () => {
-        await clusterApi.leaveCluster();
+        await clusterApi.leaveCluster(isOwner);
         setIssued(null);
         setShowAddDevice(false);
         setShowSwitchBox(false);
@@ -339,9 +337,11 @@ export function ClusterTab({
         setNotice(t("Left cluster and returned to standalone mode."));
       }
     );
+  };
 
   const busyLeave = busyKey === "leave";
   const isClustered = status?.mode === "cluster";
+  const isOwner = localAdmin && status?.owner_node_id === status?.self.node_id && isClustered;
   const activePeers = status?.peers || [];
   const onlineCount = activePeers.filter((p) => p.online).length;
 
@@ -350,38 +350,17 @@ export function ClusterTab({
       {(err || clusterError) && <div class="err-inline">{err || clusterError}</div>}
       {notice && <div class="probe-box probe-ok small">{notice}</div>}
 
-      {createdOwnerKey && (
-        <section class="panel owner-key-panel">
-          <div class="panel-head">
-            <div class="row gap-1">
-              <h4>{t("Owner key")}</h4>
-              <HelpTip text={t("Members share all repository data, including chats and API keys.")} />
-            </div>
-            <CopyBtn text={createdOwnerKey} label={t("Copy all")} />
-          </div>
-          <div class="small muted">
-            {t("Save the Owner key when it appears. It is shown only once.")}
-          </div>
-          <code style="overflow-wrap:anywhere">{createdOwnerKey}</code>
-          <div class="row gap-1">
-            <button type="button" class="btn-primary btn-xs" onClick={() => setCreatedOwnerKey("")}>
-              {t("Saved, hide this")}
-            </button>
-          </div>
-        </section>
-      )}
-
       {status?.conflict_digest && (
         <div class="err-inline" role="alert">
-          {t("Membership conflict. Review this list before signing it with the Owner key.")} (v{status.version})
-          {!PROXIED_NODE_ID && <form class="row gap-1" onSubmit={(event) => {
+          {t("Membership conflict. Review this list before signing it with the Owner password.")} (v{status.version})
+          {isOwner && <form class="row gap-1" onSubmit={(event) => {
             event.preventDefault();
             const form = event.currentTarget;
-            const key = String(new FormData(form).get("owner_key"));
+            const key = String(new FormData(form).get("password"));
             form.reset();
             void runBusy("resolve", async () => { await clusterApi.resolveMembership(key); });
           }}>
-            <input name="owner_key" type="password" required autocomplete="off" aria-label={t("Owner key")} placeholder={t("Enter Owner key")} />
+            <input name="password" type="password" required autocomplete="off" aria-label={t("Owner password")} placeholder={t("Enter Owner password")} />
             <button type="submit" class="btn-primary btn-xs" disabled={!!busyKey}>{t("Sign member list")}</button>
           </form>}
         </div>
@@ -404,11 +383,10 @@ export function ClusterTab({
         />
       )}
 
-      {status && !isClustered && !PROXIED_NODE_ID && (
+      {status && !isClustered && localAdmin && (
         <StandalonePanel
           busyKey={busyKey}
           runBusy={runBusy}
-          onCreatedOwnerKey={setCreatedOwnerKey}
           onNotice={setNotice}
           onCopyMyIdentity={() => void copyMyIdentity()}
         />
@@ -426,7 +404,7 @@ export function ClusterTab({
                 <button type="button" class="btn-ghost btn-xs" disabled={busyKey !== null} onClick={() => void refreshClusterBadge()}>
                   <Icon n="refresh" s={12} />{t("Refresh")}
                 </button>
-                {!PROXIED_NODE_ID && !status.self.revoked && !status.conflict_digest && (
+                {isOwner && !status.conflict_digest && (
                   <button
                     type="button"
                     class={showAddDevice ? "btn-ghost btn-xs" : "btn-primary btn-xs"}
@@ -438,7 +416,7 @@ export function ClusterTab({
                     {showAddDevice ? t("Cancel") : `+ ${t("Add device")}`}
                   </button>
                 )}
-                <button
+                {localAdmin && <><button
                   type="button"
                   class="btn-ghost btn-xs"
                   onClick={() => {
@@ -465,11 +443,11 @@ export function ClusterTab({
                   >
                     {t("Leave Cluster")}
                   </button>
-                )}
+                )}</>}
               </div>
             </div>
 
-            {!PROXIED_NODE_ID && !status.self.revoked && !status.conflict_digest && showAddDevice && (
+            {isOwner && !status.conflict_digest && showAddDevice && (
               <AddDeviceDrawer busyKey={busyKey} runBusy={runBusy} onIssued={setIssued} />
             )}
 
@@ -482,6 +460,7 @@ export function ClusterTab({
                 onNotice={setNotice}
                 onSuccess={() => setShowSwitchBox(false)}
                 allowForce
+                isOwner={isOwner}
               />
             )}
 
@@ -495,7 +474,8 @@ export function ClusterTab({
                 <ClusterPeerRow
                   key={p.node_id}
                   peer={p}
-                  canManage={!PROXIED_NODE_ID && !status.self.revoked}
+                  owner={p.node_id === status.owner_node_id}
+                  canManage={isOwner && !status.conflict_digest}
                   hostClusterStatus={hostClusterStatus}
                   revoking={revokeNodeId === p.node_id}
                   busyKey={busyKey}
@@ -506,6 +486,7 @@ export function ClusterTab({
             </div>
 
           </section>
+          {localAdmin && !status.self.revoked && <OwnerPanel key={`${status.cluster_id}:${status.owner_node_id}`} status={status} runBusy={runBusy} busy={!!busyKey} />}
         </>
       )}
     </div>

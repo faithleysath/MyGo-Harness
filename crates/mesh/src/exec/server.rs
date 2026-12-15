@@ -1,6 +1,6 @@
 use mygo_engine::MediaActor;
 use mygo_events::NextBranchNotice;
-use mygo_trust::delegation::DelegationContext;
+use mygo_trust::delegation::AccessScope;
 use mygo_types::id::{BranchId, InboxId};
 use std::sync::Arc;
 
@@ -124,19 +124,6 @@ impl ExecServer {
                 return;
             }
         };
-        if matches!(
-            &req,
-            ExecReq::StartRun { .. }
-                | ExecReq::PauseRun { .. }
-                | ExecReq::EnqueueMessage { .. }
-                | ExecReq::WithdrawMessage { .. }
-                | ExecReq::PatchBranch { .. }
-                | ExecReq::KillTask { .. }
-        ) && !ctx.can_exec_run
-        {
-            Self::send_err(&mut send, 403, "remote execution disabled").await;
-            return;
-        }
         mygo_state::store::delegation::scope(std::sync::Arc::new(ctx), async {
             match req {
                 ExecReq::PresenceSync {
@@ -323,17 +310,10 @@ impl ExecServer {
     async fn checked_delegation(
         &self,
         from_peer: &str,
-        mut delegation: DelegationContext,
-    ) -> Result<Arc<DelegationContext>> {
-        if delegation.is_remote() || delegation.target_node_id != from_peer {
-            return Err(Error::forbidden("invalid delegation"));
-        }
-        delegation
-            .target_node_id
-            .clone_from(&self.plane.net.local.node_id);
-        delegation.intersect(mygo_state::store::delegation::current()?.as_ref())?;
+        delegation: AccessScope,
+    ) -> Result<Arc<AccessScope>> {
+        let delegation = delegation.forwarded(from_peer)?;
         let ctx = self.engine.capabilities().checked(&delegation).await?;
-        ctx.require_exec()?;
         Ok(Arc::new(ctx))
     }
 

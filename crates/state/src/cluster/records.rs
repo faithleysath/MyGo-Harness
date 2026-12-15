@@ -123,7 +123,7 @@ static PROJECTIONS: [Projection; 18] = [
     project!(
         "inbox",
         "inbox.upsert",
-        "id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id,withdrawn,withdrawn_by",
+        "id,branch_id,kind,idempotency_key,payload_json,observations_json,metadata_json,created_at,origin_node_id,withdrawn,withdrawn_by",
         "id",
         "1"
     ),
@@ -166,7 +166,7 @@ static PROJECTIONS: [Projection; 18] = [
     project!(
         "runs",
         "run.receipt",
-        "id,branch_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,metrics,input_head_message_id",
+        "id,branch_id,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,metrics,input_head_message_id",
         "id",
         "1",
         Run

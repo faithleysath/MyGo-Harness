@@ -1,25 +1,13 @@
 mod checks;
 use crate::{Error, Result};
-pub(crate) use checks::{authority, effective_authority, refresh, remote};
-use mygo_trust::delegation::DelegationContext;
+pub(crate) use checks::{refresh, remote};
+use mygo_trust::delegation::AccessScope;
 use std::sync::Arc;
 
-tokio::task_local! { static ACTIVE: std::cell::RefCell<Arc<DelegationContext>>; }
+tokio::task_local! { static ACTIVE: Arc<AccessScope>; }
 
-pub fn scope<F: Future>(ctx: Arc<DelegationContext>, future: F) -> impl Future<Output = F::Output> {
-    ACTIVE.scope(std::cell::RefCell::new(ctx), future)
-}
-
-/// A worker keeps the intersection from earlier steps when it consumes more input.
-pub fn restrict_worker(ctx: DelegationContext) -> Result<()> {
-    ACTIVE
-        .try_with(|active| {
-            let mut next = active.borrow().as_ref().clone();
-            next.intersect(&ctx)?;
-            active.replace(Arc::new(next));
-            Ok(())
-        })
-        .map_err(|_| Error::forbidden("missing run delegation"))?
+pub fn scope<F: Future>(ctx: Arc<AccessScope>, future: F) -> impl Future<Output = F::Output> {
+    ACTIVE.scope(ctx, future)
 }
 
 pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
@@ -31,15 +19,15 @@ pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
         }
     }
 }
-pub(super) fn sync_with<T>(ctx: Option<Arc<DelegationContext>>, f: impl FnOnce() -> T) -> T {
+pub(super) fn sync_with<T>(ctx: Option<Arc<AccessScope>>, f: impl FnOnce() -> T) -> T {
     match ctx {
-        Some(c) => ACTIVE.sync_scope(std::cell::RefCell::new(c), f),
+        Some(c) => ACTIVE.sync_scope(c, f),
         None => f(),
     }
 }
 
-pub fn current() -> Result<Arc<DelegationContext>> {
+pub fn current() -> Result<Arc<AccessScope>> {
     ACTIVE
-        .try_with(|c| Arc::clone(&c.borrow()))
+        .try_with(|c| Arc::clone(c))
         .map_err(|_| Error::forbidden("missing delegation"))
 }

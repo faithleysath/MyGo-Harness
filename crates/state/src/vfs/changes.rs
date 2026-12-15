@@ -4,7 +4,6 @@ use tokio_util::sync::CancellationToken;
 
 fn check_transfer(
     conn: &Connection,
-    ceiling: &mygo_trust::acl::LocalCapCeiling,
     actor: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<()> {
@@ -13,8 +12,7 @@ fn check_transfer(
             return Err(Error::conflict("task cancelled"));
         }
         let mut ctx = (*crate::delegation::current()?).clone();
-        crate::delegation::refresh(&mut ctx, conn, ceiling)?;
-        ctx.require_exec()?;
+        crate::delegation::refresh(&mut ctx, conn)?;
     }
     crate::media::require_active_caller(conn, actor)
 }
@@ -86,7 +84,7 @@ impl Db {
                 (from.clone(), to.clone(), actor.clone(), cancel.clone());
             let (entries, parts) = self
                 .call(move |s| {
-                    check_transfer(&s.conn, &s.ceiling, &reader, token.as_ref())?;
+                    check_transfer(&s.conn, &reader, token.as_ref())?;
                     if locate(&s.conn, &dest)?.is_some() {
                         return Err(Error::conflict("destination already exists"));
                     }
@@ -102,7 +100,7 @@ impl Db {
         };
         self.write(
             move |tx| {
-                check_transfer(tx, tx.ceiling, &actor, cancel.as_ref())?;
+                check_transfer(tx, &actor, cancel.as_ref())?;
                 let n = if moving {
                     move_tree(tx, &from, &to)?
                 } else {

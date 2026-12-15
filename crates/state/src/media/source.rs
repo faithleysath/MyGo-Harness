@@ -1,5 +1,4 @@
 use crate::{Error, Result, cluster::gov};
-use mygo_trust::delegation::OriginPrincipal;
 use mygo_types::{
     BlobOwnerKind, ResolvedBlobRef,
     id::{MessageId, RevisionId, UploadId},
@@ -55,17 +54,16 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResolvedBlobRef> {
     })
 }
 
-/// The QUIC capability guard checks the runtime ceiling before creating a peer principal.
 /// Re-read durable governance for both endpoints inside the same database job as every grant/read.
 pub(crate) fn require_active_caller(conn: &Connection, principal: &str) -> Result<()> {
     if principal.is_empty() || principal.len() > 1024 || principal.chars().any(char::is_control) {
         return Err(Error::forbidden("invalid caller principal"));
     }
     let delegated = crate::delegation::current().ok();
-    let origin = delegated.as_ref().and_then(|ctx| match &ctx.origin {
-        OriginPrincipal::RemoteNode { node_id } => Some(node_id.as_str()),
-        _ => None,
-    });
+    let origin = delegated
+        .as_ref()
+        .filter(|ctx| ctx.is_remote())
+        .map(|ctx| ctx.origin_node_id.as_str());
     let Some(peer) = origin.or_else(|| {
         principal
             .strip_prefix("peer:")

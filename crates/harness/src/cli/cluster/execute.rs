@@ -1,6 +1,6 @@
 use super::display::{print_json, print_status, short_id};
 use super::display::{v_arr, v_bool, v_str};
-use super::prompt::{confirm_action, obtain_owner_key, obtain_public_token};
+use super::prompt::{confirm_action, obtain_password, obtain_public_token};
 use super::{Command, Options};
 use crate::cli::{
     daemon_client::{ApiClient, Endpoint, run_cli_async},
@@ -101,7 +101,68 @@ impl Options {
     }
 }
 
+async fn owner_request(
+    client: &ApiClient,
+    method: reqwest::Method,
+    path: &str,
+    password: &str,
+    new_password: Option<&str>,
+    fields: Value,
+) -> Result<Value, String> {
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        password: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        new_password: Option<&'a str>,
+        #[serde(flatten)]
+        fields: Value,
+    }
+    struct Encoded(zeroize::Zeroizing<Vec<u8>>);
+    impl AsRef<[u8]> for Encoded {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(16384));
+    serde_json::to_writer(
+        &mut *bytes,
+        &Body {
+            password,
+            new_password,
+            fields,
+        },
+    )
+    .map_err(|_| "invalid Owner request")?;
+    let res = client
+        .request(method, path)
+        .header("Content-Type", "application/json")
+        .body(axum::body::Bytes::from_owner(Encoded(bytes)))
+        .send()
+        .await
+        .map_err(|_| "Owner request failed")?;
+    if !res.status().is_success() {
+        return Err(ApiClient::read_api_error(res).await);
+    }
+    if res.status() == reqwest::StatusCode::NO_CONTENT {
+        return Ok(json!({"ok":true}));
+    }
+    serde_json::from_slice(&res.bytes().await.map_err(|_| "invalid Owner response")?)
+        .map_err(|_| "invalid Owner response".into())
+}
 async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
+    if !matches!(opts.command, Command::Status) {
+        let url = reqwest::Url::parse(&ep.base_url).map_err(|_| "invalid local URL")?;
+        if !url.host_str().is_some_and(|h| {
+            h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        }) || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("cluster management requires a loopback daemon URL".into());
+        }
+    }
     let client = ApiClient::new(ep, Some(Duration::from_secs(60)))?;
     let json_out = opts.json;
     let se = Style::stderr();
@@ -162,26 +223,67 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("{id_str}");
             Ok(())
         }
-        Command::Init => {
-            let resp = send_required(&client, reqwest::Method::POST, "/cluster/init", None).await?;
-            if output(&resp) {
-                return Ok(());
+        Command::Manage {
+            operation,
+            argument,
+            password_stdin,
+        } => {
+            let pass = obtain_password(password_stdin, "Owner password: ")?;
+            let mut new_password = None;
+            let mut method = reqwest::Method::POST;
+            let arg = argument.unwrap_or_default();
+            let (path, fields) = match operation.as_str() {
+                "init" => ("/cluster/init".to_owned(), json!({})),
+                "owner-export" => ("/cluster/owner/export".into(), json!({})),
+                "owner-import" => {
+                    let vault = obtain_public_token(
+                        password_stdin.then(|| "-".to_owned()),
+                        "Encrypted Owner vault: ",
+                    )?;
+                    ("/cluster/owner/import".into(), json!({"vault":vault}))
+                }
+                "owner-password" => {
+                    new_password = Some(obtain_password(password_stdin, "New password: ")?);
+                    ("/cluster/owner/password".into(), json!({}))
+                }
+                "worker-add" => (
+                    "/cluster/workers".into(),
+                    json!({"worker":crate::cli::worker::target(&arg)?}),
+                ),
+                "worker-remove" if mygo_trust::crypto::is_valid_node_id(&arg) => {
+                    method = reqwest::Method::DELETE;
+                    (format!("/cluster/workers/{arg}"), json!({}))
+                }
+                "owner-transfer" => ("/cluster/owner/transfer".into(), json!({"node_id":arg})),
+                _ => return Err("invalid device ID".into()),
+            };
+            let resp = owner_request(
+                &client,
+                method,
+                &path,
+                &pass,
+                new_password.as_ref().map(|s| s.as_str()),
+                fields,
+            )
+            .await?;
+            if !output(&resp) {
+                if let Some(text) = resp["vault"].as_str() {
+                    println!("{text}")
+                } else if let Some(id) = resp["cluster_id"].as_str() {
+                    println!("Cluster created {id}")
+                } else {
+                    println!("Done")
+                }
             }
-
-            eprintln!(
-                "Cluster created. Cluster ID: {}",
-                v_str(&resp, "cluster_id")
-            );
-            eprintln!(
-                "{}",
-                se.heading("Save the Owner key offline. It is shown only once.")
-            );
-            println!("{}", v_str(&resp, "owner_key"));
             Ok(())
         }
-        Command::Join { token, force } => {
+        Command::Join {
+            token,
+            force,
+            destroy_owner_key,
+        } => {
             let tok = obtain_public_token(token, "Paste invite ticket or offline grant: ")?;
-            let body = json!({"token":tok,"force":force});
+            let body = json!({"token":tok,"force":force,"destroy_owner_key":destroy_owner_key});
             let resp =
                 send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
             if output(&resp) {
@@ -206,13 +308,25 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Leave { yes } => {
+        Command::Leave {
+            yes,
+            destroy_owner_key,
+        } => {
             confirm_action(
-                "Leave the current cluster and return to standalone mode? (local data is kept)",
+                if destroy_owner_key {
+                    "Permanently destroy the local Owner vault and leave? Ensure you have a backup."
+                } else {
+                    "Leave the current cluster and return to standalone mode? (local data is kept)"
+                },
                 yes,
             )?;
-            let resp =
-                send_required(&client, reqwest::Method::POST, "/cluster/leave", None).await?;
+            let resp = send_required(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/leave",
+                Some(&json!({"destroy_owner_key":destroy_owner_key})),
+            )
+            .await?;
             if output(&resp) {
                 return Ok(());
             }
@@ -236,7 +350,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
         }
         Command::Issue {
             target_identity,
-            owner_key_stdin,
+            password_stdin,
             offline,
             ticket_ttl_secs,
         } => {
@@ -249,13 +363,13 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 target_identity,
                 "Paste target device identity (mygo-identity-v2:...): ",
             )?;
-            let pass = obtain_owner_key(owner_key_stdin)?;
-            let mut body = json!({"owner_key":&*pass,"target_identity":target});
-            drop(pass);
+            let pass = obtain_password(password_stdin, "Owner password: ")?;
+            let mut body = json!({"target_identity":target});
             if let Some(ttl) = ticket_ttl_secs {
                 body["ticket_ttl_secs"] = json!(ttl);
             }
-            let resp = send_required(&client, reqwest::Method::POST, path, Some(&body)).await?;
+            let resp =
+                owner_request(&client, reqwest::Method::POST, path, &pass, None, body).await?;
             if output(&resp) {
                 return Ok(());
             }
@@ -263,7 +377,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 .as_str()
                 .ok_or_else(|| format!("missing {key} in response"))?;
             let hint = if !offline {
-                "Single-use ticket issued. It may include LAN addresses."
+                "Single-use ticket issued."
             } else {
                 "Offline grant issued."
             };
@@ -274,15 +388,17 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("{token}");
             Ok(())
         }
-        Command::Resolve { owner_key_stdin } => {
-            let pass = obtain_owner_key(owner_key_stdin)?;
-            client
-                .send_opt_value(
-                    reqwest::Method::POST,
-                    "/cluster/resolve",
-                    Some(&json!({"owner_key":&*pass})),
-                )
-                .await?;
+        Command::Resolve { password_stdin } => {
+            let pass = obtain_password(password_stdin, "Owner password: ")?;
+            owner_request(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/resolve",
+                &pass,
+                None,
+                json!({}),
+            )
+            .await?;
             if json_out {
                 print_json(&json!({"resolved":true}));
             } else {
@@ -293,7 +409,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
         Command::Revoke {
             target,
             yes,
-            owner_key_stdin,
+            password_stdin,
         } => {
             let st = client.get_value("/cluster").await?;
             let peer = resolve_peer(&st, &target)?;
@@ -305,16 +421,16 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 ),
                 yes,
             )?;
-            let pass = obtain_owner_key(owner_key_stdin)?;
-            let body = json!({ "owner_key": &*pass });
-            drop(pass);
-            let _ = client
-                .send_opt_value(
-                    reqwest::Method::DELETE,
-                    &format!("/cluster/nodes/{nid}"),
-                    Some(&body),
-                )
-                .await?;
+            let pass = obtain_password(password_stdin, "Owner password: ")?;
+            owner_request(
+                &client,
+                reqwest::Method::DELETE,
+                &format!("/cluster/nodes/{nid}"),
+                &pass,
+                None,
+                json!({}),
+            )
+            .await?;
             if json_out {
                 print_json(&json!({ "revoked": true, "node_id": nid }));
                 return Ok(());

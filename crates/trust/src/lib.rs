@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod delegation;
 pub mod gov;
 pub mod identity;
+pub mod vault;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

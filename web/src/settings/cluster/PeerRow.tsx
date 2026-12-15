@@ -1,5 +1,4 @@
 import type { TargetedSubmitEvent } from "preact";
-import { useState } from "preact/hooks";
 import { PROXIED_NODE_ID, nodeWebuiUrl } from "../../api/http.ts";
 import { formatBytesCompact, formatDuration, formatRate } from "../../shared/format.ts";
 import { formatRelTimeLoc, useI18n } from "../../shared/i18n.ts";
@@ -28,15 +27,15 @@ function PeerRevokeForm({
   onClose: () => void;
 }) {
   const { t } = useI18n();
-  const [ownerKey, setOwnerKey] = useState("");
 
   const submit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!ownerKey) return;
+    const password = String(new FormData(e.currentTarget).get("password"));
+    e.currentTarget.reset();
     await runBusy(
       "revoke",
       async () => {
-        await clusterApi.revokeClusterNode(nodeId, { owner_key: ownerKey });
+        await clusterApi.revokeClusterNode(nodeId, { password });
         onClose();
       },
       { toast: "Device removed" }
@@ -48,14 +47,13 @@ function PeerRevokeForm({
       <div class="field">
         <input
           type="password"
-          autocomplete="off" aria-label={t("Owner key")}
-          placeholder={t("Enter Owner key")}
-          value={ownerKey}
-          onInput={(e) => setOwnerKey(e.currentTarget.value)}
+          autocomplete="off" aria-label={t("Owner password")}
+          placeholder={t("Enter Owner password")}
+          name="password" required
         />
       </div>
       <div class="row gap-1">
-        <button type="submit" class="btn-danger btn-xs" disabled={busy || !ownerKey}>
+        <button type="submit" class="btn-danger btn-xs" disabled={busy}>
           {busy ? t("Removing…") : t("Remove")}
         </button>
         <button type="button" class="btn-ghost btn-xs" onClick={onClose}>
@@ -67,7 +65,7 @@ function PeerRevokeForm({
 }
 
 export function ClusterPeerRow({
-  peer,
+  peer, owner,
   canManage,
   hostClusterStatus,
   revoking,
@@ -76,6 +74,7 @@ export function ClusterPeerRow({
   onRevokeChange,
 }: {
   peer: ClusterPeerView;
+  owner: boolean;
   canManage: boolean;
   hostClusterStatus?: ClusterStatus | null;
   revoking: boolean;
@@ -108,7 +107,8 @@ export function ClusterPeerRow({
               aria-hidden="true"
             />
             <strong>{peer.name || peer.node_id.slice(0, 12)}</strong>
-            {peer.online && peer.access.run_ai && <span class="pill pill-succeeded">AI</span>}
+            {owner && <span class="pill">{t("Owner")}</span>}
+            {peer.online && <span class="pill pill-succeeded">AI</span>}
             {peer.online && conn && pathLabel && (
               <span class="muted xs mono">
                 {pathLabel}

@@ -160,7 +160,40 @@ fn parse_command(
     json_out: &mut bool,
 ) -> Result<Command, CommandParseError> {
     let command = match cmd_name {
-        "status" | "identity" | "init" => {
+        "init" | "owner-export" | "owner-import" | "owner-password" | "owner-transfer"
+        | "worker-add" | "worker-remove" => {
+            let mut argument = None;
+            let mut password_stdin = false;
+            let needs_arg = matches!(cmd_name, "owner-transfer" | "worker-add" | "worker-remove");
+            scan_args(
+                iter,
+                connect,
+                json_out,
+                if needs_arg {
+                    PosMode::Arg(&mut argument, false)
+                } else {
+                    PosMode::None
+                },
+                |flag, inline, _| {
+                    if flag == "--password-stdin" && inline.is_none() {
+                        password_stdin = true;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                },
+                cmd_name,
+            )?;
+            if needs_arg && argument.is_none() {
+                return Err("missing target device".into());
+            }
+            Command::Manage {
+                operation: cmd_name.to_owned(),
+                argument,
+                password_stdin,
+            }
+        }
+        "status" | "identity" => {
             scan_args(
                 iter,
                 connect,
@@ -171,8 +204,7 @@ fn parse_command(
             )?;
             match cmd_name {
                 "status" => Command::Status,
-                "identity" => Command::Identity,
-                _ => Command::Init,
+                _ => Command::Identity,
             }
         }
         "self" => {
@@ -212,7 +244,8 @@ fn parse_command(
             }
         }
         "resolve" | "join" | "leave" | "revoke" => {
-            let (mut target, mut yes, mut force, mut owner_key_stdin) = (None, false, false, false);
+            let mut destroy_owner_key = false;
+            let (mut target, mut yes, mut force, mut password_stdin) = (None, false, false, false);
             let pos = match cmd_name {
                 "join" => PosMode::Arg(&mut target, true),
                 "revoke" => PosMode::Arg(&mut target, false),
@@ -228,9 +261,10 @@ fn parse_command(
                         return Ok(false);
                     }
                     match (cmd_name, flag) {
-                        ("resolve" | "revoke", "--owner-key-stdin") => owner_key_stdin = true,
+                        ("resolve" | "revoke", "--password-stdin") => password_stdin = true,
                         ("leave" | "revoke", "--yes" | "-y") => yes = true,
                         ("join", "--force") => force = true,
+                        ("join" | "leave", "--destroy-owner-key") => destroy_owner_key = true,
                         _ => return Ok(false),
                     }
                     Ok(true)
@@ -238,16 +272,23 @@ fn parse_command(
                 &format!("cluster {cmd_name}"),
             )?;
             match cmd_name {
+                "join" if destroy_owner_key && !force => {
+                    return Err("--destroy-owner-key requires --force when joining".into());
+                }
                 "join" => Command::Join {
                     token: target,
                     force,
+                    destroy_owner_key,
                 },
-                "leave" => Command::Leave { yes },
-                "resolve" => Command::Resolve { owner_key_stdin },
+                "leave" => Command::Leave {
+                    yes,
+                    destroy_owner_key,
+                },
+                "resolve" => Command::Resolve { password_stdin },
                 _ => Command::Revoke {
                     target: target.ok_or("cluster revoke requires a target <NODE>")?,
                     yes,
-                    owner_key_stdin,
+                    password_stdin,
                 },
             }
         }
@@ -271,7 +312,7 @@ fn parse_command(
         }
         "ticket" | "grant" => {
             let mut target_identity = None;
-            let mut owner_key_stdin = false;
+            let mut password_stdin = false;
             let mut ticket_ttl_secs = None;
             scan_args(
                 iter,
@@ -284,16 +325,17 @@ fn parse_command(
                             ticket_ttl_secs =
                                 Some(parse_duration_secs(&it.take_str(inline, flag)?, flag)?)
                         }
-                        "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
+                        "--password-stdin" if inline.is_none() => password_stdin = true,
                         _ => return Ok(false),
                     }
                     Ok(true)
                 },
                 &format!("cluster {cmd_name}"),
             )?;
-            if owner_key_stdin && target_identity.as_deref().is_none_or(|t| t == "-") {
+            if password_stdin && target_identity.as_deref().is_none_or(|t| t == "-") {
                 return Err(
-                    "pass the identity as an argument when reading the Owner key from stdin".into(),
+                    "pass the identity as an argument when reading the Owner password from stdin"
+                        .into(),
                 );
             }
             if cmd_name == "ticket" && target_identity.is_none() {
@@ -301,7 +343,7 @@ fn parse_command(
             }
             Command::Issue {
                 target_identity,
-                owner_key_stdin,
+                password_stdin,
                 offline: cmd_name == "grant",
                 ticket_ttl_secs,
             }

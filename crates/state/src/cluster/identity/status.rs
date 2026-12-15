@@ -33,6 +33,8 @@ pub struct ClusterSnapshot {
     pub local: LocalNode,
     pub peers: Vec<PeerInfo>,
     pub members: Vec<Member>,
+    pub owner_node_id: Option<String>,
+    pub workers: Vec<mygo_trust::gov::Worker>,
     pub self_gov_summary: SelfGovernanceSummary,
     pub hlc_drift_ms: i64,
 }
@@ -55,7 +57,9 @@ impl Db {
         self.call(move |s| {
             let local = load_local_node(&s.conn)?;
             let peers = list_peers(&s.conn)?;
-            let members = gov::members(&s.conn)?;
+            let (members, owner_node_id, workers) = gov::stored(&s.conn)?
+                .map(|list| (list.members, Some(list.owner_node_id), list.workers))
+                .unwrap_or_default();
             let self_gov = members.iter().find(|n| n.node_id == local.node_id);
             let self_gov_summary = load_self_gov_summary(&s.conn, &local, self_gov)?;
             let drift = s.hlc_drift_ms();
@@ -63,6 +67,8 @@ impl Db {
                 local,
                 peers,
                 members,
+                owner_node_id,
+                workers,
                 self_gov_summary,
                 hlc_drift_ms: drift,
             })

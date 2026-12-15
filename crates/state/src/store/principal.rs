@@ -1,6 +1,5 @@
 use super::delegation::current;
 use crate::{Error, Result};
-use mygo_trust::delegation::OriginPrincipal;
 
 pub const LOCAL_PRINCIPAL: &str = "user";
 
@@ -14,7 +13,8 @@ pub fn media_principal(actor: Option<&str>) -> Result<String> {
     if actor.is_empty() {
         return Err(Error::forbidden("missing caller principal"));
     }
-    if let OriginPrincipal::RemoteNode { node_id } = &ctx.origin {
+    if ctx.is_remote() {
+        let node_id = &ctx.origin_node_id;
         let peer = format!("peer:{node_id}");
         if actor != peer && actor != LOCAL_PRINCIPAL {
             return Ok(format!("{peer}/{actor}"));

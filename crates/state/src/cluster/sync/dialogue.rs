@@ -222,7 +222,7 @@ impl MessageRecord {
         Ok(true)
     }
     fn check_consumption(&self, tx: &DbTx<'_>, inbox: InboxId, raw: &str) -> Result<()> {
-        let (bid, kind, payload, obs, metadata): (BranchId,String,Value,String,Value) = tx.prepare_cached("SELECT branch_id,kind,payload_json,observations_json,delegation_json FROM inbox WHERE id=?")?.query_row([inbox], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        let (bid, kind, payload, obs, metadata): (BranchId,String,Value,String,Value) = tx.prepare_cached("SELECT branch_id,kind,payload_json,observations_json,metadata_json FROM inbox WHERE id=?")?.query_row([inbox], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         let message_kind = if kind == "user" {
             "user"
         } else if kind == "codemode_event" && payload["type"] == "function_call_output" {
@@ -239,7 +239,7 @@ impl MessageRecord {
             || self.source_origin_ids_json != "[]"
             || (metadata["new_turn"] == true && self.turn_id != Some(self.id))
             || (self.run_id.is_some() != (self.kind == "tool_result"))
-            || metadata["context"]["fixed_target"]
+            || metadata["target_node_id"]
                 .as_str()
                 .is_some_and(|t| t != self.origin_node_id)
         {
@@ -341,7 +341,7 @@ pub struct InboxRecord {
     idempotency_key: Option<String>,
     payload_json: String,
     observations_json: String,
-    delegation_json: String,
+    metadata_json: String,
     created_at: i64,
     origin_node_id: String,
     withdrawn: i64,
@@ -360,7 +360,7 @@ impl InboxRecord {
         }
         if self.payload_json.len() > 8 * 1024 * 1024
             || self.observations_json.len() > 1024 * 1024
-            || self.delegation_json.len() > 65536
+            || self.metadata_json.len() > 65536
             || !matches!(self.withdrawn, 0 | 1)
             || self
                 .idempotency_key
@@ -369,7 +369,7 @@ impl InboxRecord {
         {
             return Err(Error::bad("invalid inbox record"));
         }
-        let metadata: Value = serde_json::from_str(&self.delegation_json)
+        let metadata: Value = serde_json::from_str(&self.metadata_json)
             .map_err(|_| Error::bad("invalid inbox metadata"))?;
         if metadata["payload_bytes"].as_u64() != Some(self.payload_json.len() as u64)
             || metadata.get("terminal_reserved").is_some()
@@ -414,12 +414,11 @@ impl InboxRecord {
                     .and_then(|s| MessageId::from_task_id(s).ok())
             }
             .ok_or_else(|| Error::bad("invalid tool identity"))?;
-            let issuing: Option<(String, String, Value)> = tx.prepare_cached("SELECT m.origin_node_id,json_extract(m.payload_json,'$.call_id'),r.delegation_json FROM messages m JOIN runs r ON r.id=m.run_id AND r.origin_node_id=m.origin_node_id WHERE m.id=? AND m.branch_origin_id=? AND m.kind='tool_call'")?.query_row((call,self.branch_id), |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-            let Some((executor, wire_call, issuing)) = issuing else {
+            let issuing: Option<(String, String)> = tx.prepare_cached("SELECT m.origin_node_id,json_extract(m.payload_json,'$.call_id') FROM messages m JOIN runs r ON r.id=m.run_id AND r.origin_node_id=m.origin_node_id WHERE m.id=? AND m.branch_origin_id=? AND m.kind='tool_call'")?.query_row((call,self.branch_id), |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let Some((executor, wire_call)) = issuing else {
                 return Ok(false);
             };
             if executor != self.origin_node_id
-                || metadata["context"] != issuing["context"]
                 || (kind == "tool_result" && payload["call_id"] != wire_call)
             {
                 return Err(Error::forbidden(
@@ -449,8 +448,8 @@ impl InboxRecord {
         if metadata["media_parts"].as_i64() != Some(media) {
             return Err(Error::bad("invalid inbox attachment count"));
         }
-        let added = tx.prepare_cached("INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?.execute(params![self.id,self.branch_id,self.kind,self.idempotency_key,self.payload_json,self.observations_json,self.delegation_json,self.created_at,self.origin_node_id])?;
-        if added == 0 && !tx.prepare_cached("SELECT 1 FROM inbox WHERE id=? AND branch_id=? AND kind=? AND idempotency_key IS ? AND payload_json=? AND observations_json=? AND delegation_json=? AND created_at=? AND origin_node_id=?")?.exists(params![self.id,self.branch_id,self.kind,self.idempotency_key,self.payload_json,self.observations_json,self.delegation_json,self.created_at,self.origin_node_id])? { return Err(Error::conflict("immutable inbox ID is already bound")); }
+        let added = tx.prepare_cached("INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,metadata_json,created_at,origin_node_id) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?.execute(params![self.id,self.branch_id,self.kind,self.idempotency_key,self.payload_json,self.observations_json,self.metadata_json,self.created_at,self.origin_node_id])?;
+        if added == 0 && !tx.prepare_cached("SELECT 1 FROM inbox WHERE id=? AND branch_id=? AND kind=? AND idempotency_key IS ? AND payload_json=? AND observations_json=? AND metadata_json=? AND created_at=? AND origin_node_id=?")?.exists(params![self.id,self.branch_id,self.kind,self.idempotency_key,self.payload_json,self.observations_json,self.metadata_json,self.created_at,self.origin_node_id])? { return Err(Error::conflict("immutable inbox ID is already bound")); }
         match (self.withdrawn, self.withdrawn_by) {
             (0, None) => {}
             (1, Some(author))

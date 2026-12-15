@@ -989,7 +989,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "返回本机 Ed25519 身份、本机执行开关、已配对设备与同步状态。version 为 Owner 签名名单版本，conflict_digest 非空时暂停同步，等待 Owner 核对名单后签发更高版本。"
+        "description": "返回本机 Ed25519 身份、群主节点与外部 Worker、已配对设备与同步状态。version 为 Owner 签名名单版本，conflict_digest 非空时暂停同步，等待 Owner 核对名单后签发更高版本。"
       }
     },
     "/cluster/grants": {
@@ -998,7 +998,7 @@
           "集群"
         ],
         "summary": "签发离线入群工牌",
-        "description": "仅限直连本机。使用 Owner 密钥和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v4 离线授权码。",
+        "description": "仅限直连本机。使用 群主密码和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v5 离线授权码。",
         "operationId": "create_cluster_grant",
         "requestBody": {
           "required": true,
@@ -1054,7 +1054,7 @@
           "集群"
         ],
         "summary": "导出本节点公开身份凭证",
-        "description": "返回 Ed25519 EndpointId 与 mygo-identity-v2 公开身份串，供离线授权使用。",
+        "description": "仅限直连本机。返回 Ed25519 EndpointId 与 mygo-identity-v2 公开身份串，供离线授权使用。",
         "operationId": "cluster_identity",
         "responses": {
           "200": {
@@ -1067,17 +1067,17 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
           "403": {
             "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
       }
@@ -1088,11 +1088,11 @@
           "集群"
         ],
         "summary": "创建私有集群",
-        "description": "生成 Ed25519 Owner 密钥并签发首份设备名单。私钥仅返回一次，不落盘。响应附带 Cache-Control: no-store。",
+        "description": "仅限直连本机。设置群主密码并在本机保存加密锁盒，建群设备成为群主。",
         "operationId": "init_cluster",
         "responses": {
           "201": {
-            "description": "集群已创建，返回 cluster_id 和 owner_key。",
+            "description": "集群已创建。",
             "content": {
               "application/json": {
                 "schema": {
@@ -1125,6 +1125,16 @@
           "500": {
             "$ref": "#/components/responses/Error500"
           }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerPassword"
+              }
+            }
+          }
         }
       }
     },
@@ -1134,7 +1144,7 @@
           "集群"
         ],
         "summary": "凭入群券或离线工牌加入集群",
-        "description": "验证 mygo-ticket-v4 入群券或 mygo-grant-v4 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
+        "description": "仅限直连本机。验证 mygo-ticket-v5 入群券或 mygo-grant-v5 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
         "operationId": "join_cluster",
         "requestBody": {
           "required": true,
@@ -1167,7 +1177,7 @@
             "$ref": "#/components/responses/Error403"
           },
           "409": {
-            "description": "已在其他集群（未传 force=true），或入群券已失效/已消费",
+            "description": "已在其他集群、未确认销毁本机群主锁盒，或入群券已失效/已消费",
             "content": {
               "application/json": {
                 "schema": {
@@ -1207,11 +1217,19 @@
           "集群"
         ],
         "summary": "退出当前集群并恢复单机态",
-        "description": "清空本机集群名单与对等节点列表，断开全部集群连接并切回 standalone 单机态（保留本机已有会话与模型数据）。",
+        "description": "仅限直连本机。清空本机集群名单与对等节点列表，断开全部集群连接并切回 standalone 单机态（保留本机已有会话与模型数据）。",
         "operationId": "leave_cluster",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ClusterLeave" }
+            }
+          }
+        },
         "responses": {
           "200": {
-            "description": "退出并轮换密钥后的本节点与集群状态",
+            "description": "退出后的本机状态，已清除本机锁盒",
             "content": {
               "application/json": {
                 "schema": {
@@ -1220,17 +1238,21 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
           "403": {
             "$ref": "#/components/responses/Error403"
+          },
+          "409": { "$ref": "#/components/responses/Error409" },
+          "413": { "$ref": "#/components/responses/Error413" },
+          "415": { "$ref": "#/components/responses/Error415" },
+          "422": { "$ref": "#/components/responses/Error422" },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         }
       }
@@ -1241,7 +1263,7 @@
           "集群"
         ],
         "summary": "移出设备",
-        "description": "仅限直连本机。用 Owner 密钥签发移除目标设备的新名单，立即断开目标设备，向其他成员同步。",
+        "description": "仅限直连本机。用 群主密码签发移除目标设备的新名单，立即断开目标设备，向其他成员同步。",
         "operationId": "revoke_cluster_node",
         "parameters": [
           {
@@ -1259,7 +1281,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ClusterNodeRevoke"
+                "$ref": "#/components/schemas/OwnerPassword"
               }
             }
           }
@@ -1277,6 +1299,9 @@
           "403": {
             "$ref": "#/components/responses/Error403"
           },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
           "409": {
             "$ref": "#/components/responses/Error409"
           },
@@ -1291,9 +1316,6 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
           }
         }
       }
@@ -1311,7 +1333,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ClusterNodeRevoke"
+                "$ref": "#/components/schemas/OwnerPassword"
               }
             }
           }
@@ -1345,6 +1367,318 @@
             "$ref": "#/components/responses/Error500"
           }
         }
+      }
+    },
+    "/cluster/owner/export": {
+      "post": {
+        "tags": [
+          "集群"
+        ],
+        "summary": "验密后导出加密锁盒",
+        "description": "仅限直连本机。验密后导出加密锁盒。",
+        "operationId": "cluster_owner_export",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerPassword"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "加密锁盒。Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerVaultExport"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      }
+    },
+    "/cluster/owner/import": {
+      "post": {
+        "tags": [
+          "集群"
+        ],
+        "summary": "导入加密锁盒并签发新名单，将本机设为群主",
+        "description": "仅限直连本机。导入加密锁盒并签发新名单，将本机设为群主。",
+        "operationId": "cluster_owner_import",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerVaultImport"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "已签发新名单"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      }
+    },
+    "/cluster/owner/password": {
+      "post": {
+        "tags": [
+          "集群"
+        ],
+        "summary": "修改本机锁盒密码，已有备份不变",
+        "description": "仅限直连本机。修改本机锁盒密码，已有备份不变。",
+        "operationId": "cluster_owner_password",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerPasswordChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "已签发新名单"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      }
+    },
+    "/cluster/owner/transfer": {
+      "post": {
+        "tags": [
+          "集群"
+        ],
+        "summary": "向在线成员移交群主和加密锁盒",
+        "description": "仅限直连本机。向在线成员移交群主和加密锁盒。",
+        "operationId": "cluster_owner_transfer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerTransfer"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "已签发新名单"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      }
+    },
+    "/cluster/workers": {
+      "post": {
+        "tags": [
+          "集群"
+        ],
+        "summary": "登记或更新外部 Worker",
+        "description": "仅限直连本机。登记或更新外部 Worker。",
+        "operationId": "cluster_workers",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClusterWorkerRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "已签发新名单"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        }
+      }
+    },
+    "/cluster/workers/{node_id}": {
+      "delete": {
+        "tags": [
+          "集群"
+        ],
+        "summary": "移除外部 Worker",
+        "description": "仅限直连本机。移除外部 Worker。",
+        "operationId": "remove_cluster_worker",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerPassword"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "已签发新名单"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "description": "目标节点 node_id（64 位小写十六进制 Ed25519 EndpointId）",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/cluster/self": {
@@ -1381,6 +1715,9 @@
           "401": {
             "$ref": "#/components/responses/Error401"
           },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
           "413": {
             "$ref": "#/components/responses/Error413"
           },
@@ -1392,11 +1729,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
           }
-        }
+        },
+        "description": "仅限直连本机。更新本节点名称、描述或自动预取设置"
       }
     },
     "/cluster/sync": {
@@ -1506,7 +1841,7 @@
             }
           }
         },
-        "description": "与在线对端同步签名设备名单，并按键对账仓库内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
+        "description": "仅限直连本机。与在线对端同步签名设备名单，并按键对账仓库内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
       }
     },
     "/cluster/tickets": {
@@ -1515,7 +1850,7 @@
           "集群"
         ],
         "summary": "签发一次性入群券（在线登记）",
-        "description": "仅限直连本机。使用 Owner 密钥为指定的 Ed25519 设备预签下一版名单。仅目标设备可兑换一次性 mygo-ticket-v4 入群券，券内可能包含局域网地址，兑换成功后名单生效。名单变化、冲突、超时或重启后失效。",
+        "description": "仅限直连本机。使用 群主密码为指定的 Ed25519 设备预签下一版名单。仅目标设备可兑换一次性 mygo-ticket-v5 入群券，兑换成功后名单生效。名单变化、冲突、超时或重启后失效。",
         "operationId": "create_cluster_ticket",
         "requestBody": {
           "required": true,
@@ -2378,14 +2713,20 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（GET）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes check membership. Local administration is blocked before forwarding. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_get",
         "parameters": [
-          { "$ref": "#/components/parameters/TargetNodeId" },
-          { "$ref": "#/components/parameters/ProxyPathWithExamples" }
+          {
+            "$ref": "#/components/parameters/TargetNodeId"
+          },
+          {
+            "$ref": "#/components/parameters/ProxyPathWithExamples"
+          }
         ],
         "responses": {
-          "200": { "$ref": "#/components/responses/ProxiedStream" },
+          "200": {
+            "$ref": "#/components/responses/ProxiedStream"
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -2398,16 +2739,20 @@
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "502": { "$ref": "#/components/responses/ProxyBadGateway" },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/ProxyBadGateway"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           },
           "504": {
             "$ref": "#/components/responses/Error504"
           },
-          "default": { "$ref": "#/components/responses/ProxyDefault" },
-          "500": {
-            "$ref": "#/components/responses/Error500"
+          "default": {
+            "$ref": "#/components/responses/ProxyDefault"
           }
         }
       },
@@ -2416,10 +2761,12 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（POST）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes check membership. Local administration is blocked before forwarding. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_post",
         "parameters": [
-          { "$ref": "#/components/parameters/TargetNodeId" },
+          {
+            "$ref": "#/components/parameters/TargetNodeId"
+          },
           {
             "name": "rest",
             "in": "path",
@@ -2437,7 +2784,9 @@
           }
         ],
         "responses": {
-          "200": { "$ref": "#/components/responses/ProxiedStream" },
+          "200": {
+            "$ref": "#/components/responses/ProxiedStream"
+          },
           "201": {
             "description": "目标路由已创建资源。分支收件箱返回其待处理输入 ID。",
             "content": {
@@ -2466,16 +2815,20 @@
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "502": { "$ref": "#/components/responses/ProxyBadGateway" },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/ProxyBadGateway"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           },
           "504": {
             "$ref": "#/components/responses/Error504"
           },
-          "default": { "$ref": "#/components/responses/ProxyDefault" },
-          "500": {
-            "$ref": "#/components/responses/Error500"
+          "default": {
+            "$ref": "#/components/responses/ProxyDefault"
           }
         },
         "requestBody": {
@@ -2541,14 +2894,20 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（PUT）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes check membership. Local administration is blocked before forwarding. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_put",
         "parameters": [
-          { "$ref": "#/components/parameters/TargetNodeId" },
-          { "$ref": "#/components/parameters/ProxyPath" }
+          {
+            "$ref": "#/components/parameters/TargetNodeId"
+          },
+          {
+            "$ref": "#/components/parameters/ProxyPath"
+          }
         ],
         "responses": {
-          "200": { "$ref": "#/components/responses/ProxiedStream" },
+          "200": {
+            "$ref": "#/components/responses/ProxiedStream"
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -2561,16 +2920,20 @@
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "502": { "$ref": "#/components/responses/ProxyBadGateway" },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/ProxyBadGateway"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           },
           "504": {
             "$ref": "#/components/responses/Error504"
           },
-          "default": { "$ref": "#/components/responses/ProxyDefault" },
-          "500": {
-            "$ref": "#/components/responses/Error500"
+          "default": {
+            "$ref": "#/components/responses/ProxyDefault"
           }
         }
       },
@@ -2579,14 +2942,20 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（PATCH）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes check membership. Local administration is blocked before forwarding. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_patch",
         "parameters": [
-          { "$ref": "#/components/parameters/TargetNodeId" },
-          { "$ref": "#/components/parameters/ProxyPath" }
+          {
+            "$ref": "#/components/parameters/TargetNodeId"
+          },
+          {
+            "$ref": "#/components/parameters/ProxyPath"
+          }
         ],
         "responses": {
-          "200": { "$ref": "#/components/responses/ProxiedStream" },
+          "200": {
+            "$ref": "#/components/responses/ProxiedStream"
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -2599,16 +2968,20 @@
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "502": { "$ref": "#/components/responses/ProxyBadGateway" },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/ProxyBadGateway"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           },
           "504": {
             "$ref": "#/components/responses/Error504"
           },
-          "default": { "$ref": "#/components/responses/ProxyDefault" },
-          "500": {
-            "$ref": "#/components/responses/Error500"
+          "default": {
+            "$ref": "#/components/responses/ProxyDefault"
           }
         }
       },
@@ -2617,10 +2990,12 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（DELETE）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes check membership. Local administration is blocked before forwarding. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_delete",
         "parameters": [
-          { "$ref": "#/components/parameters/TargetNodeId" },
+          {
+            "$ref": "#/components/parameters/TargetNodeId"
+          },
           {
             "name": "rest",
             "in": "path",
@@ -2638,7 +3013,9 @@
           }
         ],
         "responses": {
-          "200": { "$ref": "#/components/responses/ProxiedStream" },
+          "200": {
+            "$ref": "#/components/responses/ProxiedStream"
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -2651,16 +3028,20 @@
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "502": { "$ref": "#/components/responses/ProxyBadGateway" },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/ProxyBadGateway"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           },
           "504": {
             "$ref": "#/components/responses/Error504"
           },
-          "default": { "$ref": "#/components/responses/ProxyDefault" },
-          "500": {
-            "$ref": "#/components/responses/Error500"
+          "default": {
+            "$ref": "#/components/responses/ProxyDefault"
           }
         }
       },
@@ -2669,11 +3050,15 @@
           "集群"
         ],
         "summary": "HEAD through the node HTTP proxy",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes check membership. Local administration is blocked before forwarding. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_head",
         "parameters": [
-          { "$ref": "#/components/parameters/TargetNodeId" },
-          { "$ref": "#/components/parameters/ProxyPathWithExamples" }
+          {
+            "$ref": "#/components/parameters/TargetNodeId"
+          },
+          {
+            "$ref": "#/components/parameters/ProxyPathWithExamples"
+          }
         ],
         "responses": {
           "200": {
@@ -2691,16 +3076,20 @@
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "502": { "$ref": "#/components/responses/ProxyBadGateway" },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/ProxyBadGateway"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           },
           "504": {
             "$ref": "#/components/responses/Error504"
           },
-          "default": { "$ref": "#/components/responses/ProxyDefault" },
-          "500": {
-            "$ref": "#/components/responses/Error500"
+          "default": {
+            "$ref": "#/components/responses/ProxyDefault"
           }
         }
       },
@@ -2709,14 +3098,20 @@
           "集群"
         ],
         "summary": "OPTIONS through the node HTTP proxy",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes check membership. Local administration is blocked before forwarding. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_options",
         "parameters": [
-          { "$ref": "#/components/parameters/TargetNodeId" },
-          { "$ref": "#/components/parameters/ProxyPathWithExamples" }
+          {
+            "$ref": "#/components/parameters/TargetNodeId"
+          },
+          {
+            "$ref": "#/components/parameters/ProxyPathWithExamples"
+          }
         ],
         "responses": {
-          "200": { "$ref": "#/components/responses/ProxiedStream" },
+          "200": {
+            "$ref": "#/components/responses/ProxiedStream"
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -2729,16 +3124,20 @@
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "502": { "$ref": "#/components/responses/ProxyBadGateway" },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/ProxyBadGateway"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           },
           "504": {
             "$ref": "#/components/responses/Error504"
           },
-          "default": { "$ref": "#/components/responses/ProxyDefault" },
-          "500": {
-            "$ref": "#/components/responses/Error500"
+          "default": {
+            "$ref": "#/components/responses/ProxyDefault"
           }
         }
       },
@@ -2747,14 +3146,20 @@
           "集群"
         ],
         "summary": "TRACE through the node HTTP proxy",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes check membership. Local administration is blocked before forwarding. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_trace",
         "parameters": [
-          { "$ref": "#/components/parameters/TargetNodeId" },
-          { "$ref": "#/components/parameters/ProxyPathWithExamples" }
+          {
+            "$ref": "#/components/parameters/TargetNodeId"
+          },
+          {
+            "$ref": "#/components/parameters/ProxyPathWithExamples"
+          }
         ],
         "responses": {
-          "200": { "$ref": "#/components/responses/ProxiedStream" },
+          "200": {
+            "$ref": "#/components/responses/ProxiedStream"
+          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
@@ -2767,16 +3172,20 @@
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "502": { "$ref": "#/components/responses/ProxyBadGateway" },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/ProxyBadGateway"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           },
           "504": {
             "$ref": "#/components/responses/Error504"
           },
-          "default": { "$ref": "#/components/responses/ProxyDefault" },
-          "500": {
-            "$ref": "#/components/responses/Error500"
+          "default": {
+            "$ref": "#/components/responses/ProxyDefault"
           }
         }
       }
@@ -3283,7 +3692,7 @@
           "系统"
         ],
         "summary": "读取本机 macOS 权限与签名状态",
-        "description": "在 macOS 守护进程内静默探测 MyGo Harness.app 形态、代码签名持久化状态及各项 TCC 权限状态；非 macOS 平台返回 501。",
+        "description": "仅限直连本机。在 macOS 守护进程内静默探测 MyGo Harness.app 形态、代码签名持久化状态及各项 TCC 权限状态；非 macOS 平台返回 501。",
         "operationId": "get_system_permissions",
         "responses": {
           "200": {
@@ -6836,21 +7245,7 @@
   },
   "components": {
     "schemas": {
-      "RemoteAccess": {
-        "type": "object",
-        "required": [
-          "run_ai",
-          "caps"
-        ],
-        "properties": {
-          "run_ai": {
-            "type": "boolean"
-          },
-          "caps": {
-            "$ref": "#/components/schemas/CapPrimitives"
-          }
-        }
-      },
+
       "ActiveMcpClientView": {
         "type": "object",
         "required": [
@@ -7492,35 +7887,7 @@
           }
         }
       },
-      "CapPrimitives": {
-        "type": "object",
-        "required": [
-          "fs",
-          "http",
-          "proc",
-          "mcp",
-          "mygo_api"
-        ],
-        "properties": {
-          "fs": {
-            "type": "boolean"
-          },
-          "http": {
-            "type": "boolean"
-          },
-          "proc": {
-            "type": "boolean",
-            "description": "在目标节点执行受管进程。远端 vfsMount 检查单跳委托、成员身份与同步水位，回写时复核委托。独立 Worker 不支持挂载仓库。"
-          },
-          "mcp": {
-            "type": "boolean"
-          },
-          "mygo_api": {
-            "type": "boolean",
-            "description": "经已认证的单跳能力连接调用目标节点的内部 HTTP API。目标节点从连接确定媒体主体 peer:<node_id>，校验该主体的来源读取和挂接权限。"
-          }
-        }
-      },
+
       "ChangelogEntry": {
         "type": "object",
         "required": [
@@ -7568,16 +7935,18 @@
       "ClusterGrantRequest": {
         "type": "object",
         "required": [
-          "owner_key",
-          "target_identity"
+          "target_identity",
+          "password"
         ],
         "properties": {
-          "owner_key": {
-            "type": "string",
-            "writeOnly": true
-          },
           "target_identity": {
             "type": "string"
+          },
+          "password": {
+            "type": "string",
+            "writeOnly": true,
+            "minLength": 1,
+            "maxLength": 1024
           }
         }
       },
@@ -7618,16 +7987,22 @@
       "ClusterInitResponse": {
         "type": "object",
         "required": [
-          "cluster_id",
-          "owner_key"
+          "cluster_id"
         ],
         "properties": {
           "cluster_id": {
             "type": "string"
-          },
-          "owner_key": {
-            "type": "string",
-            "description": "Owner 私钥，仅本次返回"
+          }
+        }
+      },
+      "ClusterLeave": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "destroy_owner_key": {
+            "type": "boolean",
+            "default": false,
+            "description": "明确确认永久删除本机群主锁盒。持有锁盒时默认拒绝退群，请先移交群主或导出备份。"
           }
         }
       },
@@ -7639,11 +8014,16 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "一次性入群券（mygo-ticket-v4:...）或离线工牌（mygo-grant-v4:...）"
+            "description": "一次性入群券（mygo-ticket-v5:...）或离线授权码（mygo-grant-v5:...）"
           },
           "force": {
             "type": "boolean",
             "default": false
+          },
+          "destroy_owner_key": {
+            "type": "boolean",
+            "default": false,
+            "description": "仅在 force=true 且切换到其他群时生效。明确确认永久删除本机群主锁盒，请先移交群主或导出备份。"
           }
         }
       },
@@ -7763,15 +8143,143 @@
           }
         }
       },
-      "ClusterNodeRevoke": {
+      "OwnerPassword": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
-          "owner_key"
+          "password"
         ],
         "properties": {
-          "owner_key": {
+          "password": {
             "type": "string",
-            "writeOnly": true
+            "writeOnly": true,
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "OwnerPasswordChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "password",
+          "new_password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "writeOnly": true,
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "new_password": {
+            "type": "string",
+            "writeOnly": true,
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "OwnerVaultImport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "password",
+          "vault"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "writeOnly": true,
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "vault": {
+            "type": "string",
+            "pattern": "^mygo-owner-vault-v1:[A-Za-z0-9_-]+$",
+            "maxLength": 256
+          }
+        }
+      },
+      "OwnerVaultExport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "vault"
+        ],
+        "properties": {
+          "vault": {
+            "type": "string",
+            "pattern": "^mygo-owner-vault-v1:[A-Za-z0-9_-]+$",
+            "maxLength": 256
+          }
+        }
+      },
+      "OwnerTransfer": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "password",
+          "node_id"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "writeOnly": true,
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "node_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      },
+      "ClusterWorker": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "node_id",
+          "name",
+          "addrs"
+        ],
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "addrs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "IP:PORT"
+            },
+            "minItems": 1,
+            "maxItems": 16
+          }
+        }
+      },
+      "ClusterWorkerRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "password",
+          "worker"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "writeOnly": true,
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "worker": {
+            "$ref": "#/components/schemas/ClusterWorker"
           }
         }
       },
@@ -7784,15 +8292,13 @@
           "os",
           "arch",
           "meta_seq",
-          "addrs",
           "last_seen_at",
           "online",
           "workload",
           "sync",
           "can_proxy_api",
           "connection",
-          "net",
-          "access"
+          "net"
         ],
         "properties": {
           "node_id": {
@@ -7813,12 +8319,6 @@
           "meta_seq": {
             "type": "integer",
             "format": "int64"
-          },
-          "addrs": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
           },
           "last_seen_at": {
             "type": "integer",
@@ -7856,9 +8356,6 @@
           "can_proxy_api": {
             "type": "boolean",
             "description": "当前连接是否允许单跳访问对端 API。"
-          },
-          "access": {
-            "$ref": "#/components/schemas/RemoteAccess"
           }
         }
       },
@@ -7889,7 +8386,9 @@
           "self",
           "peers",
           "owner_pubkey",
-          "conflict_digest"
+          "conflict_digest",
+          "owner_node_id",
+          "workers"
         ],
         "properties": {
           "mode": {
@@ -7930,6 +8429,19 @@
               "string",
               "null"
             ]
+          },
+          "owner_node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClusterWorker"
+            }
           }
         }
       },
@@ -7976,14 +8488,10 @@
       "ClusterTicketRequest": {
         "type": "object",
         "required": [
-          "owner_key",
-          "target_identity"
+          "target_identity",
+          "password"
         ],
         "properties": {
-          "owner_key": {
-            "type": "string",
-            "writeOnly": true
-          },
           "target_identity": {
             "type": "string",
             "description": "目标设备从 /cluster/identity 导出的 mygo-identity-v2 公开身份串。"
@@ -7994,6 +8502,12 @@
               "null"
             ],
             "format": "int64"
+          },
+          "password": {
+            "type": "string",
+            "writeOnly": true,
+            "minLength": 1,
+            "maxLength": 1024
           }
         }
       },
@@ -8601,21 +9115,7 @@
           }
         }
       },
-      "LocalCapCeiling": {
-        "type": "object",
-        "required": [
-          "allowed_provide",
-          "remote"
-        ],
-        "properties": {
-          "allowed_provide": {
-            "$ref": "#/components/schemas/CapPrimitives"
-          },
-          "remote": {
-            "$ref": "#/components/schemas/RemoteAccess"
-          }
-        }
-      },
+
       "McpOAuthCallback": {
         "type": "object",
         "required": [
@@ -10875,14 +11375,10 @@
           "os",
           "arch",
           "meta_seq",
-          "addrs",
           "default_p2p_port",
           "bound_addrs",
-          "public_addrs",
-          "local_only",
           "hlc_drift_ms",
           "revoked",
-          "cap_ceiling",
           "net",
           "p2p_port"
         ],
@@ -10905,15 +11401,6 @@
           "meta_seq": {
             "type": "integer",
             "format": "int64"
-          },
-          "addrs": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "local_only": {
-            "type": "boolean"
           },
           "eager_seed": {
             "type": "boolean",
@@ -10971,18 +11458,8 @@
             },
             "description": "当前端点实际绑定的本地 UDP 套接字地址列表（IPv4/IPv6 双栈）。"
           },
-          "public_addrs": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "当前节点已知/持久化的公网直连地址列表。"
-          },
           "revoked": {
             "type": "boolean"
-          },
-          "cap_ceiling": {
-            "$ref": "#/components/schemas/LocalCapCeiling"
           }
         }
       },
@@ -17693,7 +18170,7 @@
         "description": "The operation conflicts with the current MCP configuration or OAuth state."
       },
       "Error403": {
-        "description": "权限不足或 Owner 密钥校验失败。",
+        "description": "权限不足或群主密码校验失败。",
         "content": {
           "application/json": {
             "schema": {

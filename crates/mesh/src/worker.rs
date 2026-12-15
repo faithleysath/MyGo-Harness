@@ -2,6 +2,7 @@ use crate::{
     cap::CapServer,
     net::{CLUSTER_WIRE_VERSION, ClusterNet},
 };
+use futures_util::{StreamExt, stream};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
     endpoint::{Connection, RecvStream, SendStream, presets},
@@ -11,6 +12,10 @@ use mygo_tools::{HostError, Reply, StdioConfig};
 use mygo_trust::{
     acl::CapPrimitives,
     crypto::{ED25519, node_key},
+};
+use mygo_trust::{
+    crypto::TaggedPubKey,
+    gov::{Membership, Worker},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -59,9 +64,82 @@ impl Runtime {
     }
 }
 
+struct Roster {
+    owner: TaggedPubKey,
+    path: std::path::PathBuf,
+    highest_seen_version: std::sync::Mutex<(i64, [u8; 32])>,
+    _lock: std::fs::File,
+}
+impl Roster {
+    fn load(owner: TaggedPubKey, worker: &str) -> io::Result<Self> {
+        let dir = std::env::home_dir()
+            .ok_or_else(|| io::Error::other("Worker requires a home directory"))?
+            .join(".mygo")
+            .join("workers");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!(
+            "{}-{worker}",
+            owner.key().map_err(io::Error::other)?
+        ));
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        lock.try_lock().map_err(io::Error::other)?;
+        let state = match std::fs::read(&path) {
+            Ok(raw) if raw.len() == 40 => (
+                i64::from_be_bytes(raw[..8].try_into().unwrap()),
+                raw[8..].try_into().unwrap(),
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (0, [0; 32]),
+            _ => return Err(io::Error::other("unreadable Worker membership version")),
+        };
+        Ok(Self {
+            owner,
+            path,
+            highest_seen_version: std::sync::Mutex::new(state),
+            _lock: lock,
+        })
+    }
+    fn accept(&self, raw: &[u8], caller: &str, worker: &str, update: bool) -> crate::Result<()> {
+        use std::io::Write;
+        let denied = || crate::Error::forbidden("invalid Worker membership");
+        let (list, tail) = postcard::take_from_bytes::<Membership>(raw).map_err(|_| denied())?;
+        if !tail.is_empty() {
+            return Err(denied());
+        }
+        let verified = list.verify(self.owner)?;
+        let list = verified.list();
+        if list.member(caller).is_none() {
+            return Err(denied());
+        }
+        let digest = list.digest()?;
+        let mut highest = self.highest_seen_version.lock().unwrap();
+        if list.version < highest.0 || (list.version == highest.0 && digest != highest.1) {
+            return Err(denied());
+        }
+        if list.version > highest.0 {
+            let tmp = self.path.with_extension("next");
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&list.version.to_be_bytes())?;
+            file.write_all(&digest)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(tmp, &self.path)?;
+            *highest = (list.version, digest);
+        }
+        if !update && !list.workers.iter().any(|w| w.node_id == worker) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
 pub async fn serve(
     runtime: Runtime,
     callers: HashSet<String>,
+    owner: Option<TaggedPubKey>,
     seed: &[u8; 32],
     addr: SocketAddr,
     stop: impl Future<Output = io::Result<()>>,
@@ -76,6 +154,14 @@ pub async fn serve(
         .bind()
         .await
         .map_err(io::Error::other)?;
+    let worker = endpoint.id().to_string();
+    let roster = if let Some(owner) = owner {
+        Some(Arc::new(
+            tokio::task::spawn_blocking(move || Roster::load(owner, &worker)).await??,
+        ))
+    } else {
+        None
+    };
     let callers = Arc::new(callers);
     let workers = TaskTracker::new();
     let server = Arc::new(CapServer::worker(runtime, workers.clone()));
@@ -92,19 +178,42 @@ pub async fn serve(
             incoming.refuse();
             continue;
         };
+        let roster = roster.clone();
+        let worker = endpoint.id().to_string();
         let (callers, server, token) = (callers.clone(), server.clone(), cancel.clone());
         workers.spawn(async move {
             let _slot = slot;
             let handshake = async {
                 let conn = incoming.accept().ok()?.await.ok()?;
                 let caller = conn.remote_id().to_string();
-                if !callers.contains(&caller) {
+                if roster.is_none() && !callers.contains(&caller) {
                     return None;
                 }
-                let (send, mut recv) = conn.accept_bi().await.ok()?;
+                let (mut send, mut recv) = conn.accept_bi().await.ok()?;
                 let mut header = [0; 3];
                 recv.read_exact(&mut header).await.ok()?;
                 if header != HEADER {
+                    return None;
+                }
+                let mut prelude = [0; 5];
+                recv.read_exact(&mut prelude).await.ok()?;
+                let len = u32::from_be_bytes(prelude[1..].try_into().ok()?) as usize;
+                let update = prelude[0] == 1;
+                if prelude[0] > 1 || len > 256 * 1024 || roster.is_some() != (len > 0) {
+                    return None;
+                }
+                if let Some(roster) = roster {
+                    let mut raw = vec![0; len];
+                    recv.read_exact(&mut raw).await.ok()?;
+                    let peer = caller.clone();
+                    crate::run_crypto(move || roster.accept(&raw, &peer, &worker, update))
+                        .await
+                        .ok()?;
+                }
+                send.write_all(&[1]).await.ok()?;
+                if update {
+                    send.finish().ok()?;
+                    let _ = send.stopped().await;
                     return None;
                 }
                 Some((conn, caller, send, recv))
@@ -129,23 +238,73 @@ pub async fn serve(
 
 pub(crate) async fn open(
     net: &Arc<ClusterNet>,
-    id: &str,
-    addr: SocketAddr,
+    worker: &Worker,
     cancel: &CancellationToken,
 ) -> Result<(Connection, CancellationToken, SendStream, RecvStream), HostError> {
-    let target = node_key(id).map_err(|_| HostError::from("invalid Worker id"))?;
     let dial = async {
-        let endpoint = net.ensure_endpoint().await.ok()?;
-        let conn = endpoint
-            .connect(EndpointAddr::new(target).with_ip_addr(addr), ALPN)
-            .await
-            .ok()?;
-        let (mut send, recv) = conn.open_bi().await.ok()?;
-        send.write_all(&HEADER).await.ok()?;
+        let local = net.db.local_node().await.ok()?;
+        let list = if local.is_clustered() {
+            let list = net.db.membership(local.membership_gen, None).await.ok()?;
+            if local.conflict_digest.is_some() || !list.workers.contains(worker) {
+                return None;
+            }
+            Some(list)
+        } else {
+            if !net.local.workers.contains(worker) {
+                return None;
+            }
+            None
+        };
+        let (conn, send, recv) = connect(net, worker, list.as_ref(), false).await?;
         Some((conn, cancel.child_token(), send, recv))
     };
     tokio::select! {
         _=cancel.cancelled()=>Err("cancelled".into()),
         r=tokio::time::timeout(Duration::from_secs(10),dial)=>r.ok().flatten().ok_or_else(||HostError::coded("ENODEUNREACH","Worker unavailable"))
     }
+}
+
+async fn connect(
+    net: &Arc<ClusterNet>,
+    worker: &Worker,
+    list: Option<&Membership>,
+    update: bool,
+) -> Option<(Connection, SendStream, RecvStream)> {
+    let mut addr = EndpointAddr::new(node_key(&worker.node_id).ok()?);
+    for ip in &worker.addrs {
+        addr = addr.with_ip_addr(*ip)
+    }
+    let conn = net
+        .ensure_endpoint()
+        .await
+        .ok()?
+        .connect(addr, ALPN)
+        .await
+        .ok()?;
+    let (mut send, mut recv) = conn.open_bi().await.ok()?;
+    let body = list
+        .map(postcard::to_allocvec)
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
+    send.write_all(&HEADER).await.ok()?;
+    send.write_all(&[u8::from(update)]).await.ok()?;
+    send.write_all(&(body.len() as u32).to_be_bytes())
+        .await
+        .ok()?;
+    send.write_all(&body).await.ok()?;
+    let mut ack = [0];
+    recv.read_exact(&mut ack).await.ok()?;
+    (ack == [1]).then_some((conn, send, recv))
+}
+
+pub(crate) async fn push(net: &Arc<ClusterNet>, list: &Membership, workers: &[Worker]) {
+    stream::iter(workers)
+        .for_each_concurrent(8, |worker| async move {
+            let send = connect(net, worker, Some(list), true);
+            if !matches!(tokio::time::timeout(Duration::from_secs(5), send).await, Ok(Some(_))) {
+                tracing::warn!(worker = %worker.node_id, version = list.version, "Worker offline or unconfirmed; revocation pending");
+            }
+        })
+        .await;
 }

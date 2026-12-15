@@ -38,7 +38,6 @@ pub(super) enum AuthMsg {
         reason: Option<String>,
         membership: Option<Membership>,
         occupied: Option<OccupiedNames>,
-        bootstrap_peers: Vec<PeerInfo>,
     },
 }
 
@@ -134,10 +133,7 @@ impl ClusterNet {
             .membership(generation, Some(conn.remote_id().to_string()))
             .await?;
         Ok(AuthMsg::Hello {
-            peer: PeerInfo {
-                access: self.local.ceiling.remote.clone(),
-                ..self_peer_info(&local, &self.endpoint_addr())
-            },
+            peer: self_peer_info(&local),
             membership,
         })
     }

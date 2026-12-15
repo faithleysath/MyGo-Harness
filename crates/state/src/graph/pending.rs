@@ -1,9 +1,9 @@
 //! Follow immutable prefix edges independently of the flat, deduplicated replay.
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-pub(crate) const LIMIT: usize = MAX_PREFIX;
-pub(crate) type Point = (BranchId, MessageId);
+const LIMIT: usize = MAX_PREFIX;
+type Point = (BranchId, MessageId);
 
 // Index only the unfinished suffix of each selected source, on demand.
 // Each original occurs at most once in a prefix. A nested copy retains
@@ -18,19 +18,18 @@ struct Suffix {
 pub(crate) struct Pending {
     suffixes: HashMap<MessageId, Suffix>,
     decisions: HashMap<(MessageId, MessageId), bool>,
-    pub(crate) dependencies: HashSet<MessageId>,
     scanned: usize,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Link {
+struct Link {
     pub parent: Option<MessageId>,
     pub source: Option<Point>,
     pub settled: bool,
     pub original: MessageId,
 }
 
-pub(crate) fn link(conn: &Connection, id: MessageId) -> Result<Link> {
+fn link(conn: &Connection, id: MessageId) -> Result<Link> {
     // A covering expression index keeps the traversal independent of body
     // size. Generated columns would disable SQLite incremental blob reads.
     conn.prepare_cached(
@@ -53,9 +52,7 @@ pub(crate) fn link(conn: &Connection, id: MessageId) -> Result<Link> {
 }
 
 impl Pending {
-    // Only the particular copied origin can introduce work. Once it does,
-    // authorization still follows the complete selected source prefix.
-    pub fn contributes(
+    fn contributes(
         &mut self,
         conn: &Connection,
         mut head: MessageId,
@@ -84,7 +81,6 @@ impl Pending {
                 if row.settled {
                     break;
                 }
-                self.dependencies.insert(mid);
                 suffix.next = row.parent;
                 suffix
                     .origins

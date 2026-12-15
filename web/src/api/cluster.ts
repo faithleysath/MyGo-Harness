@@ -2,6 +2,7 @@ import type { ClusterGrant, ClusterTicket } from "../shared/types.ts";
 import type {
   ClusterJoinResult,
   ClusterStatus,
+  ClusterWorker,
   ClusterSyncSummary,
   SelfNodeStatus,
 } from "../shared/types.ts";
@@ -28,22 +29,22 @@ export function clusterSync(body: { branch_id?: string | null }) {
   return apiFetch<ClusterSyncSummary>("/cluster/sync", { method: "POST", body });
 }
 
-export function leaveCluster() {
-  return apiFetch<ClusterStatus>("/cluster/leave", { method: "POST" });
+export function leaveCluster(destroy_owner_key = false) {
+  return apiFetch<ClusterStatus>("/cluster/leave", { method: "POST", body: { destroy_owner_key } });
 }
 
-export function joinCluster(body: { token: string; force?: boolean }) {
+export function joinCluster(body: { token: string; force?: boolean; destroy_owner_key?: boolean }) {
   return apiFetch<ClusterJoinResult>("/cluster/join", { method: "POST", body });
 }
 
-export function initCluster() {
-  return apiFetch<{ cluster_id: string; owner_key: string }>("/cluster/init", {
-    method: "POST",
+export function initCluster(password: string) {
+  return apiFetch<{ cluster_id: string }>("/cluster/init", {
+    method: "POST", body: { password },
   });
 }
 
 export function createClusterTicket(body: {
-  owner_key: string;
+  password: string;
   target_identity: string;
   ticket_ttl_secs?: number | null;
 }) {
@@ -51,16 +52,35 @@ export function createClusterTicket(body: {
 }
 
 export function createClusterGrant(body: {
-  owner_key: string;
+  password: string;
   target_identity: string;
 }) {
   return apiFetch<ClusterGrant>("/cluster/grants", { method: "POST", body });
 }
 
-export function resolveMembership(owner_key: string) {
-  return apiFetch<void>("/cluster/resolve", { method: "POST", body: { owner_key } });
+export function exportVault(password: string) {
+  return apiFetch<{ vault: string }>("/cluster/owner/export", { method: "POST", body: { password } });
 }
 
-export function revokeClusterNode(nodeId: string, body: { owner_key: string }) {
+export function manageOwner(body: { password: string } & (
+  { vault: string } | { new_password: string } | { node_id: string }
+)) {
+  const action = "vault" in body ? "import" : "new_password" in body ? "password" : "transfer";
+  return apiFetch<void>(`/cluster/owner/${action}`, { method: "POST", body });
+}
+
+export function setWorker(password: string, worker: ClusterWorker) {
+  return apiFetch<void>("/cluster/workers", { method: "POST", body: { password, worker } });
+}
+
+export function removeWorker(password: string, id: string) {
+  return apiFetch<void>(`/cluster/workers/${encodeURIComponent(id)}`, { method: "DELETE", body: { password } });
+}
+
+export function resolveMembership(password: string) {
+  return apiFetch<void>("/cluster/resolve", { method: "POST", body: { password } });
+}
+
+export function revokeClusterNode(nodeId: string, body: { password: string }) {
   return apiFetch<void>(`/cluster/nodes/${encodeURIComponent(nodeId)}`, { method: "DELETE", body });
 }

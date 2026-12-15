@@ -49,7 +49,7 @@ impl Wait {
             .run(bid)
             .filter(|c| !s.runtime.closing && !c.soft.is_cancelled());
         let reply = if let Some(control) = control {
-            if let Some(reason) = pending_reason(&s.conn, bid, &s.ceiling)? {
+            if let Some(reason) = pending_reason(&s.conn, bid)? {
                 let message = match reason {
                     "task_event" => "Queued task event(s) will be delivered in the next step.",
                     "user_message" => "Queued user message(s) will be delivered in the next step.",

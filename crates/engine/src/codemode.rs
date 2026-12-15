@@ -40,7 +40,7 @@ struct HostInput {
     live: Arc<Mutex<LiveState>>,
 }
 pub(crate) struct Host {
-    delegation: Arc<mygo_trust::delegation::DelegationContext>,
+    delegation: Arc<mygo_trust::delegation::AccessScope>,
     services: Arc<crate::Capabilities>,
     cap: crate::native_ops::CapabilityContext,
     directory_id: String,

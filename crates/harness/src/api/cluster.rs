@@ -28,6 +28,12 @@ pub fn routes() -> Router<App> {
         .route("/cluster/self", patch(patch_self))
         .route("/cluster/identity", get(get_identity))
         .route("/cluster/init", post(init_cluster))
+        .route("/cluster/owner/export", post(export_owner))
+        .route("/cluster/owner/import", post(import_owner))
+        .route("/cluster/owner/password", post(change_password))
+        .route("/cluster/owner/transfer", post(transfer_owner))
+        .route("/cluster/workers", post(set_worker))
+        .route("/cluster/workers/{node_id}", delete(remove_worker))
         .route("/cluster/tickets", post(create_ticket))
         .route("/cluster/grants", post(create_grant))
         .route("/cluster/join", post(join))
@@ -47,14 +53,6 @@ fn build_self_node_status(
     hlc_drift_ms: i64,
     gov_summary: SelfGovernanceSummary,
 ) -> Value {
-    let mut public_addrs = app.cluster.net.public_addrs();
-    if public_addrs.is_empty() && !local.last_public_addrs.is_empty() {
-        public_addrs = local
-            .last_public_addrs
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-    }
     json!({
         "node_id": local.node_id,
         "name": local.name,
@@ -65,15 +63,11 @@ fn build_self_node_status(
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "meta_seq": local.meta_seq,
-        "addrs": app.cluster.net.endpoint_addrs(),
         "p2p_port": app.cluster.net.bound_p2p_port(),
         "default_p2p_port": app.cluster.net.default_p2p_port(),
         "bound_addrs": app.cluster.net.bound_addrs(),
-        "public_addrs": public_addrs,
-        "local_only": app.cluster.net.is_local_only(),
         "hlc_drift_ms": hlc_drift_ms,
         "revoked": gov_summary.revoked,
-        "cap_ceiling": app.cluster.local.ceiling,
         "net": app.cluster.net.self_net_report(),
     })
 }
@@ -84,6 +78,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         local,
         peers,
         members,
+        owner_node_id,
+        workers,
         self_gov_summary,
         hlc_drift_ms,
     } = app.db.cluster_snapshot().await?;
@@ -119,9 +115,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         if member.is_none() {
             continue;
         }
-        let access = app.cluster.net.peer_access(&p.node_id);
-        let can_proxy_api =
-            access.caps.mygo_api && !self_gov_summary.revoked && local.conflict_digest.is_none();
+        let can_proxy_api = !self_gov_summary.revoked && local.conflict_digest.is_none();
         let net = app.cluster.exec.presence().peer_net(&p.node_id);
         let workload = app.cluster.exec.presence().peer_workload(&p.node_id);
         let sort_key = (!online, p.name.clone(), p.node_id.clone());
@@ -136,10 +130,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                     "os": p.os,
                     "arch": p.arch,
                     "meta_seq": p.meta_seq,
-                    "addrs": p.addrs,
                     "last_seen_at": p.last_seen_at,
                     "online": online,
-                    "access":access,
                     "can_proxy_api": can_proxy_api,
                     "net": net,
                     "connection": connection,
@@ -172,10 +164,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                     "os": "",
                     "arch": "",
                     "meta_seq": 0,
-                    "addrs": [],
                     "last_seen_at": 0,
                     "online": false,
-                    "access":mygo_trust::acl::RemoteAccess::default(),
                     "can_proxy_api":false,
                     "net": null,
                     "connection": null,
@@ -194,6 +184,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         "mode": mode,
         "cluster_id": cluster_id,
         "version": local.version,
+        "owner_node_id": owner_node_id,
+        "workers": workers,
         "owner_pubkey": local.owner_pubkey.map(|k|k.key()).transpose()?.map(|key|key.to_string()),
         "conflict_digest":local.conflict_digest.map(|d|d.iter().map(|b|format!("{b:02x}")).collect::<String>()),
         "active_ticket_count": app.cluster.net.active_ticket_count(local.version),
@@ -214,7 +206,11 @@ struct PatchSelf {
     eager_seed: Option<bool>,
 }
 
-async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> ApiResult<Json<Value>> {
+async fn patch_self(
+    _: crate::api::access::DirectAdmin,
+    State(app): State<App>,
+    Json(body): Json<PatchSelf>,
+) -> ApiResult<Json<Value>> {
     let eager_seed = body.eager_seed;
     let (local, hlc_drift_ms, gov_summary) = app
         .db
@@ -231,7 +227,10 @@ async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> ApiR
     )))
 }
 
-async fn get_identity(State(app): State<App>) -> ApiResult<Json<Value>> {
+async fn get_identity(
+    _: crate::api::access::DirectAdmin,
+    State(app): State<App>,
+) -> ApiResult<Json<Value>> {
     let local = app.db.public_node_identity().await?;
     let identity = encode_identity_export(&local)?;
     Ok(Json(json!({
@@ -241,18 +240,50 @@ async fn get_identity(State(app): State<App>) -> ApiResult<Json<Value>> {
     })))
 }
 
+struct OwnerJson<T>(T);
+impl<S: Send + Sync, T: serde::de::DeserializeOwned> axum::extract::FromRequest<S>
+    for OwnerJson<T>
+{
+    type Rejection = crate::api::http::ApiError;
+    async fn from_request(req: Request, _: &S) -> ApiResult<Self> {
+        if !crate::api::http::is_json_content_type(req.headers()) {
+            return Err(
+                Error::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected JSON".into()).into(),
+            );
+        }
+        let mut raw = Zeroizing::new(Vec::with_capacity(16384));
+        let mut stream = req.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| Error::bad("invalid Owner request body"))?;
+            if chunk.len() > 16384 - raw.len() {
+                return Err(Error::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Owner request too large".into(),
+                )
+                .into());
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&raw)
+            .map(Self)
+            .map_err(|_| Error::bad("invalid Owner request").into())
+    }
+}
+
 async fn init_cluster(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
+    OwnerJson(body): OwnerJson<OwnerBody>,
 ) -> ApiResult<Response> {
-    let outcome = app.cluster.init_cluster().await?;
+    let outcome = app.cluster.init_cluster(body.password).await?;
     Ok(no_store_json(StatusCode::CREATED, outcome))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateTicketBody {
-    owner_key: String,
+    #[serde(deserialize_with = "secret")]
+    password: Zeroizing<String>,
     target_identity: String,
     ticket_ttl_secs: Option<i64>,
 }
@@ -260,12 +291,12 @@ struct CreateTicketBody {
 async fn create_ticket(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
-    Json(body): Json<CreateTicketBody>,
+    OwnerJson(body): OwnerJson<CreateTicketBody>,
 ) -> ApiResult<Response> {
-    let owner_key = Zeroizing::new(body.owner_key);
+    let password = body.password;
     let outcome = app
         .cluster
-        .create_enrollment_ticket(owner_key, body.target_identity, body.ticket_ttl_secs)
+        .create_enrollment_ticket(password, body.target_identity, body.ticket_ttl_secs)
         .await?;
     Ok(no_store_json(StatusCode::CREATED, outcome))
 }
@@ -273,19 +304,20 @@ async fn create_ticket(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateGrantBody {
-    owner_key: String,
+    #[serde(deserialize_with = "secret")]
+    password: Zeroizing<String>,
     target_identity: String,
 }
 
 async fn create_grant(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
-    Json(body): Json<CreateGrantBody>,
+    OwnerJson(body): OwnerJson<CreateGrantBody>,
 ) -> ApiResult<Response> {
-    let owner_key = Zeroizing::new(body.owner_key);
+    let password = body.password;
     let outcome = app
         .cluster
-        .create_offline_grant(owner_key, body.target_identity)
+        .create_offline_grant(password, body.target_identity)
         .await?;
     Ok(no_store_json(StatusCode::CREATED, outcome))
 }
@@ -296,6 +328,8 @@ struct JoinBody {
     token: String,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    destroy_owner_key: bool,
 }
 
 async fn join(
@@ -303,7 +337,10 @@ async fn join(
     State(app): State<App>,
     Json(body): Json<JoinBody>,
 ) -> ApiResult<Json<Value>> {
-    let outcome = app.cluster.join_with_token(body.token, body.force).await?;
+    let outcome = app
+        .cluster
+        .join_with_token(body.token, body.force, body.destroy_owner_key)
+        .await?;
     Ok(Json(json!({
         "joined": true,
         "cluster_id": outcome.cluster_id,
@@ -318,38 +355,137 @@ async fn join(
     })))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LeaveBody {
+    #[serde(default)]
+    destroy_owner_key: bool,
+}
+
 async fn leave(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
+    body: Option<Json<LeaveBody>>,
 ) -> ApiResult<Json<Value>> {
-    let _ = app.cluster.leave_cluster().await?;
+    let _ = app
+        .cluster
+        .leave_cluster(body.is_some_and(|Json(b)| b.destroy_owner_key))
+        .await?;
     Ok(Json(load_cluster_status(&app).await?))
 }
 
 async fn resolve_conflict(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
-    Json(body): Json<OwnerBody>,
+    OwnerJson(body): OwnerJson<OwnerBody>,
 ) -> ApiResult<StatusCode> {
-    app.cluster
-        .resolve_conflict(Zeroizing::new(body.owner_key))
-        .await?;
+    app.cluster.resolve_conflict(body.password).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnerBody {
-    owner_key: String,
+    #[serde(deserialize_with = "secret")]
+    password: Zeroizing<String>,
 }
 
+fn secret<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Zeroizing<String>, D::Error> {
+    String::deserialize(d).map(Zeroizing::new)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportBody {
+    #[serde(deserialize_with = "secret")]
+    password: Zeroizing<String>,
+    vault: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordBody {
+    #[serde(deserialize_with = "secret")]
+    password: Zeroizing<String>,
+    #[serde(deserialize_with = "secret")]
+    new_password: Zeroizing<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferBody {
+    #[serde(deserialize_with = "secret")]
+    password: Zeroizing<String>,
+    node_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerBody {
+    #[serde(deserialize_with = "secret")]
+    password: Zeroizing<String>,
+    worker: mygo_trust::gov::Worker,
+}
+async fn export_owner(
+    _: crate::api::access::DirectAdmin,
+    State(app): State<App>,
+    OwnerJson(body): OwnerJson<OwnerBody>,
+) -> ApiResult<Response> {
+    Ok(no_store_json(
+        StatusCode::OK,
+        json!({"vault":app.cluster.export_vault(body.password).await?}),
+    ))
+}
+async fn import_owner(
+    _: crate::api::access::DirectAdmin,
+    State(app): State<App>,
+    OwnerJson(body): OwnerJson<ImportBody>,
+) -> ApiResult<StatusCode> {
+    app.cluster.import_vault(body.password, body.vault).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn change_password(
+    _: crate::api::access::DirectAdmin,
+    State(app): State<App>,
+    OwnerJson(body): OwnerJson<PasswordBody>,
+) -> ApiResult<StatusCode> {
+    app.cluster
+        .change_password(body.password, body.new_password)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn transfer_owner(
+    _: crate::api::access::DirectAdmin,
+    State(app): State<App>,
+    OwnerJson(body): OwnerJson<TransferBody>,
+) -> ApiResult<StatusCode> {
+    app.cluster
+        .transfer_owner(body.password, body.node_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn set_worker(
+    _: crate::api::access::DirectAdmin,
+    State(app): State<App>,
+    OwnerJson(body): OwnerJson<WorkerBody>,
+) -> ApiResult<StatusCode> {
+    app.cluster.set_worker(body.password, body.worker).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn remove_worker(
+    _: crate::api::access::DirectAdmin,
+    State(app): State<App>,
+    Path(id): Path<String>,
+    OwnerJson(body): OwnerJson<OwnerBody>,
+) -> ApiResult<StatusCode> {
+    app.cluster.remove_worker(body.password, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn revoke_node(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
     Path(node_id): Path<String>,
-    Json(body): Json<OwnerBody>,
+    OwnerJson(body): OwnerJson<OwnerBody>,
 ) -> ApiResult<StatusCode> {
-    let owner_key = Zeroizing::new(body.owner_key);
-    app.cluster.revoke_node(owner_key, node_id).await?;
+    let password = body.password;
+    app.cluster.revoke_node(password, node_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -360,6 +496,7 @@ struct SyncBody {
 }
 
 async fn sync_now(
+    _: crate::api::access::DirectAdmin,
     State(app): State<App>,
     body: Option<Json<SyncBody>>,
 ) -> ApiResult<Json<SyncSummary>> {
@@ -433,6 +570,17 @@ async fn proxy_node_api(
         return Err(Error::bad("invalid proxied API path").into());
     }
 
+    let root = clean_rest.split('/').next().unwrap_or_default();
+    if clean_rest.contains(['?', '#', '%', '\\'])
+        || (root == "cluster" && clean_rest != "cluster")
+        || matches!(root, "settings" | "system")
+            && !matches!(
+                clean_rest,
+                "system/info" | "system/changelog" | "system/updates"
+            )
+    {
+        return Err(Error::forbidden("local administration only").into());
+    }
     let query = request.uri().query();
     let target_path = match query {
         Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),

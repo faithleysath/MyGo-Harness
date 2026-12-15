@@ -55,7 +55,7 @@ pub async fn pause(
     Path(bid): Path<BranchId>,
     Query(q): Query<Pause>,
 ) -> ApiResult<Json<Branch>> {
-    mygo_state::store::delegation::current()?.require_exec()?;
+    mygo_state::store::delegation::current()?.check()?;
     Ok(Json(
         app.cluster
             .exec

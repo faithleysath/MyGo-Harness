@@ -21,7 +21,7 @@ pub enum ReplayFrame {
 pub struct Replay {
     run: RunId,
     sources: Arc<Vec<super::MessageMedia>>,
-    authority: Arc<mygo_trust::delegation::DelegationContext>,
+    authority: Arc<mygo_trust::delegation::AccessScope>,
     wire: Arc<Wire>,
 }
 

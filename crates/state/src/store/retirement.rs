@@ -131,7 +131,7 @@ fn inbox(conn: &Connection, out: &mut Batch) -> Result<()> {
     let mut item = conn.prepare_cached(
         "SELECT local_seq,kind,payload_json FROM inbox INDEXED BY inbox_held_media
          WHERE branch_id=? AND local_seq<=? AND withdrawn=0 AND consumed_by_message_id IS NULL
-           AND json_extract(delegation_json,'$.media_parts')>0 ORDER BY local_seq DESC LIMIT 1",
+           AND json_extract(metadata_json,'$.media_parts')>0 ORDER BY local_seq DESC LIMIT 1",
     )?;
     let mut advance =
         conn.prepare_cached("UPDATE branches SET release_through=?,release_skip=? WHERE id=?")?;

@@ -28,6 +28,7 @@ mygo-mcp = { path = "crates/mcp" }
 mygo-engine = { path = "crates/engine" }
 mygo-mesh = { path = "crates/mesh" }
 mygo-sandbox = { path = "crates/sandbox" }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23.1"

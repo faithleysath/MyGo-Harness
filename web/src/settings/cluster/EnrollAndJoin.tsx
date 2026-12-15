@@ -24,6 +24,7 @@ export function JoinClusterForm({
   onSuccess,
   showOfflineHint = false,
   allowForce = false,
+  isOwner = false,
   onCopyMyIdentity,
 }: {
   busyKey: string | null;
@@ -32,6 +33,7 @@ export function JoinClusterForm({
   onSuccess?: () => void;
   showOfflineHint?: boolean;
   allowForce?: boolean;
+  isOwner?: boolean;
   onCopyMyIdentity?: () => void;
 }) {
   const { t } = useI18n();
@@ -43,7 +45,7 @@ export function JoinClusterForm({
     runBusy(
       "join",
       async () => {
-        const res = await clusterApi.joinCluster(force ? { token: tok, force: true } : { token: tok });
+        const res = await clusterApi.joinCluster(force ? { token: tok, force: true, destroy_owner_key: isOwner } : { token: tok });
         setJoinToken("");
         setPendingForceToken("");
         onSuccess?.();
@@ -98,7 +100,7 @@ export function JoinClusterForm({
 
   return (
     <form class="form-box" onSubmit={submitJoin}>
-      <p class="muted">{t("Members share all repository data, including chats and API keys.")}</p>
+      <p class="muted">{t("Members share chats and API keys and can run commands on each other’s devices.")}</p>
       {showOfflineHint ? (
         <label class="field">
           <LabelWithTip
@@ -130,7 +132,10 @@ export function JoinClusterForm({
               type="button"
               class="btn-danger btn-xs"
               disabled={busyJoin}
-              onClick={() => void joinWithToken(pendingForceToken, true)}
+              onClick={() => {
+                if (isOwner && !window.confirm(t("Destroy the local Owner vault permanently? Transfer ownership or export a backup first. Without a backup, ownership cannot be recovered."))) return;
+                void joinWithToken(pendingForceToken, true);
+              }}
             >
               {t("Force Switch Cluster")}
             </button>
@@ -151,13 +156,11 @@ export function JoinClusterForm({
 export function StandalonePanel({
   busyKey,
   runBusy,
-  onCreatedOwnerKey,
   onNotice,
   onCopyMyIdentity,
 }: {
   busyKey: string | null;
   runBusy: RunBusyFn;
-  onCreatedOwnerKey: (ownerKey: string) => void;
   onNotice: (text: string) => void;
   onCopyMyIdentity: () => void;
 }) {
@@ -167,10 +170,9 @@ export function StandalonePanel({
 
   const handleInitCluster = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    await runBusy("init", async () => {
-      const res = await clusterApi.initCluster();
-      onCreatedOwnerKey(res.owner_key);
-    });
+    const password = String(new FormData(e.currentTarget).get("password"));
+    e.currentTarget.reset();
+    await runBusy("init", async () => { await clusterApi.initCluster(password); });
   };
 
   return (
@@ -189,7 +191,10 @@ export function StandalonePanel({
       {tab === "create" ? (
         <form class="form-box" onSubmit={handleInitCluster}>
           <div class="row gap-1" style="flex-wrap:wrap;justify-content:space-between">
-            <span class="xs muted">{t("Save the Owner key when it appears. It is shown only once.")}</span>
+            <label class="field">{t("Owner password")}
+              <input type="password" name="password" required autocomplete="new-password" />
+            </label>
+            <span class="xs muted">{t("Export an encrypted backup after creating the cluster.")}</span>
             <button
               type="submit"
               class="btn-primary btn-xs"
@@ -225,15 +230,18 @@ export function AddDeviceDrawer({
   const [enrollKind, setEnrollKind] = useState<"ticket" | "grant">("ticket");
   const [ticketTtlSecs, setTicketTtlSecs] = useState(600);
   const [targetIdentity, setTargetIdentity] = useState("");
-  const [enrollOwnerKey, setEnrollOwnerKey] = useState("");
   const busyEnroll = busyKey === "enroll";
 
   const handleEnrollSubmit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!enrollOwnerKey || !targetIdentity.trim()) return;
+    if (!targetIdentity.trim()) return;
+    const input = e.currentTarget.querySelector<HTMLInputElement>('input[name="password"]');
+    if (!input) return;
+    const password = input.value;
+    input.value = "";
     await runBusy("enroll", async () => {
       const request = {
-        owner_key: enrollOwnerKey,
+        password,
         target_identity: targetIdentity.trim(),
       };
       if (enrollKind === "ticket") {
@@ -244,7 +252,6 @@ export function AddDeviceDrawer({
         onIssued({ token: res.grant, kind: "grant", ttlMin: 0 });
       }
       setTargetIdentity("");
-      setEnrollOwnerKey("");
     });
   };
 
@@ -275,7 +282,7 @@ export function AddDeviceDrawer({
         />
       </label>
 
-      <p class="muted">{t("Members share all repository data, including chats and API keys.")}</p>
+      <p class="muted">{t("Members share chats and API keys and can run commands on each other’s devices.")}</p>
       {enrollKind === "ticket" && (
           <label class="field">
             <span>{t("Invite expires")}</span>
@@ -293,18 +300,16 @@ export function AddDeviceDrawer({
       <div class="row gap-1">
         <input
           type="password"
-          autocomplete="off" aria-label={t("Owner key")}
+          autocomplete="off" aria-label={t("Owner password")}
           style="flex:1"
-          placeholder={t("Enter Owner key")}
-          value={enrollOwnerKey}
-          onInput={(e) => setEnrollOwnerKey(e.currentTarget.value)}
+          placeholder={t("Enter Owner password")}
+          name="password" required
         />
         <button
           type="submit"
           class="btn-primary btn-xs"
           disabled={
             busyEnroll ||
-            !enrollOwnerKey ||
             !targetIdentity.trim()
           }
         >

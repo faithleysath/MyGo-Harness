@@ -20,10 +20,7 @@ use crate::{
     },
 };
 use mygo_mcp::oauth::{OAuthRefreshOutcome, OAuthRefreshStatus};
-use mygo_state::{
-    cluster::ClusterSignal, cluster::identity::MAX_PEX_PEERS, cluster::ledger::McpServerWire,
-    store::Db,
-};
+use mygo_state::{cluster::ClusterSignal, cluster::ledger::McpServerWire, store::Db};
 use mygo_trust::identity::PeerInfo;
 
 mod blob;
@@ -52,9 +49,10 @@ const RPC_TIMEOUT_OAUTH: Duration = Duration::from_secs(45);
 #[derive(Serialize, Deserialize)]
 enum RpcReq {
     MembershipSync,
-    ExchangePeers {
-        self_info: PeerInfo,
-        peers: Vec<PeerInfo>,
+    SelfMeta(PeerInfo),
+    TransferOwner {
+        membership: mygo_trust::gov::Membership,
+        vault: String,
     },
     NotifyDirty {
         gov: bool,
@@ -102,10 +100,7 @@ enum RpcReq {
 #[derive(Serialize, Deserialize)]
 enum RpcResp {
     Membership(mygo_trust::gov::Membership),
-    Peers {
-        self_info: PeerInfo,
-        peers: Vec<PeerInfo>,
-    },
+
     Ack,
     Reconciled {
         complete: bool,
@@ -408,7 +403,7 @@ impl SyncEngine {
             let batch = self.signal.take();
             let meta = async {
                 if batch.self_meta {
-                    self.broadcast_peers().await;
+                    self.broadcast_self_meta().await;
                 }
             };
             tokio::join!(
@@ -783,30 +778,32 @@ impl SyncEngine {
                 ),
                 None,
             )),
-            RpcReq::ExchangePeers {
-                self_info,
-                mut peers,
-            } => {
-                if self_info.node_id != from_peer {
+            RpcReq::TransferOwner { membership, vault } => {
+                let base = self.db.owner_snapshot().await?;
+                if base.local.membership_gen != conn_gen
+                    || base.local.conflict_digest.is_some()
+                    || base.list.owner_node_id != from_peer
+                    || base.local.node_id == from_peer
+                    || membership.owner_node_id != base.local.node_id
+                    || Some(membership.version) != base.list.version.checked_add(1)
+                    || membership.members != base.list.members
+                    || membership.workers != base.list.workers
+                {
+                    return Err(Error::forbidden("invalid Owner transfer"));
+                }
+                let owner = base.list.owner_pubkey;
+                mygo_trust::vault::OwnerVault::parse(&vault, owner)?;
+                let next = crate::run_crypto(move || Ok(membership.verify(owner)?)).await?;
+                let change = self.db.accept_owner_transfer(base, next, vault).await?;
+                self.net.apply_change(change)?;
+                Ok((RpcResp::Ack, None))
+            }
+            RpcReq::SelfMeta(peer) => {
+                if peer.node_id != from_peer {
                     return Err(Error::forbidden("peer identity mismatch"));
                 }
-                peers.truncate(MAX_PEX_PEERS);
-                let live_direct = self.net.peer_direct_remote_addr(from_peer);
-                let addr = self.net.endpoint_addr();
-                let (my_info, my_peers, discovered) = self
-                    .db
-                    .reply_peer_exchange(conn_gen, addr, self_info, peers, live_direct)
-                    .await?;
-                if discovered {
-                    self.net.wake_dialer();
-                }
-                Ok((
-                    RpcResp::Peers {
-                        self_info: my_info,
-                        peers: my_peers,
-                    },
-                    None,
-                ))
+                self.db.register_connected_peer(conn_gen, peer).await?;
+                Ok((RpcResp::Ack, None))
             }
             RpcReq::NotifyDirty {
                 gov,
@@ -921,56 +918,46 @@ impl SyncEngine {
         if !self.net.is_peer_online(peer_id) {
             return Ok(());
         }
-        if let Err(e) = self.exchange_peers_with(peer_id).await {
-            tracing::warn!(%peer_id, status = %e.0, "peer exchange failed");
-        }
         if let Err(e) = self.pull_records_from_peer(peer_id, mgen).await {
             tracing::warn!(%peer_id, status = %e.0, "initial peer sync failed");
         }
         Ok(())
     }
 
-    async fn exchange_peers_with(&self, peer_id: &str) -> Result<()> {
-        let mgen = self.net.membership_gen();
-        let addr = self.net.endpoint_addr();
-        let (self_info, peers) = self.db.prepare_peer_exchange(peer_id, mgen, addr).await?;
-        let (resp, _) = self
-            .rpc(
-                peer_id,
-                mgen,
-                &RpcReq::ExchangePeers { self_info, peers },
-                RPC_TIMEOUT_SHORT,
+    pub(crate) async fn transfer_owner(
+        &self,
+        peer: &str,
+        generation: i64,
+        membership: mygo_trust::gov::Membership,
+        vault: String,
+    ) -> Result<()> {
+        if !matches!(
+            self.rpc(
+                peer,
+                generation,
+                &RpcReq::TransferOwner { membership, vault },
+                RPC_TIMEOUT_SHORT
             )
-            .await?;
-        if self.net.membership_gen() != mgen {
-            return Ok(());
-        }
-        if let RpcResp::Peers {
-            self_info,
-            mut peers,
-        } = resp
-        {
-            if self_info.node_id != peer_id {
-                return Err(Error::forbidden("peer identity mismatch"));
-            }
-            peers.truncate(MAX_PEX_PEERS);
-            let live_direct = self.net.peer_direct_remote_addr(peer_id);
-            let discovered = self
-                .db
-                .accept_peer_exchange(mgen, self_info, peers, live_direct)
-                .await?;
-            if discovered {
-                self.net.wake_dialer();
-            }
+            .await?,
+            (RpcResp::Ack, _)
+        ) {
+            return Err(Error::conflict("Owner transfer not acknowledged"));
         }
         Ok(())
     }
-
-    pub(crate) async fn broadcast_peers(&self) {
-        let peers = self.net.online_peer_ids();
-        stream::iter(peers)
-            .for_each_concurrent(4, |peer| async move {
-                let _ = self.exchange_peers_with(&peer).await;
+    async fn broadcast_self_meta(&self) {
+        let Ok(local) = self.db.local_node().await else {
+            return;
+        };
+        let request = RpcReq::SelfMeta(mygo_state::cluster::identity::self_peer_info(&local));
+        stream::iter(self.net.online_peer_ids())
+            .for_each_concurrent(4, |peer| {
+                let req = &request;
+                async move {
+                    let _ = self
+                        .rpc(&peer, local.membership_gen, req, RPC_TIMEOUT_SHORT)
+                        .await;
+                }
             })
             .await;
     }

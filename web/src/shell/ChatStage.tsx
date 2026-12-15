@@ -62,7 +62,7 @@ export function ChatStage({ isDrawer }: { isDrawer: boolean }) {
         isSelf: true,
       },
       ...clusterStatus.peers
-        .filter((p) => p.online && p.access.run_ai)
+        .filter((p) => p.online)
         .map((p) => ({
           id: p.node_id,
           name: p.name,

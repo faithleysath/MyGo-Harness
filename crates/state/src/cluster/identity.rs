@@ -3,20 +3,16 @@ pub use status::{ClusterSnapshot, SelfGovernanceSummary};
 mod peers;
 pub use peers::ResolvedNode;
 pub(crate) use peers::{
-    count_peers, get_peer, list_peers, purge_peer_local_records, resolve_node_target,
-    sample_peers_for_pex, upsert_peer_with_live,
+    count_peers, get_peer, list_peers, purge_peer_local_records, resolve_node_target, upsert_peer,
 };
 mod membership;
 pub use membership::JoinCluster;
 pub(crate) use membership::collect_occupied_names;
 
-use std::{collections::HashSet, net::SocketAddr};
-
-use super::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
-use mygo_base::net_addr::is_global_ip;
+use super::SecretKey;
 use mygo_trust::{
     crypto::{TaggedPubKey, generate_random_32},
-    identity::{MAX_ADDRS_PER_PEER, PeerInfo, validate_node_description, validate_node_name},
+    identity::{PeerInfo, validate_node_description, validate_node_name},
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -24,8 +20,6 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Result};
 
 pub const MAX_CLUSTER_PEERS: usize = mygo_trust::gov::MAX_MEMBERS - 1;
-pub const MAX_PEX_PEERS: usize = 64;
-const MAX_LOCAL_PUBLIC_ADDRS: usize = 4;
 const MAX_ENTITY_NAME_BYTES: usize = 128;
 const MAX_NODE_TAG_BYTES: usize = 48;
 
@@ -78,7 +72,6 @@ pub struct LocalNode {
     pub owner_pubkey: Option<TaggedPubKey>,
     pub name: String,
     pub description: String,
-    pub last_public_addrs: Vec<SocketAddr>,
     pub eager_seed: bool,
     pub meta_seq: i64,
     pub version: i64,
@@ -128,39 +121,28 @@ pub(crate) fn ensure_local_node(
 pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
     conn.query_row(
         "SELECT n.node_id,n.cluster_id,m.alg,m.owner_pubkey,n.name,n.description,
-         n.last_public_addrs,n.meta_seq,n.membership_gen,n.eager_seed,coalesce(m.version,0),m.conflict_digest
+         n.meta_seq,n.membership_gen,n.eager_seed,coalesce(m.version,0),m.conflict_digest
          FROM local_node n LEFT JOIN cluster_membership m ON m.id=n.id WHERE n.id=1",
         [],
         |r| {
             let owner_pubkey = match r.get::<_, Option<u8>>(2)? {
-                Some(alg) => Some(TaggedPubKey { alg, bytes: r.get(3)? }),
+                Some(alg) => Some(TaggedPubKey {
+                    alg,
+                    bytes: r.get(3)?,
+                }),
                 None => None,
             };
-            let raw_public: String = r.get(6)?;
-            let last_public_addrs = serde_json::from_str::<Vec<String>>(&raw_public)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|s| {
-                    s.strip_prefix("ip:")
-                        .unwrap_or(&s)
-                        .parse::<SocketAddr>()
-                        .ok()
-                })
-                .filter(|sa| sa.port() > 0 && is_global_ip(sa.ip()))
-                .take(MAX_LOCAL_PUBLIC_ADDRS)
-                .collect();
             Ok(LocalNode {
                 node_id: r.get(0)?,
                 cluster_id: r.get(1)?,
                 owner_pubkey,
                 name: r.get(4)?,
                 description: r.get(5)?,
-                last_public_addrs,
-                meta_seq: r.get(7)?,
-                membership_gen: r.get(8)?,
-                eager_seed: r.get(9)?,
-                version: r.get(10)?,
-                conflict_digest: r.get(11)?,
+                meta_seq: r.get(6)?,
+                membership_gen: r.get(7)?,
+                eager_seed: r.get(8)?,
+                version: r.get(9)?,
+                conflict_digest: r.get(10)?,
             })
         },
     )
@@ -188,148 +170,15 @@ fn update_self_meta(
     load_local_node(conn)
 }
 
-pub(crate) fn save_local_public_addrs(conn: &Connection, addrs: &[SocketAddr]) -> Result<bool> {
-    let mut normalized: Vec<SocketAddr> = addrs
-        .iter()
-        .copied()
-        .filter(|sa| sa.port() > 0 && is_global_ip(sa.ip()))
-        .collect();
-    normalized.sort();
-    normalized.dedup();
-    normalized.truncate(MAX_LOCAL_PUBLIC_ADDRS);
-    if normalized.is_empty() {
-        return Ok(false);
-    }
-    let encoded: Vec<String> = normalized
-        .into_iter()
-        .map(|sa| format!("ip:{sa}"))
-        .collect();
-    let json = serde_json::to_string(&encoded)
-        .map_err(|e| Error::internal(format!("failed to encode local public addrs: {e}")))?;
-    let current: String = conn.query_row(
-        "SELECT last_public_addrs FROM local_node WHERE id=1",
-        [],
-        |r| r.get(0),
-    )?;
-    if current == json {
-        return Ok(false);
-    }
-    conn.execute(
-        "UPDATE local_node SET last_public_addrs=?1 WHERE id=1",
-        [&json],
-    )?;
-    Ok(true)
-}
-
-pub fn encode_endpoint_addrs(addr: &EndpointAddr) -> Vec<String> {
-    let mut out = Vec::new();
-    for relay in addr.relay_urls() {
-        out.push(format!("relay:{relay}"));
-    }
-    for ip in addr.ip_addrs() {
-        out.push(format!("ip:{ip}"));
-    }
-    out
-}
-
-pub fn decode_endpoint_addr(iroh_endpoint_id: &str, addrs: &[String]) -> Result<EndpointAddr> {
-    let id: EndpointId = iroh_endpoint_id
-        .parse()
-        .map_err(|_| Error::bad("invalid peer iroh_endpoint_id"))?;
-    let mut out = EndpointAddr::new(id);
-    for entry in addrs {
-        if let Some(raw) = entry.strip_prefix("relay:") {
-            if let Ok(relay) = raw.parse::<RelayUrl>() {
-                out = out.with_relay_url(relay);
-            }
-        } else if let Some(raw) = entry.strip_prefix("ip:")
-            && let Ok(sock) = raw.parse::<SocketAddr>()
-        {
-            out = out.with_ip_addr(sock);
-        }
-    }
-    Ok(out)
-}
-
-pub fn sanitize_addrs(addrs: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut relays = Vec::new();
-    let mut global_ips = Vec::new();
-    let mut local_ips = Vec::new();
-    for a in addrs {
-        if a.len() > 512 || !seen.insert(a.clone()) {
-            continue;
-        }
-        if let Some(r) = a.strip_prefix("relay:") {
-            if r.parse::<RelayUrl>().is_ok() {
-                relays.push(a.clone());
-            }
-        } else if let Some(raw_ip) = a.strip_prefix("ip:")
-            && let Ok(sock) = raw_ip.parse::<SocketAddr>()
-            && sock.port() > 0
-        {
-            if is_global_ip(sock.ip()) {
-                global_ips.push(a.clone());
-            } else {
-                local_ips.push(a.clone());
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(MAX_ADDRS_PER_PEER);
-    for bucket in [relays, global_ips, local_ips] {
-        for entry in bucket {
-            if out.len() >= MAX_ADDRS_PER_PEER {
-                return out;
-            }
-            out.push(entry);
-        }
-    }
-    out
-}
-
-pub fn usable_direct_addr(addr: SocketAddr) -> bool {
-    let ip = addr.ip().to_canonical();
-    addr.port() != 0
-        && !ip.is_unspecified()
-        && !ip.is_loopback()
-        && !ip.is_multicast()
-        && match ip {
-            std::net::IpAddr::V4(v4) => {
-                !v4.is_broadcast()
-                    && !v4.is_link_local()
-                    && v4.octets()[0] != 0
-                    && v4.octets()[0] < 240
-            }
-            std::net::IpAddr::V6(v6) => !v6.is_unicast_link_local(),
-        }
-}
-pub fn has_direct_ip(addrs: &[String]) -> bool {
-    addrs.iter().any(|a| {
-        a.strip_prefix("ip:")
-            .is_some_and(|ip| ip.parse::<SocketAddr>().is_ok_and(usable_direct_addr))
-    })
-}
-
-pub(crate) fn has_global_direct_ip(addrs: &[String]) -> bool {
-    addrs.iter().any(|a| {
-        a.strip_prefix("ip:")
-            .and_then(|ip| ip.parse::<SocketAddr>().ok())
-            .is_some_and(|sa| is_global_ip(sa.ip()))
-    })
-}
-
-pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
+pub fn self_peer_info(local: &LocalNode) -> PeerInfo {
     let now = mygo_base::utc::now_ms();
     PeerInfo {
-        access: Default::default(),
         node_id: local.node_id.clone(),
         name: local.name.clone(),
         description: local.description.clone(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         meta_seq: local.meta_seq,
-        addrs: sanitize_addrs(&encode_endpoint_addrs(addr)),
-        addrs_ts: now,
         last_seen_at: now,
     }
 }

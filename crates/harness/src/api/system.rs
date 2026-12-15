@@ -600,7 +600,10 @@ async fn trigger_restart(
     }
 }
 
-async fn get_permissions(State(app): State<App>) -> ApiResult<Json<serde_json::Value>> {
+async fn get_permissions(
+    _: crate::api::access::DirectAdmin,
+    State(app): State<App>,
+) -> ApiResult<Json<serde_json::Value>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;

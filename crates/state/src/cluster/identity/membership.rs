@@ -1,7 +1,7 @@
 use super::peers::upsert_peer;
 use super::{
     EntryRename, JoinOutcome, JoinRenames, LocalNode, MAX_ENTITY_NAME_BYTES, MAX_NODE_TAG_BYTES,
-    NameRename, NamedEntry, OccupiedNames, load_local_node, validate_peer_fields,
+    NameRename, NamedEntry, OccupiedNames, load_local_node,
 };
 use crate::{
     Error, Result,
@@ -228,9 +228,23 @@ fn resolve_join_collisions(
     Ok(renamed)
 }
 
-fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
+fn check_vault_removal(conn: &Connection, destroy_owner_key: bool) -> Result<()> {
+    if !destroy_owner_key
+        && conn
+            .prepare_cached("SELECT 1 FROM local_node WHERE id=1 AND owner_key_vault IS NOT NULL")?
+            .exists([])?
+    {
+        return Err(Error::conflict(
+            "当前节点持有群主密钥锁盒，请先迁移群主或导出备份后显式确认销毁（destroy_owner_key=true）",
+        ));
+    }
+    Ok(())
+}
+fn clear_cluster_state_tables(tx: &DbTx<'_>, destroy_owner_key: bool) -> Result<()> {
+    check_vault_removal(tx, destroy_owner_key)?;
     crate::cluster::records::reset(tx)?;
     let conn = tx.conn;
+    conn.execute("UPDATE local_node SET owner_key_vault=NULL", [])?;
     conn.execute("DELETE FROM cluster_membership", [])?;
     conn.execute("DELETE FROM cluster_peers", [])?;
     Ok(())
@@ -245,7 +259,7 @@ fn apply_init_cluster(tx: &mut DbTx<'_>, genesis: Verified) -> Result<i64> {
         ));
     }
     let next_gen = local.membership_gen + 1;
-    clear_cluster_state_tables(tx)?;
+    clear_cluster_state_tables(tx, false)?;
     tx.execute(
         "UPDATE local_node SET cluster_id=?,membership_gen=? WHERE id=1",
         params![cluster_id, next_gen],
@@ -262,10 +276,10 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(i64, Join
     let JoinCluster {
         cluster_id,
         issuer_peer,
-        bootstrap_peers,
         membership,
         occupied,
         force,
+        destroy_owner_key,
     } = join;
     let mut local = load_local_node(tx.conn)?;
     if local.cluster_id == cluster_id {
@@ -277,7 +291,7 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(i64, Join
         ));
     }
     let next_gen = local.membership_gen + 1;
-    clear_cluster_state_tables(tx)?;
+    clear_cluster_state_tables(tx, force && destroy_owner_key)?;
     tx.execute(
         "UPDATE local_node SET cluster_id=?,membership_gen=? WHERE id=1",
         params![cluster_id, next_gen],
@@ -293,15 +307,7 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(i64, Join
     };
     crate::cluster::records::initialize(tx)?;
     let now = mygo_base::utc::now_ms();
-    upsert_peer(tx, &local.node_id, &issuer_peer, now, true)?;
-    for bp in &bootstrap_peers {
-        if bp.node_id != local.node_id
-            && bp.node_id != issuer_peer.node_id
-            && validate_peer_fields(bp).is_ok()
-        {
-            let _ = upsert_peer(tx, &local.node_id, bp, now, true);
-        }
-    }
+    upsert_peer(tx, &local.node_id, &issuer_peer, now)?;
     tx.stage_gov();
     tx.stage_peers_changed();
     Ok((
@@ -314,10 +320,10 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(i64, Join
     ))
 }
 
-fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
+fn apply_leave(tx: &mut DbTx<'_>, destroy_owner_key: bool) -> Result<(i64, LocalNode)> {
     let local = load_local_node(tx.conn)?;
     let next_gen = local.membership_gen + 1;
-    clear_cluster_state_tables(tx)?;
+    clear_cluster_state_tables(tx, destroy_owner_key)?;
     tx.conn.execute(
         "UPDATE local_node
          SET cluster_id='',membership_gen=?1 WHERE id=1",
@@ -331,20 +337,28 @@ fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
 pub struct JoinCluster {
     pub cluster_id: String,
     pub issuer_peer: PeerInfo,
-    pub bootstrap_peers: Vec<PeerInfo>,
     pub membership: Verified,
     pub occupied: Option<OccupiedNames>,
     pub force: bool,
+    pub destroy_owner_key: bool,
 }
 
 impl Db {
     pub async fn commit_genesis(
         &self,
         genesis: Verified,
+        vault: String,
         activate: impl FnOnce(i64) + Send + 'static,
     ) -> Result<()> {
         self.write(
-            move |tx| apply_init_cluster(tx, genesis),
+            move |tx| {
+                let generation = apply_init_cluster(tx, genesis)?;
+                tx.execute(
+                    "UPDATE local_node SET owner_key_vault=? WHERE id=1",
+                    [vault.as_bytes()],
+                )?;
+                Ok(generation)
+            },
             move |s, generation| {
                 activate(generation);
                 s.presence.clear_all_remote();
@@ -355,9 +369,17 @@ impl Db {
         .await
     }
 
-    pub async fn check_ticket_cluster(&self, cid_check: String, force: bool) -> Result<()> {
+    pub async fn check_ticket_cluster(
+        &self,
+        cid_check: String,
+        force: bool,
+        destroy_owner_key: bool,
+    ) -> Result<()> {
         self.call(move |s| {
             let local = load_local_node(&s.conn)?;
+            if local.cluster_id != cid_check {
+                check_vault_removal(&s.conn, force && destroy_owner_key)?;
+            }
             if local.is_clustered() && local.cluster_id != cid_check && !force {
                 return Err(Error::conflict(
                     "node already belongs to another cluster; pass force=true to switch clusters",
@@ -371,7 +393,6 @@ impl Db {
     pub async fn current_join_outcome(
         &self,
         peer: PeerInfo,
-        bootstrap: Vec<PeerInfo>,
         generation: i64,
     ) -> Result<JoinOutcome> {
         self.call(move |s| {
@@ -381,10 +402,7 @@ impl Db {
                 gov::active_peer(tx, &local.node_id)?;
                 gov::active_peer(tx, &peer.node_id)?;
                 let now = mygo_base::utc::now_ms();
-                upsert_peer(tx, &local.node_id, &peer, now, true)?;
-                for bp in bootstrap {
-                    upsert_peer(tx, &local.node_id, &bp, now, false)?;
-                }
+                upsert_peer(tx, &local.node_id, &peer, now)?;
                 Ok(JoinOutcome {
                     cluster_id: local.cluster_id,
                     peer,
@@ -412,12 +430,15 @@ impl Db {
         .await
     }
 
-    pub async fn leave_cluster(&self) -> Result<(i64, LocalNode)> {
-        self.write(apply_leave, move |s, res| {
-            s.presence.clear_all_remote();
-            s.publish_global("cluster.updated", serde_json::json!({}));
-            Ok(res)
-        })
+    pub async fn leave_cluster(&self, destroy_owner_key: bool) -> Result<(i64, LocalNode)> {
+        self.write(
+            move |tx| apply_leave(tx, destroy_owner_key),
+            move |s, res| {
+                s.presence.clear_all_remote();
+                s.publish_global("cluster.updated", serde_json::json!({}));
+                Ok(res)
+            },
+        )
         .await
     }
 }

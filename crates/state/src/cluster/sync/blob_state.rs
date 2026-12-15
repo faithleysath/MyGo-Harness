@@ -181,7 +181,7 @@ impl Db {
                     return Ok(None);
                 }
                 crate::media::require_active_caller(&s.conn, crate::principal::LOCAL_PRINCIPAL)?;
-                Ok(Some(crate::store::eligible_ids(&s.conn, bid, &s.ceiling)?))
+                Ok(Some(crate::store::eligible_ids(&s.conn, bid)?))
             })
             .await?
         else {

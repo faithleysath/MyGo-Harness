@@ -92,10 +92,9 @@ impl From<HostErrorWire> for HostError {
 pub(super) enum Authority {
     Repository {
         target: String,
-        delegation: mygo_trust::delegation::DelegationContext,
+        delegation: mygo_trust::delegation::AccessScope,
     },
     Worker {
-        caps: mygo_trust::acl::CapPrimitives,
         deadline_ms: Option<i64>,
     },
 }
@@ -118,7 +117,6 @@ pub(super) async fn write_request(
     }
     let authority = match peer {
         RemoteTarget::Worker(_) => Authority::Worker {
-            caps: ctx.effective_caps.clone(),
             deadline_ms: ctx.deadline_ms,
         },
         RemoteTarget::Repository(peer) => Authority::Repository {

@@ -16,7 +16,6 @@ use report::endpoint_udp_ports;
 
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -24,8 +23,7 @@ use std::{
     time::Duration,
 };
 
-use iroh::{Endpoint, EndpointAddr, SecretKey, endpoint::Connection};
-use mygo_base::net_addr::is_global_ip;
+use iroh::{Endpoint, SecretKey, endpoint::Connection};
 use tokio::sync::{Notify, OnceCell, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
@@ -36,7 +34,6 @@ use crate::{
     exec::{ExecPlane, ExecServer},
 };
 use mygo_state::{
-    cluster::ClusterSignal,
     cluster::presence::PresenceState,
     store::{Db, NetworkIdentity},
 };
@@ -47,7 +44,7 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 28;
+pub const CLUSTER_WIRE_VERSION: u16 = 29;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
 const MAX_CAP_CONNS_PER_PEER: usize = 4;
 const MAX_EXEC_CONNS_PER_PEER: usize = 2;
@@ -81,7 +78,6 @@ pub struct ActiveTicket {
 
 #[derive(Clone)]
 struct PeerEntry {
-    access: mygo_trust::acl::RemoteAccess,
     conn_id: u64,
     membership_gen: i64,
     conn: Connection,
@@ -141,13 +137,8 @@ impl AuxKind {
     }
 }
 
-#[derive(Default)]
-struct ExternalAddrState {
-    persisted: Vec<SocketAddr>,
-}
-
 pub struct ClusterNet {
-    db: Db,
+    pub(crate) db: Db,
     // Shutdown stores None if it wins the race with the first bind.
     endpoint: OnceCell<Option<Endpoint>>,
     secret_key: SecretKey,
@@ -157,7 +148,6 @@ pub struct ClusterNet {
     ticket_changed: Notify,
     membership_gen_fast: AtomicI64,
     pub(super) local: Arc<crate::LocalNodePolicy>,
-    external_addrs: Mutex<ExternalAddrState>,
     peers: Mutex<HashMap<String, PeerEntry>>,
     cap_peers: AuxConnMap,
     cap_dial_locks: AuxLockMap,
@@ -172,7 +162,6 @@ pub struct ClusterNet {
     connected_peers: Mutex<PeerConnectState>,
     connect_notify: Notify,
     dial_wake: Notify,
-    signal: Arc<ClusterSignal>,
     presence: Arc<PresenceState>,
     pub(super) stopping: CancellationToken,
     tasks: TaskTracker,
@@ -201,7 +190,6 @@ impl ClusterNet {
         }: NetworkIdentity,
         policy: Arc<crate::LocalNodePolicy>,
         config: crate::ClusterConfig,
-        signal: Arc<ClusterSignal>,
         presence: Arc<PresenceState>,
         stopping: CancellationToken,
     ) -> Arc<Self> {
@@ -221,7 +209,6 @@ impl ClusterNet {
             active_tickets: Mutex::default(),
             ticket_changed: Notify::new(),
             local: policy,
-            external_addrs: Mutex::default(),
             peers: Mutex::default(),
             cap_peers: Mutex::default(),
             cap_dial_locks: WeakMap::default(),
@@ -236,7 +223,6 @@ impl ClusterNet {
             connected_peers: Mutex::default(),
             connect_notify: Notify::new(),
             dial_wake: Notify::new(),
-            signal,
             presence,
             stopping,
             tasks: TaskTracker::new(),
@@ -266,22 +252,6 @@ impl ClusterNet {
         *self.exec_plane.lock().unwrap() = Some(plane);
     }
 
-    pub fn peer_access(&self, id: &str) -> mygo_trust::acl::RemoteAccess {
-        self.with_active_peer(id, |peer| peer.access.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn endpoint_addrs(&self) -> Vec<String> {
-        mygo_state::cluster::identity::encode_endpoint_addrs(&self.endpoint_addr())
-    }
-
-    pub(super) fn endpoint_addr(&self) -> EndpointAddr {
-        self.endpoint().map_or_else(
-            || EndpointAddr::new(self.secret_key.public()),
-            Endpoint::addr,
-        )
-    }
-
     pub fn bound_p2p_port(&self) -> Option<u16> {
         let ep = self.endpoint()?;
         let (v4, v6) = endpoint_udp_ports(ep);
@@ -307,21 +277,6 @@ impl ClusterNet {
             .collect();
         out.sort();
         out
-    }
-
-    pub fn public_addrs(&self) -> Vec<String> {
-        let mut out: Vec<SocketAddr> = self
-            .endpoint_addr()
-            .ip_addrs()
-            .copied()
-            .filter(|sa| is_global_ip(sa.ip()))
-            .collect();
-        if out.is_empty() {
-            out.extend(self.config.public_addrs.iter().copied());
-        }
-        out.sort();
-        out.dedup();
-        out.into_iter().map(|s| s.to_string()).collect()
     }
 
     pub(crate) fn register_active_ticket(&self, ticket: ActiveTicket) -> Result<()> {
@@ -356,19 +311,11 @@ impl ClusterNet {
         }
     }
 
-    pub(crate) fn invalidate_tickets(&self) {
-        self.active_tickets.lock().unwrap().clear();
-    }
-
     pub fn active_ticket_count(&self, version: i64) -> usize {
         let now = mygo_base::utc::now_ms();
         let mut map = self.active_tickets.lock().unwrap();
         map.retain(|_, t| t.ticket_expires_at > now);
         map.values().filter(|t| t.version == version).count()
-    }
-
-    pub fn is_local_only(&self) -> bool {
-        self.config.local_only
     }
 
     pub(crate) fn membership_gen(&self) -> i64 {

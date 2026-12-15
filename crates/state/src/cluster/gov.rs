@@ -1,7 +1,7 @@
 mod tokens;
 pub use tokens::{
-    MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER, TicketWire, decode_identity_export,
-    decode_offline_grant, decode_ticket, encode_identity_export, encode_ticket,
+    OfflineGrantWire, TicketWire, decode_identity_export, decode_offline_grant, decode_ticket,
+    encode_identity_export, encode_offline_grant, encode_ticket,
 };
 mod admission;
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     store::{Db, DbTx},
 };
 pub use admission::TicketAdmission;
-use iroh_base::{SecretKey, Signature};
+use iroh_base::Signature;
 pub use mygo_trust::gov::Member;
 use mygo_trust::{
     crypto::{TaggedPubKey, derive_cluster_id},
@@ -20,15 +20,15 @@ use mygo_trust::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub const TICKET_PREFIX: &str = "mygo-ticket-v4:";
-pub const GRANT_PREFIX: &str = "mygo-grant-v4:";
+pub const TICKET_PREFIX: &str = "mygo-ticket-v5:";
+pub const GRANT_PREFIX: &str = "mygo-grant-v5:";
 const IDENTITY_PREFIX: &str = "mygo-identity-v2:";
 const MAX_WIRE_STR_BYTES: usize = 512 * 1024;
 
-fn stored(conn: &Connection) -> Result<Option<Membership>> {
+pub(super) fn stored(conn: &Connection) -> Result<Option<Membership>> {
     let row = conn
         .prepare_cached(
-            "SELECT format,alg,owner_pubkey,version,member_ids,owner_sig
+            "SELECT format,alg,owner_pubkey,version,member_ids,owner_sig,owner_node_id,workers
          FROM cluster_membership WHERE id=1",
         )?
         .query_row([], |r| {
@@ -41,10 +41,12 @@ fn stored(conn: &Connection) -> Result<Option<Membership>> {
                 r.get(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, [u8; 64]>(5)?,
+                r.get(6)?,
+                r.get::<_, String>(7)?,
             ))
         })
         .optional()?;
-    let Some((format, owner_pubkey, version, json, sig)) = row else {
+    let Some((format, owner_pubkey, version, json, sig, owner_node_id, workers)) = row else {
         return Ok(None);
     };
     let members =
@@ -54,6 +56,9 @@ fn stored(conn: &Connection) -> Result<Option<Membership>> {
         owner_pubkey,
         version,
         members,
+        owner_node_id,
+        workers: serde_json::from_str(&workers)
+            .map_err(|_| Error::internal("invalid stored workers"))?,
         owner_sig: Signature::from_bytes(&sig),
     }))
 }
@@ -125,11 +130,11 @@ pub(super) fn install(tx: &mut DbTx<'_>, verified: Verified) -> Result<Change> {
             return Err(Error::conflict("membership rollback rejected"));
         }
         if list.version == old.version {
-            if old.members != list.members && local.conflict_digest.is_none() {
-                let digest = blake3::hash(&list.owner_sig.to_bytes());
+            if old.digest()? != list.digest()? && local.conflict_digest.is_none() {
+                let digest = list.digest()?;
                 tx.execute(
                     "UPDATE cluster_membership SET conflict_digest=? WHERE id=1",
-                    [digest.as_bytes()],
+                    [digest],
                 )?;
                 tx.stage_gov();
                 change.changed = true;
@@ -154,17 +159,25 @@ pub(super) fn install(tx: &mut DbTx<'_>, verified: Verified) -> Result<Change> {
         .map_err(|_| Error::internal("cannot encode members"))?;
     tx.execute(
         "INSERT OR REPLACE INTO cluster_membership(
-             id,format,alg,owner_pubkey,version,member_ids,owner_sig,conflict_digest
-         ) VALUES(1,?,?,?,?,?,?,NULL)",
+             id,format,alg,owner_pubkey,version,member_ids,owner_sig,owner_node_id,workers,conflict_digest
+         ) VALUES(1,?,?,?,?,?,?,?,?,NULL)",
         params![
             list.format,
             list.owner_pubkey.alg,
             list.owner_pubkey.bytes,
             list.version,
             json,
-            list.owner_sig.to_bytes()
+            list.owner_sig.to_bytes(),
+            list.owner_node_id,
+            serde_json::to_string(&list.workers).map_err(|_| Error::internal("encode workers"))?
         ],
     )?;
+    if list.owner_node_id != local.node_id {
+        tx.execute(
+            "UPDATE local_node SET owner_key_vault=NULL WHERE id=1 AND owner_key_vault IS NOT NULL",
+            [],
+        )?;
+    }
     change.changed = true;
     change.paused = list.member(tx.node_id).is_none();
     tx.stage_gov();
@@ -172,79 +185,101 @@ pub(super) fn install(tx: &mut DbTx<'_>, verified: Verified) -> Result<Change> {
     Ok(change)
 }
 
-enum Revision<'a> {
-    Admit(Member),
-    Remove(&'a str),
-    Resolve,
+pub struct OwnerSnapshot {
+    pub local: LocalNode,
+    pub list: Membership,
+    pub vault: Option<String>,
 }
 
-fn signed_revision(
-    conn: &Connection,
-    local: &LocalNode,
-    key: &SecretKey,
-    revision: Revision<'_>,
-) -> Result<Verified> {
-    if local.owner_pubkey != Some(TaggedPubKey::new(key.public())) {
-        return Err(Error::forbidden("wrong Owner key"));
+fn owner_snapshot(conn: &Connection) -> Result<OwnerSnapshot> {
+    let local = load_local_node(conn)?;
+    let list = stored(conn)?.ok_or_else(|| Error::conflict("not clustered"))?;
+    if list.member(&local.node_id).is_none() {
+        return Err(Error::forbidden("inactive member"));
     }
-    let mut entries = members(conn)?;
-    if !entries.iter().any(|m| m.node_id == local.node_id) {
-        return Err(Error::forbidden("inactive management device"));
-    }
-    match revision {
-        Revision::Admit(member) => {
-            if local.conflict_digest.is_some() {
-                return Err(Error::conflict(
-                    "resolve membership conflict before pairing",
-                ));
-            }
-            if entries.iter().any(|m| m.node_id == member.node_id) {
-                return Err(Error::conflict("device already paired"));
-            }
-            entries.push(member);
-        }
-        Revision::Remove(id) => {
-            if id == local.node_id {
-                return Err(Error::bad("cannot remove this device"));
-            }
-            let index = entries
-                .iter()
-                .position(|m| m.node_id == id)
-                .ok_or_else(|| Error::conflict("device missing"))?;
-            entries.remove(index);
-        }
-        Revision::Resolve => {
-            if local.conflict_digest.is_none() {
-                return Err(Error::conflict("no membership conflict"));
-            }
-        }
-    }
-    let next = local
-        .version
-        .checked_add(1)
-        .ok_or_else(|| Error::conflict("membership version exhausted"))?;
-    Ok(Membership::sign(key, next, entries)?)
+    let vault: Option<Vec<u8>> = conn.query_row(
+        "SELECT owner_key_vault FROM local_node WHERE id=1",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(OwnerSnapshot {
+        local,
+        list,
+        vault: vault
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|_| Error::internal("invalid vault encoding"))?,
+    })
 }
+
+fn commit_owner_tx(
+    tx: &mut DbTx<'_>,
+    base: OwnerSnapshot,
+    next: Option<Verified>,
+    vault: Option<String>,
+) -> Result<Change> {
+    let current = owner_snapshot(tx)?;
+    if current.local.membership_gen != base.local.membership_gen
+        || current.list.owner_sig != base.list.owner_sig
+        || current.local.conflict_digest != base.local.conflict_digest
+        || current.vault != base.vault
+    {
+        return Err(Error::conflict("membership or vault changed; retry"));
+    }
+    let change = if let Some(next) = next {
+        install(tx, next)?
+    } else {
+        Change::default()
+    };
+    tx.execute(
+        "UPDATE local_node SET owner_key_vault=? WHERE id=1",
+        [vault.as_deref().map(str::as_bytes)],
+    )?;
+    Ok(change)
+}
+
 impl Db {
-    pub async fn remove_member(&self, key: SecretKey, id: String) -> Result<Change> {
+    pub async fn cluster_workers(&self) -> Result<Option<Vec<mygo_trust::gov::Worker>>> {
+        self.call(|s| {
+            let Some(list) = stored(&s.conn)? else {
+                return Ok(None);
+            };
+            if !is_active(&s.conn, &s.local_node_id)? {
+                return Ok(Some(vec![]));
+            }
+            Ok(Some(list.workers))
+        })
+        .await
+    }
+    pub async fn owner_snapshot(&self) -> Result<OwnerSnapshot> {
+        self.call(|s| owner_snapshot(&s.conn)).await
+    }
+    // Only the sender announces this revision after receiving our durable ACK.
+    pub async fn accept_owner_transfer(
+        &self,
+        base: OwnerSnapshot,
+        next: Verified,
+        vault: String,
+    ) -> Result<Change> {
         self.call(move |s| {
-            let change = s.transaction(|tx| {
-                let local = load_local_node(tx)?;
-                let next = signed_revision(tx, &local, &key, Revision::Remove(&id))?;
-                install(tx, next)
-            })?;
+            s.conn.pragma_update(None, "synchronous", "FULL")?;
+            let result =
+                s.transaction_silent(|tx| commit_owner_tx(tx, base, Some(next), Some(vault)));
+            s.conn.pragma_update(None, "synchronous", "NORMAL")?;
+            let change = result?;
             s.publish_global("cluster.updated", serde_json::json!({}));
             Ok(change)
         })
         .await
     }
-    pub async fn resolve_conflict(&self, key: SecretKey) -> Result<Change> {
+    pub async fn commit_owner(
+        &self,
+        base: OwnerSnapshot,
+        next: Option<Verified>,
+        vault: Option<String>,
+    ) -> Result<Change> {
         self.call(move |s| {
-            let change = s.transaction(|tx| {
-                let local = load_local_node(tx)?;
-                let next = signed_revision(tx, &local, &key, Revision::Resolve)?;
-                install(tx, next)
-            })?;
+            let change = s.transaction(|tx| commit_owner_tx(tx, base, next, vault))?;
             s.publish_global("cluster.updated", serde_json::json!({}));
             Ok(change)
         })

@@ -127,7 +127,7 @@ impl Db {
                 );
                 if !s.runtime.closing
                     && branch(&s.conn, bid)?.status == BranchStatus::Idle
-                    && super::has_pending(&s.conn, bid, &s.ceiling)?
+                    && super::has_pending(&s.conn, bid)?
                 {
                     let msg = mygo_base::truncate_utf8(&e.to_string(), MAX_ERROR_SUMMARY_BYTES);
                     if can_sync_pause {
@@ -167,11 +167,7 @@ impl Db {
                     return Err(Error::conflict("remote input changed since start request"));
                 }
                 if verify_standalone {
-                    let has_peers: bool =
-                        conn.query_row("SELECT EXISTS(SELECT 1 FROM cluster_peers)", [], |r| {
-                            r.get(0)
-                        })?;
-                    if has_peers {
+                    if crate::cluster::identity::count_peers(conn)? > 0 {
                         return Err(Error::membership_changed());
                     }
                 }
@@ -179,7 +175,7 @@ impl Db {
                 if automatic
                     && (active
                         || current.status != BranchStatus::Idle
-                        || !super::has_pending(conn, bid, conn.ceiling)?)
+                        || !super::has_pending(conn, bid)?)
                 {
                     return Ok((current, StartEffect::None));
                 }
@@ -198,7 +194,7 @@ impl Db {
                 }
                 let unfinished = super::needs_model(conn, bid)?;
                 let now = mygo_base::utc::now_ms();
-                if !unfinished && !super::has_pending(conn, bid, conn.ceiling)? {
+                if !unfinished && !super::has_pending(conn, bid)? {
                     if current.status == BranchStatus::Paused {
                         conn.set_branch_durable_status(bid, "idle", "", now)?;
                         return Ok((branch(conn, bid)?, StartEffect::Idle(now)));

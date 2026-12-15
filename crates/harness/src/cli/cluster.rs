@@ -21,29 +21,35 @@ enum Command {
         eager_seed: Option<bool>,
     },
     Identity,
-    Init,
+    Manage {
+        operation: String,
+        argument: Option<String>,
+        password_stdin: bool,
+    },
     Resolve {
-        owner_key_stdin: bool,
+        password_stdin: bool,
     },
     Join {
         token: Option<String>,
         force: bool,
+        destroy_owner_key: bool,
     },
     Leave {
         yes: bool,
+        destroy_owner_key: bool,
     },
     Sync {
         branch_id: Option<String>,
     },
     Issue {
         target_identity: Option<String>,
-        owner_key_stdin: bool,
+        password_stdin: bool,
         offline: bool,
         ticket_ttl_secs: Option<i64>,
     },
     Revoke {
         target: String,
         yes: bool,
-        owner_key_stdin: bool,
+        password_stdin: bool,
     },
 }

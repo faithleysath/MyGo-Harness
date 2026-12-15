@@ -1,9 +1,6 @@
 use super::{GRANT_PREFIX, IDENTITY_PREFIX, MAX_WIRE_STR_BYTES, TICKET_PREFIX};
 use crate::cluster::EndpointId;
-use crate::{
-    Error, Result,
-    cluster::identity::{sanitize_addrs, validate_peer_fields},
-};
+use crate::{Error, Result, cluster::identity::validate_peer_fields};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use mygo_trust::{
     crypto::{TaggedPubKey, derive_cluster_id, is_valid_node_id, is_valid_ticket_id},
@@ -12,15 +9,11 @@ use mygo_trust::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const MAX_GRANT_BOOTSTRAP_PEERS: usize = 6;
-pub const MAX_TICKET_ADDRS_PER_PEER: usize = 4;
-
 #[derive(Serialize, Deserialize)]
 pub struct TicketWire {
     pub owner_pubkey: TaggedPubKey,
     pub issuer_node_id: String,
     pub issuer_name: String,
-    pub issuer_addrs: Vec<String>,
     pub ticket_id: String,
     pub ticket_secret: [u8; 32],
     pub ticket_expires_at: i64,
@@ -41,7 +34,6 @@ impl TicketWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OfflineGrantWire {
     pub issuer_peer: PeerInfo,
-    pub bootstrap_peers: Vec<PeerInfo>,
     pub membership: Membership,
 }
 
@@ -79,18 +71,16 @@ pub fn encode_ticket(ticket: &TicketWire) -> Result<String> {
 }
 
 pub fn decode_ticket(s: &str) -> Result<TicketWire> {
-    let mut t: TicketWire = decode_prefixed(TICKET_PREFIX, s)?;
+    let t: TicketWire = decode_prefixed(TICKET_PREFIX, s)?;
     let _ = derive_cluster_id(&t.owner_pubkey)?;
     if !is_valid_node_id(&t.issuer_node_id) || !is_valid_ticket_id(&t.ticket_id) {
         return Err(Error::bad("invalid ticket issuer or ticket_id"));
     }
     t.issuer_endpoint_id()?;
-    t.issuer_addrs = sanitize_addrs(&t.issuer_addrs);
-    t.issuer_addrs.truncate(MAX_TICKET_ADDRS_PER_PEER);
     Ok(t)
 }
 
-pub(super) fn encode_offline_grant(grant: &OfflineGrantWire) -> Result<String> {
+pub fn encode_offline_grant(grant: &OfflineGrantWire) -> Result<String> {
     encode_prefixed(GRANT_PREFIX, grant)
 }
 
@@ -98,11 +88,8 @@ pub fn decode_offline_grant(s: &str) -> Result<OfflineGrantWire> {
     let g: OfflineGrantWire = decode_prefixed(GRANT_PREFIX, s)?;
     g.membership.owner_pubkey.key()?;
     validate_peer_fields(&g.issuer_peer)?;
-    if g.bootstrap_peers.len() > MAX_GRANT_BOOTSTRAP_PEERS {
-        return Err(Error::bad("too many bootstrap peers in grant"));
-    }
-    for bp in &g.bootstrap_peers {
-        validate_peer_fields(bp)?;
+    if g.issuer_peer.node_id != g.membership.owner_node_id {
+        return Err(Error::bad("invalid grant issuer"));
     }
     Ok(g)
 }

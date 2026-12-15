@@ -97,10 +97,9 @@ fn daemon_help() {
         "--token <TOKEN>",
         "TCP Bearer token (default: generate and show once on a terminal)",
     );
-    s.row("--cluster-local", "Disable public relay and DNS discovery");
     s.row(
         "--cluster-relay-url <HTTPS_URL>",
-        "Use custom iroh relays without n0 discovery (repeat up to 4, excludes --cluster-local)",
+        "Use custom iroh relays without n0 discovery (repeat up to 4)",
     );
     s.row(
         "--cluster-bind <IP:PORT>",
@@ -108,18 +107,6 @@ fn daemon_help() {
             "Bind the cluster endpoint to this UDP address (default: dual-stack UDP {})",
             mygo_mesh::DEFAULT_P2P_PORT
         ),
-    );
-    s.row(
-        "--cluster-public-addr <IP:PORT>",
-        "Advertise an explicit public UDP address for this node (repeatable)",
-    );
-    s.row(
-        "--cap-deny <LIST>",
-        "Deny capability primitives locally (comma-separated: fs,http,proc,mcp,mygo_api)",
-    );
-    s.row(
-        "--allow-remote <LIST>",
-        "Enable inbound ai,fs,proc,http,mcp,mygo_api (default none)",
     );
     s.row(
         "--worker <ID@IP:PORT>",
@@ -148,12 +135,9 @@ pub(crate) struct DaemonOptions {
     pub(crate) js_threads: Option<NonZeroUsize>,
     pub(crate) listen: Option<SocketAddr>,
     pub(crate) token: Option<String>,
-    pub(crate) cluster_local: bool,
     pub(crate) cluster_bind: Option<SocketAddr>,
-    pub(crate) cluster_public_addrs: Vec<SocketAddr>,
     pub(crate) cluster_relay_urls: Vec<mygo_mesh::RelayUrl>,
     pub(crate) workers: Vec<mygo_trust::identity::WorkerTarget>,
-    pub(crate) cap_ceiling: mygo_trust::acl::LocalCapCeiling,
     pub(crate) allow_db_rollback: bool,
     #[cfg(unix)]
     pub(crate) unix_socket: Option<PathBuf>,
@@ -250,7 +234,7 @@ impl<I: Iterator<Item = OsString>> CliArgs<I> {
         };
         if !matches!(
             canonical,
-            "--cluster-public-addr" | "--cluster-relay-url" | "--worker" | "--caller" | "--stdio"
+            "--cluster-relay-url" | "--worker" | "--caller" | "--stdio"
         ) && !self.seen.insert(canonical.to_owned())
         {
             return Err(format!("duplicate option '{canonical}'"));
@@ -356,12 +340,9 @@ impl DaemonOptions {
         let mut js_threads: Option<NonZeroUsize> = None;
         let mut listen: Option<SocketAddr> = None;
         let mut token: Option<String> = None;
-        let mut cluster_local = false;
         let mut cluster_bind: Option<SocketAddr> = None;
-        let mut cluster_public_addrs: Vec<SocketAddr> = Vec::new();
         let mut cluster_relay_urls = Vec::new();
         let mut workers = Vec::new();
-        let mut cap_ceiling = mygo_trust::acl::LocalCapCeiling::default();
         let mut allow_db_rollback = false;
         #[cfg(unix)]
         let mut unix_socket: Option<PathBuf> = None;
@@ -394,9 +375,6 @@ impl DaemonOptions {
                 "--token" => {
                     token = Some(args.take_str(inline, "--token")?);
                 }
-                "--cluster-local" if inline.is_none() => {
-                    cluster_local = true;
-                }
                 "--cluster-bind" => {
                     let val = args.take_str(inline, "--cluster-bind")?;
                     cluster_bind =
@@ -426,34 +404,6 @@ impl DaemonOptions {
                         return Err(invalid.into());
                     }
                     cluster_relay_urls.push(url);
-                }
-                "--cluster-public-addr" => {
-                    let val = args.take_str(inline, "--cluster-public-addr")?;
-                    let addr = val.parse::<SocketAddr>().map_err(|e| {
-                        format!("invalid value '{val}' for '--cluster-public-addr': {e}")
-                    })?;
-                    if addr.port() == 0 {
-                        return Err(
-                            "value for '--cluster-public-addr' must include a non-zero port".into(),
-                        );
-                    }
-                    if cluster_public_addrs.len() >= 8 {
-                        return Err("at most 8 '--cluster-public-addr' values are allowed".into());
-                    }
-                    if !cluster_public_addrs.contains(&addr) {
-                        cluster_public_addrs.push(addr);
-                    }
-                }
-                "--cap-deny" => {
-                    let val = args.take_str(inline, "--cap-deny")?;
-                    let allowed = mygo_trust::acl::LocalCapCeiling::parse_deny_list(&val)
-                        .map_err(|e| e.to_string())?;
-                    cap_ceiling.allowed_provide = cap_ceiling.allowed_provide.intersect(&allowed);
-                }
-                "--allow-remote" => {
-                    cap_ceiling.remote =
-                        mygo_trust::acl::RemoteAccess::parse(&args.take_str(inline, &flag)?)
-                            .map_err(|e| e.to_string())?;
                 }
                 "--worker" => {
                     let w = worker::target(&args.take_str(inline, &flag)?)?;
@@ -494,24 +444,14 @@ impl DaemonOptions {
                 }
             }
         }
-        if cluster_local && !cluster_relay_urls.is_empty() {
-            return Err("--cluster-local conflicts with --cluster-relay-url".into());
-        }
-        cap_ceiling.remote.caps = cap_ceiling
-            .remote
-            .caps
-            .intersect(&cap_ceiling.allowed_provide);
         Ok(Cli::Run(Self {
             workers,
             foreground,
             js_threads,
             listen,
             token,
-            cluster_local,
             cluster_bind,
-            cluster_public_addrs,
             cluster_relay_urls,
-            cap_ceiling,
             allow_db_rollback,
             #[cfg(unix)]
             unix_socket,

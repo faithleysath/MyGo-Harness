@@ -1,24 +1,16 @@
-use super::{
-    Revision, signed_revision, stored,
-    tokens::{OfflineGrantWire, encode_offline_grant},
-};
+use super::stored;
 use crate::{
     Error, Result,
-    cluster::{
-        EndpointAddr,
-        identity::{
-            self, LocalNode, OccupiedNames, collect_occupied_names, load_local_node,
-            upsert_peer_with_live,
-        },
+    cluster::identity::{
+        self, OccupiedNames, collect_occupied_names, load_local_node, upsert_peer,
     },
     store::Db,
 };
-use iroh_base::{SecretKey, Signature};
+use iroh_base::Signature;
 use mygo_trust::{
     gov::{Member, Membership},
     identity::PeerInfo,
 };
-use std::net::SocketAddr;
 
 pub struct TicketAdmission {
     pub generation: i64,
@@ -27,48 +19,9 @@ pub struct TicketAdmission {
     pub next_sig: Signature,
     pub peer: PeerInfo,
     pub member: Member,
-    pub live_direct: Option<SocketAddr>,
 }
 
 impl Db {
-    // Keep only the signature, not a second copy of the whole list per pending ticket.
-    pub async fn prepare_ticket(
-        &self,
-        owner: SecretKey,
-        member: Member,
-    ) -> Result<(LocalNode, Signature)> {
-        self.call(move |s| {
-            let local = load_local_node(&s.conn)?;
-            let next = signed_revision(&s.conn, &local, &owner, Revision::Admit(member))?;
-            Ok((local, next.list().owner_sig))
-        })
-        .await
-    }
-
-    pub async fn commit_offline_grant(
-        &self,
-        owner: SecretKey,
-        member: Member,
-        addr: EndpointAddr,
-        bootstrap_peers: Vec<PeerInfo>,
-    ) -> Result<String> {
-        self.call(move |s| {
-            let token = s.transaction(|tx| {
-                let local = load_local_node(tx)?;
-                let next = signed_revision(tx, &local, &owner, Revision::Admit(member))?;
-                super::install(tx, next)?;
-                encode_offline_grant(&OfflineGrantWire {
-                    issuer_peer: identity::self_peer_info(&local, &addr),
-                    bootstrap_peers,
-                    membership: stored(tx)?
-                        .ok_or_else(|| Error::internal("missing signed list"))?,
-                })
-            })?;
-            s.publish_global("cluster.updated", serde_json::json!({}));
-            Ok(token)
-        })
-        .await
-    }
     pub async fn admit_ticket(
         &self,
         admission: TicketAdmission,
@@ -83,7 +36,6 @@ impl Db {
                     next_sig,
                     peer,
                     member,
-                    live_direct,
                 } = admission;
                 let cur = load_local_node(tx)?;
                 let now = mygo_base::utc::now_ms();
@@ -114,7 +66,7 @@ impl Db {
                 // Verification also binds every unchanged member  to the issuance snapshot.
                 super::install(tx, next.verify(owner)?)?;
                 let occupied = collect_occupied_names(tx, &peer.node_id)?;
-                upsert_peer_with_live(tx, &cur.node_id, &peer, now, true, live_direct)?;
+                upsert_peer(tx, &cur.node_id, &peer, now)?;
                 encode(
                     stored(tx)?.ok_or_else(|| Error::internal("missing signed list"))?,
                     occupied,

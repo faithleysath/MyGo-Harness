@@ -2,7 +2,6 @@ use crate::{Engine, Error, Result};
 use http::StatusCode;
 use tokio::io::AsyncReadExt;
 /// Reads a bounded file directly from the local or a remote cluster node's host filesystem
-/// while strictly enforcing `LocalCapCeiling` and target `fs` permissions. Never writes bytes to SQLite.
 pub struct HostFile {
     pub mime: String,
     pub bytes: Vec<u8>,
@@ -27,17 +26,15 @@ impl Engine {
         };
         let host = self.capabilities();
         let ctx = host.checked_current().await?;
-        ctx.require_cap(mygo_tools::CapPrimitive::Fs)?;
         let _slot = SLOTS.try_acquire().map_err(busy)?;
         let target = target.trim();
         let path = path.trim();
         if target.is_empty() || path.is_empty() || path.contains('\0') {
             return Err(Error::bad("target and path are required"));
         }
-        let ceiling = host.local.ceiling.clone();
         let resolved_peer = self
             .db()
-            .resolve_host_file_peer(target.to_owned(), ctx, ceiling)
+            .resolve_host_file_peer(target.to_owned(), ctx)
             .await?;
 
         let capacity;

@@ -12,7 +12,7 @@ pub(super) async fn open_cap_bi(
     cancel: &CancellationToken,
 ) -> std::result::Result<(Connection, CancellationToken, SendStream, RecvStream), HostError> {
     match peer {
-        RemoteTarget::Worker(w) => crate::worker::open(net, &w.node_id, w.addr, cancel).await,
+        RemoteTarget::Worker(w) => crate::worker::open(net, w, cancel).await,
         RemoteTarget::Repository(peer) => net
             .open_aux_stream(crate::net::AuxKind::Cap, peer, cancel)
             .await

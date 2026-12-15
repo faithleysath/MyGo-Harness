@@ -2,7 +2,7 @@ use crate::api::http::ApiResult;
 use crate::{Error, daemon::App};
 use axum::{extract::Request, middleware::Next, response::Response};
 use mygo_state::store::delegation::scope;
-use mygo_trust::delegation::DelegationContext;
+use mygo_trust::delegation::AccessScope;
 use std::sync::Arc;
 
 pub async fn dispatch(
@@ -12,7 +12,7 @@ pub async fn dispatch(
 ) -> ApiResult<Response> {
     let ctx = req
         .extensions()
-        .get::<DelegationContext>()
+        .get::<AccessScope>()
         .ok_or_else(|| Error::forbidden("missing request delegation"))?;
     let ctx = app.engine.capabilities().checked(ctx).await?;
     Ok(scope(Arc::new(ctx), next.run(req)).await)

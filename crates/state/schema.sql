@@ -329,7 +329,7 @@ CREATE TABLE inbox (
     idempotency_key TEXT,
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
     observations_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(observations_json)='array'),
-    delegation_json TEXT NOT NULL CHECK (json_type(delegation_json)='object'),
+    metadata_json TEXT NOT NULL CHECK (json_type(metadata_json)='object'),
     created_at INTEGER NOT NULL,
     origin_node_id TEXT NOT NULL,
     withdrawn INTEGER NOT NULL DEFAULT 0 CHECK (withdrawn IN (0,1)),
@@ -341,7 +341,7 @@ CREATE UNIQUE INDEX inbox_idempotency ON inbox(branch_id,idempotency_key,origin_
 CREATE INDEX inbox_by_branch ON inbox(branch_id,created_at,id);
 CREATE INDEX inbox_pending ON inbox(branch_id,created_at,id) WHERE withdrawn=0 AND consumed_by_message_id IS NULL;
 CREATE INDEX inbox_held_media ON inbox(branch_id,local_seq)
-    WHERE withdrawn=0 AND consumed_by_message_id IS NULL AND json_extract(delegation_json,'$.media_parts')>0;
+    WHERE withdrawn=0 AND consumed_by_message_id IS NULL AND json_extract(metadata_json,'$.media_parts')>0;
 CREATE INDEX inbox_terminal_reservations ON inbox(branch_id) WHERE terminal_reserved=1;
 CREATE INDEX inbox_by_task_sequence ON inbox(branch_id,json_extract(payload_json,'$.task_id'),json_extract(payload_json,'$.sequence')) WHERE kind='codemode_event';
 CREATE INDEX inbox_background_by_origin ON inbox(json_extract(payload_json,'$.origin_node_id'),branch_id)
@@ -349,7 +349,6 @@ CREATE INDEX inbox_background_by_origin ON inbox(json_extract(payload_json,'$.or
 CREATE TABLE runs (
     id TEXT PRIMARY KEY NOT NULL,
     branch_id TEXT NOT NULL,
-    delegation_json TEXT NOT NULL CHECK (json_type(delegation_json)='object'),
     attempt_no INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no>0),
     input_end_position INTEGER NOT NULL CHECK (input_end_position>0),
     input_head_message_id TEXT NOT NULL,
@@ -415,12 +414,12 @@ CREATE TABLE branch_subscriptions (
 -- =============================================================================
 CREATE TABLE local_node (
     id INTEGER PRIMARY KEY CHECK (id = 1),
+    owner_key_vault BLOB CHECK(length(owner_key_vault)<=256),
     iroh_secret_key BLOB NOT NULL CHECK (length(iroh_secret_key) = 32),
     node_id TEXT NOT NULL CHECK(length(node_id)=64),
     cluster_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
-    last_public_addrs TEXT NOT NULL DEFAULT '[]' CHECK (json_type(last_public_addrs) = 'array'),
     db_epoch TEXT NOT NULL CHECK (db_epoch != ''),
     meta_seq INTEGER NOT NULL DEFAULT 1 CHECK (meta_seq > 0),
     membership_gen INTEGER NOT NULL DEFAULT 1 CHECK (membership_gen > 0),
@@ -439,6 +438,8 @@ CREATE TABLE cluster_membership (
     owner_pubkey BLOB NOT NULL CHECK(length(owner_pubkey)=32),
     version INTEGER NOT NULL CHECK(version>0),
     member_ids TEXT NOT NULL CHECK(json_type(member_ids)='array'),
+    owner_node_id TEXT NOT NULL CHECK(length(owner_node_id)=64),
+    workers TEXT NOT NULL CHECK(json_type(workers)='array'),
     owner_sig BLOB NOT NULL CHECK(length(owner_sig)=64),
     conflict_digest BLOB CHECK(length(conflict_digest)=32)
 );
@@ -450,9 +451,7 @@ CREATE TABLE cluster_peers (
     os TEXT NOT NULL DEFAULT '',
     arch TEXT NOT NULL DEFAULT '',
     meta_seq INTEGER NOT NULL DEFAULT 0,
-    addrs_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(addrs_json) = 'array'),
-    addrs_ts INTEGER NOT NULL DEFAULT 0,
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
-PRAGMA user_version = 23;
+PRAGMA user_version = 24;

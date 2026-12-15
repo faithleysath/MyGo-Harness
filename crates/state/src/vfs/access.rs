@@ -1,7 +1,6 @@
 use super::*;
 use crate::{cluster::gov, store::Db};
-use mygo_trust::acl::LocalCapCeiling;
-use mygo_trust::delegation::DelegationContext;
+use mygo_trust::delegation::AccessScope;
 use mygo_types::id::SnapshotId;
 
 #[derive(Deserialize)]
@@ -29,8 +28,7 @@ impl Db {
     pub async fn resolve_host_file_peer(
         &self,
         target: String,
-        ctx: DelegationContext,
-        ceiling: LocalCapCeiling,
+        ctx: AccessScope,
     ) -> Result<Option<mygo_trust::identity::PeerInfo>> {
         self.call(move |s| {
             let local = crate::cluster::identity::load_local_node(&s.conn)?;
@@ -38,11 +36,6 @@ impl Db {
                 || target.eq_ignore_ascii_case("self")
                 || target == local.node_id
             {
-                if !ceiling.allowed_provide.fs {
-                    return Err(Error::forbidden(
-                        "local filesystem read disabled by node capability ceiling",
-                    ));
-                }
                 return Ok(None);
             }
             use crate::cluster::identity::{ResolvedNode, resolve_node_target};

@@ -1,5 +1,4 @@
 mod codec;
-pub mod net_addr;
 #[cfg(feature = "url")]
 pub mod redact;
 #[cfg(feature = "url")]

@@ -17,8 +17,7 @@ use mygo_state::store::{
         shape,
     },
 };
-use mygo_tools::{CapPrimitive, Reply};
-use mygo_trust::acl::LocalCapCeiling;
+use mygo_tools::Reply;
 use mygo_types::id::{BranchId, McpServerId, MessageId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,7 +55,6 @@ fn json_size(value: &Value, limit: usize) -> Option<usize> {
 
 pub struct Settings {
     pub node_id: String,
-    pub ceiling: LocalCapCeiling,
     pub home_dir: Option<std::path::PathBuf>,
     pub version: &'static str,
 }
@@ -161,19 +159,10 @@ pub async fn reap_idle(db: Db, stop: CancellationToken) {
     }
 }
 
-async fn require_access(mcp: &Mcp, transport: Option<&Transport>) -> Result<()> {
-    let context = mcp
-        .db
-        .check_delegation(
-            delegation::current()?.as_ref(),
-            &mcp.settings.node_id,
-            &mcp.settings.ceiling,
-        )
+async fn require_access(mcp: &Mcp) -> Result<()> {
+    mcp.db
+        .check_delegation(delegation::current()?.as_ref(), &mcp.settings.node_id)
         .await?;
-    context.require_cap(CapPrimitive::Mcp)?;
-    if matches!(transport, Some(Transport::Stdio(_))) {
-        context.require_cap(CapPrimitive::Proc)?;
-    }
     Ok(())
 }
 
@@ -399,7 +388,7 @@ pub async fn execute(
     stage: impl Fn(&'static str) + Send + Sync,
 ) -> std::result::Result<Reply, String> {
     if op == "mcp.servers" {
-        require_access(mcp, None).await.map_err(|e| e.to_string())?;
+        require_access(mcp).await.map_err(|e| e.to_string())?;
         return mcp
             .db
             .enabled_mcp_servers()
@@ -427,9 +416,7 @@ pub async fn execute(
         .mcp_endpoint(name.clone(), tool_name)
         .await
         .map_err(|e| e.to_string())?;
-    require_access(mcp, Some(&endpoint.transport))
-        .await
-        .map_err(|e| e.to_string())?;
+    require_access(mcp).await.map_err(|e| e.to_string())?;
     let slot = mcp
         .db
         .admit_mcp(

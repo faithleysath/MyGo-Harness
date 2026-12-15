@@ -79,9 +79,6 @@ impl Engine {
             biased;
             _ = control.hard.cancelled() => Err(Failure::Cancelled),
             result = async {
-                let context=self.db().run_authority(call_id).await?;
-                context.require_exec().map_err(Error::from)?;
-                crate::delegation::restrict_worker(context)?;
                 self.stream(bid,input,&mut output,&control.hard,run_gen).await
             } => result,
         }

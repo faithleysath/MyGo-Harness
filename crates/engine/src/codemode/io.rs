@@ -76,14 +76,19 @@ pub async fn execute(
     };
 
     let repository;
-    let peer = if let Some(w) = host
-        .services
-        .local
-        .workers
-        .iter()
-        .find(|w| w.node_id == target)
-    {
-        RemoteTarget::Worker(w)
+    let listed =
+        if target != host.services.local.node_id && mygo_trust::crypto::is_valid_node_id(&target) {
+            host.services
+                .db
+                .cluster_workers()
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?
+        } else {
+            Some(Vec::new())
+        };
+    let workers = listed.as_ref().unwrap_or(&host.services.local.workers);
+    let peer = if let Some(worker) = workers.iter().find(|w| w.node_id == target) {
+        RemoteTarget::Worker(worker)
     } else {
         match host
             .services
@@ -107,8 +112,6 @@ pub async fn execute(
         .checked_current()
         .await
         .map_err(|e| HostError::coded("EACCES", e.1))?;
-    ctx.require_cap(cap)
-        .map_err(|e| HostError::coded("EACCES", e.to_string()))?;
     if ctx.is_remote() {
         return Err(HostError::coded(
             "EACCES",
@@ -202,12 +205,10 @@ async fn dispatch_local(
             format!("native capability {op} is not supported on this platform"),
         ));
     }
-    let ctx = services
+    services
         .checked_current()
         .await
         .map_err(|e| HostError::coded("EACCES", e.1))?;
-    ctx.require_cap(cap)
-        .map_err(|e| HostError::coded("EACCES", e.to_string()))?;
     if cap == CapPrimitive::Proc {
         services
             .require_proc_spawn()

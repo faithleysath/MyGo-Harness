@@ -222,14 +222,8 @@ pub(crate) async fn read_frame_bounded(
 }
 
 impl ClusterNet {
-    fn make_endpoint_builder(
-        &self,
-        transport: QuicTransportConfig,
-        extra_external: &[SocketAddr],
-    ) -> iroh::endpoint::Builder {
-        let mut builder = if self.config.local_only {
-            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
-        } else if !self.config.relay_urls.is_empty() {
+    fn make_endpoint_builder(&self, transport: QuicTransportConfig) -> iroh::endpoint::Builder {
+        if !self.config.relay_urls.is_empty() {
             Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::custom(self.config.relay_urls.clone()))
         } else {
@@ -242,19 +236,10 @@ impl ClusterNet {
             CAP_ALPN.to_vec(),
             EXEC_ALPN.to_vec(),
             JOIN_ALPN.to_vec(),
-        ]);
-        for &sa in &self.config.public_addrs {
-            builder = builder.external_addr(sa);
-        }
-        for &sa in extra_external {
-            if !self.config.public_addrs.contains(&sa) {
-                builder = builder.external_addr(sa);
-            }
-        }
-        builder
+        ])
     }
 
-    async fn bind_endpoint(&self) -> Result<(Endpoint, Vec<SocketAddr>)> {
+    async fn bind_endpoint(&self) -> Result<Endpoint> {
         let transport = QuicTransportConfig::builder()
             .keep_alive_interval(Duration::from_secs(2))
             .max_idle_timeout(Some(
@@ -262,47 +247,34 @@ impl ClusterNet {
                     .map_err(|e| Error::internal(format!("invalid QUIC idle timeout: {e}")))?,
             ))
             .build();
-        let saved_public = self.db.saved_public_addrs().await.unwrap_or_default();
 
         if let Some(addr) = self.config.bind_addr {
-            let matching: Vec<SocketAddr> = saved_public
-                .iter()
-                .copied()
-                .filter(|sa| {
-                    addr.port() != 0 && sa.port() == addr.port() && sa.is_ipv4() == addr.is_ipv4()
-                })
-                .collect();
             let ep = self
-                .make_endpoint_builder(transport, &matching)
+                .make_endpoint_builder(transport)
                 .clear_ip_transports()
                 .bind_addr(addr)
                 .map_err(|e| Error::internal(format!("invalid cluster bind addr {addr}: {e}")))?
                 .bind()
                 .await
                 .map_err(|e| Error::internal(format!("failed to bind iroh endpoint: {e}")))?;
-            return Ok((ep, matching));
+            return Ok(ep);
         }
 
         for offset in 0..DEFAULT_P2P_PORT_ATTEMPTS {
             let Some(port) = DEFAULT_P2P_PORT.checked_add(offset) else {
                 break;
             };
-            let matching: Vec<SocketAddr> = saved_public
-                .iter()
-                .copied()
-                .filter(|sa| sa.port() == port)
-                .collect();
             let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
             let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
             let builder = self
-                .make_endpoint_builder(transport.clone(), &matching)
+                .make_endpoint_builder(transport.clone())
                 .clear_ip_transports()
                 .bind_addr(v4)
                 .map_err(|e| Error::internal(format!("invalid cluster bind addr {v4}: {e}")))?
                 .bind_addr_with_opts(v6, BindOpts::default().set_is_required(false))
                 .map_err(|e| Error::internal(format!("invalid cluster bind addr {v6}: {e}")))?;
             match builder.bind().await {
-                Ok(ep) => return Ok((ep, matching)),
+                Ok(ep) => return Ok(ep),
                 Err(err) => {
                     tracing::debug!(port, error = %err, "default P2P UDP port busy, trying next");
                 }
@@ -311,17 +283,17 @@ impl ClusterNet {
 
         // Fall back to OS-assigned ephemeral dual-stack ports if all candidate ports are busy.
         let ep = self
-            .make_endpoint_builder(transport, &[])
+            .make_endpoint_builder(transport)
             .bind()
             .await
             .map_err(|e| Error::internal(format!("failed to bind iroh endpoint: {e}")))?;
-        Ok((ep, Vec::new()))
+        Ok(ep)
     }
 
     pub(crate) async fn ensure_endpoint(self: &Arc<Self>) -> Result<&Endpoint> {
         let mut starting_loops = None;
         let init = self.endpoint.get_or_try_init(|| async {
-            let (endpoint, restored) = self.bind_endpoint().await?;
+            let endpoint = self.bind_endpoint().await?;
             // Multicast may be unavailable even when unicast and relay connections work.
             if let Ok(lookup) = endpoint.address_lookup() {
                 match iroh_mdns_address_lookup::MdnsAddressLookup::builder()
@@ -331,9 +303,6 @@ impl ClusterNet {
                     Ok(mdns) => lookup.add(mdns),
                     Err(_) => tracing::warn!("local mDNS address discovery unavailable"),
                 }
-            }
-            if !restored.is_empty() {
-                self.external_addrs.lock().unwrap().persisted = restored;
             }
             starting_loops = Some(self.tasks.token());
             Ok::<_, Error>(Some(endpoint))
@@ -352,8 +321,6 @@ impl ClusterNet {
             self.tasks.spawn(self.clone().expire_tickets());
             self.tasks.spawn(self.clone().accept_loop(endpoint.clone()));
             self.tasks.spawn(self.clone().dial_loop(endpoint.clone()));
-            self.tasks
-                .spawn(self.clone().addr_watch_loop(endpoint.clone()));
             self.tasks
                 .spawn(self.clone().net_report_watch_loop(endpoint.clone()));
         }

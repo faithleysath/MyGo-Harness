@@ -57,7 +57,6 @@ use std::{
 use iroh_base::SecretKey;
 use mygo_events::Hub;
 use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES;
-use mygo_trust::acl::LocalCapCeiling;
 use mygo_types::{
     Branch, BranchStatus,
     id::{BranchId, HistoryId, MessageId},
@@ -77,7 +76,6 @@ use crate::cluster::{
 pub(crate) struct DbTx<'a> {
     pub(crate) conn: &'a Connection,
     pub node_id: &'a str,
-    pub(crate) ceiling: &'a LocalCapCeiling,
     pub hlc: &'a mut HlcClock,
     pub staged: &'a mut CommitSignals,
 }
@@ -144,7 +142,6 @@ impl DbTx<'_> {
             let mut child = DbTx {
                 conn: self.conn,
                 node_id: self.node_id,
-                ceiling: self.ceiling,
                 hlc: self.hlc,
                 staged: &mut child_staged,
             };
@@ -383,7 +380,6 @@ pub(crate) struct Store {
     db_path: PathBuf,
     last_marked_changes: u64,
     pub local_node_id: String,
-    pub(crate) ceiling: LocalCapCeiling,
     pub hlc: HlcClock,
     pub(crate) skill_cache: crate::vfs::SkillCache,
     pub presence: Arc<PresenceState>,
@@ -402,7 +398,6 @@ impl Db {
         streams: Hub,
         sync_tx: Arc<ClusterSignal>,
         presence: Arc<PresenceState>,
-        ceiling: LocalCapCeiling,
         default_node_name: fn() -> String,
     ) -> Result<(Self, NetworkIdentity)> {
         let mut options = OpenOptions::new();
@@ -475,7 +470,6 @@ impl Db {
             let mut db_tx = DbTx {
                 conn: &tx,
                 node_id: &local_node_id,
-                ceiling: &ceiling,
                 hlc: &mut hlc,
                 staged: &mut startup_staged,
             };
@@ -538,7 +532,6 @@ impl Db {
                     db_path: store_db_path,
                     last_marked_changes,
                     local_node_id,
-                    ceiling,
                     hlc,
                     skill_cache,
                     presence,
@@ -764,7 +757,6 @@ impl Store {
         let result = f(&mut DbTx {
             conn: &tx,
             node_id: &self.local_node_id,
-            ceiling: &self.ceiling,
             hlc: &mut self.hlc,
             staged: &mut staged,
         });
@@ -900,7 +892,6 @@ impl Store {
             }
             let active_map = &self.runtime.active;
             let local_node_id = self.local_node_id.as_str();
-            let ceiling = &self.ceiling;
             let hlc = &mut self.hlc;
             let mut tx = self.conn.transaction()?;
             for write in pending.by_ref() {
@@ -931,7 +922,6 @@ impl Store {
                         Ok(&mut DbTx {
                             conn,
                             node_id: local_node_id,
-                            ceiling,
                             hlc,
                             staged,
                         }),
@@ -1375,7 +1365,7 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 24;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

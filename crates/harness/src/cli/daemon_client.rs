@@ -173,6 +173,18 @@ impl ApiClient {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none());
+        if reqwest::Url::parse(&endpoint.base_url)
+            .ok()
+            .and_then(|url| {
+                url.host_str()?
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
+            .is_some_and(|ip| ip.is_loopback())
+        {
+            builder = builder.no_proxy();
+        }
         if let Some(t) = timeout {
             builder = builder.timeout(t);
         }

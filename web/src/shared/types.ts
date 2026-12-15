@@ -210,20 +210,11 @@ export interface PeerSyncView {
   last_sync_error: string | null;
 }
 
-export interface CapPrimitives {
-  fs: boolean;
-  http: boolean;
-  proc: boolean;
-  mcp: boolean;
-  mygo_api: boolean;
+export interface ClusterWorker {
+  node_id: string;
+  name: string;
+  addrs: string[];
 }
-
-export interface RemoteAccess { run_ai: boolean; caps: CapPrimitives }
-export interface LocalCapCeiling {
-  remote: RemoteAccess;
-  allowed_provide: CapPrimitives;
-}
-
 
 export interface SelfNodeStatus {
   node_id: string;
@@ -235,15 +226,11 @@ export interface SelfNodeStatus {
   os: string;
   arch: string;
   meta_seq: number;
-  addrs: string[];
   p2p_port: number | null;
   default_p2p_port: number;
   bound_addrs: string[];
-  public_addrs: string[];
-  local_only: boolean;
   hlc_drift_ms: number;
   revoked: boolean;
-  cap_ceiling: LocalCapCeiling;
   net: SelfNetReport | null;
 }
 
@@ -254,10 +241,8 @@ export interface ClusterPeerView {
   os: string;
   arch: string;
   meta_seq: number;
-  addrs: string[];
   last_seen_at: number;
   online: boolean;
-  access: RemoteAccess;
   can_proxy_api: boolean;
   net: PeerNetSummary | null;
   connection: PeerConnectionInfo | null;
@@ -270,6 +255,8 @@ export interface ClusterStatus {
   cluster_id: string;
   version: number;
   owner_pubkey: string | null;
+  owner_node_id: string | null;
+  workers: ClusterWorker[];
   conflict_digest: string | null;
   active_ticket_count: number;
   self: SelfNodeStatus;

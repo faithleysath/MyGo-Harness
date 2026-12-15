@@ -2,34 +2,21 @@ use crate::{
     Error, Result,
     store::{Db, delegation},
 };
-use mygo_tools::CapPrimitive;
-use mygo_trust::delegation::DelegationContext;
-
+use mygo_trust::delegation::AccessScope;
 impl Db {
     pub async fn authorize_capability(
         &self,
-        caller_id: String,
+        caller: String,
         target: String,
-        mut restrictions: DelegationContext,
-        primitive: CapPrimitive,
-    ) -> Result<Option<DelegationContext>> {
+        scope: AccessScope,
+    ) -> Result<AccessScope> {
+        let ctx = scope.forwarded(&caller)?;
         self.call(move |s| {
-            let local_id = &s.local_node_id;
-            if target != *local_id
-                || restrictions.target_node_id != caller_id
-                || restrictions.is_remote()
-            {
-                return Err(Error::forbidden("invalid capability delegation target"));
+            if target != s.local_node_id {
+                return Err(Error::forbidden("wrong capability target"));
             }
-            restrictions.target_node_id = target;
-            let authenticated = delegation::remote(&s.conn, &caller_id, local_id, &s.ceiling)?;
-            restrictions.intersect(&authenticated)?;
-            restrictions.require_target(local_id)?;
-            delegation::refresh(&mut restrictions, &s.conn, &s.ceiling)?;
-            Ok(restrictions
-                .effective_caps
-                .allows(primitive)
-                .then_some(restrictions))
+            delegation::refresh(&ctx, &s.conn)?;
+            Ok(ctx)
         })
         .await
     }

@@ -128,7 +128,7 @@ fn existing_input(
         return Ok(None);
     };
     let existing: Option<(InboxId, Option<String>)> = conn.prepare_cached(
-        "SELECT id,CASE WHEN withdrawn=0 THEN json_extract(delegation_json,'$.request_hash') END FROM inbox WHERE branch_id=? AND idempotency_key=? ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1",
+        "SELECT id,CASE WHEN withdrawn=0 THEN json_extract(metadata_json,'$.request_hash') END FROM inbox WHERE branch_id=? AND idempotency_key=? ORDER BY origin_node_id=(SELECT node_id FROM local_node WHERE id=1) DESC,id LIMIT 1",
     )?.query_row((bid,key),|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     match existing {
         Some((id, Some(saved))) if Some(saved.as_str()) == digest => Ok(Some(id)),

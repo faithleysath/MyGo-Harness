@@ -401,7 +401,6 @@ async fn start_daemon_components(
             streams.clone(),
             signal.clone(),
             presence.clone(),
-            options.cap_ceiling.clone(),
             mygo_mesh::default_node_name,
         )?;
         let client = make_client()?;
@@ -415,13 +414,10 @@ async fn start_daemon_components(
                 signal,
                 presence,
                 config: mygo_mesh::ClusterConfig {
-                    local_only: options.cluster_local,
                     workers: options.workers,
                     bind_addr: options.cluster_bind,
-                    public_addrs: options.cluster_public_addrs,
                     relay_urls: options.cluster_relay_urls,
                 },
-                cap_ceiling: options.cap_ceiling,
                 stopping: stopping.clone(),
             },
             &workers,
@@ -436,7 +432,6 @@ async fn start_daemon_components(
             stopping.clone(),
             mygo_mcp::Settings {
                 node_id: cluster.local.node_id.clone(),
-                ceiling: cluster.local.ceiling.clone(),
                 home_dir: native.home_dir().map(Path::to_path_buf),
                 version: crate::VERSION,
             },
@@ -522,6 +517,9 @@ async fn start_daemon_components(
     let token = Arc::<str>::from(token);
     let mut tcp_routes = routes
         .clone()
+        .layer(axum::Extension(api::access::LocalTransport(
+            listen.ip().is_loopback(),
+        )))
         .layer(axum::middleware::from_fn_with_state(
             token.clone(),
             api::authorize_tcp,
@@ -542,6 +540,7 @@ async fn start_daemon_components(
             let unix_server = axum::serve(
                 listener,
                 routes
+                    .layer(axum::Extension(api::access::LocalTransport(true)))
                     .merge(web)
                     .merge(socket::runtime_route(listen, token, unix_net)),
             )

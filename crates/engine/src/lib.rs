@@ -20,8 +20,7 @@ use mygo_state::{
 };
 use mygo_tools::{HostError, Reply};
 use mygo_trust::{
-    acl::LocalCapCeiling,
-    delegation::DelegationContext,
+    delegation::AccessScope,
     identity::{PeerInfo, RemoteTarget, WorkerTarget},
 };
 use mygo_types::Branch;
@@ -32,7 +31,6 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub struct LocalNodePolicy {
     pub node_id: String,
-    pub ceiling: LocalCapCeiling,
     pub workers: Vec<WorkerTarget>,
 }
 
@@ -124,20 +122,15 @@ impl Capabilities {
     pub fn home_dir(&self) -> Option<&std::path::Path> {
         self.native.home_dir()
     }
-    pub async fn checked(&self, context: &DelegationContext) -> Result<DelegationContext> {
+    pub async fn checked(&self, context: &AccessScope) -> Result<AccessScope> {
         let local = &self.local;
-        self.db
-            .check_delegation(context, &local.node_id, &local.ceiling)
-            .await
+        self.db.check_delegation(context, &local.node_id).await
     }
-    async fn checked_current(&self) -> Result<DelegationContext> {
+    async fn checked_current(&self) -> Result<AccessScope> {
         self.checked(delegation::current()?.as_ref()).await
     }
     pub async fn require_proc_spawn(&self) -> Result<()> {
-        Ok(self
-            .checked_current()
-            .await?
-            .require_cap(mygo_tools::CapPrimitive::Proc)?)
+        self.checked_current().await.map(|_| ())
     }
 }
 

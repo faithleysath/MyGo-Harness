@@ -84,12 +84,7 @@ pub(crate) struct Compiled {
 }
 
 impl Sample {
-    fn verify(
-        &self,
-        conn: &Connection,
-        bid: BranchId,
-        ceiling: &mygo_trust::acl::LocalCapCeiling,
-    ) -> Result<()> {
+    fn verify(&self, conn: &Connection, bid: BranchId) -> Result<()> {
         let base = &self.base;
         if crate::graph::single_head(conn, bid)? != base.head
             || crate::store::max_context_position(conn, bid)? != base.end
@@ -100,7 +95,7 @@ impl Sample {
         let mut current = source::target(conn, bid)?;
         if let Some(retry) = &self.retry {
             current.settings.prev_cache_end = retry.prev_cache_end;
-        } else if !crate::store::eligible_ids(conn, bid, ceiling)?.starts_with(&base.inbox)
+        } else if !crate::store::eligible_ids(conn, bid)?.starts_with(&base.inbox)
             || source::subscriptions(conn, bid)? != base.subscriptions
         {
             return Err(Error::input_changed("queue or subscriptions"));
@@ -193,7 +188,7 @@ async fn compile(db: &Db, bid: BranchId, retry: Option<Retry>) -> Result<Compile
                     (Vec::new(), Vec::new())
                 } else {
                     (
-                        crate::store::eligible_ids(conn, bid, &s.ceiling)?,
+                        crate::store::eligible_ids(conn, bid)?,
                         source::subscriptions(conn, bid)?,
                     )
                 };
@@ -328,8 +323,6 @@ async fn compile(db: &Db, bid: BranchId, retry: Option<Retry>) -> Result<Compile
     ))
 }
 
-pub(crate) type Authorized = (Compiled, attempt::HistoryAuthority);
-
 impl Db {
     pub async fn next_input(
         &self,
@@ -344,11 +337,7 @@ impl Db {
             let result = tokio::select! {biased;
                 _=control.soft.cancelled()=>return Err(Error::conflict("paused")),
                 _=control.hard.cancelled()=>return Err(Error::conflict("paused")),
-                result=async {
-                    let input=compile(self,bid,retry.clone()).await?;
-                    let history=attempt::history_authority(self,bid,&input.sample.base).await?;
-                    Ok::<Authorized,Error>((input,history))
-                }=>result,
+                result=compile(self,bid,retry.clone())=>result,
             };
             // Once queued, the write must complete even on cancellation so that
             // the caller can settle any attempt it opened.

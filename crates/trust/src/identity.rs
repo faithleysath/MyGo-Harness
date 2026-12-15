@@ -4,14 +4,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const MAX_ADDRS_PER_PEER: usize = 16;
-
-#[derive(Clone, Debug)]
-pub struct WorkerTarget {
-    pub node_id: String,
-    pub name: String,
-    pub addr: std::net::SocketAddr,
-}
+pub use crate::gov::Worker as WorkerTarget;
 
 #[derive(Clone, Copy)]
 pub enum RemoteTarget<'a> {
@@ -30,16 +23,12 @@ impl<'a> RemoteTarget<'a> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerInfo {
-    pub access: crate::acl::RemoteAccess,
     pub node_id: String,
     pub name: String,
     pub description: String,
     pub os: String,
     pub arch: String,
     pub meta_seq: i64,
-    pub addrs: Vec<String>,
-    #[serde(default)]
-    pub addrs_ts: i64,
     #[serde(default)]
     pub last_seen_at: i64,
 }
@@ -84,8 +73,8 @@ pub fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
     {
         return Err(Error::bad("invalid peer os/arch metadata"));
     }
-    if peer.meta_seq < 0 || peer.addrs.len() > MAX_ADDRS_PER_PEER * 4 {
-        return Err(Error::bad("invalid peer metadata sequence or address list"));
+    if peer.meta_seq < 0 {
+        return Err(Error::bad("invalid peer metadata sequence"));
     }
     Ok(())
 }

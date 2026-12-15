@@ -1,6 +1,5 @@
 use crate::{Error, Result};
-use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
-use iroh_base::{EndpointId, SecretKey};
+use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -36,31 +35,6 @@ pub fn node_key(id: &str) -> Result<EndpointId> {
 }
 pub fn is_valid_node_id(id: &str) -> bool {
     node_key(id).is_ok()
-}
-
-const OWNER_PREFIX: &str = "mygo-owner-ed25519-v1:";
-pub fn export_owner(key: &SecretKey) -> String {
-    let seed = Zeroizing::new(key.to_bytes());
-    format!(
-        "{OWNER_PREFIX}{}",
-        BASE64_URL_SAFE_NO_PAD.encode(seed.as_slice())
-    )
-}
-pub fn import_owner(input: &str) -> Result<SecretKey> {
-    let invalid = || Error::bad("invalid Owner key");
-    let raw = input
-        .trim()
-        .strip_prefix(OWNER_PREFIX)
-        .ok_or_else(invalid)?;
-    let mut seed = Zeroizing::new([0u8; 32]);
-    if BASE64_URL_SAFE_NO_PAD
-        .decode_slice(raw, seed.as_mut_slice())
-        .map_err(|_| invalid())?
-        != 32
-    {
-        return Err(invalid());
-    }
-    Ok(SecretKey::from_bytes(&seed))
 }
 
 fn encode_base32_bits(bytes: &[u8]) -> String {

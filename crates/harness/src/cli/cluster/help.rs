@@ -9,17 +9,35 @@ const COMMANDS: &[(&str, &str)] = &[
         "self [--name NAME] [--desc TEXT] [--eager-seed on|off]",
         "Update device metadata or automatic downloads.",
     ),
+    ("owner-export", "Export the encrypted Owner vault."),
+    (
+        "owner-import",
+        "Recover ownership from an encrypted vault. With --password-stdin, provide the password then the vault on separate lines.",
+    ),
+    (
+        "owner-password",
+        "Change the local password. Provide the current and new passwords on separate lines.",
+    ),
+    (
+        "owner-transfer <ID>",
+        "Transfer ownership to an online member.",
+    ),
+    (
+        "worker-add <ID@IP:PORT>",
+        "Register a Worker or update its address.",
+    ),
+    (
+        "worker-remove <ID>",
+        "Remove a Worker from the signed roster.",
+    ),
     ("identity", "Print the public device identity."),
+    ("init", "Create a cluster and set the Owner password."),
     (
-        "init",
-        "Create a cluster. Save the one-time Owner key offline.",
+        "join [TOKEN|-] [--force [--destroy-owner-key]]",
+        "Redeem mygo-ticket-v5 or mygo-grant-v5. This shares existing data. --force switches clusters.",
     ),
     (
-        "join [TOKEN|-] [--force]",
-        "Redeem mygo-ticket-v4 or mygo-grant-v4. This shares existing data. --force switches clusters.",
-    ),
-    (
-        "leave [-y|--yes]",
+        "leave [-y|--yes] [--destroy-owner-key]",
         "Leave and keep local data. --yes skips confirmation.",
     ),
     (
@@ -28,7 +46,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "ticket <IDENTITY|-> [--ttl DUR]",
-        "Issue a single-use ticket (30s to 1h, default 10m). It can include LAN addresses.",
+        "Issue a single-use ticket (30s to 1h, default 10m).",
     ),
     (
         "grant [IDENTITY|-]",
@@ -64,8 +82,17 @@ pub(super) fn subcommand_help(cmd: &str) {
 }
 fn options(cmd: Option<&str>) {
     let s = Style::stdout();
-    if matches!(cmd, None | Some("ticket" | "grant" | "resolve" | "revoke")) {
-        s.row("--owner-key-stdin","Read the Owner key from stdin for ticket, grant, resolve or revoke. Pass any identity as an argument.");
+    if !matches!(
+        cmd,
+        Some("status" | "self" | "identity" | "sync" | "join" | "leave")
+    ) {
+        s.row(
+            "--password-stdin",
+            "Read the Owner password from stdin. Pass any device identity as an argument.",
+        );
+    }
+    if matches!(cmd, None | Some("join" | "leave")) {
+        s.row("--destroy-owner-key","Permanently delete the local Owner vault on leave or forced switch. Transfer ownership or export a backup first. --yes alone never authorizes deletion.");
     }
     s.section("Connection Options (accepted anywhere):");
     s.row("--json", "Print raw JSON response to stdout");

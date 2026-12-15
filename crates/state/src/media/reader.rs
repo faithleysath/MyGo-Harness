@@ -1,6 +1,6 @@
 use crate::{Error, Result, blobs, media::BlobSource, store::Db};
 use bytes::Bytes;
-use mygo_trust::delegation::DelegationContext;
+use mygo_trust::delegation::AccessScope;
 use mygo_types::{BlobOwnerKind, ResolvedBlobRef, id::RunId};
 use rusqlite::Connection;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use tokio::sync::SemaphorePermit;
 pub struct MediaBlob {
     reference: ResolvedBlobRef,
     source: Arc<(BlobSource, String)>,
-    run: Option<(RunId, Arc<DelegationContext>)>,
+    run: Option<(RunId, Arc<AccessScope>)>,
 }
 
 impl Db {
@@ -49,7 +49,7 @@ impl MediaBlob {
     // rechecking for every slice, including repeated uses of the same slot.
     pub(crate) fn for_replay(
         run: RunId,
-        authority: Arc<DelegationContext>,
+        authority: Arc<AccessScope>,
         slot: crate::input::MessageMedia,
     ) -> Self {
         let (source, reference) = slot.into_parts();

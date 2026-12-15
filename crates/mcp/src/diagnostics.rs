@@ -4,7 +4,7 @@ use super::{
     connect,
 };
 use crate::Mcp;
-use mygo_state::store::{Error, Result, delegation};
+use mygo_state::store::{Error, Result};
 use mygo_types::id::McpServerId;
 use serde::Serialize;
 use serde_json::Value;
@@ -88,9 +88,8 @@ fn list_error(error: McpError) -> String {
 }
 
 pub async fn probe(mcp: &Mcp, id: McpServerId) -> Result<Probe> {
-    delegation::current()?.require_cap(mygo_tools::CapPrimitive::Mcp)?;
     let endpoint = mcp.db.mcp_probe_endpoint(id).await?;
-    super::require_access(mcp, Some(&endpoint.transport)).await?;
+    super::require_access(mcp).await?;
     mcp.db.clear_mcp_failure(id).await?;
     let endpoint_revision = endpoint.revision;
     let _permit = mcp.probes.try_acquire().map_err(|_| {

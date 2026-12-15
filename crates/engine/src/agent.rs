@@ -1,7 +1,7 @@
 mod execution;
 use crate::{Engine, Error, Result, delegation};
 use mygo_state::store::{RunAnchor, StartRun, WakeDispatch};
-use mygo_trust::delegation::DelegationContext;
+use mygo_trust::delegation::AccessScope;
 use mygo_types::{
     Branch,
     id::{BranchId, HistoryId},
@@ -32,10 +32,7 @@ impl Engine {
         node: Option<String>,
         anchor: Option<RunAnchor>,
     ) -> Result<Branch> {
-        self.capabilities()
-            .checked_current()
-            .await?
-            .require_exec()?;
+        self.capabilities().checked_current().await?;
         let start = Start {
             engine: self,
             bid,
@@ -91,22 +88,17 @@ impl Start<'_> {
     pub fn is_wake(&self) -> bool {
         self.ticket.is_some()
     }
-    pub async fn outbound(&self) -> Result<DelegationContext> {
+    pub async fn outbound(&self) -> Result<AccessScope> {
         let ctx = self.engine.capabilities().checked_current().await?;
         if ctx.is_remote() {
             return Err(Error::forbidden("multi-hop execution is forbidden"));
         }
-        ctx.require_exec()?;
         Ok(ctx)
     }
     pub async fn local(&self, verify_standalone: bool) -> Result<Branch> {
         let engine = self.engine;
         let bid = self.bid;
-        engine
-            .capabilities()
-            .checked_current()
-            .await?
-            .require_exec()?;
+        engine.capabilities().checked_current().await?;
         let db = engine.db();
         if self.is_wake() && engine.presence.remote_owner(bid).is_some() {
             return db.branch_view(bid).await;
