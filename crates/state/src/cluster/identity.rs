@@ -16,10 +16,7 @@ use super::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use mygo_base::net_addr::is_global_ip;
 use mygo_trust::{
     crypto::{TaggedPubKey, generate_random_32},
-    identity::{
-        MAX_ADDRS_PER_PEER, PeerInfo, validate_node_description, validate_node_domain,
-        validate_node_name,
-    },
+    identity::{MAX_ADDRS_PER_PEER, PeerInfo, validate_node_description, validate_node_name},
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -81,7 +78,6 @@ pub struct LocalNode {
     pub owner_pubkey: Option<TaggedPubKey>,
     pub name: String,
     pub description: String,
-    pub domain: String,
     pub last_public_addrs: Vec<SocketAddr>,
     pub eager_seed: bool,
     pub meta_seq: i64,
@@ -129,21 +125,9 @@ pub(crate) fn ensure_local_node(
     Ok(())
 }
 
-impl crate::store::Db {
-    pub async fn local_relay_allowed(&self) -> Result<bool> {
-        self.call(|s| {
-            Ok(
-                s.ceiling.remote.relay
-                    && crate::cluster::gov::is_active(&s.conn, &s.local_node_id)?,
-            )
-        })
-        .await
-    }
-}
-
 pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
     conn.query_row(
-        "SELECT n.node_id,n.cluster_id,m.alg,m.owner_pubkey,n.name,n.description,n.domain,
+        "SELECT n.node_id,n.cluster_id,m.alg,m.owner_pubkey,n.name,n.description,
          n.last_public_addrs,n.meta_seq,n.membership_gen,n.eager_seed,coalesce(m.version,0),m.conflict_digest
          FROM local_node n LEFT JOIN cluster_membership m ON m.id=n.id WHERE n.id=1",
         [],
@@ -152,7 +136,7 @@ pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                 Some(alg) => Some(TaggedPubKey { alg, bytes: r.get(3)? }),
                 None => None,
             };
-            let raw_public: String = r.get(7)?;
+            let raw_public: String = r.get(6)?;
             let last_public_addrs = serde_json::from_str::<Vec<String>>(&raw_public)
                 .unwrap_or_default()
                 .into_iter()
@@ -171,13 +155,12 @@ pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                 owner_pubkey,
                 name: r.get(4)?,
                 description: r.get(5)?,
-                domain: r.get(6)?,
                 last_public_addrs,
-                meta_seq: r.get(8)?,
-                membership_gen: r.get(9)?,
-                eager_seed: r.get(10)?,
-                version: r.get(11)?,
-                conflict_digest: r.get(12)?,
+                meta_seq: r.get(7)?,
+                membership_gen: r.get(8)?,
+                eager_seed: r.get(9)?,
+                version: r.get(10)?,
+                conflict_digest: r.get(11)?,
             })
         },
     )
@@ -188,7 +171,6 @@ fn update_self_meta(
     conn: &Connection,
     name: Option<String>,
     description: Option<String>,
-    domain: Option<String>,
 ) -> Result<LocalNode> {
     let current = load_local_node(conn)?;
     let next_name = match name {
@@ -199,13 +181,9 @@ fn update_self_meta(
         Some(d) => validate_node_description(&d)?,
         None => current.description,
     };
-    let next_domain = match domain {
-        Some(d) => validate_node_domain(&d)?,
-        None => current.domain,
-    };
     conn.execute(
-        "UPDATE local_node SET name=?1, description=?2, domain=?3, meta_seq=meta_seq+1 WHERE id=1",
-        params![next_name, next_desc, next_domain],
+        "UPDATE local_node SET name=?1, description=?2, meta_seq=meta_seq+1 WHERE id=1",
+        params![next_name, next_desc],
     )?;
     load_local_node(conn)
 }
@@ -309,10 +287,26 @@ pub fn sanitize_addrs(addrs: &[String]) -> Vec<String> {
     out
 }
 
+pub fn usable_direct_addr(addr: SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    addr.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_broadcast()
+                    && !v4.is_link_local()
+                    && v4.octets()[0] != 0
+                    && v4.octets()[0] < 240
+            }
+            std::net::IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+        }
+}
 pub fn has_direct_ip(addrs: &[String]) -> bool {
     addrs.iter().any(|a| {
         a.strip_prefix("ip:")
-            .is_some_and(|ip| ip.parse::<SocketAddr>().is_ok())
+            .is_some_and(|ip| ip.parse::<SocketAddr>().is_ok_and(usable_direct_addr))
     })
 }
 
@@ -324,32 +318,6 @@ pub(crate) fn has_global_direct_ip(addrs: &[String]) -> bool {
     })
 }
 
-pub fn extract_known_ports(addrs: &[String]) -> Vec<u16> {
-    let mut global_ports = Vec::new();
-    let mut local_ports = Vec::new();
-    for a in addrs {
-        if let Some(raw) = a.strip_prefix("ip:")
-            && let Ok(sa) = raw.parse::<SocketAddr>()
-            && sa.port() > 0
-        {
-            if is_global_ip(sa.ip()) {
-                if !global_ports.contains(&sa.port()) {
-                    global_ports.push(sa.port());
-                }
-            } else if !local_ports.contains(&sa.port()) {
-                local_ports.push(sa.port());
-            }
-        }
-    }
-    for p in local_ports {
-        if !global_ports.contains(&p) {
-            global_ports.push(p);
-        }
-    }
-    global_ports.truncate(2);
-    global_ports
-}
-
 pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
     let now = mygo_base::utc::now_ms();
     PeerInfo {
@@ -357,7 +325,6 @@ pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
         node_id: local.node_id.clone(),
         name: local.name.clone(),
         description: local.description.clone(),
-        domain: local.domain.clone(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         meta_seq: local.meta_seq,

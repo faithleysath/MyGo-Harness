@@ -1,16 +1,16 @@
 use super::auth::close_auth_failure;
 use super::control::PeerStream;
-use super::report::{conn_direct_remote_addr, conn_direct_rtt_ms, conn_global_remote_addr};
+use super::report::conn_direct_remote_addr;
 use super::{
     AuxConnMap, AuxKind, AuxLockMap, AuxPeerEntry, CLUSTER_ALPN, ClusterNet, DIAL_TIMEOUT,
     DialGuard, HANDSHAKE_TIMEOUT, PeerEntry, RECONNECT_INTERVAL,
 };
-use crate::{DEFAULT_P2P_PORT, Error, Result};
+
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, TransportAddr,
+    Endpoint, EndpointAddr, TransportAddr,
     endpoint::{Connection, RecvStream, SendStream},
 };
-use mygo_state::cluster::identity::{decode_endpoint_addr, extract_known_ports};
+use mygo_state::cluster::identity::decode_endpoint_addr;
 use mygo_trust::crypto::TaggedPubKey;
 use mygo_trust::identity::PeerInfo;
 use std::{
@@ -20,21 +20,16 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 impl ClusterNet {
-    pub(crate) fn direct_peer_ids(&self, exclude: Option<&str>) -> Vec<String> {
-        let current_gen = self.membership_gen();
-        let peers = self.peers.lock().unwrap();
-        let mut ids: Vec<String> = peers
-            .iter()
-            .filter(|(id, entry)| {
-                exclude != Some(id.as_str())
-                    && entry.membership_gen == current_gen
-                    && entry.conn.close_reason().is_none()
-                    && conn_direct_rtt_ms(&entry.conn).is_some()
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.sort();
-        ids
+    pub(super) fn dial_addr(&self, id: &str, addrs: &[String]) -> crate::Result<EndpointAddr> {
+        let mut addr = decode_endpoint_addr(id, addrs)?;
+        let trusted = &self.config.relay_urls;
+        if !trusted.is_empty() {
+            addr.addrs.retain(|candidate| match candidate {
+                TransportAddr::Relay(url) => trusted.contains(url),
+                _ => true,
+            });
+        }
+        Ok(addr)
     }
 
     pub(super) fn with_active_peer<R>(
@@ -50,73 +45,9 @@ impl ClusterNet {
             .map(f)
     }
 
-    pub(crate) fn peer_direct_rtt(&self, node_id: &str) -> Option<f64> {
-        self.with_active_peer(node_id, |e| conn_direct_rtt_ms(&e.conn))
-            .flatten()
-    }
-
     pub(crate) fn peer_direct_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
         self.with_active_peer(node_id, |e| conn_direct_remote_addr(&e.conn))
             .flatten()
-    }
-
-    pub(crate) fn peer_global_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
-        self.with_active_peer(node_id, |e| conn_global_remote_addr(&e.conn))
-            .flatten()
-    }
-
-    pub(crate) fn update_peer_helpers(
-        &self,
-        helper_node_id: &str,
-        direct_iroh_peers: Vec<String>,
-    ) -> bool {
-        if self.peer_direct_rtt(helper_node_id).is_none() {
-            self.relay_hub.remove_helper(helper_node_id);
-            return false;
-        }
-        let has_offline_target = direct_iroh_peers
-            .iter()
-            .any(|id| id != &self.local.node_id && !self.is_peer_online(id));
-        self.relay_hub
-            .update_helper_targets(helper_node_id, direct_iroh_peers);
-        has_offline_target
-    }
-
-    pub(super) async fn build_dial_addr(
-        &self,
-        peer: &PeerInfo,
-        include_peer_relay: bool,
-    ) -> Result<EndpointAddr> {
-        let mut addr = decode_endpoint_addr(&peer.node_id, &peer.addrs)?;
-        if !peer.domain.is_empty() {
-            let known_ports = extract_known_ports(&peer.addrs);
-            let resolved = self
-                .dns
-                .resolve(
-                    &peer.domain,
-                    &known_ports,
-                    DEFAULT_P2P_PORT,
-                    self.config.local_only,
-                )
-                .await;
-            for sa in resolved {
-                addr = addr.with_ip_addr(sa);
-            }
-        }
-        if include_peer_relay {
-            if let Ok(peer_ep) = peer.node_id.parse::<EndpointId>()
-                && let Some(nat4_addr) = self.punch_hub.active_addr_for_peer(peer_ep)
-            {
-                addr = addr.with_addrs([TransportAddr::Custom(nat4_addr)]);
-            }
-            let relay_addrs = self
-                .relay_hub
-                .pick_relay_addrs(&peer.node_id, |h| self.peer_direct_rtt(h));
-            if !relay_addrs.is_empty() {
-                addr = addr.with_addrs(relay_addrs.into_iter().map(TransportAddr::Custom));
-            }
-        }
-        Ok(addr)
     }
 }
 
@@ -158,17 +89,9 @@ impl ClusterNet {
             .map(|e| e.conn.clone())
     }
 
-    fn notify_peer_offline(&self, node_id: &str, remote_ep: Option<EndpointId>) {
+    fn notify_peer_offline(&self, node_id: &str) {
         self.clear_aux_for_peer(AuxKind::Cap, node_id, 3, b"peer offline");
         self.clear_aux_for_peer(AuxKind::Exec, node_id, 3, b"peer offline");
-        if let Some(ep) = remote_ep {
-            self.relay_hub.unregister_peer(&ep.to_string());
-        }
-        self.punch_hub.unregister_peer(node_id, remote_ep);
-        self.known_public_witness_peers
-            .lock()
-            .unwrap()
-            .remove(node_id);
         self.connected_peers.lock().unwrap().peers.remove(node_id);
         self.peer_rpc_sems.remove(node_id);
         let plane = self
@@ -210,10 +133,6 @@ impl ClusterNet {
         }
         self.drain_aux_all(AuxKind::Cap, 2, b"cluster changed");
         self.drain_aux_all(AuxKind::Exec, 2, b"cluster changed");
-        self.relay_hub.clear_all();
-        self.punch_hub.clear_all();
-        self.known_public_witness_peers.lock().unwrap().clear();
-        *self.verified_nat1_ip.lock().unwrap() = None;
         self.dialing.lock().unwrap().clear();
         self.peer_rpc_sems.clear();
         self.connected_peers.lock().unwrap().peers.clear();
@@ -230,22 +149,17 @@ impl ClusterNet {
     }
 
     pub(crate) fn disconnect_peer(&self, node_id: &str) {
-        let ep = if let Some(entry) = self.peers.lock().unwrap().remove(node_id) {
-            let ep = entry.conn.remote_id();
+        if let Some(entry) = self.peers.lock().unwrap().remove(node_id) {
             entry.conn.close(3u32.into(), b"peer removed");
-            Some(ep)
-        } else {
-            None
         };
-        self.notify_peer_offline(node_id, ep);
+        self.notify_peer_offline(node_id);
     }
 
     pub(crate) fn disconnect_all_peers(&self, reason: &[u8]) {
         let entries: Vec<(String, PeerEntry)> = self.peers.lock().unwrap().drain().collect();
         for (nid, entry) in entries {
-            let ep = entry.conn.remote_id();
             entry.conn.close(3u32.into(), reason);
-            self.notify_peer_offline(&nid, Some(ep));
+            self.notify_peer_offline(&nid);
         }
         self.drain_aux_all(AuxKind::Cap, 3, reason);
         self.drain_aux_all(AuxKind::Exec, 3, reason);
@@ -328,7 +242,9 @@ impl ClusterNet {
                 let endpoint = endpoint.clone();
                 self.tasks.spawn(async move {
                     let _guard = guard;
-                    let _ = net.dial_peer(&endpoint, &peer).await;
+                    if let Err(category) = net.dial_peer(&endpoint, &peer).await {
+                        tracing::warn!(peer_id = %peer.node_id, category, "cluster dial failed");
+                    }
                 });
             }
             tokio::select! {
@@ -340,7 +256,11 @@ impl ClusterNet {
         }
     }
 
-    async fn dial_peer(self: &Arc<Self>, endpoint: &Endpoint, peer: &PeerInfo) -> Result<()> {
+    async fn dial_peer(
+        self: &Arc<Self>,
+        endpoint: &Endpoint,
+        peer: &PeerInfo,
+    ) -> Result<(), &'static str> {
         if peer.node_id == self.local.node_id
             || peer.node_id.is_empty()
             || self.is_peer_online(&peer.node_id)
@@ -351,52 +271,36 @@ impl ClusterNet {
         let Some(owner) = owner_pubkey else {
             return Ok(());
         };
-        let addr = self.build_dial_addr(peer, true).await?;
+        let addr = self
+            .dial_addr(&peer.node_id, &peer.addrs)
+            .map_err(|_| "dial")?;
         let conn = tokio::select! {
-            _ = gen_cancel.cancelled() => return Err(Error::conflict("membership changed during dial")),
+            _ = gen_cancel.cancelled() => return Ok(()),
             res = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, CLUSTER_ALPN)) => {
-                match res {
-                    Ok(Ok(conn)) => conn,
-                    Ok(Err(e)) => {
-                        self.dns.invalidate(&peer.domain);
-                        return Err(Error::internal(format!("dial failed: {e}")));
-                    }
-                    Err(_) => {
-                        self.dns.invalidate(&peer.domain);
-                        return Err(Error::internal("dial timed out"));
-                    }
-                }
+                res.map_err(|_| "timeout")?.map_err(|_| "dial")?
             }
         };
-
         let res = tokio::select! {
             _ = gen_cancel.cancelled() => {
                 conn.close(2u32.into(), b"cluster changed");
-                return Err(Error::conflict("membership changed during handshake"));
+                return Ok(());
             }
-            r = tokio::time::timeout(
+            res = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
-                self.authenticate_outbound(
-                    &conn,
-                    &cluster_id,
-                    &owner,
-                    &peer.node_id,
-                    mgen,
-                ),
-            ) => r,
+                self.authenticate_outbound(&conn, &cluster_id, &owner, &peer.node_id, mgen),
+            ) => res,
         };
-        let (remote_peer, observed) = match res {
+        let remote_peer = match res {
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
                 close_auth_failure(&conn, &e);
-                return Err(e);
+                return Err("auth");
             }
             Err(_) => {
                 conn.close(1u32.into(), b"auth timeout");
-                return Err(Error::internal("cluster auth timed out"));
+                return Err("timeout");
             }
         };
-        self.record_observed_addr(observed.as_deref()).await;
         self.register_peer_conn(conn, remote_peer, true, mgen, gen_cancel)
             .await;
         Ok(())
@@ -564,8 +468,7 @@ impl ClusterNet {
         }
         let endpoint = self.endpoint().ok_or("cluster endpoint is offline")?;
         let addr = self
-            .build_dial_addr(peer, true)
-            .await
+            .dial_addr(&peer.node_id, &peer.addrs)
             .map_err(|e| e.to_string())?;
         let conn = tokio::select! {
             biased;
@@ -575,11 +478,9 @@ impl ClusterNet {
                 match res {
                     Ok(Ok(conn)) => conn,
                     Ok(Err(e)) => {
-                        self.dns.invalidate(&peer.domain);
                         return Err(format!("{tag} dial to {} failed: {e}", peer.node_id));
                     }
                     Err(_) => {
-                        self.dns.invalidate(&peer.domain);
                         return Err(format!("{tag} dial to {} timed out", peer.node_id));
                     }
                 }
@@ -608,9 +509,7 @@ impl ClusterNet {
             ) => r,
         };
         match auth {
-            Ok(Ok((_, observed))) => {
-                self.record_observed_addr(observed.as_deref()).await;
-            }
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 close_auth_failure(&conn, &e);
                 return Err(e.to_string());
@@ -734,7 +633,6 @@ impl ClusterNet {
         }
         let access = remote_peer.access.clone();
         let remote_id = remote_peer.node_id.clone();
-        let remote_ep = conn.remote_id();
         let live_direct = conn_direct_remote_addr(&conn);
         let registered = self
             .db
@@ -764,8 +662,8 @@ impl ClusterNet {
                 && prev.membership_gen == mgen
                 && prev.conn.close_reason().is_none()
             {
-                let upgrades_to_direct =
-                    conn_direct_rtt_ms(&prev.conn).is_none() && conn_direct_rtt_ms(&conn).is_some();
+                let upgrades_to_direct = !prev.conn.paths().iter().any(|p| p.is_ip())
+                    && conn.paths().iter().any(|p| p.is_ip());
                 if !upgrades_to_direct && prev.is_outbound != is_outbound {
                     let keep_prev = (self.local.node_id < remote_id) == prev.is_outbound;
                     if keep_prev {
@@ -789,14 +687,6 @@ impl ClusterNet {
         if let Some(prev) = old {
             prev.conn.close(4u32.into(), b"superseded connection");
         }
-        let relay_cancel = gen_cancel.child_token();
-        self.relay_hub.register_peer_link(
-            remote_ep,
-            conn_id,
-            conn.clone(),
-            relay_cancel.clone(),
-            &self.tasks,
-        );
         let peer_count_now = {
             self.connected_peers
                 .lock()
@@ -806,7 +696,6 @@ impl ClusterNet {
             self.peers.lock().unwrap().len()
         };
         self.connect_notify.notify_one();
-        // Refresh PEX with already-online peers so they learn about new direct peer-relay routes.
         if peer_count_now > 1 {
             self.signal.notify_self_meta();
         }
@@ -828,29 +717,8 @@ impl ClusterNet {
                             Err(_) => break,
                         }
                     }
-                    uni = conn.accept_uni() => {
-                        match uni {
-                            Ok(recv) => {
-                                let hub = net.relay_hub.clone();
-                                let rc = relay_cancel.clone();
-                                let n = net.clone();
-                                net.tasks.spawn(async move {
-                                    let allow_relay = n.db.local_relay_allowed().await.unwrap_or(false);
-                                    if !allow_relay {
-                                        return;
-                                    }
-                                    hub.handle_incoming_uni(remote_ep, recv, rc, move |target| {
-                                        n.peer_direct_rtt(target).is_some()
-                                    })
-                                    .await;
-                                });
-                            }
-                            Err(_) => break,
-                        }
-                    }
                 }
             }
-            relay_cancel.cancel();
             let removed = {
                 let mut peers = net.peers.lock().unwrap();
                 if peers.get(&reader_remote).is_some_and(|e| e.conn_id == conn_id) {
@@ -860,7 +728,7 @@ impl ClusterNet {
                 }
             };
             if removed {
-                net.notify_peer_offline(&reader_remote, Some(remote_ep));
+                net.notify_peer_offline(&reader_remote);
             }
         });
 

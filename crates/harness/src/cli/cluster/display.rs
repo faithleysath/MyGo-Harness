@@ -1,4 +1,3 @@
-use crate::cli::style::Style;
 use serde_json::Value;
 
 pub(super) fn short_id(id: &str) -> String {
@@ -17,196 +16,56 @@ pub(super) fn print_json(v: &Value) {
 }
 
 pub(super) fn print_status(st: &Value) {
-    let s = Style::stdout();
-    let mode = v_str(st, "mode");
     let me = &st["self"];
-    let role_str = if mode != "cluster" {
-        "standalone"
-    } else if v_bool(me, "revoked") {
-        "revoked"
-    } else {
-        "member"
-    };
-    println!(
-        "{} {} {}",
-        s.heading(v_str(me, "name")),
-        s.dim(&format!("[{role_str}]")),
-        s.dim(&format!("({}/{})", v_str(me, "os"), v_str(me, "arch")))
+    let mode = v_str(st, "mode");
+    let port = me["p2p_port"].as_u64().map_or_else(
+        || format!("standby ({})", me["default_p2p_port"]),
+        |p| p.to_string(),
     );
-    println!("  Node ID:    {}", v_str(me, "node_id"));
-    if mode == "cluster" {
-        println!(
-            "  Cluster ID: {} {}",
-            v_str(st, "cluster_id"),
-            s.dim(&format!(
-                "(membership #{})",
-                st["version"].as_i64().unwrap_or(0)
-            ))
-        );
-    } else {
-        println!("  Mode:       standalone");
-    }
-    let p2p = match me["p2p_port"].as_u64() {
-        Some(port) => format!("UDP :{port}"),
-        None => format!(
-            "standby (default UDP :{})",
-            me["default_p2p_port"].as_u64().unwrap_or(0)
-        ),
-    };
-    let mut net_flags = Vec::new();
-    if v_bool(me, "local_only") {
-        net_flags.push("local-only");
-    }
-    if net_flags.is_empty() {
-        println!("  P2P:        {p2p}");
-    } else {
-        println!("  P2P:        {p2p} [{}]", net_flags.join(", "));
-    }
+    println!("{mode}  {}  {}", v_str(me, "name"), v_str(me, "node_id"));
     println!(
-        "  Eager seed: {} ({} missing blobs, {} bytes)",
-        if v_bool(me, "eager_seed") {
-            "on"
-        } else {
-            "off"
-        },
-        me["missing_blobs"].as_u64().unwrap_or(0),
-        me["missing_bytes"].as_u64().unwrap_or(0),
+        "UDP {port}  local-only={}  missing={} ({} bytes)",
+        v_bool(me, "local_only"),
+        me["missing_blobs"],
+        me["missing_bytes"]
     );
-    let domain = v_str(me, "domain");
-    if !domain.is_empty() {
-        println!("  Domain:     {domain}");
-    }
-    let pub_addrs: Vec<&str> = v_arr(me, "public_addrs")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    if !pub_addrs.is_empty() {
-        println!("  Public:     {}", pub_addrs.join(", "));
-    }
-    if let Some(pm) = me["net"]["port_map"].as_object() {
-        let proto = pm.get("protocol").and_then(Value::as_str).unwrap_or("?");
-        let ext = pm.get("external_v4").and_then(Value::as_str);
-        let global = pm
-            .get("v4_is_global")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let v6_pin = pm
-            .get("ipv6_pinhole")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let w_ports = pm
-            .get("witness_ports_mapped")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut parts = Vec::new();
-        if let Some(addr) = ext {
-            if global {
-                parts.push(addr.to_owned());
-            } else {
-                parts.push(format!("{addr} (cgnat)"));
-            }
-        }
-        if w_ports {
-            parts.push("+witness-ports".to_owned());
-        }
-        if v6_pin {
-            parts.push("ipv6-pinhole".to_owned());
-        }
-        if !parts.is_empty() {
-            println!("  PortMap:    {proto} {}", parts.join(", "));
-        }
-    }
-    if let Some(nat4) = me["net"]["nat4_profile"].as_str().filter(|v| !v.is_empty()) {
-        println!("  NAT4:       {nat4}");
-    }
-    let nat_filter = me["net"]["nat_filter"].as_str().filter(|v| !v.is_empty());
-    let witness_ok = me["net"]["witness_capable"].as_bool().unwrap_or(false);
-    if nat_filter.is_some() || witness_ok {
-        let mut tags = Vec::new();
-        if let Some(f) = nat_filter {
-            tags.push(f);
-        }
-        if witness_ok {
-            tags.push("witness-ready");
-        }
-        println!("  NATFilter:  {}", tags.join(", "));
-    }
-    let desc = v_str(me, "description");
-    if !desc.is_empty() {
-        println!("  Desc:       {desc}");
+    if v_bool(me, "revoked") {
+        println!("Device revoked");
     }
     if mode != "cluster" {
         return;
     }
-    if !st["conflict_digest"].is_null() {
-        println!(
-            "  Membership conflict. Review this list and sign a higher version with the Owner key."
-        );
-    }
     let peers = v_arr(st, "peers");
-    let online_peers = peers.iter().filter(|p| v_bool(p, "online")).count();
-    let ticket_cnt = st["active_ticket_count"].as_u64().unwrap_or(0);
+    let online = peers.iter().filter(|p| v_bool(p, "online")).count();
     println!(
-        "  Summary:    {}/{} devices online{}",
-        online_peers + 1,
-        peers.len() + 1,
-        if ticket_cnt > 0 {
-            format!(", {ticket_cnt} pending ticket(s)")
-        } else {
-            String::new()
-        }
+        "Cluster {}  v{}  online {}/{} (including self)",
+        v_str(st, "cluster_id"),
+        st["version"],
+        online + 1,
+        peers.len() + 1
     );
-
-    if peers.is_empty() {
-        println!("\n{}", s.dim("No other devices in this cluster yet."));
-    } else {
-        s.section("Devices:");
-        for p in peers {
-            let online = v_bool(p, "online");
-            let dot = if online { "●" } else { "○" };
-            let state = if online {
-                if let Some(c) = p["connection"].as_object() {
-                    let pt = c.get("path_type").and_then(Value::as_str).unwrap_or("");
-                    let strat = c
-                        .get("nat4_strategy")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty());
-                    let label = match strat {
-                        Some(st) if pt == "direct_nat4" => format!("{pt}({st})"),
-                        _ => pt.to_owned(),
-                    };
-                    match c.get("rtt_ms").and_then(Value::as_f64) {
-                        Some(ms) => format!("online {label} {ms:.0}ms"),
-                        None => format!("online {label}"),
-                    }
-                } else {
-                    "online".to_owned()
-                }
-            } else {
-                "offline".to_owned()
-            };
-            let p_os = v_str(p, "os");
-            let os = if p_os.is_empty() {
-                String::new()
-            } else {
-                format!(" {p_os}/{}", v_str(p, "arch"))
-            };
-            println!(
-                "  {dot} {:<18} {:<20} {}{}",
-                v_str(p, "name"),
-                state,
-                s.dim(&short_id(v_str(p, "node_id"))),
-                s.dim(&os)
-            );
-            let sync = &p["sync"];
-            if let Some(at) = sync["last_sync_at"].as_i64() {
-                println!(
-                    "    Last reconciliation {} ({} ms), {}",
-                    mygo_base::utc::format_rfc3339_ms(at),
-                    sync["last_sync_duration_ms"].as_u64().unwrap_or(0),
-                    sync["last_sync_error"].as_str().unwrap_or("OK"),
-                );
-            }
+    if !st["conflict_digest"].is_null() {
+        println!("Membership conflict. Review the list before resolving.");
+    }
+    for p in peers {
+        let c = &p["connection"];
+        let path = if !v_bool(p, "online") {
+            "offline"
+        } else {
+            c["path_type"].as_str().unwrap_or("online")
+        };
+        let rtt = c["rtt_ms"]
+            .as_f64()
+            .map(|ms| format!("{ms:.1} ms"))
+            .unwrap_or_default();
+        println!(
+            "{:<18} {:<16} {:<8} {rtt}",
+            v_str(p, "name"),
+            short_id(v_str(p, "node_id")),
+            path
+        );
+        if let Some(err) = p["sync"]["last_sync_error"].as_str() {
+            println!("  Last sync error: {err}");
         }
     }
 }

@@ -47,13 +47,9 @@ pub(crate) fn upsert_peer_with_live(
     }
     let sanitized_addrs = sanitize_addrs(&incoming_addrs);
 
-    let existing: Option<(i64, String, i64, String)> = conn
-        .prepare_cached(
-            "SELECT meta_seq, addrs_json, addrs_ts, domain FROM cluster_peers WHERE node_id=?",
-        )?
-        .query_row([&peer.node_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
+    let existing: Option<(i64, String, i64)> = conn
+        .prepare_cached("SELECT meta_seq, addrs_json, addrs_ts FROM cluster_peers WHERE node_id=?")?
+        .query_row([&peer.node_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
 
     let incoming_ts = if direct {
@@ -80,13 +76,12 @@ pub(crate) fn upsert_peer_with_live(
                 incoming_ts
             };
             conn.execute(
-                "INSERT INTO cluster_peers(node_id,name,description,domain,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at)
-                 VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO cluster_peers(node_id,name,description,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at)
+                 VALUES(?,?,?,?,?,?,?,?,?)",
                 params![
                     peer.node_id,
                     peer.name,
                     peer.description,
-                    peer.domain,
                     peer.os,
                     peer.arch,
                     peer.meta_seq,
@@ -98,7 +93,7 @@ pub(crate) fn upsert_peer_with_live(
             tx.stage_peers_changed();
             Ok(true)
         }
-        Some((old_seq, old_addrs, old_addrs_ts, old_domain)) => {
+        Some((old_seq, old_addrs, old_addrs_ts)) => {
             let take_addrs = !sanitized_addrs.is_empty()
                 && (direct
                     || old_addrs == "[]"
@@ -107,7 +102,7 @@ pub(crate) fn upsert_peer_with_live(
             let merged_addrs_json = if take_addrs {
                 let mut merged = sanitized_addrs;
                 // Preserve cached global direct IPs if the incoming snapshot has none
-                // (e.g. a 1:1 NAT cloud VPS restarted while STUN/iroh was unreachable).
+                // (e.g. a 1:1 NAT cloud VPS restarted while QAD was unavailable).
                 if !has_global_direct_ip(&merged)
                     && let Ok(prev_list) = serde_json::from_str::<Vec<String>>(&old_addrs)
                 {
@@ -136,18 +131,16 @@ pub(crate) fn upsert_peer_with_live(
             } else {
                 old_addrs_ts
             };
-            let domain_changed = peer.meta_seq > old_seq && peer.domain != old_domain;
             if peer.meta_seq > old_seq {
                 conn.execute(
                     "UPDATE cluster_peers
-                     SET name=?2, description=?3, domain=?4, os=?5, arch=?6, meta_seq=?7, addrs_json=?8, addrs_ts=?9,
-                         last_seen_at=CASE WHEN ?10>0 THEN max(last_seen_at, ?10) ELSE last_seen_at END
+                     SET name=?2, description=?3, os=?4, arch=?5, meta_seq=?6, addrs_json=?7, addrs_ts=?8,
+                         last_seen_at=CASE WHEN ?9>0 THEN max(last_seen_at, ?9) ELSE last_seen_at END
                      WHERE node_id=?1",
                     params![
                         peer.node_id,
                         peer.name,
                         peer.description,
-                        peer.domain,
                         peer.os,
                         peer.arch,
                         peer.meta_seq,
@@ -156,7 +149,7 @@ pub(crate) fn upsert_peer_with_live(
                         direct_seen
                     ],
                 )?;
-                Ok(merged_addrs_json != old_addrs || domain_changed)
+                Ok(merged_addrs_json != old_addrs)
             } else if take_addrs || direct {
                 conn.execute(
                     "UPDATE cluster_peers
@@ -174,27 +167,26 @@ pub(crate) fn upsert_peer_with_live(
 }
 
 fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
-    let addrs_raw: String = r.get(7)?;
+    let addrs_raw: String = r.get(6)?;
     let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
     Ok(PeerInfo {
         access: Default::default(),
         node_id: r.get(0)?,
         name: r.get(1)?,
         description: r.get(2)?,
-        domain: r.get(3)?,
-        os: r.get(4)?,
-        arch: r.get(5)?,
-        meta_seq: r.get(6)?,
+        os: r.get(3)?,
+        arch: r.get(4)?,
+        meta_seq: r.get(5)?,
         addrs,
-        addrs_ts: r.get(8)?,
-        last_seen_at: r.get(9)?,
+        addrs_ts: r.get(7)?,
+        last_seen_at: r.get(8)?,
     })
 }
 
 pub(crate) fn get_peer(conn: &Connection, node_id: &str) -> Result<Option<PeerInfo>> {
     Ok(conn
         .prepare_cached(
-            "SELECT p.node_id, p.name, p.description, p.domain, p.os, p.arch, p.meta_seq,
+            "SELECT p.node_id, p.name, p.description, p.os, p.arch, p.meta_seq,
                     p.addrs_json, p.addrs_ts, p.last_seen_at
              FROM cluster_peers p
              WHERE p.node_id=?1",
@@ -212,7 +204,7 @@ pub(crate) fn count_peers(conn: &Connection) -> Result<usize> {
 
 pub(crate) fn list_peers(conn: &Connection) -> Result<Vec<PeerInfo>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT p.node_id, p.name, p.description, p.domain, p.os, p.arch, p.meta_seq,
+        "SELECT p.node_id, p.name, p.description, p.os, p.arch, p.meta_seq,
                 p.addrs_json, p.addrs_ts, p.last_seen_at
          FROM cluster_peers p
          ORDER BY p.name, p.node_id",

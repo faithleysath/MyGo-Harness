@@ -13,11 +13,10 @@ mod join;
 mod peers;
 mod report;
 use report::endpoint_udp_ports;
-mod nat_orch;
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -27,12 +26,6 @@ use std::{
 
 use iroh::{Endpoint, EndpointAddr, SecretKey, endpoint::Connection};
 use mygo_base::net_addr::is_global_ip;
-use mygo_netpath::{
-    dns::DomainResolver,
-    portmap::{PortMapLease, release_port_mapping},
-    punch::Nat4DirectHub,
-    relay::PeerRelayHub,
-};
 use tokio::sync::{Notify, OnceCell, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
@@ -54,9 +47,7 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 27;
-const MAX_WITNESS_SESSIONS: usize = 4;
-const MAX_JOIN_PROXY_SESSIONS: usize = 4;
+pub const CLUSTER_WIRE_VERSION: u16 = 28;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
 const MAX_CAP_CONNS_PER_PEER: usize = 4;
 const MAX_EXEC_CONNS_PER_PEER: usize = 2;
@@ -153,11 +144,6 @@ impl AuxKind {
 #[derive(Default)]
 struct ExternalAddrState {
     persisted: Vec<SocketAddr>,
-    portmap_v4: Option<SocketAddr>,
-    stun_v4: Option<SocketAddr>,
-    stun_v6: Option<SocketAddr>,
-    peer_v4: Option<SocketAddr>,
-    peer_v6: Option<SocketAddr>,
 }
 
 pub struct ClusterNet {
@@ -171,18 +157,6 @@ pub struct ClusterNet {
     ticket_changed: Notify,
     membership_gen_fast: AtomicI64,
     pub(super) local: Arc<crate::LocalNodePolicy>,
-    relay_hub: Arc<PeerRelayHub>,
-    punch_hub: Arc<Nat4DirectHub>,
-    portmap_lease: Mutex<Option<PortMapLease>>,
-    portmap_wake: Notify,
-    nat1_probe_wake: Notify,
-    direct_public_v4: Mutex<Option<Ipv4Addr>>,
-    verified_nat1_ip: Mutex<Option<Ipv4Addr>>,
-    known_public_witness_peers: Mutex<HashSet<String>>,
-    witness_sem: Arc<Semaphore>,
-    join_proxy_sem: Arc<Semaphore>,
-    echo_rate: Mutex<HashMap<String, std::time::Instant>>,
-    dns: Arc<DomainResolver>,
     external_addrs: Mutex<ExternalAddrState>,
     peers: Mutex<HashMap<String, PeerEntry>>,
     cap_peers: AuxConnMap,
@@ -232,8 +206,6 @@ impl ClusterNet {
         stopping: CancellationToken,
     ) -> Arc<Self> {
         let gen_cancel = stopping.child_token();
-        let relay_hub = PeerRelayHub::new(secret_key.public());
-        let punch_hub = Nat4DirectHub::new();
         Arc::new(Self {
             db,
             endpoint: OnceCell::new(),
@@ -249,18 +221,6 @@ impl ClusterNet {
             active_tickets: Mutex::default(),
             ticket_changed: Notify::new(),
             local: policy,
-            relay_hub,
-            punch_hub,
-            portmap_lease: Mutex::default(),
-            portmap_wake: Notify::new(),
-            nat1_probe_wake: Notify::new(),
-            direct_public_v4: Mutex::default(),
-            verified_nat1_ip: Mutex::default(),
-            known_public_witness_peers: Mutex::default(),
-            witness_sem: Arc::new(Semaphore::new(MAX_WITNESS_SESSIONS)),
-            join_proxy_sem: Arc::new(Semaphore::new(MAX_JOIN_PROXY_SESSIONS)),
-            echo_rate: Mutex::default(),
-            dns: Arc::new(DomainResolver::default()),
             external_addrs: Mutex::default(),
             peers: Mutex::default(),
             cap_peers: Mutex::default(),
@@ -448,14 +408,6 @@ impl ClusterNet {
         }
         self.drain_aux_all(AuxKind::Cap, 0, b"shutdown");
         self.drain_aux_all(AuxKind::Exec, 0, b"shutdown");
-        self.relay_hub.clear_all();
-        self.punch_hub.clear_all();
-        self.known_public_witness_peers.lock().unwrap().clear();
-        *self.verified_nat1_ip.lock().unwrap() = None;
-        let active_lease = self.portmap_lease.lock().unwrap().take();
-        if let Some(lease) = active_lease {
-            release_port_mapping(&lease).await;
-        }
         if let Some(endpoint) = self.endpoint.get_or_init(|| async { None }).await {
             endpoint.close().await;
         }

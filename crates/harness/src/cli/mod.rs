@@ -99,6 +99,10 @@ fn daemon_help() {
     );
     s.row("--cluster-local", "Disable public relay and DNS discovery");
     s.row(
+        "--cluster-relay-url <HTTPS_URL>",
+        "Use custom iroh relays without n0 discovery (repeat up to 4, excludes --cluster-local)",
+    );
+    s.row(
         "--cluster-bind <IP:PORT>",
         &format!(
             "Bind the cluster endpoint to this UDP address (default: dual-stack UDP {})",
@@ -115,7 +119,7 @@ fn daemon_help() {
     );
     s.row(
         "--allow-remote <LIST>",
-        "Enable inbound ai,fs,proc,http,mcp,mygo_api,relay (default none)",
+        "Enable inbound ai,fs,proc,http,mcp,mygo_api (default none)",
     );
     s.row(
         "--worker <ID@IP:PORT>",
@@ -147,6 +151,7 @@ pub(crate) struct DaemonOptions {
     pub(crate) cluster_local: bool,
     pub(crate) cluster_bind: Option<SocketAddr>,
     pub(crate) cluster_public_addrs: Vec<SocketAddr>,
+    pub(crate) cluster_relay_urls: Vec<mygo_mesh::RelayUrl>,
     pub(crate) workers: Vec<mygo_trust::identity::WorkerTarget>,
     pub(crate) cap_ceiling: mygo_trust::acl::LocalCapCeiling,
     pub(crate) allow_db_rollback: bool,
@@ -240,13 +245,12 @@ impl<I: Iterator<Item = OsString>> CliArgs<I> {
             "-n" => "--lines",
             "--description" => "--desc",
             "--preset" => "--role",
-            "--no-relay" => "--relay",
             "--socket" => "--unix-socket",
             other => other,
         };
         if !matches!(
             canonical,
-            "--cluster-public-addr" | "--worker" | "--caller" | "--stdio"
+            "--cluster-public-addr" | "--cluster-relay-url" | "--worker" | "--caller" | "--stdio"
         ) && !self.seen.insert(canonical.to_owned())
         {
             return Err(format!("duplicate option '{canonical}'"));
@@ -355,6 +359,7 @@ impl DaemonOptions {
         let mut cluster_local = false;
         let mut cluster_bind: Option<SocketAddr> = None;
         let mut cluster_public_addrs: Vec<SocketAddr> = Vec::new();
+        let mut cluster_relay_urls = Vec::new();
         let mut workers = Vec::new();
         let mut cap_ceiling = mygo_trust::acl::LocalCapCeiling::default();
         let mut allow_db_rollback = false;
@@ -398,6 +403,29 @@ impl DaemonOptions {
                         Some(val.parse::<SocketAddr>().map_err(|e| {
                             format!("invalid value '{val}' for '--cluster-bind': {e}")
                         })?);
+                }
+                "--cluster-relay-url" => {
+                    let raw = args.take_str(inline, &flag)?;
+                    if cluster_relay_urls.len() >= 4 {
+                        return Err("at most 4 cluster relay URLs are allowed".into());
+                    }
+                    let invalid = "expected an HTTPS relay origin without credentials, path, query or fragment";
+                    if raw.len() > 500 || raw.contains('@') {
+                        return Err(invalid.into());
+                    }
+                    let url = raw.parse::<mygo_mesh::RelayUrl>().map_err(|_| invalid)?;
+                    if url.scheme() != "https"
+                        || url.host().is_none()
+                        || url.port() == Some(0)
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                        || url.query().is_some()
+                        || url.fragment().is_some()
+                        || url.path() != "/"
+                    {
+                        return Err(invalid.into());
+                    }
+                    cluster_relay_urls.push(url);
                 }
                 "--cluster-public-addr" => {
                     let val = args.take_str(inline, "--cluster-public-addr")?;
@@ -466,6 +494,9 @@ impl DaemonOptions {
                 }
             }
         }
+        if cluster_local && !cluster_relay_urls.is_empty() {
+            return Err("--cluster-local conflicts with --cluster-relay-url".into());
+        }
         cap_ceiling.remote.caps = cap_ceiling
             .remote
             .caps
@@ -479,6 +510,7 @@ impl DaemonOptions {
             cluster_local,
             cluster_bind,
             cluster_public_addrs,
+            cluster_relay_urls,
             cap_ceiling,
             allow_db_rollback,
             #[cfg(unix)]

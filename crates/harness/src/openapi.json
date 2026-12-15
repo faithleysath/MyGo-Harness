@@ -2320,7 +2320,7 @@
           "集群"
         ],
         "summary": "签发离线入群工牌",
-        "description": "仅限直连本机。使用 Owner 密钥和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v3 离线授权码。",
+        "description": "仅限直连本机。使用 Owner 密钥和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v4 离线授权码。",
         "operationId": "create_cluster_grant",
         "requestBody": {
           "required": true,
@@ -2456,7 +2456,7 @@
           "集群"
         ],
         "summary": "凭入群券或离线工牌加入集群",
-        "description": "验证 mygo-ticket-v3 入群券或 mygo-grant-v3 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
+        "description": "验证 mygo-ticket-v4 入群券或 mygo-grant-v4 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
         "operationId": "join_cluster",
         "requestBody": {
           "required": true,
@@ -2674,7 +2674,7 @@
         "tags": [
           "集群"
         ],
-        "summary": "更新本节点名称、描述、域名或自动预取设置",
+        "summary": "更新本节点名称、描述或自动预取设置",
         "operationId": "patch_cluster_self",
         "requestBody": {
           "required": true,
@@ -2837,7 +2837,7 @@
           "集群"
         ],
         "summary": "签发一次性入群券（在线登记）",
-        "description": "仅限直连本机。使用 Owner 密钥为指定的 Ed25519 设备预签下一版名单。仅目标设备可兑换一次性 mygo-ticket-v3 入群券，兑换成功后名单生效。名单变化、冲突、超时或重启后失效。",
+        "description": "仅限直连本机。使用 Owner 密钥为指定的 Ed25519 设备预签下一版名单。仅目标设备可兑换一次性 mygo-ticket-v4 入群券，券内可能包含局域网地址，兑换成功后名单生效。名单变化、冲突、超时或重启后失效。",
         "operationId": "create_cluster_ticket",
         "requestBody": {
           "required": true,
@@ -11962,14 +11962,10 @@
         "type": "object",
         "required": [
           "run_ai",
-          "relay",
           "caps"
         ],
         "properties": {
           "run_ai": {
-            "type": "boolean"
-          },
-          "relay": {
             "type": "boolean"
           },
           "caps": {
@@ -12490,16 +12486,10 @@
       },
       "CallMetrics": {
         "type": "object",
-        "description": "单次调用的 9 段耗时瀑布流、流式抖动、字符拆分、重试明细与上游连接信息。",
+        "description": "单次调用的阶段耗时、流式抖动、重试明细与上游请求标识。",
         "properties": {
           "protocol": {
             "$ref": "#/components/schemas/ProviderProtocol"
-          },
-          "http_version": {
-            "type": "string"
-          },
-          "remote_addr": {
-            "type": "string"
           },
           "request_media_bytes": {
             "type": "integer",
@@ -12507,21 +12497,6 @@
             "minimum": 0
           },
           "sse_events": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "reasoning_chars": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "answer_chars": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "tool_args_chars": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
@@ -12547,11 +12522,6 @@
             "minimum": 0
           },
           "prefill_wait_ms": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "first_answer_ms": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
@@ -12637,53 +12607,10 @@
       },
       "CallUpstreamInfo": {
         "type": "object",
-        "description": "从上游响应安全白名单头部提取的边缘与限流诊断信息。",
+        "description": "经限长与脱敏处理的上游请求标识。",
         "properties": {
           "request_id": {
             "type": "string"
-          },
-          "processing_ms": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "cf_ray": {
-            "type": "string"
-          },
-          "ratelimit": {
-            "type": "object",
-            "properties": {
-              "limit_requests": {
-                "type": "integer",
-                "format": "int64"
-              },
-              "remaining_requests": {
-                "type": "integer",
-                "format": "int64"
-              },
-              "reset_requests": {
-                "type": "string"
-              },
-              "limit_tokens": {
-                "type": "integer",
-                "format": "int64"
-              },
-              "remaining_tokens": {
-                "type": "integer",
-                "format": "int64"
-              },
-              "reset_tokens": {
-                "type": "string"
-              },
-              "remaining_input_tokens": {
-                "type": "integer",
-                "format": "int64"
-              },
-              "remaining_output_tokens": {
-                "type": "integer",
-                "format": "int64"
-              }
-            }
           }
         }
       },
@@ -12834,7 +12761,7 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "一次性入群券（mygo-ticket-v3:...）或离线工牌（mygo-grant-v3:...）"
+            "description": "一次性入群券（mygo-ticket-v4:...）或离线工牌（mygo-grant-v4:...）"
           },
           "force": {
             "type": "boolean",
@@ -12976,7 +12903,6 @@
           "node_id",
           "name",
           "description",
-          "domain",
           "os",
           "arch",
           "meta_seq",
@@ -13049,10 +12975,6 @@
           "sync": {
             "$ref": "#/components/schemas/PeerSyncView"
           },
-          "domain": {
-            "type": "string",
-            "description": "同伴配置的可选动态公网域名（DDNS）。"
-          },
           "can_proxy_api": {
             "type": "boolean",
             "description": "当前连接是否允许单跳访问对端 API。"
@@ -13070,10 +12992,6 @@
           },
           "description": {
             "type": "string"
-          },
-          "domain": {
-            "type": "string",
-            "description": "可选节点域名（留空清空）。"
           },
           "eager_seed": {
             "type": "boolean",
@@ -13765,122 +13683,6 @@
             ]
           }
         ]
-      },
-      "IrohMetricsSnapshot": {
-        "type": "object",
-        "description": "本节点 iroh 端点进程生命周期累计网络指标。",
-        "required": [
-          "holepunch_attempts",
-          "num_conns_opened",
-          "num_conns_closed",
-          "num_conns_direct",
-          "send_ipv4",
-          "send_ipv6",
-          "send_relay",
-          "recv_data_ipv4",
-          "recv_data_ipv6",
-          "recv_data_relay",
-          "recv_datagrams",
-          "recv_gro_datagrams",
-          "relay_home_change",
-          "relay_conns_success",
-          "relay_conns_failed",
-          "relay_conns_ratelimited",
-          "actor_link_change",
-          "actor_tick_portmap_changed"
-        ],
-        "properties": {
-          "holepunch_attempts": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "num_conns_opened": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "num_conns_closed": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "num_conns_direct": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "send_ipv4": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "send_ipv6": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "send_relay": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "recv_data_ipv4": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "recv_data_ipv6": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "recv_data_relay": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "recv_datagrams": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "recv_gro_datagrams": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "relay_home_change": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "relay_conns_success": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "relay_conns_failed": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "relay_conns_ratelimited": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "actor_link_change": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "actor_tick_portmap_changed": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          }
-        }
       },
       "KindBreakdown": {
         "type": "object",
@@ -14607,28 +14409,21 @@
           "selected_local_addr",
           "rtt_ms",
           "bandwidth_bps",
-          "cwnd_bytes",
           "mtu",
           "tx_bytes",
           "rx_bytes",
           "sent_packets",
           "lost_packets",
           "loss_rate",
-          "congestion_events",
-          "spurious_congestion_events",
-          "connected_since",
-          "nat4_strategy",
-          "paths"
+          "connected_since"
         ],
         "properties": {
           "path_type": {
             "type": "string",
             "enum": [
               "direct",
-              "direct_nat4",
               "relay",
-              "peer_relay",
-              "mixed",
+              "other",
               "unknown"
             ]
           },
@@ -14674,18 +14469,6 @@
               }
             ]
           },
-          "cwnd_bytes": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "format": "int64",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "mtu": {
             "anyOf": [
               {
@@ -14720,36 +14503,9 @@
           "loss_rate": {
             "type": "number"
           },
-          "congestion_events": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "spurious_congestion_events": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
           "connected_since": {
             "type": "integer",
             "format": "int64"
-          },
-          "nat4_strategy": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "当使用 direct_nat4 直连路径时命中的 UDP 打洞策略名。"
-          },
-          "paths": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/PeerPathView"
-            }
           }
         }
       },
@@ -14804,97 +14560,6 @@
                 "type": "null"
               }
             ]
-          }
-        }
-      },
-      "PeerPathView": {
-        "type": "object",
-        "description": "iroh QUIC 连接中的单条候选或当前活跃传输路径统计。",
-        "required": [
-          "kind",
-          "addr",
-          "local_addr",
-          "selected",
-          "rtt_ms",
-          "cwnd_bytes",
-          "mtu",
-          "bandwidth_bps",
-          "sent_packets",
-          "lost_packets",
-          "tx_bytes",
-          "rx_bytes"
-        ],
-        "properties": {
-          "kind": {
-            "type": "string",
-            "enum": [
-              "direct",
-              "direct_nat4",
-              "relay",
-              "peer_relay",
-              "custom",
-              "other"
-            ]
-          },
-          "addr": {
-            "type": "string"
-          },
-          "local_addr": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "selected": {
-            "type": "boolean"
-          },
-          "rtt_ms": {
-            "type": "number"
-          },
-          "cwnd_bytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "mtu": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "bandwidth_bps": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "format": "int64",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "sent_packets": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "lost_packets": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "tx_bytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "rx_bytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
           }
         }
       },
@@ -15151,45 +14816,6 @@
             "items": {
               "$ref": "#/components/schemas/PermissionEntry"
             }
-          }
-        }
-      },
-      "PortMapView": {
-        "type": "object",
-        "required": [
-          "protocol",
-          "external_v4",
-          "v4_is_global",
-          "ipv6_pinhole",
-          "witness_ports_mapped"
-        ],
-        "properties": {
-          "protocol": {
-            "type": "string",
-            "enum": [
-              "pcp",
-              "natpmp",
-              "upnp"
-            ]
-          },
-          "external_v4": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "v4_is_global": {
-            "type": "boolean"
-          },
-          "ipv6_pinhole": {
-            "type": "boolean"
-          },
-          "witness_ports_mapped": {
-            "type": "boolean"
           }
         }
       },
@@ -15585,21 +15211,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "RelayLatencyView": {
-        "type": "object",
-        "required": [
-          "url",
-          "rtt_ms"
-        ],
-        "properties": {
-          "url": {
-            "type": "string"
-          },
-          "rtt_ms": {
-            "type": "number"
-          }
-        }
       },
       "ReleaseSettings": {
         "type": "object",
@@ -16275,12 +15886,8 @@
           "global_v4",
           "global_v6",
           "preferred_relay",
-          "relay_latencies",
-          "captive_portal",
-          "nat4_profile",
-          "nat_filter",
-          "witness_capable",
-          "port_map"
+          "preferred_relay_rtt_ms",
+          "captive_portal"
         ],
         "properties": {
           "udp_v4": {
@@ -16355,11 +15962,16 @@
               }
             ]
           },
-          "relay_latencies": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/RelayLatencyView"
-            }
+          "preferred_relay_rtt_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "首选中继的最小探测延迟（毫秒）。"
           },
           "captive_portal": {
             "anyOf": [
@@ -16370,48 +15982,6 @@
                 "type": "null"
               }
             ]
-          },
-          "nat4_profile": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "按需 STUN 探测得到的本机 IPv4 NAT4 细粒度硬件画像（如 step/multi_queue/pba/multi_blade/quasi_cone/split_eim）。"
-          },
-          "nat_filter": {
-            "anyOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "nat1_full_cone",
-                  "nat2_addr_restricted",
-                  "nat3_port_restricted"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "经集群私有双端口/跨 IP 见证探测确认的 NAT 过滤级别（NAT1 全锥 / NAT2 IP 限制锥 / NAT3 端口限制锥）。"
-          },
-          "witness_capable": {
-            "type": "boolean",
-            "description": "本节点当前是否具备作为集群私有双端口 STUN 见证的能力（直连公网 IPv4 或已实测验证的 NAT1 全锥）。"
-          },
-          "port_map": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PortMapView"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "零依赖路由器端口映射状态（PCP / NAT-PMP / UPnP IGDv1/v2，含 IPv6 防火墙开孔标记）。"
           }
         }
       },
@@ -16424,7 +15994,6 @@
           "node_id",
           "name",
           "description",
-          "domain",
           "os",
           "arch",
           "meta_seq",
@@ -16436,7 +16005,6 @@
           "hlc_drift_ms",
           "revoked",
           "cap_ceiling",
-          "iroh_metrics",
           "net",
           "p2p_port"
         ],
@@ -16498,20 +16066,6 @@
                 "type": "null"
               }
             ]
-          },
-          "iroh_metrics": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/IrohMetricsSnapshot"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "domain": {
-            "type": "string",
-            "description": "可选动态公网域名（DDNS），拨号时优先解析 _mygo._udp.<domain> SRV 记录，再回退 A/AAAA。"
           },
           "p2p_port": {
             "anyOf": [

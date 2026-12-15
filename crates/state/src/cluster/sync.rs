@@ -59,7 +59,7 @@ impl Db {
         peer: &str,
         mgen: i64,
         addr: EndpointAddr,
-    ) -> Result<(PeerInfo, Vec<PeerInfo>, bool)> {
+    ) -> Result<(PeerInfo, Vec<PeerInfo>)> {
         let peer = peer.to_owned();
         self.call(move |s| {
             let local = load_local_node(&s.conn)?;
@@ -69,11 +69,7 @@ impl Db {
             gov::active_peer(&s.conn, &local.node_id)?;
             gov::active_peer(&s.conn, &peer)?;
             let my_peers = sample_peers_for_pex(list_peers(&s.conn)?, MAX_PEX_PEERS);
-            Ok((
-                self_peer_info(&local, &addr),
-                my_peers,
-                s.ceiling.remote.relay,
-            ))
+            Ok((self_peer_info(&local, &addr), my_peers))
         })
         .await
     }

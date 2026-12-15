@@ -73,9 +73,6 @@ export function CallTelemetryDetail({
     return JSON.stringify(call, null, 2);
   }, [showRawJson, call]);
 
-  const ratelimitEntries = m?.upstream?.ratelimit
-    ? Object.entries(m.upstream.ratelimit)
-    : [];
 
   return (
     <div class="call-detail small">
@@ -146,7 +143,6 @@ export function CallTelemetryDetail({
               {formatBytesCompact(call.request_bytes)}
               {call.tx_bytes_per_sec ? ` (${formatRate(call.tx_bytes_per_sec)})` : ""}
               {m?.request_media_bytes ? `, ${t("media")} ${formatBytesCompact(m.request_media_bytes)}` : ""}
-              {m?.streamed ? `, ${t("streamed")}` : ""}
             </span>
           </div>
         )}
@@ -202,11 +198,10 @@ export function CallTelemetryDetail({
         </span>
         {call.http_status != null && (
           <span>
-            HTTP: <span class="mono">{m?.http_version ? `${m.http_version} ` : ""}{call.http_status}</span>
+            HTTP: <span class="mono">{call.http_status}</span>
           </span>
         )}
         {m?.protocol && <span class="mono">{m.protocol}</span>}
-        {m?.remote_addr && <span class="mono">{m.remote_addr}</span>}
         {originLabel && (
           <span>
             {t("Origin node")}: <span class="mono">@{originLabel}</span>
@@ -217,24 +212,10 @@ export function CallTelemetryDetail({
             Upstream: <span class="mono">{call.upstream_response_id}</span>
           </span>
         )}
-        {m?.upstream?.cf_ray && (
-          <span class="mono">cf-ray {m.upstream.cf_ray}</span>
-        )}
-        {m?.upstream?.processing_ms != null && (
-          <span class="mono">server {m.upstream.processing_ms}ms</span>
-        )}
         {m?.upstream?.request_id && (
           <span class="mono">req {m.upstream.request_id}</span>
         )}
       </div>
-
-      {ratelimitEntries.length > 0 && (
-        <div class="meta-inline muted mono xs">
-          {ratelimitEntries.map(([k, v]) => (
-            <span key={k} class="pill">{k}: {v}</span>
-          ))}
-        </div>
-      )}
 
       {m?.retries && m.retries.length > 0 && (
         <div class="obs-retry-list">

@@ -8,6 +8,7 @@ pub mod worker;
 
 pub use cap::{ProxiedHttpResponse, ProxyBody};
 pub use exec::{DeleteGateGuard, ExecPlane, WriterTarget};
+pub use iroh::RelayUrl;
 pub use net::{ClusterNet, MAX_GLOBAL_INFLIGHT_RPC};
 pub use sync::{SyncEngine, SyncSummary};
 
@@ -171,6 +172,7 @@ pub struct ClusterConfig {
     pub local_only: bool,
     pub bind_addr: Option<SocketAddr>,
     pub public_addrs: Vec<SocketAddr>,
+    pub relay_urls: Vec<RelayUrl>,
 }
 
 pub struct ClusterStart {
@@ -409,19 +411,14 @@ impl Cluster {
         let owner_pubkey = local
             .owner_pubkey
             .ok_or_else(|| Error::forbidden("missing Owner"))?;
-        let endpoint_addr = self.net.ensure_endpoint().await?.addr();
+        let issuer_addrs = self.net.ticket_addrs().await?;
         let ticket_id = generate_ticket_id()?;
         let ticket_secret = generate_random_32()?;
-        let self_info = identity::self_peer_info(&local, &endpoint_addr);
-        let (issuer_addrs, bootstrap_peers) =
-            self.net.collect_ticket_bootstrap(&self_info.addrs).await;
         let ticket = encode_ticket(&TicketWire {
             owner_pubkey,
             issuer_node_id: local.node_id,
             issuer_name: local.name,
-            issuer_domain: local.domain,
             issuer_addrs,
-            bootstrap_peers,
             ticket_id: ticket_id.clone(),
             ticket_secret: *ticket_secret,
             ticket_expires_at,
@@ -499,14 +496,10 @@ impl Cluster {
                 let (cid, owner, issuer_peer, bootstrap_peers, membership, occupied, ensure_ep) =
                     if trimmed.starts_with(gov::TICKET_PREFIX) {
                         let ticket = decode_ticket(&trimmed)?;
-                        let has_reachable_direct = identity::has_direct_ip(&ticket.issuer_addrs)
-                            || !ticket.issuer_domain.is_empty()
-                            || ticket.bootstrap_peers.iter().any(|bp| {
-                                identity::has_direct_ip(&bp.addrs) || !bp.domain.is_empty()
-                            });
+                        let has_reachable_direct = identity::has_direct_ip(&ticket.issuer_addrs);
                         if net.is_local_only() && !has_reachable_direct {
                             return Err(Error::bad(
-                                "local-only cluster ticket must include at least one direct IP or domain",
+                                "local-only cluster ticket must include at least one usable direct IP",
                             ));
                         }
                         if ticket.issuer_node_id == local_policy.node_id {
@@ -538,7 +531,7 @@ impl Cluster {
                         )
                     } else {
                         return Err(Error::bad(
-                            "invalid cluster join token (expected mygo-ticket-v3:... or mygo-grant-v3:...)",
+                            "invalid cluster join token (expected mygo-ticket-v4:... or mygo-grant-v4:...)",
                         ));
                     };
 

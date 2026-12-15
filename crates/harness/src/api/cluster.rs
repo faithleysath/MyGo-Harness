@@ -59,7 +59,6 @@ fn build_self_node_status(
         "node_id": local.node_id,
         "name": local.name,
         "description": local.description,
-        "domain": local.domain,
         "eager_seed": local.eager_seed,
         "missing_blobs": gov_summary.missing_blobs,
         "missing_bytes": gov_summary.missing_bytes,
@@ -76,7 +75,6 @@ fn build_self_node_status(
         "revoked": gov_summary.revoked,
         "cap_ceiling": app.cluster.local.ceiling,
         "net": app.cluster.net.self_net_report(),
-        "iroh_metrics": app.cluster.net.iroh_metrics(),
     })
 }
 
@@ -135,7 +133,6 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                     "node_id": p.node_id,
                     "name": p.name,
                     "description": p.description,
-                    "domain": p.domain,
                     "os": p.os,
                     "arch": p.arch,
                     "meta_seq": p.meta_seq,
@@ -172,7 +169,6 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                     "node_id": nid,
                     "name": name,
                     "description": "",
-                    "domain": "",
                     "os": "",
                     "arch": "",
                     "meta_seq": 0,
@@ -215,7 +211,6 @@ async fn status(State(app): State<App>) -> ApiResult<Json<Value>> {
 struct PatchSelf {
     name: Option<String>,
     description: Option<String>,
-    domain: Option<String>,
     eager_seed: Option<bool>,
 }
 
@@ -223,7 +218,7 @@ async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> ApiR
     let eager_seed = body.eager_seed;
     let (local, hlc_drift_ms, gov_summary) = app
         .db
-        .patch_local_node(body.name, body.description, body.domain, eager_seed)
+        .patch_local_node(body.name, body.description, eager_seed)
         .await?;
     if eager_seed.is_some() {
         app.cluster.sync.wake_eager_seed();

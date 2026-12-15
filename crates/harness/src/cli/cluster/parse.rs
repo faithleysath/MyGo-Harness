@@ -113,22 +113,6 @@ fn scan_args(
     Ok(())
 }
 
-fn parse_no_args(
-    iter: &mut ClusterArgs,
-    connect: &mut ConnectArgs,
-    json_out: &mut bool,
-    cmd: &str,
-) -> Result<(), CommandParseError> {
-    scan_args(
-        iter,
-        connect,
-        json_out,
-        PosMode::None,
-        |_, _, _| Ok(false),
-        cmd,
-    )
-}
-
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
     let mut iter = CliArgs::new(args.collect::<Vec<_>>().into_iter());
     let mut connect = ConnectArgs::default();
@@ -176,12 +160,23 @@ fn parse_command(
     json_out: &mut bool,
 ) -> Result<Command, CommandParseError> {
     let command = match cmd_name {
-        "status" => {
-            parse_no_args(iter, connect, json_out, "cluster status")?;
-            Command::Status
+        "status" | "identity" | "init" => {
+            scan_args(
+                iter,
+                connect,
+                json_out,
+                PosMode::None,
+                |_, _, _| Ok(false),
+                &format!("cluster {cmd_name}"),
+            )?;
+            match cmd_name {
+                "status" => Command::Status,
+                "identity" => Command::Identity,
+                _ => Command::Init,
+            }
         }
         "self" => {
-            let (mut name, mut description, mut domain) = (None, None, None);
+            let (mut name, mut description) = (None, None);
             let mut eager_seed = None;
             scan_args(
                 iter,
@@ -194,7 +189,6 @@ fn parse_command(
                         "--desc" | "--description" => {
                             description = Some(it.take_str(inline, flag)?)
                         }
-                        "--domain" => domain = Some(it.take_str(inline, flag)?),
                         "--eager-seed" => {
                             eager_seed = Some(match it.take_str(inline, flag)?.as_str() {
                                 "on" | "true" => true,
@@ -208,80 +202,54 @@ fn parse_command(
                 },
                 "cluster self",
             )?;
-            if name.is_none() && description.is_none() && domain.is_none() && eager_seed.is_none() {
-                return Err(
-                    "cluster self requires --name, --desc, --domain, or --eager-seed".into(),
-                );
+            if name.is_none() && description.is_none() && eager_seed.is_none() {
+                return Err("cluster self requires --name, --desc, or --eager-seed".into());
             }
             Command::SelfMeta {
                 name,
                 description,
-                domain,
                 eager_seed,
             }
         }
-        "identity" => {
-            parse_no_args(iter, connect, json_out, "cluster identity")?;
-            Command::Identity
-        }
-        "init" => {
-            parse_no_args(iter, connect, json_out, "cluster init")?;
-            Command::Init
-        }
-        "resolve" => {
-            let mut owner_key_stdin = false;
+        "resolve" | "join" | "leave" | "revoke" => {
+            let (mut target, mut yes, mut force, mut owner_key_stdin) = (None, false, false, false);
+            let pos = match cmd_name {
+                "join" => PosMode::Arg(&mut target, true),
+                "revoke" => PosMode::Arg(&mut target, false),
+                _ => PosMode::None,
+            };
             scan_args(
                 iter,
                 connect,
                 json_out,
-                PosMode::None,
+                pos,
                 |flag, inline, _| {
-                    if flag == "--owner-key-stdin" && inline.is_none() {
-                        owner_key_stdin = true;
-                        Ok(true)
-                    } else {
-                        Ok(false)
+                    if inline.is_some() {
+                        return Ok(false);
                     }
-                },
-                "cluster resolve",
-            )?;
-            Command::Resolve { owner_key_stdin }
-        }
-        "join" => {
-            let (mut token, mut force) = (None, false);
-            scan_args(
-                iter,
-                connect,
-                json_out,
-                PosMode::Arg(&mut token, true),
-                |flag, inline, _| {
-                    if flag == "--force" && inline.is_none() {
-                        force = true;
-                        return Ok(true);
+                    match (cmd_name, flag) {
+                        ("resolve" | "revoke", "--owner-key-stdin") => owner_key_stdin = true,
+                        ("leave" | "revoke", "--yes" | "-y") => yes = true,
+                        ("join", "--force") => force = true,
+                        _ => return Ok(false),
                     }
-                    Ok(false)
+                    Ok(true)
                 },
-                "cluster join",
+                &format!("cluster {cmd_name}"),
             )?;
-            Command::Join { token, force }
-        }
-        "leave" => {
-            let mut yes = false;
-            scan_args(
-                iter,
-                connect,
-                json_out,
-                PosMode::None,
-                |flag, inline, _| {
-                    if matches!(flag, "-y" | "--yes") && inline.is_none() {
-                        yes = true;
-                        return Ok(true);
-                    }
-                    Ok(false)
+            match cmd_name {
+                "join" => Command::Join {
+                    token: target,
+                    force,
                 },
-                "cluster leave",
-            )?;
-            Command::Leave { yes }
+                "leave" => Command::Leave { yes },
+                "resolve" => Command::Resolve { owner_key_stdin },
+                _ => Command::Revoke {
+                    target: target.ok_or("cluster revoke requires a target <NODE>")?,
+                    yes,
+                    owner_key_stdin,
+                },
+            }
         }
         "sync" => {
             let mut branch_id = None;
@@ -301,9 +269,10 @@ fn parse_command(
             )?;
             Command::Sync { branch_id }
         }
-        "ticket" => {
+        "ticket" | "grant" => {
             let mut target_identity = None;
-            let (mut ticket_ttl_secs, mut owner_key_stdin) = (None, false);
+            let mut owner_key_stdin = false;
+            let mut ticket_ttl_secs = None;
             scan_args(
                 iter,
                 connect,
@@ -311,79 +280,30 @@ fn parse_command(
                 PosMode::Arg(&mut target_identity, true),
                 |flag, inline, it| {
                     match flag {
-                        "--ttl" => {
+                        "--ttl" if cmd_name == "ticket" => {
                             ticket_ttl_secs =
-                                Some(parse_duration_secs(&it.take_str(inline, flag)?, "--ttl")?)
+                                Some(parse_duration_secs(&it.take_str(inline, flag)?, flag)?)
                         }
                         "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
                         _ => return Ok(false),
                     }
                     Ok(true)
                 },
-                "cluster ticket",
+                &format!("cluster {cmd_name}"),
             )?;
-            let target_identity = target_identity.ok_or("cluster ticket requires <IDENTITY>")?;
-            if owner_key_stdin && target_identity == "-" {
+            if owner_key_stdin && target_identity.as_deref().is_none_or(|t| t == "-") {
                 return Err(
                     "pass the identity as an argument when reading the Owner key from stdin".into(),
                 );
             }
-            Command::Ticket {
+            if cmd_name == "ticket" && target_identity.is_none() {
+                return Err("cluster ticket requires <IDENTITY>".into());
+            }
+            Command::Issue {
                 target_identity,
+                owner_key_stdin,
+                offline: cmd_name == "grant",
                 ticket_ttl_secs,
-                owner_key_stdin,
-            }
-        }
-        "grant" => {
-            let (mut target_identity, mut owner_key_stdin) = (None, false);
-            scan_args(
-                iter,
-                connect,
-                json_out,
-                PosMode::Arg(&mut target_identity, true),
-                |flag, inline, _| {
-                    match flag {
-                        "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
-                        _ => return Ok(false),
-                    }
-                    Ok(true)
-                },
-                "cluster grant",
-            )?;
-            if owner_key_stdin && target_identity.as_deref().is_none_or(|t| t == "-") {
-                return Err(
-                    "cannot read both target identity and Owner key from stdin; pass the identity as an argument"
-                        .into(),
-                );
-            }
-            Command::Grant {
-                target_identity,
-                owner_key_stdin,
-            }
-        }
-        "revoke" => {
-            let (mut target, mut yes, mut owner_key_stdin) = (None, false, false);
-            scan_args(
-                iter,
-                connect,
-                json_out,
-                PosMode::Arg(&mut target, false),
-                |flag, inline, _| {
-                    match flag {
-                        "-y" | "--yes" if inline.is_none() => yes = true,
-                        "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
-                        _ => return Ok(false),
-                    }
-                    Ok(true)
-                },
-                "cluster revoke",
-            )?;
-            let target =
-                target.ok_or_else(|| "cluster revoke requires a target <NODE>".to_owned())?;
-            Command::Revoke {
-                target,
-                yes,
-                owner_key_stdin,
             }
         }
         other => {

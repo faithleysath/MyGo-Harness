@@ -419,6 +419,7 @@ async fn start_daemon_components(
                     workers: options.workers,
                     bind_addr: options.cluster_bind,
                     public_addrs: options.cluster_public_addrs,
+                    relay_urls: options.cluster_relay_urls,
                 },
                 cap_ceiling: options.cap_ceiling,
                 stopping: stopping.clone(),

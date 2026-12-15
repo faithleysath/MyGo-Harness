@@ -5,10 +5,6 @@ use iroh::{
     Endpoint, RelayMode,
     endpoint::{BindOpts, IdleTimeout, QuicTransportConfig, RecvStream, SendStream, presets},
 };
-use mygo_netpath::{
-    punch::Nat4DirectTransport,
-    relay::{ClusterPathSelector, PeerRelayTransport},
-};
 use serde::Serialize;
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -233,14 +229,14 @@ impl ClusterNet {
     ) -> iroh::endpoint::Builder {
         let mut builder = if self.config.local_only {
             Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+        } else if !self.config.relay_urls.is_empty() {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::custom(self.config.relay_urls.clone()))
         } else {
             Endpoint::builder(presets::N0)
         }
         .secret_key(self.secret_key.clone())
         .transport_config(transport)
-        .add_custom_transport(PeerRelayTransport::new(self.relay_hub.clone()))
-        .add_custom_transport(Nat4DirectTransport::new(self.punch_hub.clone()))
-        .path_selector(Arc::new(ClusterPathSelector))
         .alpns(vec![
             CLUSTER_ALPN.to_vec(),
             CAP_ALPN.to_vec(),
@@ -326,6 +322,16 @@ impl ClusterNet {
         let mut starting_loops = None;
         let init = self.endpoint.get_or_try_init(|| async {
             let (endpoint, restored) = self.bind_endpoint().await?;
+            // Multicast may be unavailable even when unicast and relay connections work.
+            if let Ok(lookup) = endpoint.address_lookup() {
+                match iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+                    .addr_filter(iroh::address_lookup::AddrFilter::ip_only())
+                    .build(endpoint.id())
+                {
+                    Ok(mdns) => lookup.add(mdns),
+                    Err(_) => tracing::warn!("local mDNS address discovery unavailable"),
+                }
+            }
             if !restored.is_empty() {
                 self.external_addrs.lock().unwrap().persisted = restored;
             }
@@ -350,16 +356,6 @@ impl ClusterNet {
                 .spawn(self.clone().addr_watch_loop(endpoint.clone()));
             self.tasks
                 .spawn(self.clone().net_report_watch_loop(endpoint.clone()));
-            if !self.config.local_only {
-                self.tasks
-                    .spawn(self.clone().portmap_loop(endpoint.clone()));
-                self.tasks
-                    .spawn(self.clone().stun_fallback_loop(endpoint.clone()));
-                self.tasks
-                    .spawn(self.clone().nat1_self_probe_loop(endpoint.clone()));
-                self.tasks
-                    .spawn(self.clone().punch_upgrade_loop(endpoint.clone()));
-            }
         }
         Ok(endpoint)
     }

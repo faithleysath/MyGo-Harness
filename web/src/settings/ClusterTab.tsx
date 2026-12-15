@@ -17,10 +17,7 @@ import { refreshClusterAfterMutation, refreshClusterBadge, useAppSelector } from
 import {
   HelpTip,
   Kv,
-  LabelWithTip,
   formatMs,
-  formatPortMap,
-  natFilterLabelKey,
   natLabelKey,
   shortRelayHost,
   type RunBusyFn,
@@ -43,12 +40,10 @@ function SelfEditForm({
   const original = useRef(self).current;
   const [name, setName] = useState(original.name);
   const [desc, setDesc] = useState(original.description);
-  const [domain, setDomain] = useState(original.domain || "");
   const [eagerSeed, setEagerSeed] = useState(original.eager_seed);
   const patch = {
     ...(name !== original.name && { name }),
     ...(desc !== original.description && { description: desc }),
-    ...(domain.trim() !== (original.domain || "") && { domain: domain.trim() }),
     ...(!PROXIED_NODE_ID && eagerSeed !== original.eager_seed && { eager_seed: eagerSeed }),
   };
   const dirty = Object.keys(patch).length > 0;
@@ -82,17 +77,6 @@ function SelfEditForm({
           />
         </label>
       </div>
-      <label class="field">
-        <LabelWithTip
-          label={t("Domain (optional)")}
-          tip={t("Optional dynamic DNS hostname. Resolves _mygo._udp.<domain> SRV first, then A/AAAA.")}
-        />
-        <input
-          value={domain}
-          placeholder="home.example.com"
-          onInput={(e) => setDomain(e.currentTarget.value)}
-        />
-      </label>
       {!PROXIED_NODE_ID && (
         <label class="row gap-1">
           <input type="checkbox" checked={eagerSeed} disabled={busy}
@@ -174,12 +158,6 @@ function SelfDevicePanel({
             <span class="truncate">{status.self.description}</span>
           </>
         )}
-        {status.self.domain && (
-          <>
-            <span class="meta-div" aria-hidden="true" />
-            <span class="mono">{status.self.domain}</span>
-          </>
-        )}
         {isClustered && (
           <>
             <span class="meta-div" aria-hidden="true" />
@@ -240,38 +218,16 @@ function SelfDevicePanel({
             )}
             {status.self.net && (() => {
               const net = status.self.net;
-              const filterKey = natFilterLabelKey(net.nat_filter);
               const observedIps = [net.global_v4, net.global_v6].filter(Boolean) as string[];
-              const prefRelayLat = net.preferred_relay
-                ? net.relay_latencies.find((r) => r.url === net.preferred_relay)?.rtt_ms
-                : undefined;
+              const prefRelayLat = net.preferred_relay_rtt_ms;
               return (
                 <>
+                  <Kv label="UDPv4 / UDPv6"><span>{net.udp_v4 ? "✓" : "—"} / {net.udp_v6 ? "✓" : "—"}</span></Kv>
                   <Kv label="NATv4 / NATv6">
                     <span>
                       {t(natLabelKey(net.nat_v4))} / {t(natLabelKey(net.nat_v6))}
                     </span>
                   </Kv>
-                  {net.nat_filter && (
-                    <Kv label={t("NAT filter")}>
-                      <span>{filterKey ? t(filterKey) : net.nat_filter}</span>
-                    </Kv>
-                  )}
-                  {net.nat4_profile && (
-                    <Kv label={t("NAT4 profile")}>
-                      <span>{net.nat4_profile}</span>
-                    </Kv>
-                  )}
-                  {net.port_map && (
-                    <Kv label={t("Port mapping")}>
-                      <span>{formatPortMap(net.port_map, t)}</span>
-                    </Kv>
-                  )}
-                  {net.witness_capable != null && (
-                    <Kv label={t("STUN witness")}>
-                      <span>{net.witness_capable ? t("Ready") : t("Unavailable")}</span>
-                    </Kv>
-                  )}
                   {observedIps.length > 0 && (
                     <Kv label={t("Observed IP")}>
                       <span>{observedIps.join(", ")}</span>
@@ -294,11 +250,9 @@ function SelfDevicePanel({
               </Kv>
             )}
           </div>
-          {status.self.iroh_metrics && (
-            <div class="row gap-1" style="justify-content:flex-end">
-              <CopyBtn text={JSON.stringify(status, null, 2)} label={t("Copy JSON")} />
-            </div>
-          )}
+          <div class="row gap-1" style="justify-content:flex-end">
+            <CopyBtn text={JSON.stringify(status, null, 2)} label={t("Copy JSON")} />
+          </div>
         </div>
       </details>
     </section>

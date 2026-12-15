@@ -7,10 +7,7 @@ use crate::{
     store::Db,
 };
 use mygo_trust::identity::PeerInfo;
-use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-};
+use std::{collections::HashMap, net::SocketAddr};
 
 pub struct BootstrapPath {
     pub addr: Option<SocketAddr>,
@@ -32,19 +29,6 @@ impl Db {
         self.call(|s| list_peers(&s.conn)).await
     }
 
-    pub async fn peer_advertises_ip(&self, peer_id: String, target_ip: Ipv4Addr) -> Result<bool> {
-        self.call(move |s| {
-            Ok(identity::get_peer(&s.conn, &peer_id)?.is_some_and(|p| {
-                p.addrs.iter().any(|a| {
-                    a.strip_prefix("ip:")
-                        .and_then(|raw| raw.parse::<SocketAddr>().ok())
-                        .is_some_and(|sa| sa.ip() == IpAddr::V4(target_ip))
-                })
-            }))
-        })
-        .await
-    }
-
     pub async fn bootstrap_candidates(
         &self,
         mut online: HashMap<String, BootstrapPath>,
@@ -52,7 +36,9 @@ impl Db {
         self.call(move |s| {
             let mut out = Vec::new();
             for p in list_peers(&s.conn)? {
-                if let Some(path) = online.remove(&p.node_id) {
+                if let Some(path) = online.remove(&p.node_id)
+                    && gov::is_active(&s.conn, &p.node_id)?
+                {
                     out.push((p, path));
                 }
             }

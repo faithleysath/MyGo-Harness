@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/base", "crates/types", "crates/tools", "crates/events",
-    "crates/netpath", "crates/trust", "crates/model", "crates/host",
+    "crates/trust", "crates/model", "crates/host",
     "crates/sandbox", "crates/state", "crates/mcp", "crates/engine",
     "crates/mesh", "crates/build-tools", "crates/harness",
 ]
@@ -17,7 +17,6 @@ publish = false
 [workspace.dependencies]
 mygo-base = { path = "crates/base", default-features = false }
 mygo-build-tools = { path = "crates/build-tools" }
-mygo-netpath = { path = "crates/netpath" }
 mygo-trust = { path = "crates/trust" }
 mygo-types = { path = "crates/types" }
 mygo-tools = { path = "crates/tools" }
@@ -38,11 +37,10 @@ form_urlencoded = "1.2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", features = ["std"] }
 http = "1.5.0"
-iroh = { version = "1.5.0", default-features = false, features = ["tls-aws-lc-rs", "unstable-custom-transports"] }
+iroh = { version = "1.5.0", default-features = false, features = ["tls-aws-lc-rs"] }
 iroh-base = { version = "1.5.0", default-features = false }
+iroh-mdns-address-lookup = { version = "0.6.1", default-features = false }
 mime = "0.3.18"
-n0-watcher = "1.0"
-noq-udp = { version = "1.5.0", default-features = false }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rquickjs = { version = "0.14.0", features = ["futures", "disable-assertions"] }

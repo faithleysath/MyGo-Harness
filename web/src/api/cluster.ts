@@ -15,7 +15,6 @@ export function clusterStatus(options: RequestOptions = {}) {
 export function patchClusterSelf(body: {
   name?: string;
   description?: string;
-  domain?: string;
   eager_seed?: boolean;
 }) {
   return apiFetch<SelfNodeStatus>("/cluster/self", { method: "PATCH", body });

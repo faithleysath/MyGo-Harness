@@ -1,6 +1,5 @@
 import type { ComponentChildren } from "preact";
 import type { Msg } from "../../i18n.ts";
-import type { PortMapView } from "../../types.ts";
 import type { ToastItem } from "../../ui.tsx";
 
 export type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
@@ -53,40 +52,10 @@ export function natLabelKey(nat?: string): Msg {
   return "NAT unknown";
 }
 
-export function natFilterLabelKey(filter?: string | null): Msg | null {
-  if (filter === "nat1_full_cone") return "NAT1 (Full Cone)";
-  if (filter === "nat2_addr_restricted") return "NAT2 (Address Restricted)";
-  if (filter === "nat3_port_restricted") return "NAT3 (Port Restricted)";
-  return null;
-}
-
 export function pathKindLabelKey(kind?: string | null): Msg | null {
   if (kind === "direct") return "Direct";
-  if (kind === "direct_nat4") return "Direct (NAT4)";
   if (kind === "relay") return "Relay";
-  if (kind === "peer_relay") return "Peer relay";
-  if (kind === "mixed") return "Mixed";
   return null;
-}
-
-export function formatPortMap(pm: PortMapView, t: (key: Msg) => string): string {
-  const proto =
-    pm.protocol === "pcp"
-      ? "PCP"
-      : pm.protocol === "natpmp"
-        ? "NAT-PMP"
-        : pm.protocol === "upnp"
-          ? "UPnP"
-          : pm.protocol.toUpperCase();
-  const parts: string[] = [proto];
-  if (pm.external_v4) {
-    parts.push(pm.v4_is_global ? pm.external_v4 : `${pm.external_v4} (CGNAT)`);
-  }
-  const tags: string[] = [];
-  if (pm.witness_ports_mapped) tags.push(t("witness ports"));
-  if (pm.ipv6_pinhole) tags.push(t("IPv6 pinhole"));
-  if (tags.length > 0) parts.push(`[${tags.join(", ")}]`);
-  return parts.join(" ");
 }
 
 export function formatLossPct(rate: number | null | undefined): string {

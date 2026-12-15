@@ -3,7 +3,6 @@ use crate::{
     crypto::{ED25519, is_valid_node_id},
 };
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
 
 pub const MAX_ADDRS_PER_PEER: usize = 16;
 
@@ -35,8 +34,6 @@ pub struct PeerInfo {
     pub node_id: String,
     pub name: String,
     pub description: String,
-    #[serde(default)]
-    pub domain: String,
     pub os: String,
     pub arch: String,
     pub meta_seq: i64,
@@ -73,63 +70,9 @@ pub fn validate_node_description(description: &str) -> Result<String> {
     Ok(description.to_owned())
 }
 
-pub fn validate_node_domain(raw: &str) -> Result<String> {
-    let trimmed = raw.trim().trim_end_matches('.');
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if trimmed.len() > 253 || !trimmed.is_ascii() || trimmed.contains('\0') {
-        return Err(Error::bad(
-            "node domain must be a valid ASCII hostname up to 253 bytes",
-        ));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.parse::<IpAddr>().is_ok()
-        || lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.contains("://")
-        || lower.contains('/')
-        || lower.contains(':')
-    {
-        return Err(Error::bad(
-            "node domain must be a DNS hostname without scheme, port, or IP literal",
-        ));
-    }
-    let labels: Vec<&str> = lower.split('.').collect();
-    if labels.len() < 2 {
-        return Err(Error::bad("node domain must contain at least two labels"));
-    }
-    for (idx, label) in labels.iter().enumerate() {
-        if label.is_empty() || label.len() > 63 {
-            return Err(Error::bad("invalid DNS label length in node domain"));
-        }
-        let body = if idx < labels.len() - 1 {
-            label.strip_prefix('_').unwrap_or(label)
-        } else {
-            label
-        };
-        if body.is_empty()
-            || body.starts_with('-')
-            || body.ends_with('-')
-            || !body
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err(Error::bad("invalid character in node domain"));
-        }
-    }
-    Ok(lower)
-}
-
 pub fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
     validate_node_name(&peer.name)?;
     validate_node_description(&peer.description)?;
-    if !peer.domain.is_empty() {
-        let normalized = validate_node_domain(&peer.domain)?;
-        if normalized != peer.domain {
-            return Err(Error::bad("peer domain must be normalized lowercase"));
-        }
-    }
     if !is_valid_node_id(&peer.node_id) {
         return Err(Error::bad("invalid peer node_id"));
     }

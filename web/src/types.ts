@@ -199,19 +199,6 @@ export interface BranchDeletedEvent {
   id: string;
 }
 
-export interface RelayLatencyView {
-  url: string;
-  rtt_ms: number;
-}
-
-export interface PortMapView {
-  protocol: "pcp" | "natpmp" | "upnp" | string;
-  external_v4: string | null;
-  v4_is_global: boolean;
-  ipv6_pinhole: boolean;
-  witness_ports_mapped: boolean;
-}
-
 export interface SelfNetReport {
   udp_v4: boolean;
   udp_v6: boolean;
@@ -222,33 +209,8 @@ export interface SelfNetReport {
   global_v4: string | null;
   global_v6: string | null;
   preferred_relay: string | null;
-  relay_latencies: RelayLatencyView[];
+  preferred_relay_rtt_ms: number | null;
   captive_portal: boolean | null;
-  nat4_profile: string | null;
-  nat_filter: "nat1_full_cone" | "nat2_addr_restricted" | "nat3_port_restricted" | string | null;
-  witness_capable: boolean;
-  port_map: PortMapView | null;
-}
-
-export interface IrohMetricsSnapshot {
-  holepunch_attempts: number;
-  num_conns_opened: number;
-  num_conns_closed: number;
-  num_conns_direct: number;
-  send_ipv4: number;
-  send_ipv6: number;
-  send_relay: number;
-  recv_data_ipv4: number;
-  recv_data_ipv6: number;
-  recv_data_relay: number;
-  recv_datagrams: number;
-  recv_gro_datagrams: number;
-  relay_home_change: number;
-  relay_conns_success: number;
-  relay_conns_failed: number;
-  relay_conns_ratelimited: number;
-  actor_link_change: number;
-  actor_tick_portmap_changed: number;
 }
 
 export interface PeerNetSummary {
@@ -260,39 +222,19 @@ export interface PeerNetSummary {
   captive_portal?: boolean | null;
 }
 
-export interface PeerPathView {
-  kind: "direct" | "direct_nat4" | "relay" | "peer_relay" | "custom" | string;
-  addr: string;
-  local_addr: string | null;
-  selected: boolean;
-  rtt_ms: number;
-  cwnd_bytes: number;
-  mtu: number;
-  bandwidth_bps: number | null;
-  sent_packets: number;
-  lost_packets: number;
-  tx_bytes: number;
-  rx_bytes: number;
-}
-
 export interface PeerConnectionInfo {
-  path_type: "direct" | "direct_nat4" | "relay" | "peer_relay" | "mixed" | "none" | string;
+  path_type: "direct" | "relay" | "other" | "unknown";
   selected_addr: string | null;
   selected_local_addr: string | null;
   rtt_ms: number | null;
   bandwidth_bps: number | null;
-  cwnd_bytes: number | null;
   mtu: number | null;
   tx_bytes: number;
   rx_bytes: number;
   sent_packets: number;
   lost_packets: number;
   loss_rate: number;
-  congestion_events: number;
-  spurious_congestion_events: number;
   connected_since: number;
-  nat4_strategy: string | null;
-  paths: PeerPathView[];
 }
 
 export interface PeerWorkload {
@@ -314,7 +256,7 @@ export interface CapPrimitives {
   mygo_api: boolean;
 }
 
-export interface RemoteAccess { run_ai: boolean; relay: boolean; caps: CapPrimitives }
+export interface RemoteAccess { run_ai: boolean; caps: CapPrimitives }
 export interface LocalCapCeiling {
   remote: RemoteAccess;
   allowed_provide: CapPrimitives;
@@ -328,7 +270,6 @@ export interface SelfNodeStatus {
   missing_bytes: number;
   name: string;
   description: string;
-  domain: string;
   os: string;
   arch: string;
   meta_seq: number;
@@ -342,14 +283,12 @@ export interface SelfNodeStatus {
   revoked: boolean;
   cap_ceiling: LocalCapCeiling;
   net: SelfNetReport | null;
-  iroh_metrics: IrohMetricsSnapshot | null;
 }
 
 export interface ClusterPeerView {
   node_id: string;
   name: string;
   description: string;
-  domain: string;
   os: string;
   arch: string;
   meta_seq: number;
@@ -548,28 +487,17 @@ export interface CallRetryRecord {
 
 export interface CallUpstreamInfo {
   request_id?: string | null;
-  processing_ms?: number | null;
-  cf_ray?: string | null;
-  ratelimit?: Record<string, string>;
 }
 
 export interface CallMetrics {
   protocol?: string;
-  http_version?: string;
-  remote_addr?: string;
-  streamed?: boolean;
   request_media_bytes?: number;
   sse_events?: number;
-  output_items?: number;
-  reasoning_chars?: number;
-  answer_chars?: number;
-  tool_args_chars?: number;
   build_ms?: number;
   upload_ms?: number;
   server_wait_ms?: number;
   first_sse_ms?: number;
   prefill_wait_ms?: number;
-  first_answer_ms?: number;
   reasoning_ms?: number;
   answer_ms?: number;
   tool_gen_ms?: number;

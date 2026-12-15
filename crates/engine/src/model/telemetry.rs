@@ -11,14 +11,12 @@ use std::sync::{
 struct PhaseTiming {
     first_ms: Option<i64>,
     last_ms: Option<i64>,
-    chars: u64,
 }
 
 impl PhaseTiming {
-    pub(super) fn observe(&mut self, now_ms: i64, chars: u64) {
+    pub(super) fn observe(&mut self, now_ms: i64) {
         self.first_ms.get_or_insert(now_ms);
         self.last_ms = Some(now_ms);
-        self.chars = self.chars.saturating_add(chars);
     }
 
     fn duration_ms(&self) -> Option<i64> {
@@ -47,7 +45,7 @@ impl StreamTiming {
         }
     }
 
-    pub(super) fn observe(&mut self, field: &'static str, delta: &str) {
+    pub(super) fn observe(&mut self, field: &'static str) {
         let Some(start) = self.send_start else { return };
         let now_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         self.ttft_ms.get_or_insert(now_ms);
@@ -58,27 +56,12 @@ impl StreamTiming {
             self.gap_count = self.gap_count.saturating_add(1);
         }
         self.last_chunk_ms = Some(now_ms);
-        let chars = delta.chars().count() as u64;
         let phase = match field {
             "reasoning" => &mut self.reasoning,
             "arguments" => &mut self.tool,
             _ => &mut self.answer,
         };
-        phase.observe(now_ms, chars);
-    }
-}
-
-pub(super) fn http_version_str(v: reqwest::Version) -> &'static str {
-    if v == reqwest::Version::HTTP_10 {
-        "HTTP/1.0"
-    } else if v == reqwest::Version::HTTP_11 {
-        "HTTP/1.1"
-    } else if v == reqwest::Version::HTTP_2 {
-        "HTTP/2"
-    } else if v == reqwest::Version::HTTP_3 {
-        "HTTP/3"
-    } else {
-        "unknown"
+        phase.observe(now_ms);
     }
 }
 
@@ -88,92 +71,18 @@ fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| mygo_base::truncate_utf8(s, 128))
-}
-
-pub(super) fn header_i64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<i64> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|s| {
+            s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+                && !s.starts_with("sk-")
+        })
+        .map(|s| mygo_base::redact::sanitize_text(s, 128))
 }
 
 pub(super) fn extract_upstream_headers(headers: &reqwest::header::HeaderMap) -> Option<Value> {
-    let mut up = Map::new();
-    if let Some(id) =
-        header_str(headers, "x-request-id").or_else(|| header_str(headers, "request-id"))
-    {
-        up.insert("request_id".into(), Value::String(id));
-    }
-    if let Some(ms) = header_i64(headers, "openai-processing-ms").filter(|v| *v >= 0) {
-        up.insert("processing_ms".into(), json!(ms));
-    }
-    if let Some(ray) = header_str(headers, "cf-ray") {
-        up.insert("cf_ray".into(), Value::String(ray));
-    }
-    let mut rl = Map::new();
-    for (out_key, h1, h2) in [
-        (
-            "limit_requests",
-            "x-ratelimit-limit-requests",
-            "anthropic-ratelimit-requests-limit",
-        ),
-        (
-            "remaining_requests",
-            "x-ratelimit-remaining-requests",
-            "anthropic-ratelimit-requests-remaining",
-        ),
-        (
-            "limit_tokens",
-            "x-ratelimit-limit-tokens",
-            "anthropic-ratelimit-tokens-limit",
-        ),
-        (
-            "remaining_tokens",
-            "x-ratelimit-remaining-tokens",
-            "anthropic-ratelimit-tokens-remaining",
-        ),
-        (
-            "remaining_input_tokens",
-            "",
-            "anthropic-ratelimit-input-tokens-remaining",
-        ),
-        (
-            "remaining_output_tokens",
-            "",
-            "anthropic-ratelimit-output-tokens-remaining",
-        ),
-    ] {
-        let val = (!h1.is_empty())
-            .then(|| header_i64(headers, h1))
-            .flatten()
-            .or_else(|| header_i64(headers, h2));
-        if let Some(n) = val {
-            rl.insert(out_key.into(), json!(n));
-        }
-    }
-    for (out_key, h1, h2) in [
-        (
-            "reset_requests",
-            "x-ratelimit-reset-requests",
-            "anthropic-ratelimit-requests-reset",
-        ),
-        (
-            "reset_tokens",
-            "x-ratelimit-reset-tokens",
-            "anthropic-ratelimit-tokens-reset",
-        ),
-        ("retry_after", "retry-after", "retry-after-ms"),
-    ] {
-        let val = header_str(headers, h1).or_else(|| header_str(headers, h2));
-        if let Some(s) = val {
-            rl.insert(out_key.into(), Value::String(s));
-        }
-    }
-    if !rl.is_empty() {
-        up.insert("ratelimit".into(), Value::Object(rl));
-    }
-    (!up.is_empty()).then_some(Value::Object(up))
+    let id = header_str(headers, "x-request-id").or_else(|| header_str(headers, "request-id"))?;
+    Some(json!({"request_id":id}))
 }
 
 pub(super) struct CallTelemetry {
@@ -182,8 +91,6 @@ pub(super) struct CallTelemetry {
     pub(super) body_stats: Arc<super::replay::RequestBodyStats>,
     pub(super) response_bytes: Arc<AtomicU64>,
     pub(super) ttfb_ms: Option<i64>,
-    pub(super) http_version: Option<&'static str>,
-    pub(super) remote_addr: Option<String>,
     pub(super) upstream: Option<Value>,
     pub(super) first_sse_ms: Option<i64>,
     pub(super) sse_events: u64,
@@ -212,33 +119,17 @@ impl CallTelemetry {
         if media_bytes > 0 {
             m.insert("request_media_bytes".into(), json!(media_bytes));
         }
-        let upload_ms = if self.body_stats.streamed.load(Ordering::Relaxed) {
-            let done = self.body_stats.body_done_ms.load(Ordering::Relaxed);
-            if done != super::replay::RequestBodyStats::UNSET_MS {
-                let raw = i64::try_from(done)
-                    .unwrap_or(i64::MAX)
-                    .saturating_sub(self.build_ms)
-                    .max(0);
-                Some(self.ttfb_ms.map_or(raw, |ttfb| raw.min(ttfb)))
-            } else {
-                None
-            }
-        } else if self.ttfb_ms.is_some() {
-            Some(0)
-        } else {
-            None
-        };
-        if let Some(u) = upload_ms {
+        let done = self.body_stats.body_done_ms.load(Ordering::Relaxed);
+        if done != super::replay::RequestBodyStats::UNSET_MS {
+            let raw = i64::try_from(done)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(self.build_ms)
+                .max(0);
+            let u = self.ttfb_ms.map_or(raw, |ttfb| raw.min(ttfb));
             m.insert("upload_ms".into(), json!(u));
             if let Some(ttfb) = self.ttfb_ms {
                 m.insert("server_wait_ms".into(), json!((ttfb - u).max(0)));
             }
-        }
-        if let Some(v) = self.http_version {
-            m.insert("http_version".into(), json!(v));
-        }
-        if let Some(ref addr) = self.remote_addr {
-            m.insert("remote_addr".into(), json!(addr));
         }
         if let Some(ref up) = self.upstream {
             m.insert("upstream".into(), up.clone());
@@ -256,23 +147,11 @@ impl CallTelemetry {
             if let Some(ms) = t.reasoning.duration_ms() {
                 m.insert("reasoning_ms".into(), json!(ms));
             }
-            if let Some(fa) = t.answer.first_ms {
-                m.insert("first_answer_ms".into(), json!(fa));
-                if let Some(ms) = t.answer.duration_ms() {
-                    m.insert("answer_ms".into(), json!(ms));
-                }
+            if let Some(ms) = t.answer.duration_ms() {
+                m.insert("answer_ms".into(), json!(ms));
             }
             if let Some(ms) = t.tool.duration_ms() {
                 m.insert("tool_gen_ms".into(), json!(ms));
-            }
-            for (k, chars) in [
-                ("reasoning_chars", t.reasoning.chars),
-                ("answer_chars", t.answer.chars),
-                ("tool_args_chars", t.tool.chars),
-            ] {
-                if chars > 0 {
-                    m.insert(k.into(), json!(chars));
-                }
             }
             if t.gap_count > 0 {
                 m.insert("max_chunk_gap_ms".into(), json!(t.max_chunk_gap_ms));

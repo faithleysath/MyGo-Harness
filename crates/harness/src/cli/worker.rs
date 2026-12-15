@@ -68,7 +68,7 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String>
             "--allow" => {
                 let access = RemoteAccess::parse(&args.take_str(inline, &flag)?)
                     .map_err(|e| e.to_string())?;
-                if access.run_ai || access.relay || access.caps.mygo_api {
+                if access.run_ai || access.caps.mygo_api {
                     return Err("Worker only supports fs,proc,http,mcp".into());
                 }
                 options.caps = access.caps;

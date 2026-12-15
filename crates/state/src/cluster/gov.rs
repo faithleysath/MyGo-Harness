@@ -1,8 +1,7 @@
 mod tokens;
 pub use tokens::{
-    BootstrapPeer, MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER,
-    MAX_TICKET_BOOTSTRAP_PEERS, TicketWire, decode_identity_export, decode_offline_grant,
-    decode_ticket, encode_identity_export, encode_ticket,
+    MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER, TicketWire, decode_identity_export,
+    decode_offline_grant, decode_ticket, encode_identity_export, encode_ticket,
 };
 mod admission;
 use crate::{
@@ -21,8 +20,8 @@ use mygo_trust::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub const TICKET_PREFIX: &str = "mygo-ticket-v3:";
-pub const GRANT_PREFIX: &str = "mygo-grant-v3:";
+pub const TICKET_PREFIX: &str = "mygo-ticket-v4:";
+pub const GRANT_PREFIX: &str = "mygo-grant-v4:";
 const IDENTITY_PREFIX: &str = "mygo-identity-v2:";
 const MAX_WIRE_STR_BYTES: usize = 512 * 1024;
 

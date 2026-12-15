@@ -8,7 +8,7 @@ use mygo_state::{
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -17,7 +17,6 @@ pub(crate) struct RequestBodyStats {
     pub request_bytes: AtomicU64,
     pub request_media_bytes: AtomicU64,
     pub body_done_ms: AtomicU64,
-    pub streamed: AtomicBool,
 }
 impl RequestBodyStats {
     pub const UNSET_MS: u64 = u64::MAX;
@@ -26,7 +25,6 @@ impl RequestBodyStats {
             request_bytes: AtomicU64::new(0),
             request_media_bytes: AtomicU64::new(0),
             body_done_ms: AtomicU64::new(Self::UNSET_MS),
-            streamed: AtomicBool::new(true),
         })
     }
 }

@@ -18,7 +18,6 @@ enum Command {
     SelfMeta {
         name: Option<String>,
         description: Option<String>,
-        domain: Option<String>,
         eager_seed: Option<bool>,
     },
     Identity,
@@ -36,14 +35,11 @@ enum Command {
     Sync {
         branch_id: Option<String>,
     },
-    Ticket {
-        target_identity: String,
-        ticket_ttl_secs: Option<i64>,
-        owner_key_stdin: bool,
-    },
-    Grant {
+    Issue {
         target_identity: Option<String>,
         owner_key_stdin: bool,
+        offline: bool,
+        ticket_ttl_secs: Option<i64>,
     },
     Revoke {
         target: String,

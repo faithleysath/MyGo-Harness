@@ -105,13 +105,17 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
     let client = ApiClient::new(ep, Some(Duration::from_secs(60)))?;
     let json_out = opts.json;
     let se = Style::stderr();
+    let output = |v: &Value| {
+        if json_out {
+            print_json(v);
+        }
+        json_out
+    };
 
     match opts.command {
         Command::Status => {
             let val = client.get_value("/cluster").await?;
-            if json_out {
-                print_json(&val);
-            } else {
+            if !output(&val) {
                 print_status(&val);
             }
             Ok(())
@@ -119,18 +123,13 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
         Command::SelfMeta {
             name,
             description,
-            domain,
             eager_seed,
         } => {
             let mut body = serde_json::Map::new();
             if let Some(enabled) = eager_seed {
                 body.insert("eager_seed".into(), json!(enabled));
             }
-            for (k, v) in [
-                ("name", name),
-                ("description", description),
-                ("domain", domain),
-            ] {
+            for (k, v) in [("name", name), ("description", description)] {
                 if let Some(v) = v {
                     body.insert(k.into(), json!(v));
                 }
@@ -142,27 +141,19 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 Some(&Value::Object(body)),
             )
             .await?;
-            if json_out {
-                print_json(&resp);
+            if output(&resp) {
                 return Ok(());
             }
-            let domain = v_str(&resp, "domain");
             println!(
-                "Updated this node: name={}{}, eager_seed={}",
+                "Updated this node: name={}, eager_seed={}",
                 v_str(&resp, "name"),
-                if domain.is_empty() {
-                    String::new()
-                } else {
-                    format!(", domain={domain}")
-                },
                 v_bool(&resp, "eager_seed")
             );
             Ok(())
         }
         Command::Identity => {
             let val = client.get_value("/cluster/identity").await?;
-            if json_out {
-                print_json(&val);
+            if output(&val) {
                 return Ok(());
             }
             let id_str = val["identity"]
@@ -173,16 +164,17 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
         }
         Command::Init => {
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/init", None).await?;
-            if json_out {
-                print_json(&resp);
+            if output(&resp) {
                 return Ok(());
             }
-            let so = Style::stdout();
-            println!("Cluster created.");
-            println!("  Cluster ID:   {}", v_str(&resp, "cluster_id"));
-            println!(
+
+            eprintln!(
+                "Cluster created. Cluster ID: {}",
+                v_str(&resp, "cluster_id")
+            );
+            eprintln!(
                 "{}",
-                so.heading("Save the Owner key offline. It is shown only once.")
+                se.heading("Save the Owner key offline. It is shown only once.")
             );
             println!("{}", v_str(&resp, "owner_key"));
             Ok(())
@@ -192,8 +184,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             let body = json!({"token":tok,"force":force});
             let resp =
                 send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
-            if json_out {
-                print_json(&resp);
+            if output(&resp) {
                 return Ok(());
             }
             let peer_name = resp["peer"]["name"]
@@ -222,8 +213,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             )?;
             let resp =
                 send_required(&client, reqwest::Method::POST, "/cluster/leave", None).await?;
-            if json_out {
-                print_json(&resp);
+            if output(&resp) {
                 return Ok(());
             }
             println!("Left cluster and returned to standalone mode.");
@@ -233,8 +223,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             let body = branch_id.map_or_else(|| json!({}), |bid| json!({ "branch_id": bid }));
             let resp =
                 send_required(&client, reqwest::Method::POST, "/cluster/sync", Some(&body)).await?;
-            if json_out {
-                print_json(&resp);
+            if output(&resp) {
                 return Ok(());
             }
             println!(
@@ -245,76 +234,44 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             );
             Ok(())
         }
-        Command::Ticket {
+        Command::Issue {
             target_identity,
+            owner_key_stdin,
+            offline,
             ticket_ttl_secs,
-            owner_key_stdin,
         } => {
-            let target = obtain_public_token(Some(target_identity), "")?;
-            let pass = obtain_owner_key(owner_key_stdin)?;
-            let body = json!({
-                "owner_key": &*pass,
-                "target_identity": target,
-                "ticket_ttl_secs": ticket_ttl_secs,
-            });
-            drop(pass);
-            let resp = send_required(
-                &client,
-                reqwest::Method::POST,
-                "/cluster/tickets",
-                Some(&body),
-            )
-            .await?;
-            if json_out {
-                print_json(&resp);
-                return Ok(());
-            }
-            let ticket = resp["ticket"]
-                .as_str()
-                .ok_or_else(|| "missing ticket in response".to_owned())?;
-            let ttl_min = (ticket_ttl_secs.unwrap_or(600) / 60).max(1);
-            eprintln!("{}", se.dim(&format!(
-                "Single-use ticket issued (valid for {ttl_min}m). Paste with 'mygo cluster join':"
-            )));
-            println!("{ticket}");
-            Ok(())
-        }
-        Command::Grant {
-            target_identity,
-            owner_key_stdin,
-        } => {
-            let target_id = obtain_public_token(
+            let (key, path) = if offline {
+                ("grant", "/cluster/grants")
+            } else {
+                ("ticket", "/cluster/tickets")
+            };
+            let target = obtain_public_token(
                 target_identity,
                 "Paste target device identity (mygo-identity-v2:...): ",
             )?;
             let pass = obtain_owner_key(owner_key_stdin)?;
-            let body = json!({
-                "owner_key": &*pass,
-                "target_identity": target_id,
-            });
+            let mut body = json!({"owner_key":&*pass,"target_identity":target});
             drop(pass);
-            let resp = send_required(
-                &client,
-                reqwest::Method::POST,
-                "/cluster/grants",
-                Some(&body),
-            )
-            .await?;
-            if json_out {
-                print_json(&resp);
+            if let Some(ttl) = ticket_ttl_secs {
+                body["ticket_ttl_secs"] = json!(ttl);
+            }
+            let resp = send_required(&client, reqwest::Method::POST, path, Some(&body)).await?;
+            if output(&resp) {
                 return Ok(());
             }
-            let grant = resp["grant"]
+            let token = resp[key]
                 .as_str()
-                .ok_or_else(|| "missing grant in response".to_owned())?;
+                .ok_or_else(|| format!("missing {key} in response"))?;
+            let hint = if !offline {
+                "Single-use ticket issued. It may include LAN addresses."
+            } else {
+                "Offline grant issued."
+            };
             eprintln!(
                 "{}",
-                se.dim(&format!(
-                    "Offline grant issued for {}. Paste with 'mygo cluster join':",
-                    short_id(v_str(&resp, "target_node_id"))
-                ))
+                se.dim(&format!("{hint} Paste with 'mygo cluster join':"))
             );
-            println!("{grant}");
+            println!("{token}");
             Ok(())
         }
         Command::Resolve { owner_key_stdin } => {

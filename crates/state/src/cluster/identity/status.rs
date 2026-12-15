@@ -74,14 +74,11 @@ impl Db {
         &self,
         name: Option<String>,
         description: Option<String>,
-        domain: Option<String>,
         eager_seed: Option<bool>,
     ) -> Result<(LocalNode, i64, SelfGovernanceSummary)> {
-        let public_meta = name.is_some() || description.is_some() || domain.is_some();
+        let public_meta = name.is_some() || description.is_some();
         if !public_meta && eager_seed.is_none() {
-            return Err(Error::bad(
-                "expected name, description, domain, or eager_seed",
-            ));
+            return Err(Error::bad("expected name, description, or eager_seed"));
         }
         if eager_seed.is_some() {
             crate::delegation::current()?.require_local_admin()?;
@@ -92,7 +89,7 @@ impl Db {
                     tx.execute("UPDATE local_node SET eager_seed=?1 WHERE id=1", [enabled])?;
                 }
                 if public_meta {
-                    update_self_meta(tx, name, description, domain)
+                    update_self_meta(tx, name, description)
                 } else {
                     load_local_node(tx)
                 }

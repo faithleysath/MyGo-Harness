@@ -8,7 +8,7 @@ use mygo_model::{
 use mygo_types::id::{BranchId, MessageId, RunId};
 use retry::{HEADER_WAIT, UPLOAD_IDLE, read_error_detail, send_error};
 mod telemetry;
-use telemetry::{CallTelemetry, StreamTiming, extract_upstream_headers, http_version_str};
+use telemetry::{CallTelemetry, StreamTiming, extract_upstream_headers};
 mod output;
 use mygo_state::store::RunInput as Input;
 use output::Turn;
@@ -123,7 +123,7 @@ impl DeltaSink for DeltaBatcher<'_> {
         if delta.is_empty() {
             return;
         }
-        self.timing.observe(field, delta);
+        self.timing.observe(field);
         if self.key.is_some_and(|k| k != (output_index, field)) {
             self.flush();
         }
@@ -175,8 +175,6 @@ impl Engine {
             body_stats,
             response_bytes: Arc::new(AtomicU64::new(0)),
             ttfb_ms: None,
-            http_version: None,
-            remote_addr: None,
             upstream: None,
             first_sse_ms: None,
             sse_events: 0,
@@ -259,8 +257,6 @@ impl Engine {
         };
         telemetry.ttfb_ms =
             Some(i64::try_from(send_start.elapsed().as_millis()).unwrap_or(i64::MAX));
-        telemetry.http_version = Some(http_version_str(res.version()));
-        telemetry.remote_addr = res.remote_addr().map(|a| a.to_string());
         telemetry.upstream = extract_upstream_headers(res.headers());
         let status = res.status();
         out.report.http_status = Some(status.as_u16());

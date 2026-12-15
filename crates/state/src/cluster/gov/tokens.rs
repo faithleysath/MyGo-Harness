@@ -8,38 +8,19 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use mygo_trust::{
     crypto::{TaggedPubKey, derive_cluster_id, is_valid_node_id, is_valid_ticket_id},
     gov::Membership,
-    identity::{NodeIdentityExport, PeerInfo, validate_node_domain},
+    identity::{NodeIdentityExport, PeerInfo},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
-pub const MAX_TICKET_BOOTSTRAP_PEERS: usize = 3;
 pub const MAX_GRANT_BOOTSTRAP_PEERS: usize = 6;
 pub const MAX_TICKET_ADDRS_PER_PEER: usize = 4;
-
-/// Compact reachable cluster anchor embedded inside an invite ticket (~55-75 bytes raw).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BootstrapPeer {
-    pub iroh_id: [u8; 32],
-    pub domain: String,
-    pub addrs: Vec<String>,
-}
-
-impl BootstrapPeer {
-    pub fn endpoint_id(&self) -> Result<EndpointId> {
-        EndpointId::from_bytes(&self.iroh_id)
-            .map_err(|_| Error::bad("invalid bootstrap iroh_endpoint_id in ticket"))
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 pub struct TicketWire {
     pub owner_pubkey: TaggedPubKey,
     pub issuer_node_id: String,
     pub issuer_name: String,
-    pub issuer_domain: String,
     pub issuer_addrs: Vec<String>,
-    pub bootstrap_peers: Vec<BootstrapPeer>,
     pub ticket_id: String,
     pub ticket_secret: [u8; 32],
     pub ticket_expires_at: i64,
@@ -103,24 +84,9 @@ pub fn decode_ticket(s: &str) -> Result<TicketWire> {
     if !is_valid_node_id(&t.issuer_node_id) || !is_valid_ticket_id(&t.ticket_id) {
         return Err(Error::bad("invalid ticket issuer or ticket_id"));
     }
-    let issuer_ep = t.issuer_endpoint_id()?;
-    t.issuer_domain = validate_node_domain(&t.issuer_domain)?;
+    t.issuer_endpoint_id()?;
     t.issuer_addrs = sanitize_addrs(&t.issuer_addrs);
     t.issuer_addrs.truncate(MAX_TICKET_ADDRS_PER_PEER);
-    if t.bootstrap_peers.len() > MAX_TICKET_BOOTSTRAP_PEERS {
-        return Err(Error::bad("too many bootstrap peers in ticket"));
-    }
-    let mut seen_ep = HashSet::new();
-    seen_ep.insert(issuer_ep);
-    for bp in &mut t.bootstrap_peers {
-        let ep = bp.endpoint_id()?;
-        if !seen_ep.insert(ep) {
-            return Err(Error::bad("duplicate bootstrap peer in ticket"));
-        }
-        bp.domain = validate_node_domain(&bp.domain)?;
-        bp.addrs = sanitize_addrs(&bp.addrs);
-        bp.addrs.truncate(MAX_TICKET_ADDRS_PER_PEER);
-    }
     Ok(t)
 }
 

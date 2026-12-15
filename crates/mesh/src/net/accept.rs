@@ -35,7 +35,7 @@ impl ClusterNet {
                 self.authenticate_inbound(&conn, &cluster_id, &owner, mgen),
             ) => r,
         };
-        let (remote_peer, observed) = match res {
+        let remote_peer = match res {
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
                 close_auth_failure(&conn, &e);
@@ -46,7 +46,6 @@ impl ClusterNet {
                 return;
             }
         };
-        self.record_observed_addr(observed.as_deref()).await;
         if let Some(kind) = aux {
             if remote_peer.node_id == self.local.node_id {
                 conn.close(1u32.into(), b"self connection");

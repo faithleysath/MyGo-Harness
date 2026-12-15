@@ -1,4 +1,3 @@
-use super::report::conn_global_remote_addr;
 use super::{CLUSTER_WIRE_VERSION, ClusterNet, HANDSHAKE_MAX_BYTES, INCOMPATIBLE_WIRE};
 use crate::{Error, Result};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -17,25 +16,18 @@ use serde::{Deserialize, Serialize};
 pub(super) enum AuthMsg {
     Hello {
         peer: PeerInfo,
-        observed_addr: Option<String>,
         membership: Membership,
-    },
-    JoinProxyInit {
-        cluster_id: String,
-        target_node_id: String,
     },
     JoinInit {
         cluster_id: String,
         ticket_id: String,
         nonce: [u8; 32],
         peer: PeerInfo,
-        observed_addr: Option<String>,
     },
     JoinChallenge {
         nonce: [u8; 32],
         ticket_mac: [u8; 32],
         peer: PeerInfo,
-        observed_addr: Option<String>,
     },
     JoinProve {
         ticket_mac: [u8; 32],
@@ -103,26 +95,6 @@ pub(super) async fn read_auth_limit(recv: &mut RecvStream, max_bytes: usize) -> 
     Ok(msg)
 }
 
-pub(super) async fn read_raw_auth_frame(
-    recv: &mut RecvStream,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf)
-        .await
-        .map_err(|e| Error::internal(format!("auth proxy read failed: {e}")))?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len < 3 || len > max_bytes {
-        return Err(Error::bad("auth frame exceeds limit"));
-    }
-    let mut frame = vec![0u8; 4 + len];
-    frame[..4].copy_from_slice(&len_buf);
-    recv.read_exact(&mut frame[4..])
-        .await
-        .map_err(|e| Error::internal(format!("auth proxy body read failed: {e}")))?;
-    Ok(frame)
-}
-
 pub(super) fn close_auth_failure(conn: &Connection, err: &Error) {
     let reason = if err.1 == INCOMPATIBLE_WIRE {
         tracing::warn!(peer = %conn.remote_id(), alpn = %String::from_utf8_lossy(conn.alpn()), "{INCOMPATIBLE_WIRE}");
@@ -166,7 +138,6 @@ impl ClusterNet {
                 access: self.local.ceiling.remote.clone(),
                 ..self_peer_info(&local, &self.endpoint_addr())
             },
-            observed_addr: conn_global_remote_addr(conn).map(|a| a.to_string()),
             membership,
         })
     }
@@ -178,13 +149,8 @@ impl ClusterNet {
         cluster_id: &str,
         owner: TaggedPubKey,
         generation: i64,
-    ) -> Result<(PeerInfo, Option<String>)> {
-        let AuthMsg::Hello {
-            peer,
-            observed_addr,
-            membership,
-        } = read_auth(recv).await?
-        else {
+    ) -> Result<PeerInfo> {
+        let AuthMsg::Hello { peer, membership } = read_auth(recv).await? else {
             return Err(Error::bad("expected membership hello"));
         };
         if peer.node_id != conn.remote_id().to_string() || peer.node_id == self.local.node_id {
@@ -203,7 +169,7 @@ impl ClusterNet {
         self.db
             .check_control_peer(generation, peer.node_id.clone())
             .await?;
-        Ok((peer, observed_addr))
+        Ok(peer)
     }
     pub(super) async fn authenticate_outbound(
         &self,
@@ -212,7 +178,7 @@ impl ClusterNet {
         owner: &TaggedPubKey,
         expected: &str,
         generation: i64,
-    ) -> Result<(PeerInfo, Option<String>)> {
+    ) -> Result<PeerInfo> {
         if expected != conn.remote_id().to_string() {
             return Err(Error::bad("unexpected endpoint"));
         }
@@ -231,7 +197,7 @@ impl ClusterNet {
         cluster_id: &str,
         owner: &TaggedPubKey,
         generation: i64,
-    ) -> Result<(PeerInfo, Option<String>)> {
+    ) -> Result<PeerInfo> {
         let (mut send, mut recv) = conn
             .accept_bi()
             .await

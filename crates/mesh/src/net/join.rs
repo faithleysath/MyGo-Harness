@@ -1,12 +1,8 @@
 use super::auth::{
-    AuthMsg, close_auth_failure, encode_auth, read_auth, read_auth_limit, read_raw_auth_frame,
-    write_auth,
+    AuthMsg, close_auth_failure, encode_auth, read_auth, read_auth_limit, write_auth,
 };
 use super::report::{conn_direct_remote_addr, conn_global_remote_addr, conn_selected_rtt_ms};
-use super::{
-    ADMISSION_MAX_BYTES, ClusterNet, DIAL_TIMEOUT, HANDSHAKE_MAX_BYTES, HANDSHAKE_TIMEOUT,
-    JOIN_ALPN, control,
-};
+use super::{ADMISSION_MAX_BYTES, ClusterNet, DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, JOIN_ALPN};
 use crate::{Error, Result};
 use iroh::{
     EndpointId,
@@ -15,23 +11,16 @@ use iroh::{
 use mygo_base::net_addr::is_global_ip;
 use mygo_state::cluster::net::BootstrapPath;
 use mygo_state::{
-    cluster::gov::{
-        self, BootstrapPeer, MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER,
-        MAX_TICKET_BOOTSTRAP_PEERS, TicketWire,
+    cluster::gov::{self, MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER, TicketWire},
+    cluster::identity::{
+        LocalNode, OccupiedNames, has_direct_ip, sanitize_addrs, self_peer_info, usable_direct_addr,
     },
-    cluster::identity::{LocalNode, OccupiedNames, self_peer_info},
 };
-use mygo_trust::crypto::{generate_random_32, is_valid_node_id, ticket_mac, verify_ticket_mac};
+use mygo_trust::crypto::{generate_random_32, ticket_mac, verify_ticket_mac};
 use mygo_trust::gov::Membership;
 use mygo_trust::identity::PeerInfo;
-use std::{
-    collections::{HashMap, HashSet},
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
-// Authenticate the single-use invitation even through a one-hop proxy.
 // The target signs this domain-separated challenge, including both endpoints and fresh nonces.
 fn pairing_challenge(
     cluster: &str,
@@ -65,78 +54,51 @@ fn encode_admission(
 }
 
 impl ClusterNet {
-    fn compact_addrs_for_ticket(
-        addrs: &[String],
-        live_direct: Option<SocketAddr>,
-        allow_relay_url: bool,
-        allow_local_ips: bool,
-    ) -> Vec<String> {
-        let mut global_v4 = Vec::new();
-        let mut global_v6 = Vec::new();
-        let mut local_ips = Vec::new();
-        let mut relay_url: Option<String> = None;
-
-        let mut push_sa = |sa: SocketAddr| {
-            let s = format!("ip:{sa}");
-            if is_global_ip(sa.ip()) {
-                if sa.is_ipv4() {
-                    if !global_v4.contains(&s) {
-                        global_v4.push(s);
-                    }
-                } else if !global_v6.contains(&s) {
-                    global_v6.push(s);
-                }
-            } else if allow_local_ips && !local_ips.contains(&s) {
-                local_ips.push(s);
-            }
-        };
-
-        if let Some(sa) = live_direct {
-            push_sa(sa);
+    pub(crate) async fn ticket_addrs(self: &Arc<Self>) -> Result<Vec<String>> {
+        let endpoint = self.ensure_endpoint().await?;
+        if !self.config.local_only && endpoint.addr().relay_urls().next().is_none() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
         }
-        for raw in addrs {
-            if let Some(rest) = raw.strip_prefix("ip:")
-                && let Ok(sa) = rest.parse::<SocketAddr>()
-            {
-                push_sa(sa);
-            } else if allow_relay_url && relay_url.is_none() && raw.starts_with("relay:") {
-                relay_url = Some(raw.clone());
-            }
-        }
-
+        let addr = endpoint.addr();
+        let ips: Vec<_> = self
+            .config
+            .public_addrs
+            .iter()
+            .chain(addr.ip_addrs())
+            .copied()
+            .filter(|sa| usable_direct_addr(*sa))
+            .collect();
         let mut out = Vec::with_capacity(MAX_TICKET_ADDRS_PER_PEER);
-        for s in global_v4.into_iter().take(2) {
-            out.push(s);
-        }
-        if let Some(v6) = global_v6.into_iter().next()
-            && out.len() < MAX_TICKET_ADDRS_PER_PEER
+        if !self.config.local_only
+            && let Some(url) = addr.relay_urls().next()
         {
-            out.push(v6);
+            out.push(format!("relay:{url}"));
         }
-        if out.is_empty() && allow_local_ips {
-            for s in local_ips.into_iter().take(2) {
-                if out.len() < MAX_TICKET_ADDRS_PER_PEER {
-                    out.push(s);
-                }
+        let preferred = [
+            ips.iter().find(|sa| is_global_ip(sa.ip())),
+            ips.iter().find(|sa| !is_global_ip(sa.ip())),
+            ips.iter().find(|sa| sa.is_ipv6()),
+            ips.iter().find(|sa| sa.is_ipv4()),
+        ];
+        for sa in preferred.into_iter().flatten().chain(&ips) {
+            let entry = format!("ip:{sa}");
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+            if out.len() == MAX_TICKET_ADDRS_PER_PEER {
+                break;
             }
         }
-        if let Some(r) = relay_url
-            && out.len() < MAX_TICKET_ADDRS_PER_PEER
-        {
-            out.push(r);
+        if self.config.local_only && out.is_empty() {
+            return Err(Error::bad("no usable direct IP for local-only ticket"));
         }
-        out
+        Ok(out)
     }
-
-    /// Collect live reachable cluster anchors (prioritizing active witness-capable / allow_relay
-    /// / DDNS / public-IP peers) for embedding into tickets, offline grants, and JoinAdmission.
     pub(crate) async fn collect_bootstrap_peer_infos(&self, limit: usize) -> Vec<PeerInfo> {
         if limit == 0 {
             return Vec::new();
         }
         let current_gen = self.membership_gen();
-        let known_witnesses: HashSet<String> =
-            self.known_public_witness_peers.lock().unwrap().clone();
         let local_only = self.config.local_only;
         let online_snapshot: HashMap<String, BootstrapPath> = {
             let peers = self.peers.lock().unwrap();
@@ -168,60 +130,22 @@ impl ClusterNet {
         let Ok(rows) = self.db.bootstrap_candidates(online_snapshot).await else {
             return Vec::new();
         };
-        let mut ranked: Vec<(u8, f64, PeerInfo)> = Vec::new();
-        for (mut p, path) in rows {
-            let allow_relay = self.peer_access(&p.node_id).relay;
-            let compact = Self::compact_addrs_for_ticket(&p.addrs, path.addr, false, local_only);
-            let has_direct_reach = !p.domain.is_empty() || !compact.is_empty();
-            if !has_direct_reach {
-                continue;
-            }
-            let mut merged = compact;
-            for a in &p.addrs {
-                if !merged.contains(a) && merged.len() < 8 {
-                    merged.push(a.clone());
+        let mut rows = rows;
+        rows.sort_by(|a, b| a.1.rtt_ms.total_cmp(&b.1.rtt_ms));
+        rows.into_iter()
+            .filter_map(|(mut peer, path)| {
+                if let Some(sa) = path.addr
+                    && usable_direct_addr(sa)
+                {
+                    peer.addrs.insert(0, format!("ip:{sa}"));
                 }
-            }
-            p.addrs = merged;
-            let is_witness = known_witnesses.contains(&p.node_id);
-            let tier = match (is_witness, allow_relay) {
-                (true, true) => 0,
-                (false, true) => 1,
-                (true, false) => 2,
-                (false, false) => 3,
-            };
-            ranked.push((tier, path.rtt_ms, p));
-        }
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        ranked.into_iter().take(limit).map(|(_, _, p)| p).collect()
-    }
-
-    pub(crate) async fn collect_ticket_bootstrap(
-        &self,
-        raw_issuer_addrs: &[String],
-    ) -> (Vec<String>, Vec<BootstrapPeer>) {
-        let local_only = self.config.local_only;
-        let compact_issuer =
-            Self::compact_addrs_for_ticket(raw_issuer_addrs, None, !local_only, local_only);
-        let peer_infos = self
-            .collect_bootstrap_peer_infos(MAX_TICKET_BOOTSTRAP_PEERS)
-            .await;
-        let mut out = Vec::with_capacity(peer_infos.len());
-        for p in peer_infos {
-            let Ok(ep) = p.node_id.parse::<EndpointId>() else {
-                continue;
-            };
-            let addrs = Self::compact_addrs_for_ticket(&p.addrs, None, false, local_only);
-            if p.domain.is_empty() && addrs.is_empty() {
-                continue;
-            }
-            out.push(BootstrapPeer {
-                iroh_id: *ep.as_bytes(),
-                domain: p.domain,
-                addrs,
-            });
-        }
-        (compact_issuer, out)
+                peer.addrs = sanitize_addrs(&peer.addrs);
+                (has_direct_ip(&peer.addrs)
+                    || (!local_only && peer.addrs.iter().any(|a| a.starts_with("relay:"))))
+                .then_some(peer)
+            })
+            .take(limit.min(MAX_GRANT_BOOTSTRAP_PEERS))
+            .collect()
     }
 
     pub(crate) async fn request_ticket_admission(
@@ -231,186 +155,36 @@ impl ClusterNet {
         let cluster_id = ticket.cluster_id()?;
         let issuer_ep = ticket.issuer_endpoint_id()?;
         let issuer_ep_str = issuer_ep.to_string();
-        let issuer_stub = PeerInfo {
-            access: Default::default(),
-            node_id: ticket.issuer_node_id.clone(),
-            name: ticket.issuer_name.clone(),
-            description: String::new(),
-            domain: ticket.issuer_domain.clone(),
-            os: String::new(),
-            arch: String::new(),
-            meta_seq: 0,
-            addrs: ticket.issuer_addrs.clone(),
-            addrs_ts: 0,
-            last_seen_at: 0,
-        };
         let endpoint = self.ensure_endpoint().await?;
         let local = self.db.local_node().await?;
         let self_info = self_peer_info(&local, &self.endpoint_addr());
 
-        // 1. Try dialing the ticket issuer directly first (shorter timeout when bootstrap relays exist).
-        let direct_timeout = if ticket.bootstrap_peers.is_empty() {
-            DIAL_TIMEOUT
-        } else {
-            Duration::from_secs(4)
-        };
-        let mut last_err: Option<Error> = None;
-        if let Ok(addr) = self.build_dial_addr(&issuer_stub, false).await {
-            match tokio::time::timeout(direct_timeout, endpoint.connect(addr, JOIN_ALPN)).await {
-                Ok(Ok(conn)) => {
-                    let remote_ep = conn.remote_id().to_string();
-                    if remote_ep != issuer_ep_str {
-                        conn.close(1u32.into(), b"endpoint id mismatch");
-                        last_err = Some(Error::bad("issuer transport identity mismatch"));
-                    } else {
-                        let observed_remote = conn_global_remote_addr(&conn).map(|a| a.to_string());
-                        match conn.open_bi().await {
-                            Ok((mut send, mut recv)) => {
-                                return self
-                                    .run_join_client_handshake(
-                                        &mut send,
-                                        &mut recv,
-                                        &conn,
-                                        ticket,
-                                        &cluster_id,
-                                        &issuer_ep_str,
-                                        &local,
-                                        &self_info,
-                                        observed_remote,
-                                    )
-                                    .await;
-                            }
-                            Err(e) => {
-                                conn.close(1u32.into(), b"stream open failed");
-                                last_err = Some(Error::new(
-                                    http::StatusCode::SERVICE_UNAVAILABLE,
-                                    format!("join stream open failed: {e}"),
-                                ));
-                            }
-                        }
-                    }
-                }
-                Ok(Err(e)) => {
-                    self.dns.invalidate(&issuer_stub.domain);
-                    last_err = Some(Error::new(
-                        http::StatusCode::SERVICE_UNAVAILABLE,
-                        format!("ticket issuer unreachable: {e}"),
-                    ));
-                }
-                Err(_) => {
-                    self.dns.invalidate(&issuer_stub.domain);
-                    last_err = Some(Error::new(
-                        http::StatusCode::SERVICE_UNAVAILABLE,
-                        "timed out reaching ticket issuer".into(),
-                    ));
-                }
-            }
-        }
-
-        // 2. Fallback: 1-hop zero-iroh proxied join via live bootstrap anchors embedded in the ticket.
-        for bp in &ticket.bootstrap_peers {
-            let Ok(bp_ep) = bp.endpoint_id() else {
-                continue;
-            };
-            let bp_stub = PeerInfo {
-                access: Default::default(),
-                node_id: bp_ep.to_string(),
-                name: String::new(),
-                description: String::new(),
-                domain: bp.domain.clone(),
-                os: String::new(),
-                arch: String::new(),
-                meta_seq: 0,
-                addrs: bp.addrs.clone(),
-                addrs_ts: 0,
-                last_seen_at: 0,
-            };
-            let Ok(addr) = self.build_dial_addr(&bp_stub, false).await else {
-                continue;
-            };
-            let conn = match tokio::time::timeout(
-                Duration::from_secs(4),
-                endpoint.connect(addr, JOIN_ALPN),
-            )
+        let addr = self.dial_addr(&ticket.issuer_node_id, &ticket.issuer_addrs)?;
+        let unavailable =
+            |msg: &str| Error::new(http::StatusCode::SERVICE_UNAVAILABLE, msg.to_owned());
+        let conn = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, JOIN_ALPN))
             .await
-            {
-                Ok(Ok(c)) => c,
-                Ok(Err(e)) => {
-                    self.dns.invalidate(&bp.domain);
-                    last_err = Some(Error::new(
-                        http::StatusCode::SERVICE_UNAVAILABLE,
-                        format!("bootstrap peer unreachable: {e}"),
-                    ));
-                    continue;
-                }
-                Err(_) => {
-                    self.dns.invalidate(&bp.domain);
-                    last_err = Some(Error::new(
-                        http::StatusCode::SERVICE_UNAVAILABLE,
-                        "timed out reaching bootstrap peer".into(),
-                    ));
-                    continue;
-                }
-            };
-            if conn.remote_id() != bp_ep {
-                conn.close(1u32.into(), b"bootstrap identity mismatch");
-                continue;
-            }
-            let Ok((mut send, mut recv)) = conn.open_bi().await else {
-                conn.close(1u32.into(), b"join proxy stream failed");
-                continue;
-            };
-            if write_auth(
-                &mut send,
-                &AuthMsg::JoinProxyInit {
-                    cluster_id: cluster_id.clone(),
-                    target_node_id: ticket.issuer_node_id.clone(),
-                },
-            )
-            .await
-            .is_err()
-            {
-                conn.close(1u32.into(), b"join proxy init write failed");
-                continue;
-            }
-            tracing::info!(
-                bootstrap = %bp_ep,
-                issuer = %ticket.issuer_node_id,
-                "requesting 1-hop proxied ticket admission via bootstrap peer"
-            );
-            match self
-                .run_join_client_handshake(
-                    &mut send,
-                    &mut recv,
-                    &conn,
-                    ticket,
-                    &cluster_id,
-                    &issuer_ep_str,
-                    &local,
-                    &self_info,
-                    None,
-                )
-                .await
-            {
-                Ok(ok) => return Ok(ok),
-                Err(err)
-                    if err.0 == http::StatusCode::CONFLICT
-                        || err.0 == http::StatusCode::BAD_REQUEST =>
-                {
-                    return Err(err);
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                }
-            }
+            .map_err(|_| unavailable("timed out reaching ticket issuer"))?
+            .map_err(|_| unavailable("ticket issuer unreachable"))?;
+        if conn.remote_id() != issuer_ep {
+            conn.close(1u32.into(), b"endpoint id mismatch");
+            return Err(Error::bad("issuer transport identity mismatch"));
         }
-
-        Err(last_err.unwrap_or_else(|| {
-            Error::new(
-                http::StatusCode::SERVICE_UNAVAILABLE,
-                "ticket issuer and all bootstrap peers unreachable".into(),
-            )
-        }))
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|_| unavailable("join stream open failed"))?;
+        self.run_join_client_handshake(
+            &mut send,
+            &mut recv,
+            &conn,
+            ticket,
+            &cluster_id,
+            &issuer_ep_str,
+            &local,
+            &self_info,
+        )
+        .await
     }
 
     #[allow(
@@ -427,7 +201,6 @@ impl ClusterNet {
         issuer_ep_str: &str,
         local: &LocalNode,
         self_info: &PeerInfo,
-        observed_remote: Option<String>,
     ) -> Result<(PeerInfo, Vec<PeerInfo>, Membership, OccupiedNames)> {
         let client_nonce = *generate_random_32()?;
         write_auth(
@@ -437,7 +210,6 @@ impl ClusterNet {
                 ticket_id: ticket.ticket_id.clone(),
                 nonce: client_nonce,
                 peer: self_info.clone(),
-                observed_addr: observed_remote,
             },
         )
         .await?;
@@ -450,19 +222,15 @@ impl ClusterNet {
                     "join handshake timed out".into(),
                 )
             })??;
-        let (server_nonce, server_mac, issuer_peer, observed_self) = match challenge {
+        let (server_nonce, server_mac, issuer_peer) = match challenge {
             AuthMsg::JoinChallenge {
                 nonce,
                 ticket_mac,
                 peer,
-                observed_addr,
-            } => (nonce, ticket_mac, peer, observed_addr),
+            } => (nonce, ticket_mac, peer),
             AuthMsg::JoinAdmission { reason, .. } => {
                 conn.close(1u32.into(), b"join rejected");
                 let msg = reason.unwrap_or_else(|| "ticket rejected by issuer".into());
-                if msg.starts_with("proxy:") {
-                    return Err(Error::new(http::StatusCode::SERVICE_UNAVAILABLE, msg));
-                }
                 return Err(Error::conflict(msg));
             }
             _ => {
@@ -488,9 +256,7 @@ impl ClusterNet {
             return Err(Error::forbidden("invalid ticket issuer"));
         }
         mygo_trust::identity::validate_peer_fields(&issuer_peer)?;
-        self.record_observed_addr(observed_self.as_deref()).await;
         let mac = ticket_mac(&ticket.ticket_secret, &ticket.ticket_id, &server_mac);
-        // A proxy terminates QUIC. Prove possession of the target endpoint key end to end.
         let device_sig = self.secret_key.sign(&challenge);
         write_auth(
             send,
@@ -567,23 +333,13 @@ impl ClusterNet {
         };
 
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_auth(&mut recv)).await {
-            Ok(Ok(AuthMsg::JoinProxyInit {
-                cluster_id: peer_cid,
-                target_node_id,
-            })) => {
-                self.proxy_join_to_target(&conn, &mut send, &mut recv, peer_cid, target_node_id)
-                    .await;
-                conn.close(0u32.into(), b"join proxy complete");
-            }
             Ok(Ok(init @ AuthMsg::JoinInit { .. })) => {
-                let observed_remote = conn_global_remote_addr(&conn).map(|a| a.to_string());
                 let live_direct = conn_direct_remote_addr(&conn);
                 let ok = self
                     .admit_joining_peer_from_init(
                         &mut send,
                         &mut recv,
                         remote_ep,
-                        observed_remote,
                         live_direct,
                         init,
                     )
@@ -613,142 +369,11 @@ impl ClusterNet {
         }
     }
 
-    async fn proxy_join_to_target(
-        &self,
-        joiner_conn: &Connection,
-        send: &mut SendStream,
-        recv: &mut RecvStream,
-        peer_cid: String,
-        target_node_id: String,
-    ) {
-        async fn reject_proxy(s: &mut SendStream, reason: &str) {
-            let _ = write_auth(
-                s,
-                &AuthMsg::JoinAdmission {
-                    ok: false,
-                    reason: Some(format!("proxy: {reason}")),
-                    membership: None,
-                    occupied: None,
-                    bootstrap_peers: Vec::new(),
-                },
-            )
-            .await;
-            let _ = s.finish();
-            let _ = tokio::time::timeout(Duration::from_secs(1), s.stopped()).await;
-        }
-
-        let (mgen, cluster_id, owner_pubkey, gen_cancel) = self.auth_context();
-        if owner_pubkey.is_none()
-            || peer_cid != cluster_id
-            || target_node_id == self.local.node_id
-            || !is_valid_node_id(&target_node_id)
-        {
-            reject_proxy(send, "invalid join proxy target").await;
-            return;
-        }
-        let allow_relay = self.db.local_relay_allowed().await.unwrap_or(false);
-        if !allow_relay {
-            reject_proxy(send, "relay disabled on bootstrap node").await;
-            return;
-        }
-        let Ok(_permit) = self.join_proxy_sem.clone().try_acquire_owned() else {
-            reject_proxy(send, "join proxy busy").await;
-            return;
-        };
-        let Some(target_conn) = self.get_connection(&target_node_id, mgen) else {
-            reject_proxy(send, "ticket issuer not connected to bootstrap node").await;
-            return;
-        };
-        let Ok((mut up_send, mut up_recv)) = target_conn.open_bi().await else {
-            reject_proxy(send, "failed opening stream to ticket issuer").await;
-            return;
-        };
-        if !matches!(
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                control::write_join_proxy(&mut up_send, joiner_conn.remote_id())
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            reject_proxy(send, "failed writing join proxy header").await;
-            return;
-        }
-
-        // Lockstep 4-frame bounded forwarding (JoinInit -> JoinChallenge -> JoinProve -> JoinAdmission).
-        let _ = tokio::select! {
-            _ = gen_cancel.cancelled() => Err(Error::conflict("membership changed")),
-            r = tokio::time::timeout(HANDSHAKE_TIMEOUT * 2, async {
-                let f1 = read_raw_auth_frame(recv, HANDSHAKE_MAX_BYTES).await?;
-                up_send.write_all(&f1).await.map_err(|e| Error::internal(e.to_string()))?;
-                let f2 = read_raw_auth_frame(&mut up_recv, HANDSHAKE_MAX_BYTES).await?;
-                send.write_all(&f2).await.map_err(|e| Error::internal(e.to_string()))?;
-                if let Ok(f3) = read_raw_auth_frame(recv, HANDSHAKE_MAX_BYTES).await {
-                    up_send.write_all(&f3).await.map_err(|e| Error::internal(e.to_string()))?;
-                    let _ = up_send.finish();
-                    let f4 = read_raw_auth_frame(&mut up_recv, ADMISSION_MAX_BYTES).await?;
-                    send.write_all(&f4).await.map_err(|e| Error::internal(e.to_string()))?;
-                }
-                let _ = send.finish();
-                let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
-                Ok::<(), Error>(())
-            }) => match r {
-                Ok(inner) => inner,
-                Err(_) => Err(Error::internal("join proxy timed out")),
-            }
-        };
-    }
-
-    pub(crate) async fn admit_proxied_join(
-        &self,
-        send: &mut SendStream,
-        recv: &mut RecvStream,
-        joiner_iroh_id: String,
-    ) {
-        if joiner_iroh_id.parse::<EndpointId>().is_err() {
-            let _ = write_auth(
-                send,
-                &AuthMsg::JoinAdmission {
-                    ok: false,
-                    reason: Some("invalid proxied joiner identity".into()),
-                    membership: None,
-                    occupied: None,
-                    bootstrap_peers: Vec::new(),
-                },
-            )
-            .await;
-            let _ = send.finish();
-            return;
-        }
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_auth(recv)).await {
-            Ok(Ok(init @ AuthMsg::JoinInit { .. })) => {
-                let _ = self
-                    .admit_joining_peer_from_init(send, recv, joiner_iroh_id, None, None, init)
-                    .await;
-            }
-            _ => {
-                let _ = write_auth(
-                    send,
-                    &AuthMsg::JoinAdmission {
-                        ok: false,
-                        reason: Some("invalid proxied join request".into()),
-                        membership: None,
-                        occupied: None,
-                        bootstrap_peers: Vec::new(),
-                    },
-                )
-                .await;
-                let _ = send.finish();
-            }
-        }
-    }
-
     async fn admit_joining_peer_from_init(
         &self,
         send: &mut SendStream,
         recv: &mut RecvStream,
         remote_ep: String,
-        observed_remote: Option<String>,
         live_direct: Option<SocketAddr>,
         init_msg: AuthMsg,
     ) -> bool {
@@ -779,7 +404,6 @@ impl ClusterNet {
             ticket_id,
             nonce: client_nonce,
             peer: remote_peer,
-            observed_addr: observed_self,
         } = init_msg
         else {
             return reject(send, "invalid join request").await;
@@ -834,7 +458,6 @@ impl ClusterNet {
                 nonce: server_nonce,
                 ticket_mac: server_mac,
                 peer: self_info,
-                observed_addr: observed_remote,
             },
         )
         .await
@@ -869,7 +492,6 @@ impl ClusterNet {
             return reject(send, "enrollment ticket expired or already consumed").await;
         };
 
-        self.record_observed_addr(observed_self.as_deref()).await;
         let bootstrap_peers = self
             .collect_bootstrap_peer_infos(MAX_GRANT_BOOTSTRAP_PEERS)
             .await;

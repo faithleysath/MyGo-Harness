@@ -49,7 +49,6 @@ impl CapPrimitives {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RemoteAccess {
     pub run_ai: bool,
-    pub relay: bool,
     pub caps: CapPrimitives,
 }
 
@@ -64,10 +63,9 @@ impl RemoteAccess {
                 "mcp" => access.caps.mcp = true,
                 "mygo_api" => access.caps.mygo_api = true,
                 "ai" => access.run_ai = true,
-                "relay" => access.relay = true,
                 _ => {
                     return Err(Error::bad(
-                        "expected a comma-separated list of fs,proc,http,mcp,mygo_api,ai,relay",
+                        "expected a comma-separated list of fs,proc,http,mcp,mygo_api,ai",
                     ));
                 }
             }
