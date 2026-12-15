@@ -107,7 +107,7 @@ pub(crate) async fn coordinate_refresh(
 ) -> Result<RefreshCoordination> {
     let mgen = sync.net.membership_gen();
     let gen_owned = generation.to_owned();
-    let (current_fp, active_pending, pending_raw) = match sync
+    let current_fp = match sync
         .db
         .mcp_refresh_plan(mgen, server_id, generation)
         .await?
@@ -118,57 +118,38 @@ pub(crate) async fn coordinate_refresh(
                 reauth_required: true,
             });
         }
-        RefreshPlan::Shared {
-            current_fp,
-            active_pending,
-            pending_raw,
-        } => (current_fp, active_pending, pending_raw),
-    };
-    let mut pending_raw_for_cas = pending_raw;
-    let mut reused_delegation: Option<PendingRefreshState> = None;
-    if let Some(pr) = active_pending {
-        let coord = sync
-            .net
-            .is_peer_online(&pr.coordinator)
-            .then_some(pr.coordinator.as_str());
-        let recheck = sync_and_evaluate_oauth(
-            sync,
-            mgen,
-            server_id,
-            gen_owned.clone(),
-            pr.clone(),
-            coord,
-            false,
-        )
-        .await?;
-        match recheck {
-            ReconciledOAuth::Unchanged => {
-                let remote_holders = sync.query_mcp_participants(server_id).await;
-                if remote_holders.iter().any(|p| p == &pr.coordinator) {
-                    reused_delegation = Some(pr);
-                } else {
-                    let cleared = sync
-                        .db
-                        .clear_stale_mcp_refresh(mgen, server_id, generation, pr.clone())
-                        .await?;
-                    if !cleared {
-                        return Ok(RefreshCoordination::PendingConfirmation);
-                    }
-                    tracing::warn!(
-                        %server_id,
-                        coordinator = %pr.coordinator,
-                        "cleared stale or orphaned OAuth pending_refresh"
-                    );
-                    pending_raw_for_cas = None;
+        RefreshPlan::Shared { current_fp } => current_fp,
+        RefreshPlan::Pending {
+            request: pr,
+            shared,
+        } => {
+            // A previous caller might have reached the issuer. Reconcile the
+            // result, never re-submit a token solely because a peer is online.
+            {
+                let gate = sync.db.mcp_refresh_gate(generation).await?;
+                let _guard = gate.lock().await;
+                let current = sync
+                    .db
+                    .reconcile_mcp_refresh(mgen, server_id, gen_owned.clone(), pr.clone(), false)
+                    .await?;
+                if !matches!(current, ReconciledOAuth::Unchanged) {
+                    return Ok(into_coordination(current));
                 }
             }
-            other => return Ok(into_coordination(other)),
+            if !shared {
+                return Ok(RefreshCoordination::PendingConfirmation);
+            }
+            let coord = sync
+                .net
+                .is_peer_online(&pr.coordinator)
+                .then_some(pr.coordinator.as_str());
+            let result =
+                sync_and_evaluate_oauth(sync, mgen, server_id, gen_owned, pr.clone(), coord, false)
+                    .await?;
+            return Ok(into_coordination(result));
         }
-    }
-
-    let delegation = if let Some(pr) = reused_delegation {
-        pr
-    } else {
+    };
+    let (delegation, _claim_guard) = {
         let mut participants = sync.query_mcp_participants(server_id).await;
         participants.push(sync.local.node_id.clone());
         participants.sort();
@@ -180,18 +161,17 @@ pub(crate) async fn coordinate_refresh(
         let pending = PendingRefreshState {
             coordinator: chosen,
             fp: current_fp,
-            created_at: mygo_base::utc::now_secs(),
         };
         let gate = sync.db.mcp_refresh_gate(generation).await?;
-        let _claim_guard = gate.lock_owned().await;
+        let guard = gate.lock_owned().await;
         let claim = sync
             .db
-            .claim_mcp_refresh(mgen, server_id, generation, &pending, pending_raw_for_cas)
+            .claim_mcp_refresh(mgen, server_id, generation, &pending)
             .await?;
         if let Err(outcome) = claim {
             return Ok(outcome);
         }
-        pending
+        (pending, guard)
     };
 
     let coordinator = delegation.coordinator.clone();
@@ -215,12 +195,29 @@ pub(crate) async fn coordinate_refresh(
                 sync.merge_mcp_wire(&coordinator, server_id, mgen, w, false)
                     .await?;
             }
-            if res.status == OAuthRefreshStatus::ReauthRequired {
+            if res.status == OAuthRefreshStatus::Uncertain {
+                return Ok(into_coordination(
+                    sync_and_evaluate_oauth(
+                        sync,
+                        mgen,
+                        server_id,
+                        gen_owned,
+                        delegation,
+                        Some(&coordinator),
+                        false,
+                    )
+                    .await?,
+                ));
+            }
+            if matches!(
+                res.status,
+                OAuthRefreshStatus::ReauthRequired | OAuthRefreshStatus::Retryable
+            ) {
                 sync.db
                     .clear_mcp_refresh(mgen, server_id, gen_owned, delegation)
                     .await?;
                 return Ok(RefreshCoordination::Delegated {
-                    reauth_required: true,
+                    reauth_required: res.status == OAuthRefreshStatus::ReauthRequired,
                 });
             }
             let post = sync

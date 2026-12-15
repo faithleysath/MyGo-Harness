@@ -308,7 +308,7 @@ export function UsageView({
                     >
                       <div class="call-head-main">
                         <div class="row gap-1" style="flex-wrap:wrap">
-                          <span class="mono">{model ? model.model_key : c.model_id}</span>
+                          <span class="mono" style="overflow-wrap:anywhere">{c.model_id}</span>
                           <span class={`pill pill-${c.outcome}`}>{statusText(c.outcome, locale)} · #{c.attempt_no}</span>
                           {c.reasoning_effort && <span class="pill">{c.reasoning_effort}</span>}
                           {c.cache_ttl && <span class="pill">TTL {c.cache_ttl}</span>}
@@ -316,6 +316,11 @@ export function UsageView({
                             <span class="pill pill-paused xs">+{c.retry_count} {t("retries")}</span>
                           )}
                         </div>
+                        {model && (
+                          <div class="muted" style="overflow-wrap:anywhere">
+                            {t("Current catalog name")} <span class="mono">{model.model_key}</span>
+                          </div>
+                        )}
                         <div class="meta-inline muted">
                           <span class="truncate">
                             {c.branch_id != null ? br?.title || t("Untitled branch") : t("deleted")}

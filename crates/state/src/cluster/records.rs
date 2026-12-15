@@ -156,7 +156,7 @@ static PROJECTIONS: [Projection; 18] = [
         "catalog",
         "llm_providers",
         "provider.upsert",
-        "id,name,name_ts,base_url,endpoint_ts,protocol,protocol_ts,archived_at,archived_ts",
+        "id,name,base_url,endpoint_ref,protocol,archived_at,hlc_ts",
         "id",
         "1"
     ),
@@ -164,23 +164,23 @@ static PROJECTIONS: [Projection; 18] = [
         "catalog",
         "llm_models",
         "model.upsert",
-        "id,provider_id,model_key,identity_ts,context_window_tokens,context_window_ts,max_output_tokens,max_output_ts,input_modalities,input_modalities_ts,reasoning_efforts,reasoning_efforts_ts,cache_ttls,cache_ttls_ts,pricing,pricing_ts,archived_at,archived_ts",
+        "id,provider_id,model_key,context_window_tokens,max_output_tokens,input_modalities,reasoning_efforts,cache_ttls,pricing,archived_at,hlc_ts",
         "id",
         "1"
     ),
     project!(
         "secrets",
-        "llm_providers",
-        "provider.upsert",
-        "id,base_url,api_key,endpoint_ts",
-        "id",
-        "key_known=1"
+        "llm_provider_secrets",
+        "provider.secret",
+        "provider_id,origin,endpoint_ref,api_key,hlc_ts",
+        "provider_id",
+        "1"
     ),
     project!(
         "secrets",
         "mcp_servers",
         "mcp.upsert",
-        "id,name,name_ts,description,description_ts,enabled,enabled_ts,transport,allowed_tools,allowed_tools_ts,config_json,headers_json,timeout_ms,timeout_ts,headers_epoch_ts,headers_ts,auth_config_ts,oauth_epoch_ts,oauth_ts,deleted",
+        "id,name,description,enabled,transport,allowed_tools,config_json,headers_json,timeout_ms,auth_ref,hlc_ts,deleted",
         "id",
         "shared=1"
     ),
@@ -341,6 +341,21 @@ pub(crate) fn initialize(conn: &Connection, shared: &[&str]) -> Result<()> {
             )?;
         }
     }
+    // Reserve the counterpart's identity even if only one domain had arrived at join.
+    if !shared.contains(&"secrets") {
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_excluded SELECT 'secrets',
+            json_array('llm_provider_secrets',id) FROM llm_providers",
+            [],
+        )?;
+    }
+    if !shared.contains(&"catalog") {
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_excluded SELECT 'catalog',
+            json_array('llm_providers',provider_id) FROM llm_provider_secrets",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -362,10 +377,8 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TEMP TABLE sync_dirty(projection INTEGER, keys TEXT, PRIMARY KEY(projection,keys)) WITHOUT ROWID")?;
     for (id, p) in PROJECTIONS.iter().enumerate() {
         let mut columns = p.columns.to_string();
-        match p.table {
-            "mcp_servers" => columns.push_str(",shared"),
-            "llm_providers" if p.scope == "secrets" => columns.push_str(",key_known"),
-            _ => (),
+        if p.table == "mcp_servers" {
+            columns.push_str(",shared");
         }
         install_triggers(conn, id, p.table, p.keys, &columns)?;
         install_owner_guard(conn, id, p)?;
@@ -375,7 +388,7 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
                 id,
                 "mcp_oauth",
                 "server_id",
-                "server_id,generation,auth_config_ts,auth_fingerprint,binding,credentials,rejected",
+                "server_id,generation,hlc_ts,auth_ref,auth_fingerprint,binding,credentials,rejected,revoked",
             )?;
         }
     }

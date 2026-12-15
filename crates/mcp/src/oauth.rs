@@ -43,7 +43,7 @@ pub struct Login {
 }
 pub struct CallbackListener {
     pub listener: tokio::net::TcpListener,
-    pub generation: String,
+    pub login_id: String,
     pub stop: CancellationToken,
 }
 
@@ -76,6 +76,8 @@ pub enum OAuthRefreshStatus {
     Refreshed,
     UpToDate,
     ReauthRequired,
+    Retryable,
+    Uncertain,
 }
 
 pub struct OAuthRefreshOutcome {
@@ -96,6 +98,13 @@ pub async fn refresh_shared(
         .mcp_refresh_precheck(id, generation, rejected_token_hash)
         .await?;
     let status = match pre {
+        Precheck::Uncertain(server) => {
+            return Ok(OAuthRefreshOutcome {
+                status: OAuthRefreshStatus::Uncertain,
+                server,
+                error: None,
+            });
+        }
         Precheck::Early { server, error } => {
             return Ok(OAuthRefreshOutcome {
                 status: OAuthRefreshStatus::ReauthRequired,
@@ -119,11 +128,10 @@ pub async fn refresh_shared(
                 let base = flow::discovery_base(&endpoint)?;
                 let oauth_http = client::OAuthHttp::new(&base).map_err(Error::internal)?;
                 match token::acquire_valid_token(&oauth_http, &binding, &account).await {
-                    Ok(_) => OAuthRefreshStatus::Refreshed,
+                    Ok(_) | Err(token::TokenError::Retired) => OAuthRefreshStatus::Refreshed,
                     Err(token::TokenError::ReauthRequired) => OAuthRefreshStatus::ReauthRequired,
-                    Err(token::TokenError::Transient) => {
-                        return Err(Error::internal("MCP OAuth token refresh failed"));
-                    }
+                    Err(token::TokenError::Transient) => OAuthRefreshStatus::Retryable,
+                    Err(token::TokenError::Uncertain) => OAuthRefreshStatus::Uncertain,
                 }
             }
         }

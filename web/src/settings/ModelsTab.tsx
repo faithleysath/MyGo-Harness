@@ -20,6 +20,10 @@ import * as modelsApi from "../api/models.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
+function sameOrigin(a: string, b: string) {
+  try { return new URL(a).origin === new URL(b).origin; } catch { return false; }
+}
+
 interface ProviderFormState {
   original?: ProviderInfo;
   name: string;
@@ -308,9 +312,7 @@ export function ModelsTab({
                     }
                     const preset = presets.find((p) => presetKey(p) === val);
                     if (preset) {
-                      let sameOrigin = false;
-                      try { sameOrigin = new URL(provForm.base_url).origin === new URL(preset.base_url).origin; } catch {}
-                      const cleared = !!provForm.api_key && !sameOrigin;
+                      const cleared = !!provForm.api_key && !sameOrigin(provForm.base_url, preset.base_url);
                       setPresetKeyCleared(cleared);
                       setProvForm({ ...provForm, name: preset.name, protocol: preset.protocol, base_url: preset.base_url, api_key: cleared ? "" : provForm.api_key });
                     }
@@ -334,6 +336,9 @@ export function ModelsTab({
               </label>
               <label class="field">
                 <span>{t("Base URL")}</span>
+                {provForm.original && !sameOrigin(provForm.base_url, provForm.original.base_url) && (
+                  <span class="small muted">{t("Changing the origin may require a new API key or an explicit clear.")}</span>
+                )}
                 <input required placeholder={protocols[provForm.protocol].baseUrl} value={provForm.base_url} onInput={(e) => setProvForm({ ...provForm, base_url: e.currentTarget.value })} />
               </label>
               <label class="field">
@@ -367,7 +372,7 @@ export function ModelsTab({
                 <div class="meta-inline muted small">
                   <span>{protocols[p.protocol].name}</span>
                   <span class="mono">{p.base_url}</span>
-                  <span>{p.has_api_key ? t("key set") : t("no key")}</span>
+                  <span>{p.has_api_key ? t("key set") : t("no local key")}</span>
                 </div>
               </div>
               <div class="model-provider-actions">

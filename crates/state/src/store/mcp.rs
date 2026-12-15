@@ -234,8 +234,8 @@ impl Connections {
         }
         let mut servers = HashMap::with_capacity(ids.len());
         let mut stmt = conn.prepare_cached(
-            "SELECT s.id,s.name,s.transport,s.config_json,o.credentials,o.pending,o.rejected
-             FROM mcp_servers s LEFT JOIN mcp_oauth o ON o.server_id=s.id
+            "SELECT s.id,s.name,s.transport,s.config_json,o.credentials,CASE WHEN p.expires_at>unixepoch() THEN p.pending END,o.rejected
+             FROM mcp_servers s LEFT JOIN mcp_oauth o ON o.server_id=s.id LEFT JOIN mcp_pending_login p ON p.server_id=s.id
              WHERE s.id IN (SELECT value FROM json_each(?1)) AND s.deleted=0",
         )?;
         let mut rows = stmt.query([json!(ids)])?;

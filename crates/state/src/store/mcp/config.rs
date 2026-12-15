@@ -1,9 +1,10 @@
 use super::oauth;
+use crate::cluster::ledger::{self, McpServerWire};
 use crate::{Error, Result, store::Db};
 use ::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use mygo_tools::StdioConfig;
 use mygo_types::id::McpServerId;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -17,7 +18,7 @@ enum McpTransport {
     Stdio,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct McpServerConfig {
     name: String,
@@ -388,6 +389,10 @@ fn validate(c: &mut McpServerConfig) -> Result<()> {
                     ));
                 }
             }
+            c.headers = std::mem::take(&mut c.headers)
+                .into_iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                .collect();
             c.url = Some(url.into());
         }
         McpTransport::Stdio => {
@@ -425,11 +430,94 @@ fn ensure_name_available(tx: &Connection, name: &str, exclude_id: McpServerId) -
     Ok(())
 }
 
+fn wire(c: &McpServerConfig, id: McpServerId, auth_ref: String, hlc_ts: String) -> McpServerWire {
+    let (connection, headers) = connection_document(c);
+    McpServerWire {
+        id,
+        auth_ref,
+        hlc_ts,
+        name: c.name.clone(),
+        description: c.description.clone(),
+        enabled: c.enabled,
+        transport: match c.transport {
+            McpTransport::StreamableHttp => "streamable-http",
+            McpTransport::Stdio => "stdio",
+        }
+        .into(),
+        allowed_tools: c.allowed_tools.as_ref().map(|v| json!(v).to_string()),
+        config_json: connection.to_string(),
+        headers_json: headers.to_string(),
+        timeout_ms: c.timeout_ms.into(),
+        deleted: false,
+        oauth: None,
+    }
+}
+
+pub(crate) fn validate_wire(w: &mut McpServerWire) -> Result<()> {
+    let bad = || Error::bad("invalid replicated MCP configuration");
+    if !ledger::valid_ref(&w.auth_ref) {
+        return Err(bad());
+    }
+    let conn: ConnectionFields = serde_json::from_str(&w.config_json).map_err(|_| bad())?;
+    let mut c = McpServerConfig {
+        name: std::mem::take(&mut w.name),
+        description: std::mem::take(&mut w.description),
+        enabled: w.enabled,
+        shared: true,
+        transport: match w.transport.as_str() {
+            "streamable-http" => McpTransport::StreamableHttp,
+            "stdio" => McpTransport::Stdio,
+            _ => return Err(bad()),
+        },
+        url: conn.url,
+        oauth: conn.oauth,
+        command: conn.command,
+        args: conn.args,
+        env: conn.env,
+        cwd: conn.cwd,
+        headers: serde_json::from_str(&w.headers_json).map_err(|_| bad())?,
+        allowed_tools: w
+            .allowed_tools
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| bad())?,
+        timeout_ms: w.timeout_ms.try_into().map_err(|_| bad())?,
+    };
+    validate(&mut c)?;
+    let mut normalized = wire(
+        &c,
+        w.id,
+        std::mem::take(&mut w.auth_ref),
+        std::mem::take(&mut w.hlc_ts),
+    );
+    if let Some(mut g) = w.oauth.take() {
+        let fp = ledger::auth_config_fingerprint(
+            &normalized.transport,
+            &normalized.config_json,
+            &normalized.headers_json,
+        );
+        if g.auth_ref != normalized.auth_ref || g.auth_fingerprint != fp || g.generation > g.hlc_ts
+        {
+            return Err(bad());
+        }
+        oauth::validate_grant(
+            &mut g,
+            c.oauth.as_ref().ok_or_else(bad)?,
+            c.url.as_deref().ok_or_else(bad)?,
+        )?;
+        normalized.oauth = Some(g);
+    }
+    *w = normalized;
+    Ok(())
+}
+
 fn save(
     tx: &mut crate::store::DbTx<'_>,
     update: Option<(McpServerId, &mut super::Connections)>,
     fields: Fields,
-) -> Result<(McpServerInfo, bool)> {
+    approval: Option<oauth::GrantCopy>,
+) -> Result<(McpServerInfo, Option<ledger::McpChange>)> {
     if fields.is_empty() {
         return Err(Error::bad("expected MCP configuration fields"));
     }
@@ -474,154 +562,78 @@ fn save(
     let mut c: McpServerConfig = serde_json::from_value(doc)
         .map_err(|_| Error::bad("invalid MCP configuration fields or types"))?;
     validate(&mut c)?;
-    let (connection, headers_doc) = connection_document(&c);
-    let oauth_invalidated = old.as_ref().is_some_and(|s| {
-        s.cfg.transport != c.transport || s.cfg.url != c.url || s.cfg.oauth != c.oauth
-    });
-    let auth_config_changed = oauth_invalidated
-        || old.as_ref().is_some_and(|s| {
-            c.transport == McpTransport::Stdio
-                && (s.cfg.command != c.command
-                    || s.cfg.args != c.args
-                    || s.cfg.env != c.env
-                    || s.cfg.cwd != c.cwd)
-        });
-    let headers_changed = old.as_ref().is_some_and(|s| s.cfg.headers != c.headers);
-    let transport = match c.transport {
-        McpTransport::StreamableHttp => "streamable-http",
-        McpTransport::Stdio => "stdio",
-    };
-    let connection_str = serde_json::to_string(&connection)
-        .map_err(|e| Error::internal(format!("failed to encode MCP config: {e}")))?;
-    let auth_fp = crate::cluster::ledger::auth_config_fingerprint(transport, &connection_str);
-
-    if let Some((old_id, mcp)) = update
-        && old.as_ref().is_some_and(|s| s.cfg.shared && !c.shared)
+    if let Some(row) = &old
+        && row.cfg == c
     {
-        let _grant_guard = if oauth_invalidated {
-            None
-        } else {
-            oauth::guard_grant_copy(tx, mcp, old_id)?
-        };
-        let old_oauth = if !oauth_invalidated {
-            tx.query_row(
-                "SELECT generation,binding,credentials,rejected FROM mcp_oauth
-                 WHERE server_id=? AND (credentials IS NOT NULL OR rejected=1)",
-                [old_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, bool>(3)?,
-                    ))
-                },
-            )
-            .optional()?
-        } else {
-            None
-        };
-        crate::cluster::ledger::tombstone_shared_mcp(tx, old_id)?;
-        let new_id = McpServerId::new()?;
-        ensure_name_available(tx, &c.name, new_id)?;
-        let ts = tx.tick_hlc()?;
-        tx.execute(
-            "INSERT INTO mcp_servers(
-                id,name,name_ts,description,description_ts,enabled,enabled_ts,shared,transport,
-                allowed_tools,allowed_tools_ts,config_json,headers_json,timeout_ms,timeout_ts,revision,
-                headers_epoch_ts,headers_ts,auth_config_ts,oauth_epoch_ts,oauth_ts,deleted
-             ) VALUES(?1,?2,?10,?3,?10,?4,?10,0,?5,?6,?10,?7,?8,?9,?10,1,?10,?10,?10,?10,?10,0)",
-            params![
-                new_id,
-                c.name,
-                c.description,
-                c.enabled,
-                transport,
-                c.allowed_tools.as_ref().map(|names| json!(names)),
-                connection,
-                headers_doc,
-                c.timeout_ms,
-                ts,
-            ],
-        )?;
-        if let Some((generation, binding, credentials, rejected)) = old_oauth {
-            tx.execute(
-                "INSERT INTO mcp_oauth(server_id,generation,auth_config_ts,auth_fingerprint,binding,pending,credentials,pending_refresh,rejected)
-                 VALUES(?,?,?,?,?,NULL,?,NULL,?)",
-                params![new_id, generation, ts, auth_fp, binding, credentials, rejected],
-            )?;
-        }
-        return Ok((by_id(tx, new_id)?, true));
+        return Ok((by_id(tx, row.id)?, None));
     }
-
-    let id = match id {
-        Some(id) => id,
-        None => McpServerId::new()?,
+    let detach = old.as_ref().is_some_and(|s| s.cfg.shared && !c.shared);
+    let auth_changed = old.as_ref().is_none_or(|s| {
+        let prev = &s.cfg;
+        prev.transport != c.transport
+            || prev.url != c.url
+            || prev.oauth != c.oauth
+            || prev.headers != c.headers
+            || prev.command != c.command
+            || prev.args != c.args
+            || prev.env != c.env
+            || prev.cwd != c.cwd
+    });
+    let auth_ref = match id {
+        Some(id) if !auth_changed => {
+            tx.query_row("SELECT auth_ref FROM mcp_servers WHERE id=?", [id], |r| {
+                r.get(0)
+            })?
+        }
+        _ => ledger::random_ref()?,
     };
-    ensure_name_available(tx, &c.name, id)?;
+    let mut grant = None;
+    let _guard = if let Some((old_id, mcp)) = update
+        && detach
+        && !auth_changed
+    {
+        let guard = oauth::guard_grant_copy(tx, mcp, old_id)?;
+        grant = ledger::load_mcp_wire(tx, old_id)?.and_then(|m| m.oauth);
+        if let Some(g) = &grant {
+            oauth::GrantCopy::check(g, tx, old_id, approval.as_ref())?;
+        }
+        guard
+    } else {
+        None
+    };
+    let next_id = match id {
+        Some(id) if !detach => id,
+        _ => McpServerId::new()?,
+    };
+    ensure_name_available(tx, &c.name, id.unwrap_or(next_id))?;
     let ts = tx.tick_hlc()?;
-    let promoted_to_shared = old.as_ref().is_some_and(|s| !s.cfg.shared && c.shared);
-    let sql = "INSERT INTO mcp_servers(
-            id,name,name_ts,description,description_ts,enabled,enabled_ts,shared,transport,
-            allowed_tools,allowed_tools_ts,config_json,headers_json,timeout_ms,timeout_ts,revision,
-            headers_epoch_ts,headers_ts,auth_config_ts,oauth_epoch_ts,oauth_ts,deleted
-        ) VALUES(?1,?2,?11,?3,?11,?4,?11,?5,?6,?7,?11,?8,?9,?10,?11,1,?11,?11,?11,?11,?11,0)
-        ON CONFLICT(id) DO UPDATE SET
-            name=excluded.name,
-            name_ts=CASE WHEN mcp_servers.shared < excluded.shared OR mcp_servers.name != excluded.name THEN ?11 ELSE mcp_servers.name_ts END,
-            description=excluded.description,
-            description_ts=CASE WHEN mcp_servers.shared < excluded.shared OR mcp_servers.description != excluded.description THEN ?11 ELSE mcp_servers.description_ts END,
-            enabled=excluded.enabled,
-            enabled_ts=CASE WHEN mcp_servers.shared < excluded.shared OR mcp_servers.enabled != excluded.enabled THEN ?11 ELSE mcp_servers.enabled_ts END,
-            shared=excluded.shared,
-            transport=excluded.transport,
-            allowed_tools=excluded.allowed_tools,
-            allowed_tools_ts=CASE WHEN mcp_servers.shared < excluded.shared OR mcp_servers.allowed_tools IS NOT excluded.allowed_tools THEN ?11 ELSE mcp_servers.allowed_tools_ts END,
-            config_json=excluded.config_json,
-            headers_json=excluded.headers_json,
-            timeout_ms=excluded.timeout_ms,
-            timeout_ts=CASE WHEN mcp_servers.shared < excluded.shared OR mcp_servers.timeout_ms != excluded.timeout_ms THEN ?11 ELSE mcp_servers.timeout_ts END,
-            revision=mcp_servers.revision+1,
-            headers_epoch_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 THEN ?11 WHEN ?12 THEN mcp_servers.auth_config_ts ELSE mcp_servers.headers_epoch_ts END,
-            headers_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 OR ?12 THEN ?11 ELSE mcp_servers.headers_ts END,
-            auth_config_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 THEN ?11 ELSE mcp_servers.auth_config_ts END,
-            oauth_epoch_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 THEN ?11 ELSE mcp_servers.oauth_epoch_ts END,
-            oauth_ts=CASE WHEN mcp_servers.shared < excluded.shared OR ?13 THEN ?11 ELSE mcp_servers.oauth_ts END
-        WHERE mcp_servers.deleted=0
-        RETURNING id";
-    let id: McpServerId = tx.query_row(
-        sql,
-        params![
-            id,
-            c.name,
-            c.description,
-            c.enabled,
-            c.shared,
-            transport,
-            c.allowed_tools.as_ref().map(|names| json!(names)),
-            connection,
-            headers_doc,
-            c.timeout_ms,
-            ts,
-            headers_changed,
-            auth_config_changed,
-        ],
-        |r| r.get(0),
-    )?;
-    if oauth_invalidated {
-        tx.execute("DELETE FROM mcp_oauth WHERE server_id=?", [id])?;
-    } else if promoted_to_shared {
-        tx.execute(
-            "UPDATE mcp_oauth SET auth_config_ts=?2, auth_fingerprint=?3 WHERE server_id=?1",
-            params![id, ts, auth_fp],
-        )?;
+    if let Some(old_id) = id
+        && detach
+    {
+        ledger::tombstone_shared_mcp(tx, old_id, ts.clone())?;
+    }
+    let id = next_id;
+    wire(&c, id, auth_ref, ts).write(tx, c.shared, true)?;
+    let cancel_login =
+        auth_changed || detach || old.as_ref().is_some_and(|s| s.cfg.enabled && !c.enabled);
+    if let Some(g) = grant {
+        g.write(tx, id)?;
+    } else if old.is_some() && !detach {
+        if auth_changed {
+            oauth::clear(tx, id)?;
+        } else if cancel_login {
+            oauth::clear_login(tx, id)?;
+        }
     }
     if c.shared {
         tx.stage_catalog();
     }
-    let info = by_id(tx, id)?;
-    let cancel_login = oauth_invalidated || !info.enabled;
-    Ok((info, cancel_login))
+    let change = old.map(|s| ledger::McpChange {
+        id: s.id,
+        cancel_login,
+        evict_pool: true,
+    });
+    Ok((by_id(tx, id)?, change))
 }
 
 impl Db {
@@ -644,19 +656,27 @@ impl Db {
         self.call(move |s| by_id(&s.conn, id)).await
     }
     pub async fn create_mcp_server(&self, fields: Fields) -> Result<McpServerInfo> {
-        self.write(move |tx| save(tx, None, fields), |_, (info, _)| Ok(info))
-            .await
+        self.write(
+            move |tx| save(tx, None, fields, None),
+            |_, (info, _)| Ok(info),
+        )
+        .await
     }
-    pub async fn patch_mcp_server(&self, id: McpServerId, fields: Fields) -> Result<McpServerInfo> {
+    pub async fn patch_mcp_server(
+        &self,
+        id: McpServerId,
+        fields: Fields,
+        approval: Option<oauth::GrantCopy>,
+    ) -> Result<McpServerInfo> {
         self.call(move |s| {
             let mut connections = std::mem::take(&mut s.runtime.mcp);
-            let result = s.transaction(|tx| save(tx, Some((id, &mut connections)), fields));
+            let result =
+                s.transaction(|tx| save(tx, Some((id, &mut connections)), fields, approval));
             s.runtime.mcp = connections;
-            let (value, cancel_login) = result?;
-            if cancel_login {
-                s.runtime.mcp.oauth.cancel_login(id);
+            let (value, change) = result?;
+            if let Some(change) = change {
+                s.runtime.mcp.apply_sync_change(change);
             }
-            s.runtime.mcp.forget(id);
             Ok(value)
         })
         .await
@@ -664,11 +684,17 @@ impl Db {
 
     pub async fn delete_mcp_server(&self, id: McpServerId) -> Result<()> {
         self.write(
-            move |conn| {
-                if !crate::cluster::ledger::tombstone_shared_mcp(conn, id)? {
-                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            move |tx| {
+                let shared: bool = tx
+                    .prepare_cached("SELECT shared FROM mcp_servers WHERE id=? AND deleted=0")?
+                    .query_row([id], |r| r.get(0))?;
+                if shared {
+                    let ts = tx.tick_hlc()?;
+                    ledger::tombstone_shared_mcp(tx, id, ts)
+                } else {
+                    tx.execute("DELETE FROM mcp_servers WHERE id=?", [id])?;
+                    oauth::clear(tx, id)
                 }
-                Ok(())
             },
             move |s, ()| {
                 s.runtime.mcp.invalidate_login(id);

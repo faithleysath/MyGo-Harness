@@ -394,7 +394,7 @@ pub(crate) fn begin_attempt(
         })
         .collect::<Result<Vec<_>>>()?;
     let source::Target { settings, url } = sample.target;
-    let (key,book):(Option<String>,_)=tx.prepare_cached("SELECT p.api_key,m.pricing FROM llm_providers p JOIN llm_models m ON m.provider_id=p.id WHERE m.id=?")?
+    let (key,book):(Option<String>,_)=tx.prepare_cached("SELECT p.api_key,m.pricing FROM provider_catalog p JOIN llm_models m ON m.provider_id=p.id WHERE m.id=?")?
         .query_row([settings.model_id],|r|Ok((r.get(0)?,crate::pricing::compiled_book(r,1)?)))?;
     let now = mygo_base::utc::now_ms();
     let pricing = book

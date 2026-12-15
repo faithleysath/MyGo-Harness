@@ -198,7 +198,7 @@ fn resolve_join_collisions(
             let ts = tx.tick_hlc()?;
 
             tx.conn.execute(
-                "UPDATE llm_providers SET name=?2, name_ts=?3 WHERE id=?1",
+                "UPDATE llm_providers SET name=?2, hlc_ts=?3 WHERE id=?1",
                 params![id, new_name, ts],
             )?;
             tx.stage_catalog();
@@ -218,17 +218,12 @@ fn resolve_join_collisions(
         &local.name,
         |id, new_name, shared| {
             let ts = tx.tick_hlc()?;
+            tx.conn.execute(
+                "UPDATE mcp_servers SET name=?2, hlc_ts=?3, revision=revision+1 WHERE id=?1",
+                params![id, new_name, ts],
+            )?;
             if shared {
-                tx.conn.execute(
-                    "UPDATE mcp_servers SET name=?2, name_ts=?3, revision=revision+1 WHERE id=?1",
-                    params![id, new_name, ts],
-                )?;
                 tx.stage_catalog();
-            } else {
-                tx.conn.execute(
-                    "UPDATE mcp_servers SET name=?2, name_ts=?3, revision=revision+1 WHERE id=?1",
-                    params![id, new_name, ts],
-                )?;
             }
             Ok(())
         },
@@ -251,7 +246,6 @@ fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
     ] {
         conn.execute(&format!("DELETE FROM {table}"), [])?;
     }
-    crate::store::mcp::oauth::clear_all_pending_refreshes(conn)?;
     Ok(())
 }
 

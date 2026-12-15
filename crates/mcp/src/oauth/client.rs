@@ -35,6 +35,7 @@ const PROXY_ENV_VARS: &[&str] = &[
 pub(super) enum RefreshError {
     Rejected,
     Transient,
+    Uncertain,
 }
 
 fn is_same_origin(a: &Url, b: &Url) -> bool {
@@ -156,7 +157,13 @@ impl OAuthHttp {
         if !self.resolver.allows_url(request.url()) {
             return Err(());
         }
-        let mut response = self.http.execute(request).await.map_err(|_| ())?;
+        let response = self.http.execute(request).await.map_err(|_| ())?;
+        Self::read_response(response).await
+    }
+
+    async fn read_response(
+        mut response: reqwest::Response,
+    ) -> std::result::Result<ResponseData, ()> {
         if response
             .content_length()
             .is_some_and(|len| len > MAX_BODY_BYTES as u64)
@@ -637,23 +644,46 @@ impl OAuthHttp {
             ],
         )
         .map_err(|()| RefreshError::Transient)?;
-        let resp = self
-            .send_checked(req)
+        if !self.resolver.allows_url(req.url()) {
+            return Err(RefreshError::Transient);
+        }
+        let response = self.http.execute(req).await.map_err(|e| {
+            if e.is_connect() || e.is_builder() {
+                RefreshError::Transient
+            } else {
+                RefreshError::Uncertain
+            }
+        })?;
+        let resp = Self::read_response(response)
             .await
-            .map_err(|()| RefreshError::Transient)?;
+            .map_err(|_| RefreshError::Uncertain)?;
         if !resp.status.is_success() {
             #[derive(Deserialize)]
             struct ErrBody {
                 error: Option<String>,
             }
-            if let Ok(err) = serde_json::from_slice::<ErrBody>(&resp.body)
-                && err.error.as_deref() == Some("invalid_grant")
-            {
-                return Err(RefreshError::Rejected);
-            }
-            return Err(RefreshError::Transient);
+            // A gateway may return JSON even though the issuer consumed the token.
+            // Only a recognized, definitive OAuth error permits another attempt.
+            let error = serde_json::from_slice::<ErrBody>(&resp.body)
+                .ok()
+                .and_then(|e| e.error);
+            return Err(match (resp.status.as_u16(), error.as_deref()) {
+                (400 | 401, Some("invalid_grant")) => RefreshError::Rejected,
+                (400 | 429 | 503, Some("temporarily_unavailable"))
+                | (
+                    400 | 401,
+                    Some(
+                        "invalid_request"
+                        | "invalid_client"
+                        | "unauthorized_client"
+                        | "unsupported_grant_type"
+                        | "invalid_scope",
+                    ),
+                ) => RefreshError::Transient,
+                _ => RefreshError::Uncertain,
+            });
         }
-        let mut token = parse_token_response(&resp.body).ok_or(RefreshError::Transient)?;
+        let mut token = parse_token_response(&resp.body).ok_or(RefreshError::Uncertain)?;
         if token.refresh_token.as_deref().is_none_or(str::is_empty) {
             token.refresh_token = Some(refresh_token.to_owned());
         }
@@ -961,22 +991,7 @@ fn issuers_match(received: &str, expected: &str) -> bool {
     received == expected || trim_root_slash(received) == trim_root_slash(expected)
 }
 
-fn is_resource_id_valid(expected: &Url, actual: &Url) -> bool {
-    if expected == actual {
-        return true;
-    }
-    if expected.scheme() != actual.scheme()
-        || expected.host_str() != actual.host_str()
-        || expected.port_or_known_default() != actual.port_or_known_default()
-    {
-        return false;
-    }
-    let exp = expected.path();
-    let act = actual.path();
-    exp == act
-        || (exp.starts_with(act)
-            && (act.ends_with('/') || exp.as_bytes().get(act.len()) == Some(&b'/')))
-}
+use mygo_state::store::mcp::oauth::is_resource_id_valid;
 
 fn parse_prm(
     body: &[u8],

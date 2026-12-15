@@ -62,8 +62,11 @@ impl RecordPull {
             scope,
             leaf,
             item_key,
-            catalog_id: matches!(kind, "provider.upsert" | "model.upsert" | "mcp.upsert")
-                .then(|| value["id"].clone()),
+            catalog_id: match kind {
+                "provider.secret" => Some(value["provider_id"].clone()),
+                "provider.upsert" | "model.upsert" | "mcp.upsert" => Some(value["id"].clone()),
+                _ => None,
+            },
         }))
     }
 
@@ -84,6 +87,7 @@ impl RecordPull {
                 },
                 _ => None,
             };
+            let mut invalidation = None;
             let changed = s.transaction(|tx| {
                 scope.authorize(tx, &peer, mgen, tx.ceiling, Access::Pull)?;
                 if excluded(tx, scope, &item_key)? {
@@ -93,7 +97,7 @@ impl RecordPull {
                 if before == Some(hash) {
                     return Ok(false);
                 }
-                if !change.apply(tx, &peer, tx.ceiling)? {
+                if !change.apply(tx, &peer, tx.ceiling, &mut invalidation)? {
                     return Err(Error::conflict(DEPENDENCY_PENDING));
                 }
                 records::flush(tx)?;
@@ -111,16 +115,8 @@ impl RecordPull {
                 result => result?,
             };
             if changed {
-                // A new reconciled digest always retires the entire server, unlike OAuth refresh.
                 if let Some(id) = mcp {
-                    s.publish_mcp_merge(
-                        id,
-                        Some(McpChange {
-                            id,
-                            cancel_login: true,
-                            evict_pool: true,
-                        }),
-                    );
+                    s.publish_mcp_merge(id, invalidation);
                 }
                 if let Some(id) = catalog_id {
                     s.publish_global("catalog.updated", json!({"op":"sync","id":id}));
@@ -188,10 +184,16 @@ pub enum Change {
     Revision(Revision, [u8; 32]),
 }
 impl Change {
-    fn apply(self, tx: &mut DbTx<'_>, writer: &str, ceiling: &LocalCapCeiling) -> Result<bool> {
+    fn apply(
+        self,
+        tx: &mut DbTx<'_>,
+        writer: &str,
+        ceiling: &LocalCapCeiling,
+        invalidation: &mut Option<McpChange>,
+    ) -> Result<bool> {
         match self {
             Self::Metadata(r) => return r.apply(tx, writer, ceiling),
-            Self::Config(c) => return c.apply(tx),
+            Self::Config(c) => return c.apply(tx, invalidation),
             Self::Branch(b) => return b.apply(tx),
             Self::Head(h, removed) => return h.apply(tx, removed),
             Self::Message(m) => return m.apply(tx, ceiling),

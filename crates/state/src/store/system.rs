@@ -35,10 +35,14 @@ impl ReleaseSettings {
             )?;
             // The rusqlite busy_timeout helper requires a newer SQLite than macOS ships.
             let _ = db.execute_batch("PRAGMA busy_timeout = 1000");
-            Self::read(&db)
+            let version = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if let Err(e) = super::validate_schema_version(version) {
+                return Ok(Err(std::io::Error::other(e.to_string())));
+            }
+            Self::read(&db).map(Ok)
         };
         match read() {
-            Ok(settings) => Ok(Some(settings)),
+            Ok(settings) => settings.map(Some),
             Err(err)
                 if matches!(
                     err.sqlite_error_code(),

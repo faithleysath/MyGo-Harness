@@ -96,6 +96,10 @@ enum RpcReq {
     HasMcpServer {
         server_id: McpServerId,
     },
+    OAuthDetach {
+        server_id: McpServerId,
+        stamp: [u8; 32],
+    },
     OAuthRefresh {
         server_id: McpServerId,
         generation: String,
@@ -723,6 +727,17 @@ impl SyncEngine {
                     RpcReq::MessageChunk { .. } => Some(Scope::Workspace),
                     _ => None,
                 };
+                // Reply while holding only the generation gate, never a DB transaction.
+                // The initiator's commit deadline starts before its request and is shorter.
+                if let RpcReq::OAuthDetach {server_id,stamp} = req {
+                    let guard = self.db.reserve_mcp_grant(from_peer.clone(),conn_gen,server_id,stamp).await?;
+                    let start=tokio::time::Instant::now();
+                    write_frame_timed(&mut send,encode_rpc(&RpcResp::Ack)?.into(),None,RPC_WRITE_DEADLINE).await?;
+                    if guard.is_some() {
+                        tokio::time::sleep_until(start+Duration::from_secs(4)).await;
+                    }
+                    return Ok(None);
+                }
                 let (reply, body) = self.dispatch_rpc(&from_peer, req, conn_gen).await?;
                 if let RpcResp::RecordStream(descriptor) = reply {
                     let (Some(scope), Some(raw)) = (record_scope, body) else { return Err(Error::internal("missing record stream")); };
@@ -922,6 +937,7 @@ impl SyncEngine {
                 self.serve_blob(from_peer, conn_gen, request, Some((offset, len)))
                     .await
             }
+            RpcReq::OAuthDetach { .. } => unreachable!("handled with generation guard"),
             RpcReq::HasMcpServer { server_id } => {
                 let active = self
                     .db
@@ -1330,6 +1346,58 @@ impl SyncEngine {
             self.db.ensure_branch_blobs(bid).await?;
         }
         Ok(summary)
+    }
+
+    pub async fn confirm_mcp_detach(
+        &self,
+        id: McpServerId,
+    ) -> Result<Option<mygo_state::store::mcp::oauth::GrantCopy>> {
+        let mgen = self.net.membership_gen();
+        let Some(copy) = self.db.mcp_grant_copy(id, mgen).await? else {
+            return Ok(None);
+        };
+        let stamp = copy.stamp;
+        let conflict =
+            || Error::conflict("Cannot confirm shared OAuth grant; sync and retry after refresh");
+        let mut checks = stream::iter(self.net.online_peer_ids())
+            .map(|peer| async move {
+                let (local, remote) = self.db.peer_sync_scopes(&peer, mgen).await?;
+                if !remote.secrets_write || !remote.secrets_read {
+                    return Ok(());
+                }
+                if !local.secrets_write || !local.secrets_read {
+                    return Err(conflict());
+                }
+                self.db.check_oauth_peer(&peer, mgen, id).await?;
+                match self
+                    .rpc(
+                        &peer,
+                        mgen,
+                        &RpcReq::OAuthDetach {
+                            server_id: id,
+                            stamp,
+                        },
+                        Duration::from_secs(2),
+                    )
+                    .await
+                {
+                    Ok((RpcResp::Ack, body)) if body.is_empty() => Ok(()),
+                    _ => {
+                        self.enqueue_inbound_dirty(mgen, peer, false, true, false);
+                        Err(conflict())
+                    }
+                }
+            })
+            .buffer_unordered(4);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(result) = checks.next().await {
+                result?;
+            }
+            Ok::<_, Error>(())
+        })
+        .await
+        .map_err(|_| conflict())??;
+        Ok(Some(copy))
     }
 
     async fn query_mcp_participants(&self, server_id: McpServerId) -> Vec<String> {

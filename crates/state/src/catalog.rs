@@ -56,8 +56,14 @@ async fn set_archived<K: Prefix>(
 ) -> Result<()> {
     db.write(
         move |tx| {
-            let timestamp = archive.then(mygo_base::utc::now_ms);
-            let ts = tx.tick_hlc()?;
+            let archived = tx
+                .prepare_cached(&format!(
+                    "SELECT archived_at IS NOT NULL FROM {table} WHERE id=?"
+                ))?
+                .query_row([id], |r| r.get::<_, bool>(0))?;
+            if archive == archived {
+                return Ok(());
+            }
 
             let clash_sql = match table {
                 "llm_providers" => {
@@ -84,17 +90,11 @@ async fn set_archived<K: Prefix>(
                     "name is already in use by an active catalog entry",
                 ));
             }
-            let val_sql = if archive {
-                "coalesce(archived_at, ?1)"
-            } else {
-                "?1"
-            };
-            let sql =
-                format!("UPDATE {table} SET archived_at={val_sql}, archived_ts=?2 WHERE id=?3");
-            if tx.execute(&sql, params![timestamp, ts, id])? == 0 {
-                return Err(rusqlite::Error::QueryReturnedNoRows.into());
-            }
-
+            let ts = tx.tick_hlc()?;
+            tx.execute(
+                &format!("UPDATE {table} SET archived_at=?,hlc_ts=? WHERE id=?"),
+                params![archive.then(mygo_base::utc::now_ms), ts, id],
+            )?;
             tx.stage_catalog();
             Ok(())
         },
@@ -248,7 +248,7 @@ fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) 
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub name: String,
@@ -261,7 +261,7 @@ pub struct Provider {
 impl Provider {
     fn load(conn: &Connection, id: ProviderId) -> Result<Self> {
         let mut stmt = conn.prepare_cached(
-            "SELECT name,base_url,api_key,protocol FROM llm_providers WHERE id=?",
+            "SELECT name,base_url,api_key,protocol FROM provider_catalog WHERE id=?",
         )?;
         Ok(stmt.query_row([id], |r| {
             Ok(Self {
@@ -275,7 +275,7 @@ impl Provider {
 }
 
 const PROVIDER: &str =
-    "SELECT id,name,base_url,protocol,coalesce(api_key,'')<>'',archived_at FROM llm_providers";
+    "SELECT id,name,base_url,protocol,api_key IS NOT NULL,archived_at FROM provider_catalog";
 
 #[derive(Serialize)]
 pub struct ProviderInfo {
@@ -298,24 +298,8 @@ fn public_provider(row: &Row) -> rusqlite::Result<ProviderInfo> {
     })
 }
 
-fn save_provider(
-    tx: &mut DbTx<'_>,
-    id: Option<ProviderId>,
-    fields: Document,
-) -> Result<ProviderInfo> {
-    let old = id.map(|id| Provider::load(tx, id)).transpose()?;
-    let has_name = fields.contains_key("name");
-    let has_base_url = fields.contains_key("base_url");
-    let has_api_key = fields.contains_key("api_key");
-    if has_api_key && !crate::delegation::current()?.data_scopes.secrets_write {
-        return Err(Error::forbidden("provider key requires secrets_write"));
-    }
-    let has_protocol = fields.contains_key("protocol");
-    let provider = document(old.as_ref(), fields)?;
-    let url = Url::parse(&provider.base_url).map_err(|_| Error::bad("invalid base_url"))?;
-    if provider.name.trim().is_empty() {
-        return Err(Error::bad("expected provider name"));
-    }
+pub(crate) fn provider_origin(base_url: &str) -> Result<String> {
+    let url = Url::parse(base_url).map_err(|_| Error::bad("invalid base_url"))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
@@ -327,17 +311,21 @@ fn save_provider(
             "expected HTTP(S) base_url without credentials, query or fragment",
         ));
     }
-    if let Some(prev) = &old
-        && prev.api_key.as_deref().is_some_and(|k| !k.is_empty())
-        && has_base_url
-        && !has_api_key
-    {
-        let prev_origin = Url::parse(&prev.base_url).ok().map(|u| u.origin());
-        if prev_origin != Some(url.origin()) {
-            return Err(Error::bad(
-                "set api_key explicitly when changing the provider origin",
-            ));
-        }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn save_provider(
+    tx: &mut DbTx<'_>,
+    id: Option<ProviderId>,
+    fields: Document,
+) -> Result<ProviderInfo> {
+    let old = id.map(|id| Provider::load(tx, id)).transpose()?;
+    let has_api_key = fields.contains_key("api_key");
+    let mut provider = document(old.as_ref(), fields)?;
+    provider.api_key = provider.api_key.filter(|k| !k.is_empty());
+    let origin = provider_origin(&provider.base_url)?;
+    if provider.name.trim().is_empty() {
+        return Err(Error::bad("expected provider name"));
     }
     let id = match id {
         Some(id) => id,
@@ -350,11 +338,50 @@ fn save_provider(
     {
         check_provider_models(tx, id, provider.protocol)?;
     }
-    let is_archived = old.is_some()
-        && tx
-            .prepare_cached("SELECT archived_at IS NOT NULL FROM llm_providers WHERE id=?")?
-            .query_row([id], |r| r.get::<_, bool>(0))?;
-    if !is_archived {
+    let (archived_at, old_origin, endpoint_ref, known): (Option<i64>, String, String, bool) =
+        if old.is_some() {
+            tx.prepare_cached(
+                "SELECT archived_at,origin,endpoint_ref,key_known FROM provider_catalog WHERE id=?",
+            )?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        } else {
+            (None, String::new(), String::new(), false)
+        };
+    let moved = old.is_some() && old_origin != origin;
+    let catalog_changed = old.as_ref().is_none_or(|p| {
+        p.name != provider.name
+            || p.base_url != provider.base_url
+            || p.protocol != provider.protocol
+    });
+
+    // Only the initial binding and a change of origin affect both records.
+    // A privately retained row is still editable by the local administrator.
+    let mut write_secret = false;
+    if old.is_none() || moved || has_api_key {
+        let delegated = crate::delegation::current()?.data_scopes.secrets_write;
+        let local = crate::cluster::gov::self_effective_acl(tx, tx.ceiling)?.data;
+        let private = !local.secrets_write && tx.prepare_cached(
+            "SELECT 1 FROM sync_excluded WHERE scope='secrets' AND item_key=json_array('llm_provider_secrets',?1)
+                AND EXISTS(SELECT 1 FROM sync_excluded WHERE scope='catalog' AND item_key=json_array('llm_providers',?1))"
+        )?.exists([id])?;
+        let allowed = delegated && (local.secrets_write || private);
+        if !allowed && (has_api_key || moved) {
+            return Err(Error::forbidden(
+                "provider key or origin change requires secrets_write",
+            ));
+        }
+        if moved && !has_api_key && (!known || provider.api_key.is_some()) {
+            return Err(Error::bad(
+                "set api_key explicitly or clear it when changing the provider origin",
+            ));
+        }
+        write_secret = allowed
+            && (moved || !known || old.as_ref().is_some_and(|p| p.api_key != provider.api_key));
+    }
+    if !catalog_changed && !write_secret {
+        return record(tx, PROVIDER, id, public_provider);
+    }
+    if catalog_changed && archived_at.is_none() {
         let clash: bool = tx
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM llm_providers WHERE name=?1 AND archived_at IS NULL AND id!=?2)",
@@ -366,45 +393,39 @@ fn save_provider(
             ));
         }
     }
+    let endpoint_ref = if old.is_none() || moved {
+        crate::cluster::ledger::random_ref()?
+    } else {
+        endpoint_ref
+    };
     let ts = tx.tick_hlc()?;
-
-    let api_key = provider.api_key.filter(|k| !k.is_empty());
-    let name_ts = (old.is_none() || has_name).then_some(ts.as_str());
-    let endpoint_ts = (old.is_none() || has_base_url || has_api_key).then_some(ts.as_str());
-    let protocol_ts = (old.is_none() || has_protocol).then_some(ts.as_str());
-    let id: ProviderId = tx.query_row(
-        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts)
-         VALUES(?1,?2,?3,?4,?5,?3,?6,?3)
-         ON CONFLICT(id) DO UPDATE SET
-           name=excluded.name,
-           name_ts=coalesce(?7, llm_providers.name_ts),
-           base_url=excluded.base_url,
-           api_key=excluded.api_key,
-           endpoint_ts=coalesce(?8, llm_providers.endpoint_ts),
-           key_known=CASE WHEN ?10 THEN 1 ELSE key_known END,
-           protocol=excluded.protocol,
-           protocol_ts=coalesce(?9, llm_providers.protocol_ts)
-         RETURNING id",
-        params![
+    if catalog_changed {
+        crate::cluster::ledger::ProviderWire {
             id,
-            provider.name,
-            ts,
-            provider.base_url,
-            api_key,
-            provider.protocol,
-
-            name_ts,
-            endpoint_ts,
-            protocol_ts,
-            has_api_key
-        ],
-        |r| r.get(0),
-    )?;
+            name: provider.name,
+            base_url: provider.base_url,
+            endpoint_ref: endpoint_ref.clone(),
+            protocol: provider.protocol,
+            archived_at,
+            hlc_ts: ts.clone(),
+        }
+        .write(tx)?;
+    }
+    if write_secret {
+        crate::cluster::ledger::ProviderSecretWire {
+            provider_id: id,
+            origin,
+            endpoint_ref,
+            api_key: provider.api_key,
+            hlc_ts: ts,
+        }
+        .write(tx)?;
+    }
     tx.stage_catalog();
     record(tx, PROVIDER, id, public_provider)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Model {
     provider_id: ProviderId,
@@ -427,12 +448,24 @@ fn string_array(row: &Row, index: usize) -> rusqlite::Result<Vec<String>> {
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e)))
 }
 
-pub(crate) fn validate_synced_model(m: &crate::cluster::ledger::ModelWire) -> Result<()> {
+pub(crate) fn check_model_identity(conn: &Connection, id: ModelId) -> Result<()> {
+    if conn
+        .prepare_cached("SELECT 1 FROM runs WHERE model_id=?")?
+        .exists([id])?
+    {
+        return Err(Error::conflict(
+            "provider_id and model_key are fixed after the first run",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_synced_model(m: &mut crate::cluster::ledger::ModelWire) -> Result<()> {
     let strings = |s: &str| {
         serde_json::from_str::<Vec<String>>(s)
             .map_err(|_| Error::bad("invalid replicated model capabilities"))
     };
-    Model {
+    let model = Model {
         provider_id: m.provider_id,
         model_key: m.model_key.clone(),
         context_window_tokens: m.context_window_tokens,
@@ -446,10 +479,35 @@ pub(crate) fn validate_synced_model(m: &crate::cluster::ledger::ModelWire) -> Re
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| Error::bad("invalid replicated model pricing"))?,
+    };
+    model.validate()?;
+    if model.pricing.as_ref().is_some_and(Value::is_null) {
+        return Err(Error::bad("invalid replicated model pricing"));
     }
-    .validate()
+    *m = model.wire(m.id, m.archived_at, std::mem::take(&mut m.hlc_ts));
+    Ok(())
 }
 impl Model {
+    fn wire(
+        self,
+        id: ModelId,
+        archived_at: Option<i64>,
+        hlc_ts: String,
+    ) -> crate::cluster::ledger::ModelWire {
+        crate::cluster::ledger::ModelWire {
+            id,
+            provider_id: self.provider_id,
+            model_key: self.model_key,
+            context_window_tokens: self.context_window_tokens,
+            max_output_tokens: self.max_output_tokens,
+            input_modalities: json!(self.input_modalities).to_string(),
+            reasoning_efforts: json!(self.reasoning_efforts).to_string(),
+            cache_ttls: json!(self.cache_ttls).to_string(),
+            pricing: self.pricing.map(|v| v.to_string()),
+            archived_at,
+            hlc_ts,
+        }
+    }
     fn read(row: &Row) -> rusqlite::Result<Self> {
         Ok(Self {
             provider_id: row.get(1)?,
@@ -506,16 +564,8 @@ impl Model {
     }
 
     fn check_update(&self, conn: &Connection, id: ModelId, old: &Self) -> Result<()> {
-        if (self.provider_id != old.provider_id || self.model_key != old.model_key)
-            && conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE model_id=?)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            return Err(Error::conflict(
-                "provider_id and model_key are fixed after the first run",
-            ));
+        if self.provider_id != old.provider_id || self.model_key != old.model_key {
+            check_model_identity(conn, id)?;
         }
         let fewer_efforts = old
             .reasoning_efforts
@@ -601,13 +651,6 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
     let old = id
         .map(|id| record(tx, MODEL, id, Model::read))
         .transpose()?;
-    let has_identity = fields.contains_key("provider_id") || fields.contains_key("model_key");
-    let has_cw = fields.contains_key("context_window_tokens");
-    let has_max_output = fields.contains_key("max_output_tokens");
-    let has_modalities = fields.contains_key("input_modalities");
-    let has_efforts = fields.contains_key("reasoning_efforts");
-    let has_cache_ttls = fields.contains_key("cache_ttls");
-    let has_pricing = fields.contains_key("pricing");
     let model = document(old.as_ref(), fields)?;
     model.validate()?;
     let (protocol, archived) = tx
@@ -639,11 +682,16 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
         Some(id) => id,
         None => ModelId::new()?,
     };
-    let is_archived = old.is_some()
-        && tx
-            .prepare_cached("SELECT archived_at IS NOT NULL FROM llm_models WHERE id=?")?
-            .query_row([id], |r| r.get::<_, bool>(0))?;
-    if !is_archived {
+    if old.as_ref() == Some(&model) {
+        return record(tx, MODEL, id, public_model);
+    }
+    let archived_at: Option<i64> = if old.is_some() {
+        tx.prepare_cached("SELECT archived_at FROM llm_models WHERE id=?")?
+            .query_row([id], |r| r.get(0))?
+    } else {
+        None
+    };
+    if archived_at.is_none() {
         let clash: bool = tx
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM llm_models WHERE provider_id=?1 AND model_key=?2 AND archived_at IS NULL AND id!=?3)",
@@ -657,68 +705,7 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
     }
     let ts = tx.tick_hlc()?;
 
-    let is_new = old.is_none();
-    let id_ts = (is_new || has_identity).then_some(ts.as_str());
-    let cw_ts = (is_new || has_cw).then_some(ts.as_str());
-    let max_output_ts = (is_new || has_max_output).then_some(ts.as_str());
-    let mod_ts = (is_new || has_modalities).then_some(ts.as_str());
-    let eff_ts = (is_new || has_efforts).then_some(ts.as_str());
-    let ttl_ts = (is_new || has_cache_ttls).then_some(ts.as_str());
-    let price_ts = (is_new || has_pricing).then_some(ts.as_str());
-    let id: ModelId = tx.query_row(
-        "INSERT INTO llm_models(
-            id,provider_id,model_key,identity_ts,
-            context_window_tokens,context_window_ts,
-            max_output_tokens,max_output_ts,
-            input_modalities,input_modalities_ts,
-            reasoning_efforts,reasoning_efforts_ts,
-            cache_ttls,cache_ttls_ts,
-            pricing,pricing_ts
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
-         ON CONFLICT(id) DO UPDATE SET
-           provider_id=excluded.provider_id,
-           model_key=excluded.model_key,
-           identity_ts=coalesce(?17, llm_models.identity_ts),
-           context_window_tokens=excluded.context_window_tokens,
-           context_window_ts=coalesce(?18, llm_models.context_window_ts),
-           max_output_tokens=excluded.max_output_tokens,
-           max_output_ts=coalesce(?19, llm_models.max_output_ts),
-           input_modalities=excluded.input_modalities,
-           input_modalities_ts=coalesce(?20, llm_models.input_modalities_ts),
-           reasoning_efforts=excluded.reasoning_efforts,
-           reasoning_efforts_ts=coalesce(?21, llm_models.reasoning_efforts_ts),
-           cache_ttls=excluded.cache_ttls,
-           cache_ttls_ts=coalesce(?22, llm_models.cache_ttls_ts),
-           pricing=excluded.pricing,
-           pricing_ts=coalesce(?23, llm_models.pricing_ts)
-         RETURNING id",
-        params![
-            id,
-            model.provider_id,
-            model.model_key,
-            ts,
-            model.context_window_tokens,
-            ts,
-            model.max_output_tokens,
-            ts,
-            json!(model.input_modalities),
-            ts,
-            json!(model.reasoning_efforts),
-            ts,
-            json!(model.cache_ttls),
-            ts,
-            model.pricing,
-            ts,
-            id_ts,
-            cw_ts,
-            max_output_ts,
-            mod_ts,
-            eff_ts,
-            ttl_ts,
-            price_ts
-        ],
-        |r| r.get(0),
-    )?;
+    model.wire(id, archived_at, ts).write(tx)?;
     tx.stage_catalog();
     record(tx, MODEL, id, public_model)
 }

@@ -56,7 +56,12 @@ async fn patch_server(
     Path(id): Path<McpServerId>,
     Json(fields): Fields,
 ) -> ApiResult<Json<McpServerInfo>> {
-    Ok(Json(app.db.patch_mcp_server(id, fields).await?))
+    let approval = if fields.get("shared").and_then(Value::as_bool) == Some(false) {
+        app.cluster.sync.confirm_mcp_detach(id).await?
+    } else {
+        None
+    };
+    Ok(Json(app.db.patch_mcp_server(id, fields, approval).await?))
 }
 
 async fn delete_server(

@@ -3448,7 +3448,7 @@
             "$ref": "#/components/responses/Error403"
           }
         },
-        "description": "更新服务。已发出的调用可收尾，后续调用使用新配置。将 shared 从 true 改为 false 时，会分离为新的本地服务 ID 并从集群移除旧共享条目。需要复制的 OAuth 授权正在刷新或等待委派结果时返回 409，可在刷新确认后重试。"
+        "description": "更新服务。已发出的调用可收尾，后续调用使用新配置。将 shared 从 true 改为 false 时，会分离为新的本地服务 ID 并从集群移除旧共享条目。需要复制的 OAuth 授权正在刷新、结果待确认或与在线同伴状态不一致时返回 409。请先同步再重试，无法确认刷新结果时需重新授权。"
       }
     },
     "/mcp/servers/{id}/oauth": {
@@ -3457,6 +3457,7 @@
           "MCP"
         ],
         "summary": "查询 OAuth 登录状态。凭据不会出现在响应中。",
+        "description": "刷新结果无法确认时返回 required。请先同步确认是否已轮换，仍无法恢复时可重新登录。",
         "operationId": "status",
         "parameters": [
           {
@@ -4944,7 +4945,7 @@
           "供应商"
         ],
         "summary": "更新供应商",
-        "description": "只传需要修改的字段，至少一项。可空字段接受 null。若供应商已配置 api_key 且跨源（scheme/host/port）修改 base_url，必须同时传入 api_key。若新协议与供应商下任一模型的输入模态或推理档位冲突，返回 409。",
+        "description": "只传需要修改的字段，至少一项。可空字段接受 null。设置或清除密钥及跨源（scheme/host/port）修改 base_url 需要 secrets_write。跨源时必须显式提供新 api_key 或用 null、空字符串清除，只有已确认无钥时才允许省略并自动清空。改名和同源路径变更保留凭据。若新协议与供应商下任一模型的输入模态或推理档位冲突，返回 409。",
         "operationId": "patch_provider",
         "parameters": [
           {
@@ -16214,7 +16215,7 @@
           },
           "has_api_key": {
             "type": "boolean",
-            "description": "仅公开是否已设置密钥。"
+            "description": "仅表示本机是否有与当前来源及端点绑定匹配的密钥。false 也可能表示凭据尚未同步。"
           },
           "id": {
             "type": "string"

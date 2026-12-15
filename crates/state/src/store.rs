@@ -1358,6 +1358,7 @@ pub(crate) fn mark_settled(tx: &mut DbTx<'_>, bid: BranchId, head: MessageId) ->
 fn seed_id_clock(conn: &Connection) -> Result<()> {
     const QUERIES: &[&str] = &[
         "SELECT max(id) FROM llm_providers",
+        "SELECT max(provider_id) FROM llm_provider_secrets",
         "SELECT max(id) FROM llm_models",
         "SELECT max(id) FROM mcp_servers",
         "SELECT max(id) FROM branches",
@@ -1383,7 +1384,7 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

@@ -68,7 +68,7 @@ async fn send_revocation(
 pub(super) async fn logout(db: &Db, id: McpServerId) -> Result<()> {
     let (generation, gate, timeout) = db.mcp_logout_gate(id).await?;
     // A refresh that already sent its request may rotate both tokens. Wait outside
-    // SQLite for its save. On timeout the generation-guarded DELETE still wins.
+    // SQLite for its save. On timeout the generation-guarded revocation still wins.
     let guard = match gate {
         Some(gate) => tokio::time::timeout(timeout, gate.lock_owned()).await.ok(),
         None => None,
@@ -138,7 +138,7 @@ async fn remote(grant: Grant, refresh_in_flight: bool) -> Result<()> {
             access.await?;
         }
     }
-    if refresh_in_flight && tokens.refresh_token.is_some() {
+    if grant.refresh_pending || (refresh_in_flight && tokens.refresh_token.is_some()) {
         return Err(incomplete(
             "A concurrent token request may have rotated the refresh token",
         ));

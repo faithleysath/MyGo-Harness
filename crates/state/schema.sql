@@ -1,37 +1,41 @@
 CREATE TABLE llm_providers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    name_ts TEXT NOT NULL DEFAULT '',
     base_url TEXT NOT NULL,
-    api_key TEXT,
-    key_known INTEGER NOT NULL DEFAULT 1 CHECK(key_known IN (0,1)),
-    endpoint_ts TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL,
+    endpoint_ref TEXT NOT NULL,
     protocol TEXT NOT NULL DEFAULT 'openai-responses' CHECK (protocol IN ('openai-responses','openai-chat','anthropic-messages')),
-    protocol_ts TEXT NOT NULL DEFAULT '',
     archived_at INTEGER,
-    archived_ts TEXT NOT NULL DEFAULT ''
+    hlc_ts TEXT NOT NULL
 );
 CREATE INDEX llm_providers_active_name ON llm_providers(name) WHERE archived_at IS NULL;
+
+-- One independent Secrets record. A NULL key is an explicit clear.
+CREATE TABLE llm_provider_secrets (
+    provider_id TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    endpoint_ref TEXT NOT NULL,
+    api_key TEXT CHECK (api_key IS NULL OR api_key<>''),
+    hlc_ts TEXT NOT NULL
+);
+
+CREATE VIEW provider_catalog AS
+SELECT p.*, s.api_key, s.provider_id IS NOT NULL AS key_known
+FROM llm_providers p LEFT JOIN llm_provider_secrets s
+  ON s.provider_id=p.id AND s.origin=p.origin AND s.endpoint_ref=p.endpoint_ref;
 
 CREATE TABLE llm_models (
     id TEXT PRIMARY KEY,
     provider_id TEXT NOT NULL,
     model_key TEXT NOT NULL,
-    identity_ts TEXT NOT NULL DEFAULT '',
     context_window_tokens INTEGER CHECK(context_window_tokens IS NULL OR context_window_tokens > 0),
-    context_window_ts TEXT NOT NULL DEFAULT '',
     max_output_tokens INTEGER CHECK(max_output_tokens IS NULL OR max_output_tokens > 0),
-    max_output_ts TEXT NOT NULL DEFAULT '',
     input_modalities TEXT NOT NULL CHECK(json_type(input_modalities)='array'),
-    input_modalities_ts TEXT NOT NULL DEFAULT '',
     reasoning_efforts TEXT NOT NULL CHECK(json_type(reasoning_efforts)='array'),
-    reasoning_efforts_ts TEXT NOT NULL DEFAULT '',
     cache_ttls TEXT NOT NULL DEFAULT '[]' CHECK(json_type(cache_ttls)='array'),
-    cache_ttls_ts TEXT NOT NULL DEFAULT '',
     pricing TEXT CHECK(pricing IS NULL OR json_type(pricing)='object'),
-    pricing_ts TEXT NOT NULL DEFAULT '',
     archived_at INTEGER,
-    archived_ts TEXT NOT NULL DEFAULT ''
+    hlc_ts TEXT NOT NULL
 );
 CREATE INDEX llm_models_active_key ON llm_models(provider_id, model_key) WHERE archived_at IS NULL;
 
@@ -55,25 +59,17 @@ JOIN llm_providers p ON p.id = m.provider_id;
 CREATE TABLE mcp_servers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    name_ts TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL,
-    description_ts TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
-    enabled_ts TEXT NOT NULL DEFAULT '',
     shared INTEGER NOT NULL DEFAULT 0 CHECK (shared IN (0,1)),
     transport TEXT NOT NULL CHECK (transport IN ('streamable-http','stdio')),
     allowed_tools TEXT CHECK (allowed_tools IS NULL OR json_type(allowed_tools)='array'),
-    allowed_tools_ts TEXT NOT NULL DEFAULT '',
     config_json TEXT NOT NULL CHECK (json_type(config_json)='object'),
     headers_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(headers_json)='object'),
     timeout_ms INTEGER NOT NULL CHECK (timeout_ms BETWEEN 1 AND 86400000),
-    timeout_ts TEXT NOT NULL DEFAULT '',
+    hlc_ts TEXT NOT NULL,
+    auth_ref TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK (revision > 0),
-    headers_epoch_ts TEXT NOT NULL DEFAULT '',
-    headers_ts TEXT NOT NULL DEFAULT '',
-    auth_config_ts TEXT NOT NULL DEFAULT '',
-    oauth_epoch_ts TEXT NOT NULL DEFAULT '',
-    oauth_ts TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
     CHECK (deleted = 1 OR name != '')
 );
@@ -82,13 +78,28 @@ CREATE INDEX mcp_servers_active_name ON mcp_servers(name) WHERE deleted = 0;
 CREATE TABLE mcp_oauth (
     server_id TEXT PRIMARY KEY,
     generation TEXT NOT NULL,
-    auth_config_ts TEXT NOT NULL DEFAULT '',
-    auth_fingerprint TEXT NOT NULL DEFAULT '',
+    hlc_ts TEXT NOT NULL,
+    auth_ref TEXT NOT NULL,
+    auth_fingerprint TEXT NOT NULL,
     binding TEXT,
-    pending TEXT,
     credentials TEXT,
     pending_refresh TEXT CHECK (pending_refresh IS NULL OR json_valid(pending_refresh)),
-    rejected INTEGER NOT NULL DEFAULT 0 CHECK (rejected IN (0,1))
+    rejected INTEGER NOT NULL CHECK (rejected IN (0,1)),
+    revoked INTEGER NOT NULL CHECK (revoked IN (0,1)),
+    CHECK (CASE WHEN revoked THEN binding IS NULL AND credentials IS NULL AND pending_refresh IS NULL AND NOT rejected
+                ELSE binding IS NOT NULL AND credentials IS NOT NULL END)
+);
+
+-- Local attempts never replace a confirmed grant, even while exchanging the code.
+CREATE TABLE mcp_pending_login (
+    server_id TEXT PRIMARY KEY,
+    login_id TEXT NOT NULL,
+    previous_hlc TEXT,
+    expires_at INTEGER,
+    auth_ref TEXT NOT NULL,
+    auth_fingerprint TEXT NOT NULL,
+    binding TEXT,
+    pending TEXT
 );
 
 -- Physical content keeps its rowid for incremental SQLite blob I/O.
@@ -530,4 +541,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 18;
+PRAGMA user_version = 19;

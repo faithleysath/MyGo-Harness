@@ -1,6 +1,8 @@
 use super::*;
 use client::{OAuthHttp, build_authorization_url, find_bearer_challenge};
-use mygo_state::store::mcp::oauth::{LoginStart, PendingLogin, StoredCredentials, now_epoch_secs};
+use mygo_state::store::mcp::oauth::{
+    LoginAttempt, LoginStart, PendingLogin, StoredCredentials, now_epoch_secs,
+};
 use reqwest::header;
 use std::collections::BTreeMap;
 use tokio::net::TcpListener;
@@ -37,15 +39,12 @@ pub(super) fn callback_initiator_node(url: &str) -> Result<Option<String>> {
 }
 
 pub async fn start(mcp: &Mcp, id: McpServerId) -> Result<(Login, Option<CallbackListener>)> {
-    let mut nonce = [0_u8; 24];
-    getrandom::fill(&mut nonce).map_err(|_| Error::internal("OAuth nonce unavailable"))?;
-    let generation: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     let LoginStart {
         account,
         server,
         timeout,
         local_node_id,
-    } = mcp.db.begin_mcp_login(id, generation).await?;
+    } = mcp.db.begin_mcp_login(id).await?;
     tokio::time::timeout(
         timeout,
         prepare(
@@ -63,7 +62,7 @@ pub async fn start(mcp: &Mcp, id: McpServerId) -> Result<(Login, Option<Callback
 
 async fn prepare(
     client: &reqwest::Client,
-    account: &Account,
+    account: &LoginAttempt,
     local_node_id: &str,
     endpoint: String,
     config: Config,
@@ -128,7 +127,7 @@ async fn prepare(
         .await?;
     let listener = listener.map(|listener| CallbackListener {
         listener,
-        generation: account.generation.clone(),
+        login_id: account.login_id.clone(),
         stop,
     });
     Ok((
@@ -145,7 +144,7 @@ pub async fn complete_local(
     db: &Db,
     id: McpServerId,
     url: &str,
-    expected_generation: Option<String>,
+    expected_login: Option<String>,
 ) -> Result<()> {
     let url = parse(url)?;
     validate_endpoint(&url)?;
@@ -174,7 +173,7 @@ pub async fn complete_local(
         timeout,
         pending,
     } = db
-        .pending_mcp_login(id, state.clone(), expected_generation)
+        .pending_mcp_login(id, state.clone(), expected_login)
         .await?;
     if redirect.as_str() != binding.redirect_uri {
         return Err(Error::bad("OAuth callback URI mismatch"));
@@ -188,7 +187,7 @@ pub async fn complete_local(
         return Err(Error::bad("OAuth callback issuer mismatch"));
     }
     if deny {
-        db.deny_mcp_login(id, account.generation, state).await?;
+        db.deny_mcp_login(id, account.login_id, state).await?;
         return Err(Error::bad("OAuth login denied"));
     }
     let code = code.ok_or_else(|| Error::bad("invalid OAuth callback"))?;
@@ -211,12 +210,8 @@ pub async fn complete_local(
             token_received_at: Some(now_epoch_secs()),
             issuer: binding.metadata.issuer.clone(),
         };
-        if !account.save_credentials(stored).await? {
-            return Err(Error::conflict("OAuth login superseded"));
-        }
-        Ok(())
+        account.confirm(stored).await
     })
     .await
-    .map_err(|_| Error::bad("OAuth token exchange timed out; start a new login"))??;
-    db.confirm_mcp_login(id, account.generation).await
+    .map_err(|_| Error::bad("OAuth token exchange timed out; start a new login"))?
 }

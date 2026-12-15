@@ -54,15 +54,15 @@ fn serve_callback(app: &App, id: McpServerId, callback: CallbackListener) -> Res
     let CallbackListener {
         listener,
         stop,
-        generation,
+        login_id,
     } = callback;
     let host = listener.local_addr()?.to_string();
     let db = app.db.clone();
-    let pending_generation = generation.clone();
+    let pending_id = login_id.clone();
     let routes = Router::new().route(
         "/callback",
         get(move |headers: HeaderMap, uri: Uri| {
-            let (db, host, generation) = (db.clone(), host.clone(), pending_generation.clone());
+            let (db, host, login_id) = (db.clone(), host.clone(), pending_id.clone());
             async move {
                 // Accept only origin-form requests for this socket's exact loopback authority.
                 if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some(host.as_str())
@@ -70,7 +70,7 @@ fn serve_callback(app: &App, id: McpServerId, callback: CallbackListener) -> Res
                 {
                     return Err(Error::bad("invalid OAuth callback host").into());
                 }
-                oauth::complete_local(&db, id, &format!("http://{host}{uri}"), Some(generation))
+                oauth::complete_local(&db, id, &format!("http://{host}{uri}"), Some(login_id))
                     .await?;
                 Ok::<_, crate::api::http::ApiError>((
                     [
@@ -94,7 +94,7 @@ fn serve_callback(app: &App, id: McpServerId, callback: CallbackListener) -> Res
                 }
             })
             .await;
-        let _ = db.finish_mcp_listener(id, generation).await;
+        let _ = db.finish_mcp_listener(id, login_id).await;
     });
     Ok(())
 }

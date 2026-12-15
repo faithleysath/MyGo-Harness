@@ -2,10 +2,14 @@ use super::{
     Account, Binding,
     client::{self, OAuthHttp},
 };
-use mygo_state::store::mcp::oauth::{StoredCredentials, needs_refresh, now_epoch_secs};
+use mygo_state::store::mcp::oauth::{
+    RefreshSave, StoredCredentials, needs_refresh, now_epoch_secs,
+};
 pub(super) enum TokenError {
     ReauthRequired,
     Transient,
+    Uncertain,
+    Retired,
 }
 
 pub(super) async fn acquire_valid_token(
@@ -32,20 +36,25 @@ pub(super) async fn acquire_valid_token(
     let Some(refresh) = token_resp.refresh_token.as_deref() else {
         return Err(TokenError::ReauthRequired);
     };
-    if !account
-        .can_refresh(refresh)
+    let previous = account
+        .prepare_refresh(&creds, rejected)
         .await
         .map_err(|_| TokenError::Transient)?
-    {
-        return Err(TokenError::Transient);
-    }
+        .ok_or(TokenError::Transient)?;
     let next_token = match oauth_http.refresh_token(binding, refresh).await {
         Ok(tok) => tok,
         Err(client::RefreshError::Rejected) => {
-            let _ = account.on_refresh_token_rejected(refresh).await;
+            let _ = account.on_refresh_token_rejected(refresh, previous).await;
             return Err(TokenError::ReauthRequired);
         }
-        Err(client::RefreshError::Transient) => return Err(TokenError::Transient),
+        Err(client::RefreshError::Transient) => {
+            account
+                .release_refresh(previous)
+                .await
+                .map_err(|_| TokenError::Uncertain)?;
+            return Err(TokenError::Transient);
+        }
+        Err(client::RefreshError::Uncertain) => return Err(TokenError::Uncertain),
     };
     let access_token = next_token.access_token.clone();
     let granted_scopes = next_token
@@ -60,8 +69,10 @@ pub(super) async fn acquire_valid_token(
         token_received_at: Some(now_epoch_secs()),
         issuer: binding.metadata.issuer.clone(),
     };
-    match account.save_credentials(next_creds).await {
-        Ok(true) => Ok(access_token),
-        Ok(false) | Err(_) => Err(TokenError::ReauthRequired),
+    match account.save_refresh(previous, next_creds).await {
+        Ok(RefreshSave::Current) => Ok(access_token),
+        Ok(RefreshSave::Retired) => Err(TokenError::Retired),
+        Ok(RefreshSave::Superseded) => Err(TokenError::ReauthRequired),
+        Err(_) => Err(TokenError::Uncertain),
     }
 }

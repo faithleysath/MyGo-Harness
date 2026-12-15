@@ -86,12 +86,10 @@ impl HttpClient {
                     reauth_required: true,
                 })
                 | Err(_) => return Err(McpError::AuthRequired),
-                Ok(
-                    RefreshCoordination::PendingConfirmation
-                    | RefreshCoordination::Delegated {
-                        reauth_required: false,
-                    },
-                ) => {
+                Ok(RefreshCoordination::PendingConfirmation) => return Err(McpError::AuthRequired),
+                Ok(RefreshCoordination::Delegated {
+                    reauth_required: false,
+                }) => {
                     if let Ok(Some((creds, rejected))) = auth.account.load_credentials().await
                         && !needs_refresh(&creds, rejected)
                         && let Some(tr) = creds.token_response
@@ -110,23 +108,45 @@ impl HttpClient {
         // an issuer can rotate its refresh token before the HTTP response reaches us.
         let guard = auth.gate.clone().lock_owned().await;
         let workers = auth.workers.clone();
-        let auth = auth.clone();
-        let token = workers
+        let job = auth.clone();
+        let result = workers
             .spawn(async move {
                 let _guard = guard;
                 tokio::time::timeout(
                     Duration::from_secs(45),
-                    token::acquire_valid_token(&auth.oauth_http, &auth.binding, &auth.account),
+                    token::acquire_valid_token(&job.oauth_http, &job.binding, &job.account),
                 )
                 .await
-                .map_err(|_| TokenError::Transient)?
+                .map_err(|_| TokenError::Uncertain)?
             })
             .await
-            .map_err(|_| McpError::TransportClosed)?
-            .map_err(|err| match err {
-                TokenError::ReauthRequired => McpError::AuthRequired,
-                TokenError::Transient => McpError::TransportClosed,
-            })?;
+            .map_err(|_| McpError::TransportClosed)?;
+        let token = match result {
+            Ok(token) => token,
+            Err(TokenError::Retired | TokenError::Transient) => {
+                return Err(McpError::TransportClosed);
+            }
+            Err(TokenError::ReauthRequired) => return Err(McpError::AuthRequired),
+            Err(TokenError::Uncertain) => {
+                // The worker has released its gate. Reconcile before prompting
+                // for a new login, without sending another issuer request.
+                let _ = auth
+                    .coordinator
+                    .coordinate_refresh(auth.account.id, &auth.account.generation, None)
+                    .await;
+                let Some((creds, rejected)) = auth.account.load_credentials().await.ok().flatten()
+                else {
+                    return Err(McpError::AuthRequired);
+                };
+                if needs_refresh(&creds, rejected) {
+                    return Err(McpError::AuthRequired);
+                }
+                creds
+                    .token_response
+                    .ok_or(McpError::AuthRequired)?
+                    .access_token
+            }
+        };
         Ok(Some(token))
     }
 
