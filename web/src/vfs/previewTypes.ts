@@ -1,4 +1,4 @@
-import type { VfsEntryInfo } from "../types.ts";
+import type { VfsEntryInfo } from "../shared/types.ts";
 
 export interface FolderStats {
   directCount: number;

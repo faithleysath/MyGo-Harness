@@ -1,21 +1,17 @@
 import type { ComponentChildren, TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { SettingRow } from "./SettingRow.tsx";
-import {
-  PROXIED_NODE_ID,
-  errorMessage,
-  formatBytesCompact,
-  formatDuration,
-  formatUptime,
-  getRuntime,
-} from "../api.ts";
-import { checkForUpdates, refreshSystemInfo, triggerSystemRestart, triggerSystemUpdate } from "../appStore.ts";
-import { formatRelTimeLoc, useI18n } from "../i18n.ts";
-import { Icon } from "../Icons.tsx";
-import { Markdown } from "../markdown.tsx";
-import { CopyBtn, InlineConfirm } from "../ui.tsx";
-import type { RuntimeSnapshot, ReleaseSettings, SystemInfo, UpdateCheck } from "../types.ts";
-import type { ToastItem } from "../ui.tsx";
+import { PROXIED_NODE_ID } from "../api/http.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { formatBytesCompact, formatDuration, formatUptime } from "../shared/format.ts";
+import { getRuntime } from "../api/system.ts";
+import { checkForUpdates, refreshSystemInfo, triggerSystemRestart, triggerSystemUpdate } from "../app/appStore.ts";
+import { formatRelTimeLoc, useI18n } from "../shared/i18n.ts";
+import { Icon } from "../ui/Icons.tsx";
+import { Markdown } from "../preview/markdown.tsx";
+import { CopyBtn, InlineConfirm } from "../ui/ui.tsx";
+import type { RuntimeSnapshot, ReleaseSettings, SystemInfo, UpdateCheck } from "../shared/types.ts";
+import type { ToastItem } from "../ui/ui.tsx";
 import * as systemApi from "../api/system.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;

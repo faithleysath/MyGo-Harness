@@ -1,16 +1,19 @@
 import type { TargetedKeyboardEvent } from "preact";
 import { useEffect } from "preact/hooks";
-import { copyText, downloadAuthPath, entryRawPath, errorMessage } from "../api.ts";
-import type { VfsEntryInfo } from "../types.ts";
-import { shouldAllowNativeContextMenu } from "../ui.tsx";
-import type { ActionMenuItem, ContextMenuItem } from "../ui.tsx";
+import { copyText } from "../shared/clipboard.ts";
+import { downloadAuthPath } from "../api/media.ts";
+import { entryRawPath } from "../api/vfs.ts";
+import { errorMessage } from "../shared/errors.ts";
+import type { VfsEntryInfo } from "../shared/types.ts";
+import { shouldAllowNativeContextMenu } from "../ui/ui.tsx";
+import type { ActionMenuItem, ContextMenuItem } from "../ui/ui.tsx";
 import {
   classifyVfsEntry,
   extractDroppedPayload,
   isDescendantOrSame,
   normalizeVfsPath,
   parentVfsDir,
-} from "../vfsUtils.ts";
+} from "./vfsUtils.ts";
 import { INTERNAL_DND_MIME, INSPECTOR_WIDTH_KEY, isInteractiveTarget, isEditableFocus } from "./explorerTypes.ts";
 import type { VfsExplorerProps } from "./explorerTypes.ts";
 import type { ExplorerNavigation } from "./useExplorerNavigation.ts";

@@ -1,5 +1,5 @@
 import { useMemo } from "preact/hooks";
-import { useAppSelector } from "../appStore.ts";
+import { useAppSelector } from "../app/appStore.ts";
 
 export function useNodeNames() {
   const clusterStatus = useAppSelector(s => s.clusterStatus);

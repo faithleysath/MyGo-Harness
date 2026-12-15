@@ -4,7 +4,7 @@ import type {
   McpProbeResult,
   McpServerInfo,
   McpTransport,
-} from "../types.ts";
+} from "../shared/types.ts";
 import { apiFetch } from "./http.ts";
 
 export function listServers() {

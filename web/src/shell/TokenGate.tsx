@@ -1,11 +1,12 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useState } from "preact/hooks";
-import { PROXIED_NODE_ID, errorMessage, setToken } from "../api.ts";
-import { useI18n } from "../i18n.ts";
-import type { LocalePref } from "../i18n.ts";
-import { BrandMark, Icon } from "../Icons.tsx";
-import type { ThemePref } from "../types.ts";
-import { Spinner } from "../ui.tsx";
+import { PROXIED_NODE_ID, setToken } from "../api/http.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { useI18n } from "../shared/i18n.ts";
+import type { LocalePref } from "../shared/i18n.ts";
+import { BrandMark, Icon } from "../ui/Icons.tsx";
+import type { ThemePref } from "../shared/types.ts";
+import { Spinner } from "../ui/ui.tsx";
 import * as clusterApi from "../api/cluster.ts";
 
 export function TokenGate({

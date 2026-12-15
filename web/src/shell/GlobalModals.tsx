@@ -5,15 +5,15 @@ import {
   selectBranch,
   showToast,
   useAppSelector,
-} from "../appStore.ts";
+} from "../app/appStore.ts";
 import { useMemo } from "preact/hooks";
-import { PROXIED_NODE_ID, nodeWebuiUrl } from "../api.ts";
-import { ChangelogModal } from "../ChangelogModal.tsx";
-import { CommandPalette } from "../CommandPalette.tsx";
-import type { CommandPaletteAction } from "../CommandPalette.tsx";
-import { ContextXRayModal } from "../ContextXRay.tsx";
-import { Settings } from "../Settings.tsx";
-import { ConfirmDialog, Lightbox, ModalDialog } from "../ui.tsx";
+import { PROXIED_NODE_ID, nodeWebuiUrl } from "../api/http.ts";
+import { ChangelogModal } from "../settings/ChangelogModal.tsx";
+import { CommandPalette } from "./CommandPalette.tsx";
+import type { CommandPaletteAction } from "./CommandPalette.tsx";
+import { ContextXRayModal } from "../chat/ContextXRay.tsx";
+import { Settings } from "../settings/Settings.tsx";
+import { ConfirmDialog, Lightbox, ModalDialog } from "../ui/ui.tsx";
 import { useShellControls } from "./context.ts";
 
 export function GlobalModals() {

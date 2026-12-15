@@ -1,10 +1,12 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useRef, useState } from "preact/hooks";
-import { PROXIED_NODE_ID, errorMessage, formatBytesCompact } from "../api.ts";
-import { useI18n } from "../i18n.ts";
-import { Icon } from "../Icons.tsx";
-import type { ClusterStatus } from "../types.ts";
-import { CopyBtn, InlineConfirm } from "../ui.tsx";
+import { PROXIED_NODE_ID } from "../api/http.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { formatBytesCompact } from "../shared/format.ts";
+import { useI18n } from "../shared/i18n.ts";
+import { Icon } from "../ui/Icons.tsx";
+import type { ClusterStatus } from "../shared/types.ts";
+import { CopyBtn, InlineConfirm } from "../ui/ui.tsx";
 import {
   AddDeviceDrawer,
   IssuedTokenBox,
@@ -13,7 +15,7 @@ import {
   type IssuedTokenInfo,
 } from "./cluster/EnrollAndJoin.tsx";
 import { ClusterPeerRow } from "./cluster/PeerRow.tsx";
-import { refreshClusterAfterMutation, refreshClusterBadge, useAppSelector } from "../appStore.ts";
+import { refreshClusterAfterMutation, refreshClusterBadge, useAppSelector } from "../app/appStore.ts";
 import {
   HelpTip,
   Kv,

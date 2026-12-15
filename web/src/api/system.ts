@@ -8,7 +8,7 @@ import type {
   UpdateJobStatus,
   ReleaseSettings,
   RuntimeSnapshot,
-} from "../types.ts";
+} from "../shared/types.ts";
 import { apiFetch } from "./http.ts";
 
 export function getRuntime(signal?: AbortSignal): Promise<RuntimeSnapshot> {

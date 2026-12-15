@@ -1,7 +1,7 @@
-import { errorMessage } from "../api.ts";
-import { Icon } from "../Icons.tsx";
-import { ConfirmDialog, ContextMenu, ModalDialog, Spinner } from "../ui.tsx";
-import { isDescendantOrSame, joinVfsPath, validateSingleSegmentName } from "../vfsUtils.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { Icon } from "../ui/Icons.tsx";
+import { ConfirmDialog, ContextMenu, ModalDialog, Spinner } from "../ui/ui.tsx";
+import { isDescendantOrSame, joinVfsPath, validateSingleSegmentName } from "./vfsUtils.ts";
 import type { FolderNode } from "./explorerTypes.ts";
 import type { Explorer } from "./useExplorer.ts";
 import * as vfsApi from "../api/vfs.ts";

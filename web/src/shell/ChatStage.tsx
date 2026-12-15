@@ -16,14 +16,14 @@ import {
   showToast,
   withdrawActiveMsg,
   useAppSelector,
-} from "../appStore.ts";
+} from "../app/appStore.ts";
 import { useNodeNames } from "./useNodeNames.ts";
 import { useMemo } from "preact/hooks";
-import { PROXIED_NODE_ID } from "../api.ts";
-import { Composer } from "../Composer.tsx";
-import type { ClusterNodeOption } from "../Composer.tsx";
-import { emptyComposer } from "../state.ts";
-import { Timeline } from "../Timeline.tsx";
+import { PROXIED_NODE_ID } from "../api/http.ts";
+import { Composer } from "../chat/Composer.tsx";
+import type { ClusterNodeOption } from "../chat/Composer.tsx";
+import { emptyComposer } from "../chat/state.ts";
+import { Timeline } from "../chat/Timeline.tsx";
 import { useShellControls } from "./context.ts";
 
 export function ChatStage({ isDrawer }: { isDrawer: boolean }) {

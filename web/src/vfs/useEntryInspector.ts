@@ -1,10 +1,14 @@
 import type { TargetedKeyboardEvent } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { downloadAuthPath, entryRawPath, makeIdempotencyKey, errorMessage, formatBytesCompact } from "../api.ts";
-import { applyEditorInput } from "../documentText.ts";
-import { useI18n } from "../i18n.ts";
-import type { VfsEntryInfo } from "../types.ts";
-import { useImeGuard } from "../ui.tsx";
+import { downloadAuthPath } from "../api/media.ts";
+import { entryRawPath } from "../api/vfs.ts";
+import { makeIdempotencyKey } from "../api/http.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { formatBytesCompact } from "../shared/format.ts";
+import { applyEditorInput } from "../documents/documentText.ts";
+import { useI18n } from "../shared/i18n.ts";
+import type { VfsEntryInfo } from "../shared/types.ts";
+import { useImeGuard } from "../ui/ui.tsx";
 import {
   arrayBufferToBase64,
   classifyVfsEntry,
@@ -14,7 +18,7 @@ import {
   MAX_VFS_FILE_BYTES,
   parseCsv,
   tabularFormatMeta,
-} from "../vfsUtils.ts";
+} from "./vfsUtils.ts";
 import type { VfsPreviewPaneProps } from "./previewTypes.ts";
 import { useSnapshots } from "./useSnapshots.ts";
 

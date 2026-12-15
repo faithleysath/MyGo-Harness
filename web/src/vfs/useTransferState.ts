@@ -1,6 +1,6 @@
 import { useRef, useState } from "preact/hooks";
-import type { VfsEntryInfo } from "../types.ts";
-import type { ContextMenuState } from "../ui.tsx";
+import type { VfsEntryInfo } from "../shared/types.ts";
+import type { ContextMenuState } from "../ui/ui.tsx";
 import type { VfsClipboard, UploadProgress, PendingConfirm } from "./explorerTypes.ts";
 
 export function useTransferState() {

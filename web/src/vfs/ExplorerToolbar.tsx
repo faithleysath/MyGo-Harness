@@ -1,6 +1,6 @@
-import { Icon } from "../Icons.tsx";
-import { ActionMenu } from "../ui.tsx";
-import { normalizeVfsPath } from "../vfsUtils.ts";
+import { Icon } from "../ui/Icons.tsx";
+import { ActionMenu } from "../ui/ui.tsx";
+import { normalizeVfsPath } from "./vfsUtils.ts";
 import { VIEW_STORAGE_KEY, TREE_OPEN_KEY } from "./explorerTypes.ts";
 import type { Explorer } from "./useExplorer.ts";
 

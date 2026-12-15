@@ -1,5 +1,5 @@
-import { isSseEventName, type SseEventName } from "../eventsBus.ts";
-import type { SseStatus } from "../types.ts";
+import { isSseEventName, type SseEventName } from "../shared/eventsBus.ts";
+import type { SseStatus } from "../shared/types.ts";
 import { getToken, handleUnauthorized, resolveApiPath } from "./http.ts";
 
 export interface SseOptions {

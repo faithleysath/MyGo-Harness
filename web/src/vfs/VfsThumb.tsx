@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { acquireEntryUrl } from "../api.ts";
-import { Icon } from "../Icons.tsx";
-import type { VfsEntryInfo } from "../types.ts";
-import { classifyVfsEntry, MAX_THUMB_BYTES } from "../vfsUtils.ts";
+import { acquireEntryUrl } from "../api/vfs.ts";
+import { Icon } from "../ui/Icons.tsx";
+import type { VfsEntryInfo } from "../shared/types.ts";
+import { classifyVfsEntry, MAX_THUMB_BYTES } from "./vfsUtils.ts";
 
 export function VfsThumb({ entry }: { entry: VfsEntryInfo }) {
   const hostRef = useRef<HTMLDivElement>(null);

@@ -1,5 +1,5 @@
 import { useEffect } from "preact/hooks";
-import { initAuth } from "../appStore.ts";
+import { initAuth } from "../app/appStore.ts";
 
 export function useBootstrap() {
   useEffect(() => {

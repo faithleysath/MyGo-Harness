@@ -1,14 +1,15 @@
 import { useAppearance } from "./useAppearance.ts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { errorMessage, scopedStorageKey } from "../api.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { scopedStorageKey } from "../api/http.ts";
 import { createBranch as storeCreateBranch, createCanvas as storeCreateCanvas, deleteBranch, deleteCanvas as
-  storeDeleteCanvas, loadCatalog, onAttachNodeRef, patchBranch, selectBranch, selectCanvas as storeSelectCanvas, showToast, signOut, syncGlobal, useAppSelector } from "../appStore.ts";
-import type { CreateBranchOpts } from "../appStore.ts";
-import { RIGHT_DRAWER_DEFAULT_WIDTH, clampRightDrawerWidth } from "../RightDrawer.tsx";
-import type { SettingsTabId } from "../Settings.tsx";
-import { SIDEBAR_DEFAULT_WIDTH, clampSidebarWidth } from "../Sidebar.tsx";
-import type { VfsEntryInfo, BranchInfo, CanvasTreeItem, ComposerNodeRef, WorkspaceRoute } from "../types.ts";
-import { parseErrorSummary } from "../ui.tsx";
+  storeDeleteCanvas, loadCatalog, onAttachNodeRef, patchBranch, selectBranch, selectCanvas as storeSelectCanvas, showToast, signOut, syncGlobal, useAppSelector } from "../app/appStore.ts";
+import type { CreateBranchOpts } from "../app/appStore.ts";
+import { RIGHT_DRAWER_DEFAULT_WIDTH, clampRightDrawerWidth } from "./RightDrawer.tsx";
+import type { SettingsTabId } from "../settings/Settings.tsx";
+import { SIDEBAR_DEFAULT_WIDTH, clampSidebarWidth } from "./Sidebar.tsx";
+import type { VfsEntryInfo, BranchInfo, CanvasTreeItem, ComposerNodeRef, WorkspaceRoute } from "../shared/types.ts";
+import { parseErrorSummary } from "../ui/ui.tsx";
 import * as vfsApi from "../api/vfs.ts";
 
 function readSidebarWidth(): number {

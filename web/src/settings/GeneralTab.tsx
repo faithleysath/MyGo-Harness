@@ -1,10 +1,10 @@
 import { SettingRow } from "./SettingRow.tsx";
 import { useState } from "preact/hooks";
-import { useI18n } from "../i18n.ts";
-import type { LocalePref } from "../i18n.ts";
-import { Icon } from "../Icons.tsx";
-import type { ThemePref } from "../types.ts";
-import { ConfirmDialog } from "../ui.tsx";
+import { useI18n } from "../shared/i18n.ts";
+import type { LocalePref } from "../shared/i18n.ts";
+import { Icon } from "../ui/Icons.tsx";
+import type { ThemePref } from "../shared/types.ts";
+import { ConfirmDialog } from "../ui/ui.tsx";
 
 export function GeneralTab({
   themePref,

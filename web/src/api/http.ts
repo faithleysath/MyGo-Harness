@@ -33,10 +33,6 @@ export class ApiError extends Error {
   }
 }
 
-export function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
 export function setUnauthorizedHandler(fn: () => void): void {
   onUnauthorized = fn;
 }

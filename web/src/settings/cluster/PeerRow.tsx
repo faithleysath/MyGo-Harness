@@ -1,10 +1,11 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useState } from "preact/hooks";
-import { PROXIED_NODE_ID, formatBytesCompact, formatDuration, formatRate, nodeWebuiUrl } from "../../api.ts";
-import { formatRelTimeLoc, useI18n } from "../../i18n.ts";
-import { Icon } from "../../Icons.tsx";
-import type { ClusterPeerView, ClusterStatus } from "../../types.ts";
-import { CopyBtn } from "../../ui.tsx";
+import { PROXIED_NODE_ID, nodeWebuiUrl } from "../../api/http.ts";
+import { formatBytesCompact, formatDuration, formatRate } from "../../shared/format.ts";
+import { formatRelTimeLoc, useI18n } from "../../shared/i18n.ts";
+import { Icon } from "../../ui/Icons.tsx";
+import type { ClusterPeerView, ClusterStatus } from "../../shared/types.ts";
+import { CopyBtn } from "../../ui/ui.tsx";
 import {
   Kv,
   formatLossPct,

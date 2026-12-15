@@ -1,5 +1,5 @@
 import { useEffect } from "preact/hooks";
-import { useAppSelector } from "../appStore.ts";
+import { useAppSelector } from "../app/appStore.ts";
 import { useShellControls } from "./context.ts";
 
 export function ShellShortcuts() {

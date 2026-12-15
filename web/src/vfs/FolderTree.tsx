@@ -1,5 +1,5 @@
-import { formatBytesCompact } from "../api.ts";
-import { Icon } from "../Icons.tsx";
+import { formatBytesCompact } from "../shared/format.ts";
+import { Icon } from "../ui/Icons.tsx";
 import type { FolderNode } from "./explorerTypes.ts";
 import type { Explorer } from "./useExplorer.ts";
 

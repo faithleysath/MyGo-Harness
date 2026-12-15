@@ -1,6 +1,7 @@
-import { copyText, formatAbsTime, formatBytesCompact } from "../api.ts";
-import { Icon } from "../Icons.tsx";
-import { formatVfsTime } from "../vfsUtils.ts";
+import { copyText } from "../shared/clipboard.ts";
+import { formatAbsTime, formatBytesCompact } from "../shared/format.ts";
+import { Icon } from "../ui/Icons.tsx";
+import { formatVfsTime } from "./vfsUtils.ts";
 import type { VfsPreviewPaneProps } from "./previewTypes.ts";
 import type { EntryInspector } from "./useEntryInspector.ts";
 

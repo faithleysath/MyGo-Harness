@@ -1,7 +1,7 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { errorMessage } from "../api.ts";
-import { useI18n } from "../i18n.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { useI18n } from "../shared/i18n.ts";
 import type {
   McpFormState,
   McpOAuthAction,
@@ -11,9 +11,9 @@ import type {
   McpServerInfo,
   McpToolPolicy,
   McpTransport,
-} from "../types.ts";
-import { ActionMenu, InlineConfirm, useImeGuard } from "../ui.tsx";
-import type { ToastItem } from "../ui.tsx";
+} from "../shared/types.ts";
+import { ActionMenu, InlineConfirm, useImeGuard } from "../ui/ui.tsx";
+import type { ToastItem } from "../ui/ui.tsx";
 import * as mcpApi from "../api/mcp.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;

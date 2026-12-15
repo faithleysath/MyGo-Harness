@@ -1,12 +1,13 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { PROXIED_NODE_ID, errorMessage } from "../api.ts";
-import { notifyServiceRestarting, triggerSystemRestart } from "../appStore.ts";
-import { useI18n } from "../i18n.ts";
-import type { Msg } from "../i18n.ts";
-import { Icon } from "../Icons.tsx";
-import type { MacPermissionEntry, MacPermissionsSnapshot, SystemInfo } from "../types.ts";
-import type { ToastItem } from "../ui.tsx";
+import { PROXIED_NODE_ID } from "../api/http.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { notifyServiceRestarting, triggerSystemRestart } from "../app/appStore.ts";
+import { useI18n } from "../shared/i18n.ts";
+import type { Msg } from "../shared/i18n.ts";
+import { Icon } from "../ui/Icons.tsx";
+import type { MacPermissionEntry, MacPermissionsSnapshot, SystemInfo } from "../shared/types.ts";
+import type { ToastItem } from "../ui/ui.tsx";
 import * as systemApi from "../api/system.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;

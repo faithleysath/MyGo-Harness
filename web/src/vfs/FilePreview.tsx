@@ -1,12 +1,13 @@
-import { copyText, formatAbsTime, formatBytesCompact } from "../api.ts";
-import { SafePdfPreview } from "../SafePdfPreview.tsx";
-import { applyEditorInput, editorText } from "../documentText.ts";
-import { HighlightedCode } from "../highlight.tsx";
-import { Icon } from "../Icons.tsx";
-import { Markdown } from "../markdown.tsx";
-import { ActionMenu, EmptyState, SkeletonLines, Spinner } from "../ui.tsx";
-import type { ActionMenuItem } from "../ui.tsx";
-import { formatVfsTime } from "../vfsUtils.ts";
+import { copyText } from "../shared/clipboard.ts";
+import { formatAbsTime, formatBytesCompact } from "../shared/format.ts";
+import { SafePdfPreview } from "../preview/SafePdfPreview.tsx";
+import { applyEditorInput, editorText } from "../documents/documentText.ts";
+import { HighlightedCode } from "../preview/highlight.tsx";
+import { Icon } from "../ui/Icons.tsx";
+import { Markdown } from "../preview/markdown.tsx";
+import { ActionMenu, EmptyState, SkeletonLines, Spinner } from "../ui/ui.tsx";
+import type { ActionMenuItem } from "../ui/ui.tsx";
+import { formatVfsTime } from "./vfsUtils.ts";
 import type { VfsPreviewPaneProps } from "./previewTypes.ts";
 import type { EntryInspector } from "./useEntryInspector.ts";
 

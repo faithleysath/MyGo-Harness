@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { DocumentSaver } from "../documentSaver.ts";
-import { lineChanges, mergeLineChanges } from "../documentText.ts";
-import { errorMessage } from "../api.ts";
-import { Spinner } from "../ui.tsx";
+import type { DocumentSaver } from "../documents/documentSaver.ts";
+import { lineChanges, mergeLineChanges } from "../documents/documentText.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { Spinner } from "../ui/ui.tsx";
 
 function useRevision(doc: DocumentSaver, revision: string) {
   const known = revision === doc.baseRevision ? doc.baseText : null;

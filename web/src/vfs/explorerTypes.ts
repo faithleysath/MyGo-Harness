@@ -1,4 +1,4 @@
-import type { VfsEntryInfo } from "../types.ts";
+import type { VfsEntryInfo } from "../shared/types.ts";
 
 export const INTERNAL_DND_MIME = "application/x-mygo-vfs-paths";
 export const VIEW_STORAGE_KEY = "mygo_vfs_view";

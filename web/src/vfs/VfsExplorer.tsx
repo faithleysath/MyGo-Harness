@@ -1,5 +1,5 @@
-import { formatBytesCompact } from "../api.ts";
-import { Icon } from "../Icons.tsx";
+import { formatBytesCompact } from "../shared/format.ts";
+import { Icon } from "../ui/Icons.tsx";
 import { VfsPreviewPane } from "./VfsPreviewPane.tsx";
 import type { VfsExplorerProps } from "./explorerTypes.ts";
 import { useExplorer } from "./useExplorer.ts";

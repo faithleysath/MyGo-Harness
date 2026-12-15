@@ -6,7 +6,7 @@ import type {
   VfsReadResp,
   VfsSnapshotView,
   VfsEntryInfo,
-} from "../types.ts";
+} from "../shared/types.ts";
 import type { RequestOptions } from "./http.ts";
 import { apiFetch, ApiError } from "./http.ts";
 import { acquireAuthObjectUrl, downloadAuthPath } from "./media.ts";

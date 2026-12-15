@@ -1,4 +1,4 @@
-import type { SavedMediaFile } from "../types.ts";
+import type { SavedMediaFile } from "../shared/types.ts";
 import { apiFetch, ApiError, getToken, handleUnauthorized, resolveApiPath } from "./http.ts";
 
 interface MediaEntry {

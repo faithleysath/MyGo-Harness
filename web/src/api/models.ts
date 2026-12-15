@@ -5,7 +5,7 @@ import type {
   ProviderInfo,
   ProviderProtocol,
   RemoteModels,
-} from "../types.ts";
+} from "../shared/types.ts";
 import type { RequestOptions } from "./http.ts";
 import { apiFetch } from "./http.ts";
 

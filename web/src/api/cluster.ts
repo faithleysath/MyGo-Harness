@@ -1,10 +1,10 @@
-import type { ClusterGrant, ClusterTicket } from "../types.ts";
+import type { ClusterGrant, ClusterTicket } from "../shared/types.ts";
 import type {
   ClusterJoinResult,
   ClusterStatus,
   ClusterSyncSummary,
   SelfNodeStatus,
-} from "../types.ts";
+} from "../shared/types.ts";
 import type { RequestOptions } from "./http.ts";
 import { apiFetch } from "./http.ts";
 

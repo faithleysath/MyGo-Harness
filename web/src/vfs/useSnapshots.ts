@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { errorMessage } from "../api.ts";
-import { listenWorkspace } from "../eventsBus.ts";
-import type { VfsEntryInfo, VfsSnapshotView } from "../types.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { listenWorkspace } from "../shared/eventsBus.ts";
+import type { VfsEntryInfo, VfsSnapshotView } from "../shared/types.ts";
 import type { VfsPreviewPaneProps } from "./previewTypes.ts";
 
 import * as vfsApi from "../api/vfs.ts";

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import { setStoreLocale } from "../appStore.ts";
-import { getTranslator, readLocalePref, resolveLocale, saveLocalePref } from "../i18n.ts";
-import type { LocalePref } from "../i18n.ts";
-import type { ThemePref } from "../types.ts";
+import { setStoreLocale } from "../app/appStore.ts";
+import { getTranslator, readLocalePref, resolveLocale, saveLocalePref } from "../shared/i18n.ts";
+import type { LocalePref } from "../shared/i18n.ts";
+import type { ThemePref } from "../shared/types.ts";
 
 function readThemePref(): ThemePref {
   try {

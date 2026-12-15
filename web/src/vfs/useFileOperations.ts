@@ -1,6 +1,8 @@
 import { useCallback } from "preact/hooks";
-import { makeIdempotencyKey, errorMessage, formatBytesCompact } from "../api.ts";
-import type { VfsEntryInfo } from "../types.ts";
+import { makeIdempotencyKey } from "../api/http.ts";
+import { errorMessage } from "../shared/errors.ts";
+import { formatBytesCompact } from "../shared/format.ts";
+import type { VfsEntryInfo } from "../shared/types.ts";
 import {
   arrayBufferToBase64,
   baseVfsName,
@@ -13,7 +15,7 @@ import {
   splitStemAndExt,
   uniqueVfsName,
   validateSingleSegmentName,
-} from "../vfsUtils.ts";
+} from "./vfsUtils.ts";
 import type { VfsExplorerProps } from "./explorerTypes.ts";
 import type { ExplorerNavigation } from "./useExplorerNavigation.ts";
 import type { InspectorSelection } from "./useInspectorSelection.ts";

@@ -1,8 +1,8 @@
-import type { VfsEntryInfo } from "../types.ts";
-import { formatAbsTime, formatBytesCompact } from "../api.ts";
-import { Icon } from "../Icons.tsx";
-import { EmptyState, SkeletonLines, Spinner } from "../ui.tsx";
-import { classifyVfsEntry, formatVfsTime, parentVfsDir } from "../vfsUtils.ts";
+import type { VfsEntryInfo } from "../shared/types.ts";
+import { formatAbsTime, formatBytesCompact } from "../shared/format.ts";
+import { Icon } from "../ui/Icons.tsx";
+import { EmptyState, SkeletonLines, Spinner } from "../ui/ui.tsx";
+import { classifyVfsEntry, formatVfsTime, parentVfsDir } from "./vfsUtils.ts";
 import { VfsThumb } from "./VfsThumb.tsx";
 import type { Explorer } from "./useExplorer.ts";
 

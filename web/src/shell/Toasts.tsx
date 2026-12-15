@@ -1,5 +1,5 @@
-import { ToastHost } from "../ui.tsx";
-import { useAppSelector } from "../appStore.ts";
+import { ToastHost } from "../ui/ui.tsx";
+import { useAppSelector } from "../app/appStore.ts";
 
 export function Toasts() {
   const toasts = useAppSelector(s => s.toasts);

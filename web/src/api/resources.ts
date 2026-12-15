@@ -1,4 +1,4 @@
-import type { CanvasLink, CanvasPage, Placement, EntryComment } from "../types.ts";
+import type { CanvasLink, CanvasPage, Placement, EntryComment } from "../shared/types.ts";
 import { apiFetch } from "./http.ts";
 
 export function updateResourceComment(

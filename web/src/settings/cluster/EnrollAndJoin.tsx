@@ -1,8 +1,8 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useState } from "preact/hooks";
-import { ApiError } from "../../api.ts";
-import { useI18n } from "../../i18n.ts";
-import { CopyBtn } from "../../ui.tsx";
+import { ApiError } from "../../api/http.ts";
+import { useI18n } from "../../shared/i18n.ts";
+import { CopyBtn } from "../../ui/ui.tsx";
 import {
   HelpTip,
   LabelWithTip,

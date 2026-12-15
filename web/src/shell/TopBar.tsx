@@ -1,10 +1,10 @@
 import { useNodeNames } from "./useNodeNames.ts";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { patchBranch, useAppSelector } from "../appStore.ts";
-import { statusText, useI18n } from "../i18n.ts";
-import { Icon } from "../Icons.tsx";
-import { ActionMenu, useImeGuard } from "../ui.tsx";
-import type { ActionMenuItem } from "../ui.tsx";
+import { patchBranch, useAppSelector } from "../app/appStore.ts";
+import { statusText, useI18n } from "../shared/i18n.ts";
+import { Icon } from "../ui/Icons.tsx";
+import { ActionMenu, useImeGuard } from "../ui/ui.tsx";
+import type { ActionMenuItem } from "../ui/ui.tsx";
 import { useShellControls } from "./context.ts";
 export function TopBar() {
   const {

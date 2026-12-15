@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
-import type { Msg } from "../../i18n.ts";
-import type { ToastItem } from "../../ui.tsx";
+import type { Msg } from "../../shared/i18n.ts";
+import type { ToastItem } from "../../ui/ui.tsx";
 
 export type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 

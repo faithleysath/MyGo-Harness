@@ -1,5 +1,5 @@
 import { render } from "preact";
-import { consumeHashToken } from "./api.ts";
+import { consumeHashToken } from "./api/http.ts";
 import { App } from "./shell/App.tsx";
 
 consumeHashToken();

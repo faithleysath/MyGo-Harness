@@ -1,4 +1,4 @@
-import type { HeadChange } from "../types.ts";
+import type { HeadChange } from "../shared/types.ts";
 import type {
   ComposerInputPart,
   ActiveTask,
@@ -8,7 +8,7 @@ import type {
   HistoryItem,
   LlmCallInfo,
   BranchDiagnostics,
-} from "../types.ts";
+} from "../shared/types.ts";
 import type { RequestOptions } from "./http.ts";
 import { apiFetch, apiFetchWithHeaders } from "./http.ts";
 
