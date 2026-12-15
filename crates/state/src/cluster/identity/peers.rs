@@ -177,7 +177,6 @@ fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
     let addrs_raw: String = r.get(7)?;
     let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
     Ok(PeerInfo {
-        worker_addr: None,
         access: Default::default(),
         node_id: r.get(0)?,
         name: r.get(1)?,

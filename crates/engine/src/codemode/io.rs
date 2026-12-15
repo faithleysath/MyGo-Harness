@@ -3,6 +3,7 @@ use crate::native_ops::{self, CapabilityContext};
 use mygo_host::{http::is_read_method, live::McpGuard, string};
 use mygo_state::cluster::identity::ResolvedNode;
 use mygo_tools::{CapPrimitive, HostError, Reply};
+use mygo_trust::identity::RemoteTarget;
 use serde_json::Value;
 use std::time::Duration;
 pub async fn execute(
@@ -74,47 +75,50 @@ pub async fn execute(
         }
     };
 
-    let resolved = if let Some(w) = host
+    let repository;
+    let peer = if let Some(w) = host
         .services
         .local
         .workers
         .iter()
         .find(|w| w.node_id == target)
     {
-        ResolvedNode::Remote(w.clone())
+        RemoteTarget::Worker(w)
     } else {
-        host.services
+        match host
+            .services
             .db
             .resolve_node(target)
             .await
             .map_err(|e| HostError::from(e.to_string()))?
             .map_err(|(code, msg)| HostError::coded(code, msg))?
-    };
-
-    match resolved {
-        ResolvedNode::Local { name, .. } => {
-            dispatch_local(&host.services, &host.cap, &name, cap, op, args, data).await
-        }
-        ResolvedNode::Remote(peer) => {
-            let ctx = host
-                .services
-                .checked_current()
-                .await
-                .map_err(|e| HostError::coded("EACCES", e.1))?;
-            ctx.require_cap(cap)
-                .map_err(|e| HostError::coded("EACCES", e.to_string()))?;
-            if ctx.is_remote() {
-                return Err(HostError::coded(
-                    "EACCES",
-                    "multi-hop capability access denied",
-                ));
+        {
+            ResolvedNode::Local { name, .. } => {
+                return dispatch_local(&host.services, &host.cap, &name, cap, op, args, data).await;
             }
-            host.services
-                .nodes
-                .execute_remote(&host.cap, peer, op, args, data)
-                .await
+            ResolvedNode::Remote(p) => {
+                repository = p;
+                RemoteTarget::Repository(&repository)
+            }
         }
+    };
+    let ctx = host
+        .services
+        .checked_current()
+        .await
+        .map_err(|e| HostError::coded("EACCES", e.1))?;
+    ctx.require_cap(cap)
+        .map_err(|e| HostError::coded("EACCES", e.to_string()))?;
+    if ctx.is_remote() {
+        return Err(HostError::coded(
+            "EACCES",
+            "multi-hop capability access denied",
+        ));
     }
+    host.services
+        .nodes
+        .execute_remote(&host.cap, peer, op, args, data)
+        .await
 }
 
 async fn execute_orchestration(

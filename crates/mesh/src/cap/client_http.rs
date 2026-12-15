@@ -22,7 +22,7 @@ use mygo_host::{
     timeout,
 };
 use mygo_tools::{HostError, Reply};
-use mygo_trust::identity::PeerInfo;
+use mygo_trust::identity::RemoteTarget;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) async fn execute_remote_http_stream(
     net: &Arc<ClusterNet>,
     host: &CapabilityContext,
-    peer: &PeerInfo,
+    peer: RemoteTarget<'_>,
     op: &str,
     args: &mut Value,
     data: Option<Vec<u8>>,
@@ -155,7 +155,7 @@ pub(super) async fn execute_remote_http_stream(
                 upload_task.abort();
                 break Err(HostError::coded(
                     "ENODEUNREACH",
-                    format!("node {} disconnected during {op}", peer.name),
+                    format!("node {} disconnected during {op}", peer.name()),
                 ));
             }
             _ = sleep_deadline(&wait_deadline) => {
@@ -210,7 +210,7 @@ pub(super) async fn execute_remote_http_stream(
                     body_deadline,
                     &budget,
                     op,
-                    &peer.name,
+                    peer.name(),
                 );
             }
         }
@@ -289,7 +289,7 @@ fn decode_remote_http_reply(
 )]
 async fn finish_remote_http_wait(
     host: &CapabilityContext,
-    peer: &PeerInfo,
+    peer: RemoteTarget<'_>,
     op: &str,
     slot: Option<mygo_host::streams::Reservation<'_>>,
     wait_deadline: Option<(tokio::time::Instant, String)>,
@@ -304,7 +304,7 @@ async fn finish_remote_http_wait(
         _ = host.cancel.cancelled() => Err("cancelled".into()),
         _ = peer_cancel.cancelled() => Err(HostError::coded(
             "ENODEUNREACH",
-            format!("node {} disconnected during {op}", peer.name),
+            format!("node {} disconnected during {op}", peer.name()),
         )),
         _ = sleep_deadline(&wait_deadline) => Err(HostError::coded(
             "ETIMEDOUT",
@@ -325,7 +325,7 @@ async fn finish_remote_http_wait(
                 body_deadline,
                 budget,
                 op,
-                &peer.name,
+                peer.name(),
             )
         }
     }

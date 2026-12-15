@@ -22,7 +22,6 @@ pub struct Report {
     pub response_bytes: Option<i64>,
     pub ttfb_ms: Option<i64>,
     pub ttft_ms: Option<i64>,
-    pub retry_count: i64,
     pub metrics: Option<Value>,
     pub stream_ended_at: Option<i64>,
 }
@@ -55,7 +54,6 @@ impl Report {
     }
 
     pub fn attach_retries(&mut self, retries: &[RetryRecord]) {
-        self.retry_count = i64::try_from(retries.len()).unwrap_or(i64::MAX);
         if retries.is_empty() {
             return;
         }

@@ -19,7 +19,11 @@ use mygo_state::{
     store::{Db, Error, Result, delegation},
 };
 use mygo_tools::{HostError, Reply};
-use mygo_trust::{acl::LocalCapCeiling, delegation::DelegationContext, identity::PeerInfo};
+use mygo_trust::{
+    acl::LocalCapCeiling,
+    delegation::DelegationContext,
+    identity::{PeerInfo, RemoteTarget, WorkerTarget},
+};
 use mygo_types::Branch;
 pub use native_ops::{CapabilityContext, PreparedCommand};
 use serde_json::Value;
@@ -29,7 +33,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub struct LocalNodePolicy {
     pub node_id: String,
     pub ceiling: LocalCapCeiling,
-    pub workers: Vec<PeerInfo>,
+    pub workers: Vec<WorkerTarget>,
 }
 
 pub trait Coordinator: Send + Sync {
@@ -46,7 +50,7 @@ pub trait Nodes: Send + Sync {
     fn execute_remote<'a>(
         &'a self,
         call: &'a CapabilityContext,
-        peer: PeerInfo,
+        peer: RemoteTarget<'a>,
         op: &'a str,
         args: Value,
         data: Option<Vec<u8>>,

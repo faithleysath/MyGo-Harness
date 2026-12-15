@@ -2,7 +2,7 @@ use super::{Cli, CliArgs};
 use mygo_trust::{
     acl::{CapPrimitives, RemoteAccess},
     crypto::{generate_random_32, is_valid_node_id},
-    identity::PeerInfo,
+    identity::WorkerTarget,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -19,25 +19,16 @@ pub(crate) struct Options {
     stdio: HashMap<String, mygo_tools::StdioConfig>,
     key_stdin: bool,
 }
-pub(crate) fn target(value: &str) -> Result<PeerInfo, String> {
+pub(crate) fn target(value: &str) -> Result<WorkerTarget, String> {
     let (id, addr) = value.split_once('@').ok_or("expected Worker ID@IP:PORT")?;
     let addr: SocketAddr = addr.parse().map_err(|_| "invalid Worker address")?;
     if !is_valid_node_id(id) || addr.port() == 0 || addr.ip().is_unspecified() {
         return Err("invalid Worker endpoint".into());
     }
-    Ok(PeerInfo {
+    Ok(WorkerTarget {
         node_id: id.into(),
-        worker_addr: Some(Box::new(addr)),
-        access: Default::default(),
+        addr,
         name: format!("worker-{}", &id[..10]),
-        description: String::new(),
-        domain: String::new(),
-        os: String::new(),
-        arch: String::new(),
-        meta_seq: 0,
-        addrs: Vec::new(),
-        addrs_ts: 0,
-        last_seen_at: 0,
     })
 }
 pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {

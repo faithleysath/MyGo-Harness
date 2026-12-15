@@ -83,7 +83,6 @@ pub struct MessageRecord {
     inbox_id: Option<InboxId>,
     origin_node_id: String,
     payload_hash: String,
-    payload_source: MessageId,
     pub payload_bytes: usize,
     observations_json: String,
     source_origin_ids_json: String,
@@ -107,7 +106,7 @@ impl VerifiedMessage {
 
 impl MessageRecord {
     pub fn body_hash(&self) -> Result<[u8; 32]> {
-        if self.payload_source != self.id || !(1..=8 * 1024 * 1024).contains(&self.payload_bytes) {
+        if !(1..=8 * 1024 * 1024).contains(&self.payload_bytes) {
             return Err(Error::bad("invalid message body descriptor"));
         }
         crate::blobs::hex_decode_32(&self.payload_hash)

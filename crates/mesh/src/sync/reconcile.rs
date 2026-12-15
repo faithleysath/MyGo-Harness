@@ -4,7 +4,7 @@ use mygo_state::cluster::sync::index::{
     BATCH_BYTES, Expansion, HEX, LEAF_LIMIT, PrefixPage, RECORD_BYTES, RecordPage, valid_summary,
     verify_batch,
 };
-use mygo_state::cluster::sync::reconcile::{Change, RecordPull, Revision};
+use mygo_state::cluster::sync::reconcile::{ApplyOutcome, Change, RecordPull, Revision};
 use mygo_state::cluster::sync::{config_records::ConfigRecord, dialogue, metadata};
 use serde_json::Value;
 
@@ -449,8 +449,8 @@ impl SyncEngine {
                 .apply_record(peer, mgen, record.leaf, &record.kind, value)
                 .await
             {
-                Ok(Some(applied)) => {
-                    if applied {
+                Ok(ApplyOutcome::Ready { changed }) => {
+                    if changed {
                         result.changed = true;
                         match record.kind.as_str() {
                             "provider.upsert" | "provider.secret" | "model.upsert"
@@ -464,7 +464,7 @@ impl SyncEngine {
                         walk.leaves.extend(children);
                     }
                 }
-                Ok(None) => {
+                Ok(ApplyOutcome::MissingParent) => {
                     if walk.blocked < MAX_BLOCKED
                         && let Some(key) =
                             self.db.missing_parent(peer, mgen, record.parents).await?
@@ -488,12 +488,12 @@ impl SyncEngine {
         leaf: Leaf,
         kind: &str,
         value: Value,
-    ) -> Result<Option<bool>> {
+    ) -> Result<ApplyOutcome> {
         let Some(pull) = RecordPull::begin(&self.db, peer, mgen, leaf, kind, &value).await? else {
-            return Ok(Some(false));
+            return Ok(ApplyOutcome::Ready { changed: false });
         };
         let Some(change) = self.prepare_change(peer, mgen, kind, value).await? else {
-            return Ok(None);
+            return Ok(ApplyOutcome::MissingParent);
         };
         pull.commit(&self.db, change).await
     }

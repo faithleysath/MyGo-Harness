@@ -13,7 +13,10 @@ use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const DEPENDENCY_PENDING: &str = "record dependency pending";
+pub enum ApplyOutcome {
+    Ready { changed: bool },
+    MissingParent,
+}
 
 // Keep the checked source and digest together across any out-of-transaction content fetch.
 pub struct RecordPull {
@@ -55,7 +58,7 @@ impl RecordPull {
         }))
     }
 
-    pub async fn commit(self, db: &Db, change: Change) -> Result<Option<bool>> {
+    pub async fn commit(self, db: &Db, change: Change) -> Result<ApplyOutcome> {
         let Self {
             peer,
             mgen,
@@ -71,31 +74,30 @@ impl RecordPull {
                 _ => None,
             };
             let mut invalidation = None;
-            let changed = s.transaction(|tx| {
-                gov::authorize(tx, &peer, mgen)?;
-                let before = fingerprint(tx, &key)?;
-                if before == Some(hash) {
-                    return Ok(false);
-                }
-                if !change.apply(tx, &peer, &mut invalidation)? {
-                    return Err(Error::conflict(DEPENDENCY_PENDING));
-                }
-                records::flush(tx)?;
-                let changed = before != fingerprint(tx, &key)?;
-                if changed {
-                    if catalog_id.is_some() {
-                        tx.stage_catalog()
-                    } else {
-                        tx.stage_graph()
+            let outcome = s.transaction_if(
+                |tx| {
+                    gov::authorize(tx, &peer, mgen)?;
+                    let before = fingerprint(tx, &key)?;
+                    if before == Some(hash) {
+                        return Ok(ApplyOutcome::Ready { changed: false });
                     }
-                }
-                Ok(changed)
-            });
-            let changed = match changed {
-                Err(e) if e.1 == DEPENDENCY_PENDING => return Ok(None),
-                result => result?,
-            };
-            if changed {
+                    if !change.apply(tx, &peer, &mut invalidation)? {
+                        return Ok(ApplyOutcome::MissingParent);
+                    }
+                    records::flush(tx)?;
+                    let changed = before != fingerprint(tx, &key)?;
+                    if changed {
+                        if catalog_id.is_some() {
+                            tx.stage_catalog()
+                        } else {
+                            tx.stage_graph()
+                        }
+                    }
+                    Ok(ApplyOutcome::Ready { changed })
+                },
+                |outcome| matches!(outcome, ApplyOutcome::Ready { .. }),
+            )?;
+            if matches!(outcome, ApplyOutcome::Ready { changed: true }) {
                 if let Some(id) = mcp {
                     s.publish_mcp_merge(id, invalidation);
                 }
@@ -103,7 +105,7 @@ impl RecordPull {
                     s.publish_global("catalog.updated", json!({"op":"sync","id":id}));
                 }
             }
-            Ok(Some(changed))
+            Ok(outcome)
         })
         .await
     }

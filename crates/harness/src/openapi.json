@@ -5737,7 +5737,7 @@
             }
           },
           "400": {
-            "description": "Malformed JSON, invalid fields, invalid base64, or an incorrect digest assertion.",
+            "description": "Malformed JSON, unknown or mistyped fields (even with blob_hash), invalid base64, or an incorrect digest assertion.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5766,7 +5766,7 @@
             }
           },
           "403": {
-            "description": "A valid source handle is required. A hash alone cannot be attached.",
+            "description": "A structurally valid request supplies blob_hash without content or content_base64. A hash alone cannot be attached.",
             "content": {
               "application/json": {
                 "schema": {
@@ -17473,7 +17473,7 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0,
-            "description": "本轮前置瞬时重试次数。"
+            "description": "本次回执之前的自动重试次数，等于 attempt_no - 1。"
           },
           "net_tps": {
             "type": [

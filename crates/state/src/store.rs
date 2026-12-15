@@ -726,8 +726,18 @@ impl Store {
         &mut self,
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
     ) -> Result<T> {
-        let (value, staged) = self.run_transaction(f)?;
-        self.notify_staged(staged);
+        self.transaction_if(f, |_| true)
+    }
+
+    pub(crate) fn transaction_if<T>(
+        &mut self,
+        f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
+        commit: impl FnOnce(&T) -> bool,
+    ) -> Result<T> {
+        let (value, staged) = self.run_transaction(f, commit)?;
+        if let Some(staged) = staged {
+            self.notify_staged(staged);
+        }
         Ok(value)
     }
 
@@ -736,15 +746,18 @@ impl Store {
         &mut self,
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
     ) -> Result<T> {
-        let (value, staged) = self.run_transaction(f)?;
-        self.update_presence(&staged);
+        let (value, staged) = self.run_transaction(f, |_| true)?;
+        if let Some(staged) = staged {
+            self.update_presence(&staged);
+        }
         Ok(value)
     }
 
     fn run_transaction<T>(
         &mut self,
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
-    ) -> Result<(T, CommitSignals)> {
+        commit: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, Option<CommitSignals>)> {
         let tx = self.conn.transaction()?;
         let mut staged = CommitSignals::default();
         let before = tx.total_changes();
@@ -757,12 +770,17 @@ impl Store {
         });
         result
             .and_then(|value| {
+                if !commit(&value) {
+                    self.hlc.invalidate_persisted();
+                    tx.rollback()?;
+                    return Ok((value, None));
+                }
                 if staged.retired {
                     staged.retired = retirement::drain(&tx)?;
                 }
                 advance_commit_seq(&tx, before)?;
                 self.workspace_watch.commit(tx, &self.streams)?;
-                Ok((value, staged))
+                Ok((value, Some(staged)))
             })
             .inspect_err(|_| {
                 self.hlc.invalidate_persisted();
@@ -1357,7 +1375,7 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

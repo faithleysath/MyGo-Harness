@@ -353,7 +353,6 @@ pub fn extract_known_ports(addrs: &[String]) -> Vec<u16> {
 pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
     let now = mygo_base::utc::now_ms();
     PeerInfo {
-        worker_addr: None,
         access: Default::default(),
         node_id: local.node_id.clone(),
         name: local.name.clone(),

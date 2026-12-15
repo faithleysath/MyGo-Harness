@@ -378,7 +378,6 @@ CREATE TABLE runs (
     response_bytes INTEGER CHECK (response_bytes>=0),
     ttfb_ms INTEGER CHECK (ttfb_ms>=0),
     ttft_ms INTEGER CHECK (ttft_ms>=0),
-    retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count>=0),
     metrics TEXT CHECK (metrics IS NULL OR json_type(metrics)='object')
 );
 CREATE INDEX runs_by_branch ON runs(branch_id,id);
@@ -458,4 +457,4 @@ CREATE TABLE cluster_peers (
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
-PRAGMA user_version = 21;
+PRAGMA user_version = 22;

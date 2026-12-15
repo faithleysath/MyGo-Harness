@@ -185,21 +185,16 @@ async fn write(
     })?;
     let (path, entry_id, command_id, data, mime, parents, asserted) =
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let req: WriteReq = serde_json::from_slice(&body).map_err(|e| {
-                #[derive(Deserialize)]
-                struct Claim {
-                    blob_hash: Option<serde::de::IgnoredAny>,
-                    content: Option<serde::de::IgnoredAny>,
-                    content_base64: Option<serde::de::IgnoredAny>,
-                }
-                if serde_json::from_slice::<Claim>(&body).is_ok_and(|c| {
-                    c.blob_hash.is_some() && c.content.is_none() && c.content_base64.is_none()
-                }) {
-                    Error::forbidden("a digest requires an authorized source handle or fresh bytes")
-                } else {
-                    Error::bad(e.to_string())
-                }
-            })?;
+            // Serde also accepts positional arrays for structs.
+            if body
+                .iter()
+                .find(|&&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                != Some(&b'{')
+            {
+                return Err(Error::bad("expected a JSON object for VFS write"));
+            }
+            let req: WriteReq =
+                serde_json::from_slice(&body).map_err(|e| Error::bad(e.to_string()))?;
             let data = match (req.content, req.content_base64) {
                 (Some(text), None) => text.into_bytes(),
                 (None, Some(b64)) => BASE64_STANDARD

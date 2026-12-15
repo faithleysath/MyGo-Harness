@@ -3,31 +3,32 @@ use crate::net::ClusterNet;
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use mygo_tools::HostError;
-use mygo_trust::identity::PeerInfo;
+use mygo_trust::identity::RemoteTarget;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 pub(super) async fn open_cap_bi(
     net: &Arc<ClusterNet>,
-    peer: &PeerInfo,
+    peer: RemoteTarget<'_>,
     cancel: &CancellationToken,
 ) -> std::result::Result<(Connection, CancellationToken, SendStream, RecvStream), HostError> {
-    if let Some(addr) = peer.worker_addr.as_deref() {
-        return crate::worker::open(net, &peer.node_id, *addr, cancel).await;
+    match peer {
+        RemoteTarget::Worker(w) => crate::worker::open(net, &w.node_id, w.addr, cancel).await,
+        RemoteTarget::Repository(peer) => net
+            .open_aux_stream(crate::net::AuxKind::Cap, peer, cancel)
+            .await
+            .map_err(|msg| {
+                if cancel.is_cancelled() {
+                    HostError::from("cancelled")
+                } else {
+                    HostError::coded("ENODEUNREACH", msg)
+                }
+            }),
     }
-    net.open_aux_stream(crate::net::AuxKind::Cap, peer, cancel)
-        .await
-        .map_err(|msg| {
-            if cancel.is_cancelled() {
-                HostError::from("cancelled")
-            } else {
-                HostError::coded("ENODEUNREACH", msg)
-            }
-        })
 }
 
 pub(super) async fn open_and_send_cap(
     net: &Arc<ClusterNet>,
-    peer: &PeerInfo,
+    peer: RemoteTarget<'_>,
     cancel: &CancellationToken,
     req: &CapReq,
     body: Option<Bytes>,

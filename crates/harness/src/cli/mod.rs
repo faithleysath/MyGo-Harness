@@ -147,7 +147,7 @@ pub(crate) struct DaemonOptions {
     pub(crate) cluster_local: bool,
     pub(crate) cluster_bind: Option<SocketAddr>,
     pub(crate) cluster_public_addrs: Vec<SocketAddr>,
-    pub(crate) workers: Vec<mygo_trust::identity::PeerInfo>,
+    pub(crate) workers: Vec<mygo_trust::identity::WorkerTarget>,
     pub(crate) cap_ceiling: mygo_trust::acl::LocalCapCeiling,
     pub(crate) allow_db_rollback: bool,
     #[cfg(unix)]
@@ -432,7 +432,7 @@ impl DaemonOptions {
                     if workers.len() >= 64
                         || workers
                             .iter()
-                            .any(|p: &mygo_trust::identity::PeerInfo| p.node_id == w.node_id)
+                            .any(|p: &mygo_trust::identity::WorkerTarget| p.node_id == w.node_id)
                     {
                         return Err("duplicate Worker or more than 64 Workers".into());
                     }

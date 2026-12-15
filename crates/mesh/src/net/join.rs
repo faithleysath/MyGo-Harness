@@ -232,7 +232,6 @@ impl ClusterNet {
         let issuer_ep = ticket.issuer_endpoint_id()?;
         let issuer_ep_str = issuer_ep.to_string();
         let issuer_stub = PeerInfo {
-            worker_addr: None,
             access: Default::default(),
             node_id: ticket.issuer_node_id.clone(),
             name: ticket.issuer_name.clone(),
@@ -314,7 +313,6 @@ impl ClusterNet {
                 continue;
             };
             let bp_stub = PeerInfo {
-                worker_addr: None,
                 access: Default::default(),
                 node_id: bp_ep.to_string(),
                 name: String::new(),

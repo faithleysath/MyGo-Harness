@@ -167,7 +167,7 @@ impl<K: Ord + Clone, V> WeakMap<K, V> {
 
 #[derive(Clone, Debug, Default)]
 pub struct ClusterConfig {
-    pub workers: Vec<mygo_trust::identity::PeerInfo>,
+    pub workers: Vec<mygo_trust::identity::WorkerTarget>,
     pub local_only: bool,
     pub bind_addr: Option<SocketAddr>,
     pub public_addrs: Vec<SocketAddr>,

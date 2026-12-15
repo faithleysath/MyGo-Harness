@@ -2,7 +2,7 @@ use crate::net::{FrameReadErr as ReadFrameErr, PermittedBytes, read_json_frame, 
 use bytes::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
 use mygo_tools::{HostError, limits::BODY_LIMIT};
-use mygo_trust::identity::PeerInfo;
+use mygo_trust::identity::RemoteTarget;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::{sync::Arc, time::Duration};
@@ -108,7 +108,7 @@ pub(super) struct DelegatedRequest<T> {
 
 pub(super) async fn write_request(
     send: &mut SendStream,
-    peer: &PeerInfo,
+    peer: RemoteTarget<'_>,
     req: &CapReq,
     body: Option<Bytes>,
 ) -> std::result::Result<(), String> {
@@ -116,16 +116,15 @@ pub(super) async fn write_request(
     if ctx.is_remote() {
         return Err("multi-hop capabilities are forbidden".into());
     }
-    let authority = if peer.worker_addr.is_some() {
-        Authority::Worker {
+    let authority = match peer {
+        RemoteTarget::Worker(_) => Authority::Worker {
             caps: ctx.effective_caps.clone(),
             deadline_ms: ctx.deadline_ms,
-        }
-    } else {
-        Authority::Repository {
+        },
+        RemoteTarget::Repository(peer) => Authority::Repository {
             target: peer.node_id.clone(),
             delegation: (*ctx).clone(),
-        }
+        },
     };
     write_cap_frame(
         send,

@@ -392,8 +392,8 @@ pub(crate) fn begin_attempt(
         .as_ref()
         .and_then(|b| mygo_model::pricing::snapshot(b, now));
     tx.prepare_cached("INSERT INTO runs(id,branch_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,
-        outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot,retry_count)
-        VALUES(?,?,?,?,?,?,?,'running',?,?,?,?,?,?)")?.execute(params![run,bid,metadata,no,end,head,tx.node_id,settings.model_id,settings.effort,settings.cache_ttl,now,pricing,no-1])?;
+        outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot)
+        VALUES(?,?,?,?,?,?,?,'running',?,?,?,?,?)")?.execute(params![run,bid,metadata,no,end,head,tx.node_id,settings.model_id,settings.effort,settings.cache_ttl,now,pricing])?;
     tx.stage_graph();
     let retry = Retry {
         previous: run,

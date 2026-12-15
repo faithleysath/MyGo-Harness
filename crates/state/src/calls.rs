@@ -82,7 +82,7 @@ pub(crate) fn finish(
             "UPDATE runs SET finished_at=?, outcome=?, error_summary=?, upstream_response_id=?,
                  http_status=?, raw_usage=?, input_uncached_tokens=?, cache_read_tokens=?, cache_write_tokens=?,
                  cache_write_1h_tokens=?, output_tokens=?, cost_nano_usd=?, pricing_snapshot=?, cache_saved_nano_usd=?,
-                 request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, retry_count=?, metrics=? WHERE id=? AND outcome='running'",
+                 request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, metrics=? WHERE id=? AND outcome='running'",
         )?
         .execute(params![
             at,
@@ -104,7 +104,6 @@ pub(crate) fn finish(
             report.ttfb_ms.filter(|v| *v >= 0),
             report.ttft_ms.filter(|v| *v >= 0),
             bill.reasoning_tokens,
-            report.retry_count.max(0),
             stored_metrics,
             id
         ])?;
@@ -121,6 +120,7 @@ fn rate_per_sec(quantity: i64, ms: i64) -> Option<f64> {
 }
 
 fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
+    let attempt_no = r.get::<_, i64>("attempt_no")?;
     let started_at: i64 = r.get("started_at")?;
     let finished_at: Option<i64> = r.get("finished_at")?;
     let duration_ms = finished_at.map(|f| (f - started_at).max(0));
@@ -176,7 +176,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
         "duration_ms": duration_ms,
         "outcome": r.get::<_, String>("outcome")?,
         "input_head_message_id":r.get::<_,MessageId>("input_head_message_id")?,
-        "attempt_no":r.get::<_,i64>("attempt_no")?,
+        "attempt_no": attempt_no,
         "upstream_response_id": r.get::<_, Option<String>>("upstream_response_id")?,
         "http_status": r.get::<_, Option<i64>>("http_status")?,
         "error_summary": r.get::<_, Option<String>>("error_summary")?,
@@ -195,7 +195,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
         "response_bytes": response_bytes,
         "ttfb_ms": ttfb_ms,
         "ttft_ms": ttft_ms,
-        "retry_count": r.get::<_, i64>("retry_count")?,
+        "retry_count": attempt_no - 1,
         "net_tps": net_tps,
         "effective_tps": effective_tps,
         "tx_bytes_per_sec": tx_bytes_per_sec,

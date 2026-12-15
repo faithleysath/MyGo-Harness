@@ -7,10 +7,30 @@ use std::net::IpAddr;
 
 pub const MAX_ADDRS_PER_PEER: usize = 16;
 
+#[derive(Clone, Debug)]
+pub struct WorkerTarget {
+    pub node_id: String,
+    pub name: String,
+    pub addr: std::net::SocketAddr,
+}
+
+#[derive(Clone, Copy)]
+pub enum RemoteTarget<'a> {
+    Repository(&'a PeerInfo),
+    Worker(&'a WorkerTarget),
+}
+
+impl<'a> RemoteTarget<'a> {
+    pub fn name(self) -> &'a str {
+        match self {
+            Self::Repository(p) => &p.name,
+            Self::Worker(w) => &w.name,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerInfo {
-    #[serde(skip)]
-    pub worker_addr: Option<Box<std::net::SocketAddr>>,
     pub access: crate::acl::RemoteAccess,
     pub node_id: String,
     pub name: String,
