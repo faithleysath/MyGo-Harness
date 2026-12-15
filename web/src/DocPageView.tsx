@@ -12,6 +12,7 @@ import { Spinner, useImeGuard } from "./ui.tsx";
 
 export interface DocPageViewProps {
   docId: string;
+  onDirtyChange: (dirty: boolean) => void;
   onBackToCanvas: () => void;
   onReferenceBlock: (entry: { id: string; title: string; kind: "file" }) => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
@@ -22,6 +23,7 @@ interface SelectionAnchor { revision_id: string; anchor: TextAnchor }
 
 
 interface CommentsProps {
+  onDirtyChange: (dirty: boolean) => void;
   doc: DocumentSaver;
   selection: SelectionAnchor | null;
   clearSelection: () => void;
@@ -29,7 +31,7 @@ interface CommentsProps {
   close: () => void;
 }
 
-function Comments({ doc, selection, clearSelection, jump, close }: CommentsProps) {
+function Comments({ onDirtyChange, doc, selection, clearSelection, jump, close }: CommentsProps) {
   const { locale } = useI18n();
   const zh = locale === "zh";
   const ime = useImeGuard();
@@ -38,6 +40,11 @@ function Comments({ doc, selection, clearSelection, jump, close }: CommentsProps
   const [draft, setDraft] = useState("");
   const [reply, setReply] = useState("");
   const [replyTo, setReplyTo] = useState("");
+  const dirty = !!draft || (!!replyTo && reply !== comments.find(c => c.id === replyTo)?.reply);
+  useLayoutEffect(() => {
+    onDirtyChange(dirty);
+    return () => onDirtyChange(false);
+  }, [dirty, onDirtyChange]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -158,11 +165,16 @@ export function DocPageView(props: DocPageViewProps) {
   return <DocumentPage key={`${scope}/${props.docId}`} {...props} doc={getDocumentSaver(props.docId, scope)} />;
 }
 
-function DocumentPage({ doc, onBackToCanvas, onReferenceBlock, onToast }: DocPageViewProps & { doc: DocumentSaver }) {
+function DocumentPage({ onDirtyChange, doc, onBackToCanvas, onReferenceBlock, onToast }: DocPageViewProps & { doc: DocumentSaver }) {
   const { locale } = useI18n();
   const zh = locale === "zh";
   const ime = useImeGuard();
   const [, render] = useState(0);
+  const [commentDirty, setCommentDirty] = useState(false);
+  useLayoutEffect(() => {
+    onDirtyChange(doc.dirty || commentDirty);
+    return () => onDirtyChange(false);
+  }, [doc.dirty, commentDirty, onDirtyChange]);
   const [mode, setMode] = useState<Mode>("source");
   const [comments, setComments] = useState(false);
   const [selected, setSelected] = useState(false);
@@ -250,7 +262,7 @@ function DocumentPage({ doc, onBackToCanvas, onReferenceBlock, onToast }: DocPag
           </div>}
         </div>
       </main>
-      {comments && <Comments doc={doc} selection={selection} clearSelection={() => setSelection(null)} jump={jump} close={() => setComments(false)} />}
+      {comments && <Comments onDirtyChange={setCommentDirty} doc={doc} selection={selection} clearSelection={() => setSelection(null)} jump={jump} close={() => setComments(false)} />}
     </div>
   </div>;
 }

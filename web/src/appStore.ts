@@ -301,6 +301,26 @@ function cleanupComposer(sid: string): void {
   patchState({ composers: next });
 }
 
+let taskRequest = 0;
+let pendingTasks: { bid: string; epoch: number; output: boolean } | null = null;
+
+async function refreshTasks(bid: string, signal?: AbortSignal): Promise<void> {
+  const epoch = branchEpoch;
+  const output = state.tasksOpen;
+  const id = ++taskRequest;
+  pendingTasks = { bid, epoch, output };
+  try {
+    const tasks = await branchesApi.listBranchTasks(bid, output, { signal });
+    if (id !== taskRequest || branchEpoch !== epoch || state.activeId !== bid || state.tasksOpen !== output) return;
+    patchState({ tasks });
+    syncTaskPolling();
+  } catch {
+    // Background refresh keeps the last successful result.
+  } finally {
+    if (id === taskRequest) pendingTasks = null;
+  }
+}
+
 function syncTaskPolling(): void {
   const bid = state.activeId;
   const activeBranch = bid ? state.branches.find((b) => b.id === bid) : undefined;
@@ -322,14 +342,8 @@ function syncTaskPolling(): void {
 
   const includeOutput = state.tasksOpen;
   taskPollTimer = setInterval(() => {
-    branchesApi.listBranchTasks(bid, includeOutput)
-      .then((list) => {
-        if (state.activeId === bid) {
-          patchState({ tasks: list });
-          syncTaskPolling();
-        }
-      })
-      .catch(() => {});
+    if (pendingTasks?.bid === bid && pendingTasks.epoch === branchEpoch && pendingTasks.output === includeOutput) return;
+    void refreshTasks(bid);
   }, 2000);
 }
 
@@ -477,12 +491,14 @@ export function notifyServiceRestarting(): void {
   beginRestartRecovery(null);
 }
 
+let catalogRequest = 0;
 export async function loadCatalog(): Promise<void> {
+  const id = ++catalogRequest;
   const [providers, models] = await Promise.all([
     modelsApi.listProviders(true),
     modelsApi.listModels(true),
   ]);
-  patchState({ providers, models });
+  if (id === catalogRequest) patchState({ providers, models });
 }
 
 let directoryRequest = 0;
@@ -726,13 +742,12 @@ function startActiveBranch(bid: string | null): void {
     sidecarInFlight = true;
     void (async () => {
       try {
-        const [sum, tlist] = await Promise.all([
+        const [sum] = await Promise.all([
           branchesApi.summarizeRuns(`branch_id=${encodeURIComponent(bid)}`, { signal: ctrl.signal }),
-          branchesApi.listBranchTasks(bid, state.tasksOpen, { signal: ctrl.signal }),
+          refreshTasks(bid, ctrl.signal),
         ]);
-        if (disposed || branchEpoch !== epoch || state.activeId !== bid) return;
-        patchState({ summary: sum, tasks: tlist });
-        syncTaskPolling();
+        if (!isCurrent()) return;
+        patchState({ summary: sum });
         const visible = state.itemsState.bid === bid ? state.itemsState.list : EMPTY_ITEMS;
         void syncVisibleCalls(bid, visible, true, epoch);
       } catch {
@@ -950,6 +965,9 @@ export function selectBranch(bid: string | null): void {
 }
 
 function stopGlobal(): void {
+  catalogRequest++;
+  taskRequest++;
+  pendingTasks = null;
   globalStop?.();
   globalStop = null;
   globalSync?.dispose();
@@ -1219,16 +1237,7 @@ export function onToggleTasksOpen(open: boolean): void {
   patchState({ tasksOpen: open });
   syncTaskPolling();
   const bid = state.activeId;
-  if (open && bid) {
-    branchesApi.listBranchTasks(bid, true)
-      .then((list) => {
-        if (state.activeId === bid) {
-          patchState({ tasks: list });
-          syncTaskPolling();
-        }
-      })
-      .catch(() => {});
-  }
+  if (open && bid) void refreshTasks(bid);
 }
 
 export interface CreateBranchOpts {
@@ -1244,7 +1253,7 @@ export interface CreateBranchOpts {
 
 export async function createBranch(
   opts?: CreateBranchOpts
-): Promise<{ status: "ok"; branch: BranchInfo } | { status: "no_models" | "error" }> {
+): Promise<{ status: "ok"; branch: BranchInfo; added: boolean } | { status: "no_models" | "error" }> {
   setBannerErr("");
   try {
     const body: Parameters<typeof branchesApi.createBranch>[0] = {};
@@ -1293,7 +1302,7 @@ export async function createBranch(
       ? globalSync.onLocalCreated(br)
       : (patchState((cur) => ({ branches: applyBranchEvent(cur.branches, SSE.branchCreated, br) })), true);
     if (added && opts?.select !== false) selectBranch(br.id);
-    return { status: "ok", branch: br };
+    return { status: "ok", branch: br, added };
   } catch (e) {
     setBannerErr(errorMessage(e));
     return { status: "error" };

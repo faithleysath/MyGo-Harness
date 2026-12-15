@@ -37,7 +37,6 @@ export interface PriceBook extends PriceCalendar {
   versions: PriceVersion[];
 }
 
-export type Theme = "light" | "dark";
 export type ThemePref = "system" | "light" | "dark";
 
 declare module "preact" {

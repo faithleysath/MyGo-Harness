@@ -16,7 +16,7 @@ export function WorkspaceStage() {
   const {
     t, route, libraryTab, setLibraryTab, librarySkillHint, libraryVfsJumpPath,
     setLibraryVfsJumpPath, setSkillsCount, setLibraryDirty, usageBranchFilter, setUsageBranchFilter,
-    rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId,
+    rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId, setDocDirty,
     docReturnRoute, canvasFocusTarget, sidebarCollapsed, setDismissedErrKey, errExpanded,
     setErrExpanded, guardNavigation, navigateRoute, handleChangeRightDrawerWidth, openSidebar,
     openModelsSettings, handleOpenBranch, handleCreateBranch, handleSelectCanvas, openDoc, openVfsPath,
@@ -129,6 +129,7 @@ export function WorkspaceStage() {
                 <DocPageView
                   key={activeDocId}
                   docId={activeDocId}
+                  onDirtyChange={setDocDirty}
                   onBackToCanvas={() => navigateRoute(docReturnRoute.current)}
                   onReferenceBlock={(blk) => {
                     handleReferenceNode({

@@ -21,7 +21,7 @@ export function GlobalModals() {
     themePref, setThemePrefState, localePref, setLocalePrefState, t,
     paletteOpen, setPaletteOpen, xray, setXRay, setHighlightItem, embedLightbox,
     setEmbedLightbox, settingsState, changelogOpen, setChangelogOpen, confirmState, setConfirmState,
-    guardNavigation, navigateRoute, cycleTheme, toggleRightDrawer, openSettings, closeSettings, openLibrary,
+    navigateRoute, cycleTheme, toggleRightDrawer, openSettings, closeSettings, openLibrary,
     handleOpenBranch, handleCreateBranch, handleOpenEntry, openDoc, openVfsPath, handleClusterChanged,
     handleSignOut
   } = useShellControls();
@@ -45,7 +45,7 @@ export function GlobalModals() {
         icon: "plus",
         shortcut: "⌥N",
         keywords: "new chat branch conversation create",
-        onRun: () => guardNavigation(() => void handleCreateBranch()),
+        onRun: () => handleCreateBranch(),
       },
       {
         id: "go-canvas",
@@ -98,7 +98,6 @@ export function GlobalModals() {
     [
       t,
       themePref,
-      guardNavigation,
       handleCreateBranch,
       navigateRoute,
       toggleRightDrawer,

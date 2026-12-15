@@ -4,7 +4,7 @@ import { useShellControls } from "./context.ts";
 
 export function ShellShortcuts() {
   const {
-    setPaletteOpen, settingsState, setSettingsState, guardNavigation, navigateRoute, toggleSidebarCollapse,
+    setPaletteOpen, settingsState, setSettingsState, navigateRoute, toggleSidebarCollapse,
     toggleRightDrawer, handleCreateBranch
   } = useShellControls();
   const authed = useAppSelector(s => s.authed);
@@ -42,7 +42,7 @@ export function ShellShortcuts() {
         navigateRoute("usage");
       } else if (e.altKey && !mod && key === "n" && !settingsState.open) {
         e.preventDefault();
-        guardNavigation(() => void handleCreateBranch());
+        handleCreateBranch();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -53,7 +53,6 @@ export function ShellShortcuts() {
     toggleSidebarCollapse,
     toggleRightDrawer,
     navigateRoute,
-    guardNavigation,
     handleCreateBranch,
   ]);
 

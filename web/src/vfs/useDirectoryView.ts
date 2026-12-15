@@ -375,65 +375,67 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
     );
   };
 
-  // Selection helpers
+  // Preview follows focus even when the last checkbox is cleared.
+  const commitSelection = (next: Set<string>, focus = focusedPath, after?: () => void) => {
+    const apply = () => {
+      setSelectedPaths(next);
+      setFocusedPath(focus);
+      after?.();
+    };
+    if (inspectorOpen && previewDirty) {
+      const selected = [...next].filter(path => entryByPath.has(path));
+      const single = focus && entryByPath.has(focus) ? focus : selected[0];
+      if (selected.length > 1 || single !== activeEntry?.path) {
+        guardUnsaved(apply);
+        return false;
+      }
+    }
+    apply();
+    return true;
+  };
+
+  const toggleCheckboxSelection = (path: string, after?: () => void) => {
+    const next = new Set(selectedPaths);
+    if (!next.delete(path)) next.add(path);
+    commitSelection(next, path, () => {
+      setAnchorPath(path);
+      after?.();
+    });
+  };
+
   const selectEntryClick = (
     entry: VfsEntryInfo,
-    e: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean; keepFocus?: boolean }
+    e: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean; keepFocus?: boolean },
+    after?: () => void
   ) => {
-    if (!e.keepFocus) {
-      stageRef.current?.focus({ preventScroll: true });
-    }
-    const idx = visibleEntries.findIndex((x) => x.path === entry.path);
+    const finish = () => {
+      if (!e.keepFocus) stageRef.current?.focus({ preventScroll: true });
+      after?.();
+    };
     if (e.shiftKey && anchorPath) {
+      const idx = visibleEntries.findIndex((x) => x.path === entry.path);
       const anchorIdx = visibleEntries.findIndex((x) => x.path === anchorPath);
       if (anchorIdx !== -1 && idx !== -1) {
         const [lo, hi] = anchorIdx < idx ? [anchorIdx, idx] : [idx, anchorIdx];
         const range = new Set<string>(e.metaKey || e.ctrlKey ? selectedPaths : []);
         for (let i = lo; i <= hi; i++) range.add(visibleEntries[i].path);
-        setSelectedPaths(range);
-        setFocusedPath(entry.path);
+        commitSelection(range, entry.path, finish);
         return;
       }
     }
     if (e.metaKey || e.ctrlKey) {
-      const next = new Set(selectedPaths);
-      if (next.has(entry.path)) next.delete(entry.path);
-      else next.add(entry.path);
-      setSelectedPaths(next);
-      setFocusedPath(entry.path);
-      setAnchorPath(entry.path);
+      toggleCheckboxSelection(entry.path, finish);
       return;
     }
-    // Plain single click: switch selection (guard unsaved only if preview pane is open on a different file)
-    const switchingOpenPreview =
-      inspectorOpen && previewDirty && activeEntry?.path !== entry.path;
-    const apply = () => {
-      setSelectedPaths(new Set([entry.path]));
-      setFocusedPath(entry.path);
+    commitSelection(new Set([entry.path]), entry.path, () => {
       setAnchorPath(entry.path);
       setInspectorEditInit(false);
-    };
-    if (switchingOpenPreview) guardUnsaved(apply);
-    else apply();
-  };
-
-  const toggleCheckboxSelection = (path: string) => {
-    setSelectedPaths((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
+      finish();
     });
-    setFocusedPath(path);
-    setAnchorPath(path);
   };
 
   const toggleSelectAll = () => {
-    if (allVisibleSelected) {
-      setSelectedPaths(new Set());
-    } else {
-      setSelectedPaths(new Set(visibleEntries.map((e) => e.path)));
-    }
+    commitSelection(new Set(allVisibleSelected ? [] : visibleEntries.map((e) => e.path)));
   };
 
   const openEntry = useCallback(
@@ -517,7 +519,7 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
     loadAllEntries, lists, fullTree, entryByPath, childrenByDir, folderTree, folderStatsByPath,
     totalFileCount, totalBytes, guardUnsaved, navigateToDir, canGoBack, canGoForward, goBack, goForward,
     goUp, visibleEntries, pageSize, setPage, lastPage, currentPage, pageEntries, selectedEntries,
-    activeEntry, allVisibleSelected, handleSort, selectEntryClick, toggleCheckboxSelection, toggleSelectAll,
+    activeEntry, allVisibleSelected, handleSort, commitSelection, selectEntryClick, toggleCheckboxSelection, toggleSelectAll,
     openEntry, breadcrumbs, quickPlaces, cutSet, selectedTotalBytes, sortMenuItems
   };
 }

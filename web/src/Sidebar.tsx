@@ -25,7 +25,7 @@ const rootDirectory: CanvasTreeItem = { id: "", parent_id: null, path: "/", titl
 export function Sidebar() {
   const {
     themePref, route, sidebarOpen: open, setSidebarOpen, searchOpen,
-    setSearchOpen: onSetSearchOpen, setPaletteOpen, sidebarWidth: width, sidebarCollapsed: collapsed, searchInputRef, guardNavigation,
+    setSearchOpen: onSetSearchOpen, setPaletteOpen, sidebarWidth: width, sidebarCollapsed: collapsed, searchInputRef,
     navigateRoute: onNavigateRoute, cycleTheme: onCycleTheme, toggleSidebarCollapse: onToggleCollapse, handleChangeSidebarWidth: onChangeWidth, openSettings,
     handleOpenBranch: onSelectBranch, handleCreateBranch, handleForkBranch: onForkBranch, handleSelectCanvas: onSelectCanvas, handleCreateCanvas: onCreateCanvas,
     handleRequestDeleteCanvas: onRequestDeleteCanvas, handleCreateBranchInCanvas: onCreateBranchInCanvas, handleRenameBranch: onRenameBranch, handleRequestDeleteBranch: onRequestDeleteBranch,
@@ -41,7 +41,7 @@ export function Sidebar() {
   const globalSseStatus = useAppSelector(s => s.globalSseStatus);
   const updateCheck = useAppSelector(s => s.updateCheck);
   const onRenameCanvas = (cid: string, nextTitle: string) => void storeRenameCanvas(cid, nextTitle);
-  const onCreate = () => guardNavigation(() => void handleCreateBranch());
+  const onCreate = () => handleCreateBranch();
   const onOpenCommandPalette = () => setPaletteOpen(true);
   const onOpenSettingsTab = (tab: SettingsTabId) => openSettings(tab);
   const onClose = () => setSidebarOpen(false);

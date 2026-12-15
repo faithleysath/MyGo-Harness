@@ -1,5 +1,5 @@
 import { useAppearance } from "./useAppearance.ts";
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { errorMessage, scopedStorageKey } from "../api.ts";
 import { createBranch as storeCreateBranch, createCanvas as storeCreateCanvas, deleteBranch, deleteCanvas as
   storeDeleteCanvas, loadCatalog, onAttachNodeRef, patchBranch, selectBranch, selectCanvas as storeSelectCanvas, showToast, signOut, syncGlobal, useAppSelector } from "../appStore.ts";
@@ -96,6 +96,11 @@ export function useShell() {
   const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readRightDrawerWidth);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const docReturnRoute = useRef<WorkspaceRoute>("canvas");
+  const [docDirty, setDocDirty] = useState(false);
+  const navigation = useRef(0);
+  useLayoutEffect(() => {
+    return () => { navigation.current++; };
+  }, [route, libraryTab, activeDocId, activeId, activeCanvasId, libraryDirty, docDirty]);
   const [xray, setXRay] = useState<{ branchId: string } | null>(null);
   const openLiveXRay = () => { if (activeId) setXRay({ branchId: activeId }); };
   const [highlightItem, setHighlightItem] = useState<{ id: string; nonce: number } | null>(null);
@@ -132,24 +137,25 @@ export function useShell() {
   }, []);
 
   const guardNavigation = useCallback(
-    (action: () => void) => {
-      if (route === "library" && libraryDirty) {
+    (action: () => void | Promise<void>) => {
+      if ((route === "library" && libraryDirty) || (route === "doc" && docDirty)) {
         setConfirmState({
-          title: t("Discard unsaved changes?"),
-          description: t("Your edits in Skills & Files have not been saved yet and will be lost."),
-          confirmLabel: t("Discard changes"),
+          title: route === "doc" ? (locale === "zh" ? "离开未保存的文档？" : "Leave unsaved document?") : t("Discard unsaved changes?"),
+          description: route === "doc"
+            ? (locale === "zh" ? "文档有未保存的更改或批注，未提交的批注将丢失。" : "There are unsaved changes or comments. Unsubmitted comments will be lost.")
+            : t("Your edits in Skills & Files have not been saved yet and will be lost."),
+          confirmLabel: route === "doc" ? (locale === "zh" ? "离开" : "Leave") : t("Discard changes"),
           danger: true,
-          onConfirm: () => {
+          onConfirm: async () => {
+            await action();
             setConfirmState(null);
-            setLibraryDirty(false);
-            action();
           },
         });
         return;
       }
       action();
     },
-    [route, libraryDirty, t]
+    [route, libraryDirty, docDirty, locale, t]
   );
 
   const navigateRoute = useCallback(
@@ -265,28 +271,25 @@ export function useShell() {
   );
 
   const handleCreateBranch = useCallback(
-    async (opts?: CreateBranchOpts): Promise<BranchInfo | null> => {
-      const res = await storeCreateBranch(opts);
-      if (res.status === "no_models") {
-        openSettings("models");
-        return null;
-      }
-      if (res.status === "ok") {
-        if (opts?.select !== false) {
+    (opts?: CreateBranchOpts, onCreated?: () => void) => {
+      guardNavigation(async () => {
+        const id = ++navigation.current;
+        const res = await storeCreateBranch({ ...opts, select: false });
+        if (id !== navigation.current) return;
+        if (res.status === "no_models") openSettings("models");
+        if (res.status === "ok" && res.added) {
+          selectBranch(res.branch.id);
           setRouteDirect("branch");
+          onCreated?.();
         }
-        return res.branch;
-      }
-      return null;
+      });
     },
-    [openSettings, setRouteDirect]
+    [guardNavigation, openSettings, setRouteDirect]
   );
 
   const handleForkBranch = useCallback(
     (bid: string) => {
-      void handleCreateBranch({ from_branch_id: bid }).then((br) => {
-        if (br) showToast(t("Forked into new branch"), "ok");
-      });
+      handleCreateBranch({ from_branch_id: bid }, () => showToast(t("Forked into new branch"), "ok"));
     },
     [handleCreateBranch, t]
   );
@@ -355,12 +358,9 @@ export function useShell() {
 
   const handleCreateBranchInCanvas = useCallback(
     (canvasId: string) => {
-      guardNavigation(() => {
-        storeSelectCanvas(canvasId);
-        void handleCreateBranch({ directory_id: canvasId });
-      });
+      handleCreateBranch({ directory_id: canvasId });
     },
-    [guardNavigation, handleCreateBranch]
+    [handleCreateBranch]
   );
 
   const handleOpenEntry = useCallback((id: string) => {
@@ -532,7 +532,7 @@ export function useShell() {
     setLibraryTab, librarySkillHint, libraryVfsJumpPath, setLibraryVfsJumpPath, skillsCount, setSkillsCount,
     setLibraryDirty, usageBranchFilter, setUsageBranchFilter,
     sidebarOpen, setSidebarOpen, searchOpen, setSearchOpen, paletteOpen,
-    setPaletteOpen, sidebarWidth, rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId,
+    setPaletteOpen, sidebarWidth, rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId, setDocDirty,
     docReturnRoute, xray, setXRay, openLiveXRay, highlightItem, setHighlightItem, embedLightbox,
     setEmbedLightbox, canvasFocusTarget, sidebarCollapsed, settingsState, setSettingsState, changelogOpen,
     setChangelogOpen, setDismissedErrKey, errExpanded, setErrExpanded, confirmState, setConfirmState,

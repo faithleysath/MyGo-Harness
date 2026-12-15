@@ -1,5 +1,5 @@
 import type { TargetedSubmitEvent } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { errorMessage } from "../api.ts";
 import { useI18n } from "../i18n.ts";
 import type {
@@ -206,9 +206,14 @@ export function McpTab({
     return () => onEditingChange?.(false);
   }, [form, onEditingChange]);
 
+  const request = useRef(0);
   const load = async () => {
-    const list = await mcpApi.listServers();
-    setServers(list);
+    const id = ++request.current;
+    const list = await mcpApi.listServers().catch(e => {
+      if (id === request.current) setErr(errorMessage(e));
+      return null;
+    });
+    if (!list || id !== request.current) return;
     const settled = await Promise.allSettled(
       list
         .filter((s) => s.has_oauth)
@@ -223,11 +228,14 @@ export function McpTab({
         nextOauth[res.value[0]] = res.value[1];
       }
     }
+    if (id !== request.current) return;
+    setServers(list);
     setOauth(nextOauth);
   };
 
   useEffect(() => {
-    load().catch((e) => setErr(errorMessage(e)));
+    void load();
+    return () => { request.current++; };
   }, [refreshNonce]);
 
   const run = async (fn: () => Promise<void>) => {

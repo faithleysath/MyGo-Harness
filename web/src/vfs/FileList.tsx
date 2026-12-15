@@ -14,7 +14,7 @@ export function FileList({ explorer }: { explorer: Explorer }) {
     currentDir, viewMode, sortKey, sortDir, searchQuery, setSearchQuery, searchGlobal, setSearchGlobal
   } = explorer.explorerNavigation;
   const {
-    selectedPaths, setSelectedPaths, focusedPath, renamingPath, setRenamingPath, renameDraft,
+    selectedPaths, focusedPath, renamingPath, setRenamingPath, renameDraft,
     setRenameDraft, renameInputRef, renameSession
   } = explorer.inspectorSelection;
   const {
@@ -24,7 +24,7 @@ export function FileList({ explorer }: { explorer: Explorer }) {
   const {
     locale, t, zh, ime, stageRef, selectAllRef, allEntries, loading, loadError, loadAllEntries,
     folderStatsByPath, visibleEntries, pageEntries, selectedEntries, allVisibleSelected, handleSort,
-    selectEntryClick, toggleCheckboxSelection, toggleSelectAll, openEntry, cutSet
+    commitSelection, selectEntryClick, toggleCheckboxSelection, toggleSelectAll, openEntry, cutSet
   } = explorer.directoryView;
   const {
     commitInlineRename, requestDeleteEntries
@@ -114,7 +114,7 @@ export function FileList({ explorer }: { explorer: Explorer }) {
       class="vfs-content"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
-          setSelectedPaths(new Set());
+          commitSelection(new Set());
           stageRef.current?.focus({ preventScroll: true });
         }
       }}
@@ -512,7 +512,7 @@ export function FileList({ explorer }: { explorer: Explorer }) {
             class="btn-icon btn-xs"
             title={`${t("Clear selection")} (Esc)`}
             aria-label={t("Clear selection")}
-            onClick={() => setSelectedPaths(new Set())}
+            onClick={() => commitSelection(new Set())}
           >
             <Icon n="x" s={13} />
           </button>

@@ -958,5 +958,3 @@ export function formatShortTimeLoc(ms: number | null | undefined, locale: Locale
     return "";
   }
 }
-
-export { formatBytes } from "./format.ts";

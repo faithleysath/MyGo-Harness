@@ -24,7 +24,7 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
     currentDir, viewMode, searchQuery, setSearchQuery, searchGlobal
   } = explorerNavigation;
   const {
-    selectedPaths, setSelectedPaths, setAnchorPath, focusedPath, setFocusedPath, renamingPath,
+    selectedPaths, setAnchorPath, focusedPath, renamingPath,
     resizeCleanup, inspectorOpen, setInspectorOpen, setInspectorEditInit, inspectorExpanded,
     setInspectorExpanded, inspectorWidth, setInspectorWidth
   } = inspectorSelection;
@@ -35,7 +35,7 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
   } = transferState;
   const {
     t, zh, stageRef, searchInputRef, loadAllEntries, entryByPath, guardUnsaved, navigateToDir, goBack,
-    goForward, goUp, visibleEntries, pageSize, setPage, selectedEntries, activeEntry, selectEntryClick,
+    goForward, goUp, visibleEntries, pageSize, setPage, selectedEntries, activeEntry, commitSelection, selectEntryClick,
     openEntry
   } = directoryView;
   const {
@@ -50,9 +50,9 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
       return;
     }
     const paths = selectedPaths.has(entry.path) ? Array.from(selectedPaths) : [entry.path];
-    if (!selectedPaths.has(entry.path)) {
-      setSelectedPaths(new Set([entry.path]));
-      setFocusedPath(entry.path);
+    if (!selectedPaths.has(entry.path) && !commitSelection(new Set(paths), entry.path)) {
+      e.preventDefault();
+      return;
     }
     draggingPathsRef.current = paths;
     e.dataTransfer.effectAllowed = "copyMove";
@@ -167,7 +167,7 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
     }
     if (mod && e.key.toLowerCase() === "a") {
       e.preventDefault();
-      setSelectedPaths(new Set(visibleEntries.map((x) => x.path)));
+      commitSelection(new Set(visibleEntries.map((x) => x.path)));
       return;
     }
     if (mod && e.key.toLowerCase() === "c" && selectedEntries.length > 0) {
@@ -208,7 +208,7 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
       if (ctxMenu) {
         setCtxMenu(null);
       } else if (selectedPaths.size > 0) {
-        setSelectedPaths(new Set());
+        commitSelection(new Set());
       } else if (inspectorOpen) {
         guardUnsaved(() => {
           setInspectorOpen(false);
@@ -259,13 +259,14 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
           : Math.max(0, Math.min(visibleEntries.length - 1, curIdx + delta));
       const nextEntry = visibleEntries[nextIdx];
       if (nextEntry) {
-        setPage(Math.floor(nextIdx / pageSize));
-        selectEntryClick(nextEntry, { shiftKey: e.shiftKey, keepFocus: true });
-        requestAnimationFrame(() => {
-          const row = stageRef.current?.querySelector<HTMLElement>(
-            `[data-vfs-path="${CSS.escape(nextEntry.path)}"]`
-          );
-          row?.scrollIntoView({ block: "nearest" });
+        selectEntryClick(nextEntry, { shiftKey: e.shiftKey, keepFocus: true }, () => {
+          setPage(Math.floor(nextIdx / pageSize));
+          requestAnimationFrame(() => {
+            const row = stageRef.current?.querySelector<HTMLElement>(
+              `[data-vfs-path="${CSS.escape(nextEntry.path)}"]`
+            );
+            row?.scrollIntoView({ block: "nearest" });
+          });
         });
       }
     }
@@ -444,26 +445,28 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
   };
 
   const openEntryMenuAt = (x: number, y: number, entry: VfsEntryInfo) => {
-    if (!selectedPaths.has(entry.path)) {
-      setSelectedPaths(new Set([entry.path]));
-      setFocusedPath(entry.path);
+    const showMenu = () => {
+      const actionItems = buildEntryActionItems(entry);
+      const items: ContextMenuItem[] = actionItems.map((it, idx) =>
+        it.type === "separator"
+          ? { type: "separator", key: `sep-${idx}` }
+          : {
+              key: `item-${idx}`,
+              label: it.label,
+              icon: it.icon,
+              shortcut: it.shortcut,
+              danger: it.danger,
+              disabled: it.disabled,
+              onSelect: it.onClick,
+            }
+      );
+      setCtxMenu({ x, y, ariaLabel: entry.name, items });
+    };
+    if (selectedPaths.has(entry.path)) showMenu();
+    else commitSelection(new Set([entry.path]), entry.path, () => {
       setAnchorPath(entry.path);
-    }
-    const actionItems = buildEntryActionItems(entry);
-    const items: ContextMenuItem[] = actionItems.map((it, idx) =>
-      it.type === "separator"
-        ? { type: "separator", key: `sep-${idx}` }
-        : {
-            key: `item-${idx}`,
-            label: it.label,
-            icon: it.icon,
-            shortcut: it.shortcut,
-            danger: it.danger,
-            disabled: it.disabled,
-            onSelect: it.onClick,
-          }
-    );
-    setCtxMenu({ x, y, ariaLabel: entry.name, items });
+      showMenu();
+    });
   };
 
   const openEntryContextMenu = (e: MouseEvent, entry: VfsEntryInfo) => {
@@ -552,5 +555,3 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
     openBlankContextMenu
   };
 }
-
-export type ExplorerInteractions = ReturnType<typeof useExplorerInteractions>;
