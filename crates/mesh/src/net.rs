@@ -38,17 +38,17 @@ use mygo_state::{
     store::{Db, NetworkIdentity},
 };
 use mygo_trust::crypto::TaggedPubKey;
-use mygo_trust::gov::Member;
+use mygo_trust::gov::Entry;
 
 pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 29;
+pub const CLUSTER_WIRE_VERSION: u16 = 30;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
 const MAX_CAP_CONNS_PER_PEER: usize = 4;
 const MAX_EXEC_CONNS_PER_PEER: usize = 2;
-const HANDSHAKE_MAX_BYTES: usize = 512 * 1024;
+const HANDSHAKE_MAX_BYTES: usize = mygo_trust::gov::MAX_ROSTER_BYTES + 4096;
 const ADMISSION_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACTIVE_TICKETS: usize = 64;
 pub const RPC_REQ_HEADER_MAX: usize = 2 * 1024 * 1024;
@@ -70,9 +70,8 @@ pub struct ActiveTicket {
     pub cluster_id: String,
     pub membership_gen: i64,
     pub ticket_secret: Zeroizing<[u8; 32]>,
-    pub next_sig: iroh::Signature,
-    pub version: i64,
-    pub member: Member,
+    pub baseline: u64,
+    pub member: Entry,
     pub ticket_expires_at: i64,
 }
 
@@ -311,11 +310,11 @@ impl ClusterNet {
         }
     }
 
-    pub fn active_ticket_count(&self, version: i64) -> usize {
+    pub fn active_ticket_count(&self) -> usize {
         let now = mygo_base::utc::now_ms();
         let mut map = self.active_tickets.lock().unwrap();
         map.retain(|_, t| t.ticket_expires_at > now);
-        map.values().filter(|t| t.version == version).count()
+        map.len()
     }
 
     pub(crate) fn membership_gen(&self) -> i64 {

@@ -1365,7 +1365,7 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 24;
+const SCHEMA_VERSION: i64 = 25;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

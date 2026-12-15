@@ -228,21 +228,73 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             argument,
             password_stdin,
         } => {
+            if operation == "owner-export" {
+                let resp = send_required(
+                    &client,
+                    reqwest::Method::POST,
+                    "/cluster/owner/export",
+                    None,
+                )
+                .await?;
+                let text = resp["vault"].as_str().ok_or("missing vault")?;
+                if let Some(path) = argument.filter(|p| p != "-") {
+                    use std::io::Write;
+                    let mut options = std::fs::OpenOptions::new();
+                    #[cfg(unix)]
+                    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                    let mut file = options
+                        .create_new(true)
+                        .write(true)
+                        .open(&path)
+                        .map_err(|e| e.to_string())?;
+                    file.write_all(text.as_bytes())
+                        .and_then(|_| file.sync_all())
+                        .map_err(|e| e.to_string())?;
+                    if !output(&json!({"file":path})) {
+                        println!("Saved {path}")
+                    }
+                } else if !output(&resp) {
+                    println!("{text}")
+                }
+                return Ok(());
+            }
+            if operation == "owner-import" {
+                use std::io::Read;
+                let vault = match argument.as_deref() {
+                    None | Some("-") => obtain_public_token(argument, "Encrypted Owner vault: ")?,
+                    Some(value) if value.starts_with("mygo-owner-vault-") => value.to_owned(),
+                    Some(path) => {
+                        let mut text = String::new();
+                        std::fs::File::open(path)
+                            .and_then(|f| f.take(515).read_to_string(&mut text))
+                            .map_err(|e| e.to_string())?;
+                        if text.len() > 514 {
+                            return Err("vault file too large".into());
+                        }
+                        text.trim().to_owned()
+                    }
+                };
+                client
+                    .send_opt_value(
+                        reqwest::Method::POST,
+                        "/cluster/owner/import",
+                        Some(&json!({"vault":vault})),
+                    )
+                    .await?;
+                if !output(&json!({"ok":true})) {
+                    println!("Imported")
+                }
+                return Ok(());
+            }
             let pass = obtain_password(password_stdin, "Owner password: ")?;
             let mut new_password = None;
             let mut method = reqwest::Method::POST;
             let arg = argument.unwrap_or_default();
             let (path, fields) = match operation.as_str() {
                 "init" => ("/cluster/init".to_owned(), json!({})),
-                "owner-export" => ("/cluster/owner/export".into(), json!({})),
-                "owner-import" => {
-                    let vault = obtain_public_token(
-                        password_stdin.then(|| "-".to_owned()),
-                        "Encrypted Owner vault: ",
-                    )?;
-                    ("/cluster/owner/import".into(), json!({"vault":vault}))
-                }
+
                 "owner-password" => {
+                    eprintln!("Old encrypted copies remain readable with the old password.");
                     new_password = Some(obtain_password(password_stdin, "New password: ")?);
                     ("/cluster/owner/password".into(), json!({}))
                 }
@@ -254,7 +306,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                     method = reqwest::Method::DELETE;
                     (format!("/cluster/workers/{arg}"), json!({}))
                 }
-                "owner-transfer" => ("/cluster/owner/transfer".into(), json!({"node_id":arg})),
+
                 _ => return Err("invalid device ID".into()),
             };
             let resp = owner_request(
@@ -267,9 +319,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             )
             .await?;
             if !output(&resp) {
-                if let Some(text) = resp["vault"].as_str() {
-                    println!("{text}")
-                } else if let Some(id) = resp["cluster_id"].as_str() {
+                if let Some(id) = resp["cluster_id"].as_str() {
                     println!("Cluster created {id}")
                 } else {
                     println!("Done")
@@ -277,13 +327,9 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Join {
-            token,
-            force,
-            destroy_owner_key,
-        } => {
+        Command::Join { token, force } => {
             let tok = obtain_public_token(token, "Paste invite ticket or offline grant: ")?;
-            let body = json!({"token":tok,"force":force,"destroy_owner_key":destroy_owner_key});
+            let body = json!({"token":tok,"force":force});
             let resp =
                 send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
             if output(&resp) {
@@ -308,25 +354,13 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Leave {
-            yes,
-            destroy_owner_key,
-        } => {
+        Command::Leave { yes } => {
             confirm_action(
-                if destroy_owner_key {
-                    "Permanently destroy the local Owner vault and leave? Ensure you have a backup."
-                } else {
-                    "Leave the current cluster and return to standalone mode? (local data is kept)"
-                },
+                "Leave the current cluster and return to standalone mode? (local data is kept)",
                 yes,
             )?;
-            let resp = send_required(
-                &client,
-                reqwest::Method::POST,
-                "/cluster/leave",
-                Some(&json!({"destroy_owner_key":destroy_owner_key})),
-            )
-            .await?;
+            let resp =
+                send_required(&client, reqwest::Method::POST, "/cluster/leave", None).await?;
             if output(&resp) {
                 return Ok(());
             }
@@ -388,24 +422,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("{token}");
             Ok(())
         }
-        Command::Resolve { password_stdin } => {
-            let pass = obtain_password(password_stdin, "Owner password: ")?;
-            owner_request(
-                &client,
-                reqwest::Method::POST,
-                "/cluster/resolve",
-                &pass,
-                None,
-                json!({}),
-            )
-            .await?;
-            if json_out {
-                print_json(&json!({"resolved":true}));
-            } else {
-                println!("Membership conflict resolved.");
-            }
-            Ok(())
-        }
+
         Command::Revoke {
             target,
             yes,

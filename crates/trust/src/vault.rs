@@ -5,13 +5,14 @@ use crate::{
 use argon2::{Algorithm, Argon2, Params, Version};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
-use iroh_base::SecretKey;
+use iroh_base::{SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-const PREFIX: &str = "mygo-owner-vault-v1:";
+const PREFIX: &str = "mygo-owner-vault-v2:";
 #[derive(Serialize, Deserialize)]
 struct Header {
+    epoch: u64,
     owner: TaggedPubKey,
     memory: u32,
     iterations: u32,
@@ -20,9 +21,10 @@ struct Header {
     nonce: [u8; 12],
 }
 #[derive(Serialize, Deserialize)]
-pub struct OwnerVault {
+pub struct SignedVault {
     header: Header,
     ciphertext: Vec<u8>,
+    signature: Signature,
 }
 
 fn invalid() -> Error {
@@ -39,8 +41,8 @@ impl Header {
         .map_err(|_| invalid())
     }
     fn params(&self) -> Result<Params> {
-        if !(19456..=32768).contains(&self.memory)
-            || !(2..=4).contains(&self.iterations)
+        if !(65536..=131072).contains(&self.memory)
+            || !(3..=4).contains(&self.iterations)
             || self.lanes != 1
         {
             return Err(invalid());
@@ -48,9 +50,7 @@ impl Header {
         Params::new(self.memory, self.iterations, self.lanes, Some(32)).map_err(|_| invalid())
     }
     fn key(&self, password: &Zeroizing<String>) -> Result<LessSafeKey> {
-        if password.is_empty() || password.len() > 1024 {
-            return Err(Error::bad("Owner password must contain 1 to 1024 bytes"));
-        }
+        validate_password(password)?;
         let mut kek = Zeroizing::new([0u8; 32]);
         let params = self.params()?;
         let mut memory = Zeroizing::new(vec![argon2::Block::new(); params.block_count()]);
@@ -67,26 +67,61 @@ impl Header {
             .map_err(|_| invalid())
     }
 }
-impl OwnerVault {
+pub fn validate_password(password: &str) -> Result<()> {
+    let mut classes = 0u8;
+    for c in password.chars() {
+        classes |= match c {
+            'a'..='z' => 1,
+            'A'..='Z' => 2,
+            '0'..='9' => 4,
+            c if c.is_ascii_punctuation() => 8,
+            _ => 0,
+        };
+    }
+    if !(12..=128).contains(&password.chars().count()) || classes.count_ones() < 3 {
+        return Err(Error::bad(
+            "Owner password requires 12–128 characters and at least three ASCII classes: uppercase, lowercase, digit, punctuation",
+        ));
+    }
+    Ok(())
+}
+
+fn transcript(header: &Header, ciphertext: &[u8]) -> Result<Vec<u8>> {
+    postcard::to_allocvec(&(PREFIX, header, ciphertext)).map_err(|_| invalid())
+}
+impl SignedVault {
+    pub fn epoch(&self) -> u64 {
+        self.header.epoch
+    }
     pub fn parse(text: &str, owner: TaggedPubKey) -> Result<Self> {
-        if text.len() > 256 {
+        if text.len() > 512 {
             return Err(invalid());
         }
         let raw = BASE64_URL_SAFE_NO_PAD
             .decode(text.strip_prefix(PREFIX).ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
         let (v, tail) = postcard::take_from_bytes::<Self>(&raw).map_err(|_| invalid())?;
-        if !tail.is_empty() || v.header.owner != owner || v.ciphertext.len() != 48 {
+        if !tail.is_empty()
+            || v.header.epoch == 0
+            || postcard::to_allocvec(&v).map_err(|_| invalid())? != raw
+            || v.header.owner != owner
+            || v.ciphertext.len() != 48
+        {
             return Err(invalid());
         }
         v.header.params()?;
+        owner
+            .key()?
+            .verify(&transcript(&v.header, &v.ciphertext)?, &v.signature)
+            .map_err(|_| invalid())?;
         Ok(v)
     }
-    pub fn seal(key: &SecretKey, password: &Zeroizing<String>) -> Result<String> {
+    pub fn seal(key: &SecretKey, epoch: u64, password: &Zeroizing<String>) -> Result<String> {
         let mut header = Header {
+            epoch,
             owner: TaggedPubKey::new(key.public()),
-            memory: 19456,
-            iterations: 2,
+            memory: 65536,
+            iterations: 3,
             lanes: 1,
             salt: [0; 16],
             nonce: [0; 12],
@@ -104,7 +139,13 @@ impl OwnerVault {
             )
             .map_err(|_| invalid())?;
         let ciphertext = [seed.as_slice(), tag.as_ref()].concat();
-        let raw = postcard::to_allocvec(&Self { header, ciphertext }).map_err(|_| invalid())?;
+        let signature = key.sign(&transcript(&header, &ciphertext)?);
+        let raw = postcard::to_allocvec(&Self {
+            header,
+            ciphertext,
+            signature,
+        })
+        .map_err(|_| invalid())?;
         Ok(format!("{PREFIX}{}", BASE64_URL_SAFE_NO_PAD.encode(raw)))
     }
     pub fn unlock(self, password: &Zeroizing<String>) -> Result<SecretKey> {

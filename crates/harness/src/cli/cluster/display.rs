@@ -34,9 +34,9 @@ pub(super) fn print_status(st: &Value) {
         return;
     }
     println!(
-        "Owner {}  public key {}",
-        v_str(st, "owner_node_id"),
-        v_str(st, "owner_pubkey")
+        "Owner public key {}  local vault {}",
+        v_str(st, "owner_pubkey"),
+        v_bool(st, "has_vault")
     );
     for w in v_arr(st, "workers") {
         println!(
@@ -49,15 +49,12 @@ pub(super) fn print_status(st: &Value) {
     let peers = v_arr(st, "peers");
     let online = peers.iter().filter(|p| v_bool(p, "online")).count();
     println!(
-        "Cluster {}  v{}  online {}/{} (including self)",
+        "Cluster {}  online {}/{} (including self)",
         v_str(st, "cluster_id"),
-        st["version"],
         online + 1,
         peers.len() + 1
     );
-    if !st["conflict_digest"].is_null() {
-        println!("Membership conflict. Review the list before resolving.");
-    }
+
     for p in peers {
         let c = &p["connection"];
         let path = if !v_bool(p, "online") {

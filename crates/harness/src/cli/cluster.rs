@@ -26,17 +26,13 @@ enum Command {
         argument: Option<String>,
         password_stdin: bool,
     },
-    Resolve {
-        password_stdin: bool,
-    },
+
     Join {
         token: Option<String>,
         force: bool,
-        destroy_owner_key: bool,
     },
     Leave {
         yes: bool,
-        destroy_owner_key: bool,
     },
     Sync {
         branch_id: Option<String>,

@@ -50,10 +50,7 @@ const RPC_TIMEOUT_OAUTH: Duration = Duration::from_secs(45);
 enum RpcReq {
     MembershipSync,
     SelfMeta(PeerInfo),
-    TransferOwner {
-        membership: mygo_trust::gov::Membership,
-        vault: String,
-    },
+
     NotifyDirty {
         gov: bool,
         catalog: bool,
@@ -99,7 +96,7 @@ enum RpcReq {
 
 #[derive(Serialize, Deserialize)]
 enum RpcResp {
-    Membership(mygo_trust::gov::Membership),
+    Membership((mygo_trust::gov::Membership, Option<String>)),
 
     Ack,
     Reconciled {
@@ -771,33 +768,10 @@ impl SyncEngine {
         self.db.check_sync_peer(from_peer, conn_gen).await?;
         match req {
             RpcReq::MembershipSync => Ok((
-                RpcResp::Membership(
-                    self.db
-                        .membership(conn_gen, Some(from_peer.to_owned()))
-                        .await?,
-                ),
+                RpcResp::Membership(self.db.member_sync(conn_gen, from_peer.to_owned()).await?),
                 None,
             )),
-            RpcReq::TransferOwner { membership, vault } => {
-                let base = self.db.owner_snapshot().await?;
-                if base.local.membership_gen != conn_gen
-                    || base.local.conflict_digest.is_some()
-                    || base.list.owner_node_id != from_peer
-                    || base.local.node_id == from_peer
-                    || membership.owner_node_id != base.local.node_id
-                    || Some(membership.version) != base.list.version.checked_add(1)
-                    || membership.members != base.list.members
-                    || membership.workers != base.list.workers
-                {
-                    return Err(Error::forbidden("invalid Owner transfer"));
-                }
-                let owner = base.list.owner_pubkey;
-                mygo_trust::vault::OwnerVault::parse(&vault, owner)?;
-                let next = crate::run_crypto(move || Ok(membership.verify(owner)?)).await?;
-                let change = self.db.accept_owner_transfer(base, next, vault).await?;
-                self.net.apply_change(change)?;
-                Ok((RpcResp::Ack, None))
-            }
+
             RpcReq::SelfMeta(peer) => {
                 if peer.node_id != from_peer {
                     return Err(Error::forbidden("peer identity mismatch"));
@@ -924,27 +898,6 @@ impl SyncEngine {
         Ok(())
     }
 
-    pub(crate) async fn transfer_owner(
-        &self,
-        peer: &str,
-        generation: i64,
-        membership: mygo_trust::gov::Membership,
-        vault: String,
-    ) -> Result<()> {
-        if !matches!(
-            self.rpc(
-                peer,
-                generation,
-                &RpcReq::TransferOwner { membership, vault },
-                RPC_TIMEOUT_SHORT
-            )
-            .await?,
-            (RpcResp::Ack, _)
-        ) {
-            return Err(Error::conflict("Owner transfer not acknowledged"));
-        }
-        Ok(())
-    }
     async fn broadcast_self_meta(&self) {
         let Ok(local) = self.db.local_node().await else {
             return;
@@ -1055,17 +1008,18 @@ impl SyncEngine {
                 RPC_TIMEOUT_SHORT,
             )
             .await?;
-        let RpcResp::Membership(list) = resp else {
+        let RpcResp::Membership((list, vault)) = resp else {
             return Err(Error::bad("expected membership"));
         };
         if !body.is_empty() {
             return Err(Error::bad("unexpected membership body"));
         }
         let verified = crate::run_crypto(move || Ok(list.verify(owner)?)).await?;
-        if verified.list().version < self.db.local_node().await?.version {
-            return Ok(());
-        }
-        let changed = self.net.receive_list(generation, verified).await?;
+
+        let changed = self
+            .net
+            .receive_list(generation, verified, peer_id, vault)
+            .await?;
         if changed {
             self.enqueue_inbound_dirty(generation, peer_id.to_owned(), false, true, true);
         }

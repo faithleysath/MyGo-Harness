@@ -989,7 +989,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "返回本机 Ed25519 身份、群主节点与外部 Worker、已配对设备与同步状态。version 为 Owner 签名名单版本，conflict_digest 非空时暂停同步，等待 Owner 核对名单后签发更高版本。"
+        "description": "返回本机身份、群主公钥、锁盒可用性、成员、外部 Worker 与同步状态。"
       }
     },
     "/cluster/grants": {
@@ -998,7 +998,7 @@
           "集群"
         ],
         "summary": "签发离线入群工牌",
-        "description": "仅限直连本机。使用 群主密码和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v5 离线授权码。",
+        "description": "仅限直连本机。使用 群主密码和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v6 离线授权码。",
         "operationId": "create_cluster_grant",
         "requestBody": {
           "required": true,
@@ -1088,7 +1088,7 @@
           "集群"
         ],
         "summary": "创建私有集群",
-        "description": "仅限直连本机。设置群主密码并在本机保存加密锁盒，建群设备成为群主。",
+        "description": "仅限直连本机。设置强口令并创建在成员间同步的签名加密锁盒。",
         "operationId": "init_cluster",
         "responses": {
           "201": {
@@ -1144,7 +1144,7 @@
           "集群"
         ],
         "summary": "凭入群券或离线工牌加入集群",
-        "description": "仅限直连本机。验证 mygo-ticket-v5 入群券或 mygo-grant-v5 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
+        "description": "仅限直连本机。验证 mygo-ticket-v6 入群券或 mygo-grant-v6 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
         "operationId": "join_cluster",
         "requestBody": {
           "required": true,
@@ -1219,14 +1219,6 @@
         "summary": "退出当前集群并恢复单机态",
         "description": "仅限直连本机。清空本机集群名单与对等节点列表，断开全部集群连接并切回 standalone 单机态（保留本机已有会话与模型数据）。",
         "operationId": "leave_cluster",
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/ClusterLeave" }
-            }
-          }
-        },
         "responses": {
           "200": {
             "description": "退出后的本机状态，已清除本机锁盒",
@@ -1247,10 +1239,18 @@
           "403": {
             "$ref": "#/components/responses/Error403"
           },
-          "409": { "$ref": "#/components/responses/Error409" },
-          "413": { "$ref": "#/components/responses/Error413" },
-          "415": { "$ref": "#/components/responses/Error415" },
-          "422": { "$ref": "#/components/responses/Error422" },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
           "500": {
             "$ref": "#/components/responses/Error500"
           }
@@ -1320,73 +1320,14 @@
         }
       }
     },
-    "/cluster/resolve": {
-      "post": {
-        "tags": [
-          "集群"
-        ],
-        "summary": "解决设备名单冲突",
-        "description": "仅限直连本机。Owner 核对本机名单后签发更高版本。",
-        "operationId": "resolve_cluster_conflict",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/OwnerPassword"
-              }
-            }
-          }
-        },
-        "responses": {
-          "204": {
-            "description": "已签发新名单"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      }
-    },
     "/cluster/owner/export": {
       "post": {
         "tags": [
           "集群"
         ],
-        "summary": "验密后导出加密锁盒",
-        "description": "仅限直连本机。验密后导出加密锁盒。",
+        "summary": "免密导出签名加密锁盒",
+        "description": "仅限直连本机。免密导出签名加密锁盒。",
         "operationId": "cluster_owner_export",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/OwnerPassword"
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
             "description": "加密锁盒。Cache-Control: no-store",
@@ -1430,8 +1371,8 @@
         "tags": [
           "集群"
         ],
-        "summary": "导入加密锁盒并签发新名单，将本机设为群主",
-        "description": "仅限直连本机。导入加密锁盒并签发新名单，将本机设为群主。",
+        "summary": "免密导入本群签名锁盒，拒绝回退，保留名单",
+        "description": "仅限直连本机。免密导入本群签名锁盒，拒绝回退，保留名单。",
         "operationId": "cluster_owner_import",
         "requestBody": {
           "required": true,
@@ -1479,8 +1420,8 @@
         "tags": [
           "集群"
         ],
-        "summary": "修改本机锁盒密码，已有备份不变",
-        "description": "仅限直连本机。修改本机锁盒密码，已有备份不变。",
+        "summary": "更改群主密码并同步新版锁盒，旧副本仍可用旧密码解密",
+        "description": "仅限直连本机。更改群主密码并同步新版锁盒，旧副本仍可用旧密码解密。",
         "operationId": "cluster_owner_password",
         "requestBody": {
           "required": true,
@@ -1488,55 +1429,6 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/OwnerPasswordChange"
-              }
-            }
-          }
-        },
-        "responses": {
-          "204": {
-            "description": "已签发新名单"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      }
-    },
-    "/cluster/owner/transfer": {
-      "post": {
-        "tags": [
-          "集群"
-        ],
-        "summary": "向在线成员移交群主和加密锁盒",
-        "description": "仅限直连本机。向在线成员移交群主和加密锁盒。",
-        "operationId": "cluster_owner_transfer",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/OwnerTransfer"
               }
             }
           }
@@ -1850,7 +1742,7 @@
           "集群"
         ],
         "summary": "签发一次性入群券（在线登记）",
-        "description": "仅限直连本机。使用 群主密码为指定的 Ed25519 设备预签下一版名单。仅目标设备可兑换一次性 mygo-ticket-v5 入群券，兑换成功后名单生效。名单变化、冲突、超时或重启后失效。",
+        "description": "仅限直连本机。预签目标成员条目，签发一次性 mygo-ticket-v6 入群券。目标资格变化、超时或重启后失效。",
         "operationId": "create_cluster_ticket",
         "requestBody": {
           "required": true,
@@ -7945,8 +7837,9 @@
           "password": {
             "type": "string",
             "writeOnly": true,
-            "minLength": 1,
-            "maxLength": 1024
+            "minLength": 12,
+            "maxLength": 128,
+            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
           }
         }
       },
@@ -7995,17 +7888,6 @@
           }
         }
       },
-      "ClusterLeave": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "destroy_owner_key": {
-            "type": "boolean",
-            "default": false,
-            "description": "明确确认永久删除本机群主锁盒。持有锁盒时默认拒绝退群，请先移交群主或导出备份。"
-          }
-        }
-      },
       "ClusterJoin": {
         "type": "object",
         "required": [
@@ -8014,16 +7896,11 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "一次性入群券（mygo-ticket-v5:...）或离线授权码（mygo-grant-v5:...）"
+            "description": "一次性入群券（mygo-ticket-v6:...）或离线授权码（mygo-grant-v6:...）"
           },
           "force": {
             "type": "boolean",
             "default": false
-          },
-          "destroy_owner_key": {
-            "type": "boolean",
-            "default": false,
-            "description": "仅在 force=true 且切换到其他群时生效。明确确认永久删除本机群主锁盒，请先移交群主或导出备份。"
           }
         }
       },
@@ -8153,8 +8030,9 @@
           "password": {
             "type": "string",
             "writeOnly": true,
-            "minLength": 1,
-            "maxLength": 1024
+            "minLength": 12,
+            "maxLength": 128,
+            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
           }
         }
       },
@@ -8169,14 +8047,16 @@
           "password": {
             "type": "string",
             "writeOnly": true,
-            "minLength": 1,
-            "maxLength": 1024
+            "minLength": 12,
+            "maxLength": 128,
+            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
           },
           "new_password": {
             "type": "string",
             "writeOnly": true,
-            "minLength": 1,
-            "maxLength": 1024
+            "minLength": 12,
+            "maxLength": 128,
+            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
           }
         }
       },
@@ -8184,20 +8064,13 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "password",
           "vault"
         ],
         "properties": {
-          "password": {
-            "type": "string",
-            "writeOnly": true,
-            "minLength": 1,
-            "maxLength": 1024
-          },
           "vault": {
             "type": "string",
-            "pattern": "^mygo-owner-vault-v1:[A-Za-z0-9_-]+$",
-            "maxLength": 256
+            "pattern": "^mygo-owner-vault-v2:[A-Za-z0-9_-]+$",
+            "maxLength": 512
           }
         }
       },
@@ -8210,28 +8083,8 @@
         "properties": {
           "vault": {
             "type": "string",
-            "pattern": "^mygo-owner-vault-v1:[A-Za-z0-9_-]+$",
-            "maxLength": 256
-          }
-        }
-      },
-      "OwnerTransfer": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "password",
-          "node_id"
-        ],
-        "properties": {
-          "password": {
-            "type": "string",
-            "writeOnly": true,
-            "minLength": 1,
-            "maxLength": 1024
-          },
-          "node_id": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^mygo-owner-vault-v2:[A-Za-z0-9_-]+$",
+            "maxLength": 512
           }
         }
       },
@@ -8275,8 +8128,9 @@
           "password": {
             "type": "string",
             "writeOnly": true,
-            "minLength": 1,
-            "maxLength": 1024
+            "minLength": 12,
+            "maxLength": 128,
+            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
           },
           "worker": {
             "$ref": "#/components/schemas/ClusterWorker"
@@ -8381,14 +8235,12 @@
         "required": [
           "mode",
           "cluster_id",
-          "version",
           "active_ticket_count",
           "self",
           "peers",
           "owner_pubkey",
-          "conflict_digest",
-          "owner_node_id",
-          "workers"
+          "workers",
+          "has_vault"
         ],
         "properties": {
           "mode": {
@@ -8400,10 +8252,6 @@
           },
           "cluster_id": {
             "type": "string"
-          },
-          "version": {
-            "type": "integer",
-            "format": "int64"
           },
           "active_ticket_count": {
             "type": "integer",
@@ -8424,24 +8272,14 @@
               "null"
             ]
           },
-          "conflict_digest": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "owner_node_id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "pattern": "^[0-9a-f]{64}$"
-          },
           "workers": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ClusterWorker"
             }
+          },
+          "has_vault": {
+            "type": "boolean"
           }
         }
       },
@@ -8506,8 +8344,9 @@
           "password": {
             "type": "string",
             "writeOnly": true,
-            "minLength": 1,
-            "maxLength": 1024
+            "minLength": 12,
+            "maxLength": 128,
+            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
           }
         }
       },

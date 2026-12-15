@@ -1,3 +1,4 @@
+import { NewPassword } from "./shared.tsx";
 import type { TargetedSubmitEvent } from "preact";
 import { useState } from "preact/hooks";
 import { ApiError } from "../../api/http.ts";
@@ -24,7 +25,6 @@ export function JoinClusterForm({
   onSuccess,
   showOfflineHint = false,
   allowForce = false,
-  isOwner = false,
   onCopyMyIdentity,
 }: {
   busyKey: string | null;
@@ -33,7 +33,6 @@ export function JoinClusterForm({
   onSuccess?: () => void;
   showOfflineHint?: boolean;
   allowForce?: boolean;
-  isOwner?: boolean;
   onCopyMyIdentity?: () => void;
 }) {
   const { t } = useI18n();
@@ -45,7 +44,7 @@ export function JoinClusterForm({
     runBusy(
       "join",
       async () => {
-        const res = await clusterApi.joinCluster(force ? { token: tok, force: true, destroy_owner_key: isOwner } : { token: tok });
+        const res = await clusterApi.joinCluster(force ? { token: tok, force: true } : { token: tok });
         setJoinToken("");
         setPendingForceToken("");
         onSuccess?.();
@@ -133,7 +132,6 @@ export function JoinClusterForm({
               class="btn-danger btn-xs"
               disabled={busyJoin}
               onClick={() => {
-                if (isOwner && !window.confirm(t("Destroy the local Owner vault permanently? Transfer ownership or export a backup first. Without a backup, ownership cannot be recovered."))) return;
                 void joinWithToken(pendingForceToken, true);
               }}
             >
@@ -192,7 +190,7 @@ export function StandalonePanel({
         <form class="form-box" onSubmit={handleInitCluster}>
           <div class="row gap-1" style="flex-wrap:wrap;justify-content:space-between">
             <label class="field">{t("Owner password")}
-              <input type="password" name="password" required autocomplete="new-password" />
+              <NewPassword name="password" />
             </label>
             <span class="xs muted">{t("Export an encrypted backup after creating the cluster.")}</span>
             <button

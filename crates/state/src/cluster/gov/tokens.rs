@@ -35,13 +35,24 @@ impl TicketWire {
 pub struct OfflineGrantWire {
     pub issuer_peer: PeerInfo,
     pub membership: Membership,
+    pub target: String,
+    pub signature: iroh_base::Signature,
+}
+
+fn encoded_limit(prefix: &str) -> usize {
+    if prefix == GRANT_PREFIX {
+        // Base64url of the roster plus issuer, target and grant signature.
+        (mygo_trust::gov::MAX_ROSTER_BYTES + 4096).div_ceil(3) * 4
+    } else {
+        MAX_WIRE_STR_BYTES
+    }
 }
 
 fn encode_prefixed<T: Serialize>(prefix: &str, val: &T) -> Result<String> {
     let raw = postcard::to_allocvec(val)
         .map_err(|e| Error::internal(format!("failed to encode {prefix}: {e}")))?;
     let encoded = BASE64_URL_SAFE_NO_PAD.encode(raw);
-    if encoded.len() > MAX_WIRE_STR_BYTES {
+    if encoded.len() > encoded_limit(prefix) {
         return Err(Error::bad("encoded cluster payload is too large"));
     }
     Ok(format!("{prefix}{encoded}"))
@@ -52,7 +63,7 @@ fn decode_prefixed<T: for<'de> Deserialize<'de>>(prefix: &str, input: &str) -> R
         .trim()
         .strip_prefix(prefix)
         .ok_or_else(|| Error::bad(format!("expected token starting with {prefix}")))?;
-    if body.len() > MAX_WIRE_STR_BYTES {
+    if body.len() > encoded_limit(prefix) {
         return Err(Error::bad("encoded cluster payload is too large"));
     }
     let raw = BASE64_URL_SAFE_NO_PAD
@@ -88,7 +99,18 @@ pub fn decode_offline_grant(s: &str) -> Result<OfflineGrantWire> {
     let g: OfflineGrantWire = decode_prefixed(GRANT_PREFIX, s)?;
     g.membership.owner_pubkey.key()?;
     validate_peer_fields(&g.issuer_peer)?;
-    if g.issuer_peer.node_id != g.membership.owner_node_id {
+    g.membership
+        .owner_pubkey
+        .key()?
+        .verify(
+            &g.membership
+                .grant_digest(&g.issuer_peer.node_id, &g.target)?,
+            &g.signature,
+        )
+        .map_err(|_| Error::forbidden("invalid grant signature"))?;
+    if g.membership.member(&g.issuer_peer.node_id).is_none()
+        || g.membership.member(&g.target).is_none()
+    {
         return Err(Error::bad("invalid grant issuer"));
     }
     Ok(g)

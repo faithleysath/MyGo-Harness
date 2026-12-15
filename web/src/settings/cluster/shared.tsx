@@ -1,5 +1,6 @@
+import { useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
-import type { Msg } from "../../shared/i18n.ts";
+import { useI18n, type Msg } from "../../shared/i18n.ts";
 import type { ToastItem } from "../../ui/ui.tsx";
 
 export type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
@@ -15,6 +16,24 @@ export type RunBusyFn = (
   fn: () => Promise<void>,
   opts?: RunBusyOpts
 ) => Promise<void>;
+
+export function NewPassword({ name }: { name: string }) {
+  const { locale } = useI18n();
+  const [invalid, setInvalid] = useState(false);
+  const hint = locale === "zh"
+    ? "12–128 个字符，英文大写、小写、数字、半角标点至少选三类。"
+    : "Use 12–128 characters with at least three ASCII classes from uppercase, lowercase, digits and punctuation.";
+  return <>
+    <input type="password" name={name} required autocomplete="new-password" onInput={e => {
+      const input = e.currentTarget;
+      const size = Array.from(input.value).length;
+      const classes = [/[A-Z]/, /[a-z]/, /[0-9]/, /[!-/:-@[-`{-~]/].filter(re => re.test(input.value));
+      input.setCustomValidity(size >= 12 && size <= 128 && classes.length >= 3 ? "" : hint);
+      setInvalid(!input.validity.valid);
+    }} aria-invalid={invalid} />
+    <span class={invalid ? "err-inline small" : "small muted"}>{hint}</span>
+  </>;
+}
 
 export function HelpTip({ text, align = "left" }: { text: string; align?: "left" | "right" }) {
   return (

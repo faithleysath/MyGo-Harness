@@ -253,11 +253,9 @@ export interface ClusterPeerView {
 export interface ClusterStatus {
   mode: "standalone" | "cluster";
   cluster_id: string;
-  version: number;
+  has_vault: boolean;
   owner_pubkey: string | null;
-  owner_node_id: string | null;
   workers: ClusterWorker[];
-  conflict_digest: string | null;
   active_ticket_count: number;
   self: SelfNodeStatus;
   peers: ClusterPeerView[];

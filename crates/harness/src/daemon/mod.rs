@@ -416,7 +416,6 @@ async fn start_daemon_components(
                 config: mygo_mesh::ClusterConfig {
                     workers: options.workers,
                     bind_addr: options.cluster_bind,
-                    relay_urls: options.cluster_relay_urls,
                 },
                 stopping: stopping.clone(),
             },

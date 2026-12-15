@@ -9,18 +9,17 @@ const COMMANDS: &[(&str, &str)] = &[
         "self [--name NAME] [--desc TEXT] [--eager-seed on|off]",
         "Update device metadata or automatic downloads.",
     ),
-    ("owner-export", "Export the encrypted Owner vault."),
     (
-        "owner-import",
-        "Recover ownership from an encrypted vault. With --password-stdin, provide the password then the vault on separate lines.",
+        "owner-export [FILE|-]",
+        "Save the signed encrypted vault to a new file or print it without a password.",
+    ),
+    (
+        "owner-import [FILE|TEXT|-]",
+        "Import a signed vault from a file, text or stdin without a password.",
     ),
     (
         "owner-password",
-        "Change the local password. Provide the current and new passwords on separate lines.",
-    ),
-    (
-        "owner-transfer <ID>",
-        "Transfer ownership to an online member.",
+        "Change the cluster password. Old copies remain readable with the old password. Supply current and new passwords on separate lines.",
     ),
     (
         "worker-add <ID@IP:PORT>",
@@ -31,13 +30,16 @@ const COMMANDS: &[(&str, &str)] = &[
         "Remove a Worker from the signed roster.",
     ),
     ("identity", "Print the public device identity."),
-    ("init", "Create a cluster and set the Owner password."),
     (
-        "join [TOKEN|-] [--force [--destroy-owner-key]]",
-        "Redeem mygo-ticket-v5 or mygo-grant-v5. This shares existing data. --force switches clusters.",
+        "init",
+        "Create a cluster and set a 12–128 character password with three ASCII classes among uppercase, lowercase, digits and punctuation.",
     ),
     (
-        "leave [-y|--yes] [--destroy-owner-key]",
+        "join [TOKEN|-] [--force]",
+        "Redeem mygo-ticket-v6 or mygo-grant-v6. This shares existing data. --force switches clusters.",
+    ),
+    (
+        "leave [-y|--yes]",
         "Leave and keep local data. --yes skips confirmation.",
     ),
     (
@@ -51,10 +53,6 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "grant [IDENTITY|-]",
         "Authorize the device now and issue an offline grant.",
-    ),
-    (
-        "resolve",
-        "Sign the reviewed local member list to resolve a conflict.",
     ),
     (
         "revoke <NODE> [-y|--yes]",
@@ -84,15 +82,21 @@ fn options(cmd: Option<&str>) {
     let s = Style::stdout();
     if !matches!(
         cmd,
-        Some("status" | "self" | "identity" | "sync" | "join" | "leave")
+        Some(
+            "status"
+                | "self"
+                | "identity"
+                | "sync"
+                | "join"
+                | "leave"
+                | "owner-import"
+                | "owner-export"
+        )
     ) {
         s.row(
             "--password-stdin",
             "Read the Owner password from stdin. Pass any device identity as an argument.",
         );
-    }
-    if matches!(cmd, None | Some("join" | "leave")) {
-        s.row("--destroy-owner-key","Permanently delete the local Owner vault on leave or forced switch. Transfer ownership or export a backup first. --yes alone never authorizes deletion.");
     }
     s.section("Connection Options (accepted anywhere):");
     s.row("--json", "Print raw JSON response to stdout");

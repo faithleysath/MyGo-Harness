@@ -15,14 +15,6 @@ use std::sync::{Arc, Weak, atomic::Ordering};
 use tokio_util::sync::CancellationToken;
 
 impl ClusterNet {
-    pub(super) fn dial_addr(&self, id: &str) -> crate::Result<EndpointAddr> {
-        let mut addr = EndpointAddr::new(mygo_trust::crypto::node_key(id)?);
-        for relay in &self.config.relay_urls {
-            addr = addr.with_relay_url(relay.clone());
-        }
-        Ok(addr)
-    }
-
     pub(super) fn with_active_peer<R>(
         &self,
         node_id: &str,
@@ -198,7 +190,7 @@ impl ClusterNet {
                 .db
                 .membership(mgen, None)
                 .await
-                .map(|list| list.members)
+                .map(|list| list.members())
                 .unwrap_or_default();
             if gen_cancel.is_cancelled() || self.membership_gen() != mgen {
                 continue;
@@ -259,7 +251,8 @@ impl ClusterNet {
         let Some(owner) = owner_pubkey else {
             return Ok(());
         };
-        let addr = self.dial_addr(&peer.node_id).map_err(|_| "dial")?;
+        let addr =
+            EndpointAddr::new(mygo_trust::crypto::node_key(&peer.node_id).map_err(|_| "dial")?);
         let conn = tokio::select! {
             _ = gen_cancel.cancelled() => return Ok(()),
             res = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, CLUSTER_ALPN)) => {
@@ -453,7 +446,9 @@ impl ClusterNet {
             return Ok(found);
         }
         let endpoint = self.endpoint().ok_or("cluster endpoint is offline")?;
-        let addr = self.dial_addr(&peer.node_id).map_err(|e| e.to_string())?;
+        let addr = EndpointAddr::new(
+            mygo_trust::crypto::node_key(&peer.node_id).map_err(|e| e.to_string())?,
+        );
         let conn = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("cancelled".into()),

@@ -9,7 +9,6 @@ pub mod worker;
 
 pub use cap::{ProxiedHttpResponse, ProxyBody};
 pub use exec::{DeleteGateGuard, ExecPlane, WriterTarget};
-pub use iroh::RelayUrl;
 pub use net::{ClusterNet, MAX_GLOBAL_INFLIGHT_RPC};
 pub use sync::{SyncEngine, SyncSummary};
 
@@ -28,7 +27,7 @@ use std::{
 
 use mygo_state::cluster::{ClusterSignal, gov, identity, presence::PresenceState};
 use mygo_trust::crypto;
-use mygo_trust::gov::{Member, Membership};
+use mygo_trust::gov::Membership;
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -168,7 +167,6 @@ impl<K: Ord + Clone, V> WeakMap<K, V> {
 pub struct ClusterConfig {
     pub workers: Vec<mygo_trust::identity::WorkerTarget>,
     pub bind_addr: Option<SocketAddr>,
-    pub relay_urls: Vec<RelayUrl>,
 }
 
 pub struct ClusterStart {
@@ -205,7 +203,6 @@ pub struct Cluster {
     db: Db,
     workers: TaskTracker,
     join_gate: Arc<AsyncMutex<()>>,
-    transfer_gate: AsyncMutex<()>,
     pub net: Arc<ClusterNet>,
     pub sync: Arc<SyncEngine>,
     pub exec: Arc<ExecPlane>,
@@ -229,7 +226,7 @@ impl Inbound {
 async fn run_crypto<T: Send + 'static>(
     job: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let slot = SLOTS.acquire().await.expect("crypto semaphore stays open");
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
@@ -304,7 +301,6 @@ impl Cluster {
             db: start.db,
             workers: workers.clone(),
             join_gate: Arc::new(AsyncMutex::new(())),
-            transfer_gate: AsyncMutex::new(()),
             net,
             sync,
             exec,
@@ -360,16 +356,9 @@ impl Cluster {
         }
         let (list, vault) = run_crypto(move || {
             let owner = iroh::SecretKey::from_bytes(&*generate_random_32()?);
-            let vault = mygo_trust::vault::OwnerVault::seal(&owner, &password)?;
-            let list = Membership::sign(
-                &owner,
-                1,
-                vec![Member {
-                    node_id: local.node_id.clone(),
-                }],
-                local.node_id,
-                vec![],
-            )?;
+            let vault = mygo_trust::vault::SignedVault::seal(&owner, 1, &password)?;
+            let list = Membership::empty(mygo_trust::crypto::TaggedPubKey::new(owner.public()))
+                .revise(&owner, local.node_id, None, true, owner::tick(0)?)?;
             Ok((list, vault))
         })
         .await?;
@@ -398,14 +387,20 @@ impl Cluster {
             .unwrap_or(DEFAULT_TICKET_TTL_SECS)
             .clamp(MIN_TICKET_TTL_SECS, MAX_TICKET_TTL_SECS);
         let ticket_expires_at = mygo_base::utc::now_ms() + ttl_secs * 1000;
-        let member = Member {
-            node_id: target_node_id.clone(),
-        };
-        let (base, next) = self
-            .sign_revision(password, owner::Revision::Admit(member.clone()))
+        let (base, next, ()) = self
+            .sign_revision(
+                password,
+                owner::Revision::Admit(target_node_id.clone()),
+                |_, _, _| Ok(()),
+            )
             .await?;
         let local = base.local;
-        let next_sig = next.list().owner_sig;
+        let baseline = base.list.entry(&target_node_id).map_or(0, |e| e.epoch);
+        let member = next
+            .list()
+            .member(&target_node_id)
+            .ok_or_else(|| Error::internal("missing signed admission"))?
+            .clone();
         let owner_pubkey = local
             .owner_pubkey
             .ok_or_else(|| Error::forbidden("missing Owner"))?;
@@ -425,8 +420,7 @@ impl Cluster {
             cluster_id: local.cluster_id,
             membership_gen: local.membership_gen,
             ticket_secret,
-            next_sig,
-            version: local.version,
+            baseline,
             member,
             ticket_expires_at,
         })?;
@@ -450,16 +444,23 @@ impl Cluster {
         if target_node_id == self.local.node_id.as_str() {
             return Err(Error::bad("cannot create offline grant for self"));
         }
-        let (base, next) = self
+        let (base, next, signature) = self
             .sign_revision(
                 password,
-                owner::Revision::Admit(Member {
-                    node_id: target_node_id,
-                }),
+                owner::Revision::Admit(target_node_id.clone()),
+                move |key, base, next| {
+                    Ok(key.sign(
+                        &next
+                            .list()
+                            .grant_digest(&base.local.node_id, &target_node_id)?,
+                    ))
+                },
             )
             .await?;
         let grant = gov::encode_offline_grant(&gov::OfflineGrantWire {
             issuer_peer: identity::self_peer_info(&base.local),
+            signature,
+            target: target.node_id.clone(),
             membership: next.list().clone(),
         })?;
         self.finish_revision(base, next).await?;
@@ -473,7 +474,6 @@ impl Cluster {
         &self,
         token: String,
         force: bool,
-        destroy_owner_key: bool,
     ) -> Result<identity::JoinOutcome> {
         let trimmed = token.trim().to_owned();
         let local_policy = self.local.clone();
@@ -487,44 +487,47 @@ impl Cluster {
         self.workers
             .spawn(async move {
                 let _guard = join_gate.lock().await;
-                let (cid, owner, issuer_peer, membership, occupied, ensure_ep) =
+                let (cid, owner, issuer_peer, membership, vault, occupied, ensure_ep) =
                     if trimmed.starts_with(gov::TICKET_PREFIX) {
                         let ticket = decode_ticket(&trimmed)?;
                         if ticket.issuer_node_id == local_policy.node_id {
                             return Err(Error::bad("cannot join own node ticket"));
                         }
                         let cid_pre = ticket.cluster_id()?;
-                        db.check_ticket_cluster(cid_pre.clone(), force,destroy_owner_key).await?;
-                        let (issuer_peer, membership, occupied) =
+                        db.check_ticket_cluster(cid_pre.clone(), force).await?;
+                        let (issuer_peer, membership, vault, occupied) =
                             net.request_ticket_admission(&ticket).await?;
                         (
                             cid_pre,
                             ticket.owner_pubkey,
                             issuer_peer,
-                            membership,
+                            membership, vault,
                             Some(occupied),
                             false,
                         )
                     } else if trimmed.starts_with(gov::GRANT_PREFIX) {
                         let grant = decode_offline_grant(&trimmed)?;
+                        if grant.target != local_policy.node_id {
+                            return Err(Error::forbidden("wrong grant target"));
+                        }
                         (
                             crypto::derive_cluster_id(&grant.membership.owner_pubkey)?,
                             grant.membership.owner_pubkey,
                             grant.issuer_peer,
-                            grant.membership,
+                            grant.membership, None,
                             None,
                             true,
                         )
                     } else {
                         return Err(Error::bad(
-                            "invalid cluster join token (expected mygo-ticket-v5:... or mygo-grant-v5:...)",
+                            "invalid cluster join token (expected mygo-ticket-v6:... or mygo-grant-v6:...)",
                         ));
                     };
 
                 let membership = run_crypto(move || Ok(membership.verify(owner)?)).await?;
                 let local = db.local_node().await?;
                 if local.cluster_id == cid {
-                    net.receive_list(local.membership_gen, membership).await?;
+                    net.receive_list(local.membership_gen, membership, &issuer_peer.node_id, vault).await?;
                     let outcome = db.current_join_outcome(
                         issuer_peer, local.membership_gen,
                     ).await?;
@@ -538,7 +541,7 @@ impl Cluster {
                         issuer_peer,
                         membership,
                         occupied,
-                        force,destroy_owner_key,
+                        force, vault,
                     })
                     .await?;
                 net.switch_membership(next_gen, cid_sw, Some(owner));
@@ -552,19 +555,10 @@ impl Cluster {
             .map_err(|e| Error::internal(format!("join task aborted: {e}")))?
     }
 
-    pub async fn resolve_conflict(&self, password: Zeroizing<String>) -> Result<()> {
-        let (base, next) = self
-            .sign_revision(password, owner::Revision::Resolve)
-            .await?;
-        self.finish_revision(base, next).await
-    }
     pub async fn revoke_node(&self, password: Zeroizing<String>, id: String) -> Result<()> {
-        let (base, next) = self
-            .sign_revision(password, owner::Revision::Remove(id))
-            .await?;
-        self.finish_revision(base, next).await
+        self.revise(password, owner::Revision::Remove(id)).await
     }
-    pub async fn leave_cluster(&self, destroy_owner_key: bool) -> Result<identity::LocalNode> {
+    pub async fn leave_cluster(&self) -> Result<identity::LocalNode> {
         let db = self.db.clone();
         let net = self.net.clone();
         let sync = self.sync.clone();
@@ -572,7 +566,7 @@ impl Cluster {
         self.workers
             .spawn(async move {
                 let _guard = join_gate.lock().await;
-                let (new_gen, updated) = db.leave_cluster(destroy_owner_key).await?;
+                let (new_gen, updated) = db.leave_cluster().await?;
                 net.switch_membership(new_gen, String::new(), None);
                 sync.on_membership_switched();
                 Ok(updated)

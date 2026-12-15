@@ -15,7 +15,7 @@ use mygo_trust::{
 };
 use mygo_trust::{
     crypto::TaggedPubKey,
-    gov::{Membership, Worker},
+    gov::{MAX_ROSTER_BYTES, Membership, Worker},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -67,7 +67,7 @@ impl Runtime {
 struct Roster {
     owner: TaggedPubKey,
     path: std::path::PathBuf,
-    highest_seen_version: std::sync::Mutex<(i64, [u8; 32])>,
+    entries: std::sync::Mutex<Membership>,
     _lock: std::fs::File,
 }
 impl Roster {
@@ -88,17 +88,21 @@ impl Roster {
             .open(path.with_extension("lock"))?;
         lock.try_lock().map_err(io::Error::other)?;
         let state = match std::fs::read(&path) {
-            Ok(raw) if raw.len() == 40 => (
-                i64::from_be_bytes(raw[..8].try_into().unwrap()),
-                raw[8..].try_into().unwrap(),
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (0, [0; 32]),
-            _ => return Err(io::Error::other("unreadable Worker membership version")),
+            Ok(raw) if raw.len() <= MAX_ROSTER_BYTES => {
+                let (list, tail) =
+                    postcard::take_from_bytes::<Membership>(&raw).map_err(io::Error::other)?;
+                if !tail.is_empty() {
+                    return Err(io::Error::other("invalid Worker roster"));
+                }
+                list.verify(owner).map_err(io::Error::other)?.into_list()
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Membership::empty(owner),
+            _ => return Err(io::Error::other("unreadable Worker roster")),
         };
         Ok(Self {
             owner,
             path,
-            highest_seen_version: std::sync::Mutex::new(state),
+            entries: std::sync::Mutex::new(state),
             _lock: lock,
         })
     }
@@ -109,27 +113,29 @@ impl Roster {
         if !tail.is_empty() {
             return Err(denied());
         }
-        let verified = list.verify(self.owner)?;
-        let list = verified.list();
-        if list.member(caller).is_none() {
+        if list.owner_pubkey != self.owner {
             return Err(denied());
         }
-        let digest = list.digest()?;
-        let mut highest = self.highest_seen_version.lock().unwrap();
-        if list.version < highest.0 || (list.version == highest.0 && digest != highest.1) {
-            return Err(denied());
-        }
-        if list.version > highest.0 {
+        let mut current = self.entries.lock().unwrap();
+        if let Some(next) = current.merge(&list)? {
             let tmp = self.path.with_extension("next");
             let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&list.version.to_be_bytes())?;
-            file.write_all(&digest)?;
+            file.write_all(&postcard::to_allocvec(&next).map_err(|_| denied())?)?;
             file.sync_all()?;
             drop(file);
             std::fs::rename(tmp, &self.path)?;
-            *highest = (list.version, digest);
+            *current = next;
+            #[cfg(unix)]
+            std::fs::File::open(self.path.parent().unwrap())?.sync_all()?;
         }
-        if !update && !list.workers.iter().any(|w| w.node_id == worker) {
+        // Persist signed withdrawals even when the caller itself has been revoked.
+        if current.member(caller).is_none()
+            || *current != list
+            || (!update
+                && !current
+                    .entry(worker)
+                    .is_some_and(|e| e.active && e.worker.is_some()))
+        {
             return Err(denied());
         }
         Ok(())
@@ -199,7 +205,7 @@ pub async fn serve(
                 recv.read_exact(&mut prelude).await.ok()?;
                 let len = u32::from_be_bytes(prelude[1..].try_into().ok()?) as usize;
                 let update = prelude[0] == 1;
-                if prelude[0] > 1 || len > 256 * 1024 || roster.is_some() != (len > 0) {
+                if prelude[0] > 1 || len > MAX_ROSTER_BYTES || roster.is_some() != (len > 0) {
                     return None;
                 }
                 if let Some(roster) = roster {
@@ -245,7 +251,7 @@ pub(crate) async fn open(
         let local = net.db.local_node().await.ok()?;
         let list = if local.is_clustered() {
             let list = net.db.membership(local.membership_gen, None).await.ok()?;
-            if local.conflict_digest.is_some() || !list.workers.contains(worker) {
+            if !list.workers().contains(worker) {
                 return None;
             }
             Some(list)
@@ -303,7 +309,7 @@ pub(crate) async fn push(net: &Arc<ClusterNet>, list: &Membership, workers: &[Wo
         .for_each_concurrent(8, |worker| async move {
             let send = connect(net, worker, Some(list), true);
             if !matches!(tokio::time::timeout(Duration::from_secs(5), send).await, Ok(Some(_))) {
-                tracing::warn!(worker = %worker.node_id, version = list.version, "Worker offline or unconfirmed; revocation pending");
+                tracing::warn!(worker = %worker.node_id, hlc = list.clock(), "Worker offline or unconfirmed; revocation pending");
             }
         })
         .await;

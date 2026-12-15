@@ -29,11 +29,11 @@ export function clusterSync(body: { branch_id?: string | null }) {
   return apiFetch<ClusterSyncSummary>("/cluster/sync", { method: "POST", body });
 }
 
-export function leaveCluster(destroy_owner_key = false) {
-  return apiFetch<ClusterStatus>("/cluster/leave", { method: "POST", body: { destroy_owner_key } });
+export function leaveCluster() {
+  return apiFetch<ClusterStatus>("/cluster/leave", { method: "POST" });
 }
 
-export function joinCluster(body: { token: string; force?: boolean; destroy_owner_key?: boolean }) {
+export function joinCluster(body: { token: string; force?: boolean }) {
   return apiFetch<ClusterJoinResult>("/cluster/join", { method: "POST", body });
 }
 
@@ -58,14 +58,12 @@ export function createClusterGrant(body: {
   return apiFetch<ClusterGrant>("/cluster/grants", { method: "POST", body });
 }
 
-export function exportVault(password: string) {
-  return apiFetch<{ vault: string }>("/cluster/owner/export", { method: "POST", body: { password } });
+export function exportVault() {
+  return apiFetch<{ vault: string }>("/cluster/owner/export", { method: "POST" });
 }
 
-export function manageOwner(body: { password: string } & (
-  { vault: string } | { new_password: string } | { node_id: string }
-)) {
-  const action = "vault" in body ? "import" : "new_password" in body ? "password" : "transfer";
+export function manageOwner(body: { vault: string } | { password: string; new_password: string }) {
+  const action = "vault" in body ? "import" : "password";
   return apiFetch<void>(`/cluster/owner/${action}`, { method: "POST", body });
 }
 
@@ -75,10 +73,6 @@ export function setWorker(password: string, worker: ClusterWorker) {
 
 export function removeWorker(password: string, id: string) {
   return apiFetch<void>(`/cluster/workers/${encodeURIComponent(id)}`, { method: "DELETE", body: { password } });
-}
-
-export function resolveMembership(password: string) {
-  return apiFetch<void>("/cluster/resolve", { method: "POST", body: { password } });
 }
 
 export function revokeClusterNode(nodeId: string, body: { password: string }) {

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
-pub const MAX_CLUSTER_PEERS: usize = mygo_trust::gov::MAX_MEMBERS - 1;
+pub const MAX_CLUSTER_PEERS: usize = mygo_trust::gov::MAX_MERGED_ENTRIES - 1;
 const MAX_ENTITY_NAME_BYTES: usize = 128;
 const MAX_NODE_TAG_BYTES: usize = 48;
 
@@ -74,8 +74,7 @@ pub struct LocalNode {
     pub description: String,
     pub eager_seed: bool,
     pub meta_seq: i64,
-    pub version: i64,
-    pub conflict_digest: Option<[u8; 32]>,
+    pub has_vault: bool,
     pub membership_gen: i64,
 }
 
@@ -121,7 +120,7 @@ pub(crate) fn ensure_local_node(
 pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
     conn.query_row(
         "SELECT n.node_id,n.cluster_id,m.alg,m.owner_pubkey,n.name,n.description,
-         n.meta_seq,n.membership_gen,n.eager_seed,coalesce(m.version,0),m.conflict_digest
+         n.meta_seq,n.membership_gen,n.eager_seed,n.owner_key_vault IS NOT NULL
          FROM local_node n LEFT JOIN cluster_membership m ON m.id=n.id WHERE n.id=1",
         [],
         |r| {
@@ -141,8 +140,7 @@ pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                 meta_seq: r.get(6)?,
                 membership_gen: r.get(7)?,
                 eager_seed: r.get(8)?,
-                version: r.get(9)?,
-                conflict_digest: r.get(10)?,
+                has_vault: r.get(9)?,
             })
         },
     )

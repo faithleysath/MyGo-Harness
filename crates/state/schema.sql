@@ -414,7 +414,7 @@ CREATE TABLE branch_subscriptions (
 -- =============================================================================
 CREATE TABLE local_node (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    owner_key_vault BLOB CHECK(length(owner_key_vault)<=256),
+    owner_key_vault BLOB CHECK(length(owner_key_vault)<=512),
     iroh_secret_key BLOB NOT NULL CHECK (length(iroh_secret_key) = 32),
     node_id TEXT NOT NULL CHECK(length(node_id)=64),
     cluster_id TEXT NOT NULL DEFAULT '',
@@ -433,15 +433,10 @@ CREATE TABLE local_node (
 
 CREATE TABLE cluster_membership (
     id INTEGER PRIMARY KEY CHECK(id=1),
-    format INTEGER NOT NULL,
     alg INTEGER NOT NULL,
     owner_pubkey BLOB NOT NULL CHECK(length(owner_pubkey)=32),
-    version INTEGER NOT NULL CHECK(version>0),
     member_ids TEXT NOT NULL CHECK(json_type(member_ids)='array'),
-    owner_node_id TEXT NOT NULL CHECK(length(owner_node_id)=64),
-    workers TEXT NOT NULL CHECK(json_type(workers)='array'),
-    owner_sig BLOB NOT NULL CHECK(length(owner_sig)=64),
-    conflict_digest BLOB CHECK(length(conflict_digest)=32)
+    roster BLOB NOT NULL CHECK(length(roster)<=1441792)
 );
 
 CREATE TABLE cluster_peers (
@@ -454,4 +449,4 @@ CREATE TABLE cluster_peers (
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
-PRAGMA user_version = 24;
+PRAGMA user_version = 25;

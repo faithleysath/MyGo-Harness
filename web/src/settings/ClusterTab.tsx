@@ -125,7 +125,7 @@ function SelfDevicePanel({
         <div class="row gap-1" style="flex-wrap:wrap">
           <h4>{status.self.name || t("This Node")}</h4>
           {isClustered ? (
-            <span class="pill pill-succeeded">{status.owner_node_id === status.self.node_id ? t("Owner") : t("Member")}</span>
+            <span class="pill pill-succeeded">{t("Member")}</span>
           ) : (
             <span class="pill">{t("Standalone")}</span>
           )}
@@ -206,7 +206,7 @@ function SelfDevicePanel({
               </span>
             </Kv>
             {status.owner_pubkey && (
-              <Kv label={`Owner · v${status.version}`}>
+              <Kv label="Owner">
                 <span class="row gap-1" style="min-width:0">
                   <span class="truncate">{status.owner_pubkey}</span>
                   <CopyBtn text={status.owner_pubkey} />
@@ -324,11 +324,10 @@ export function ClusterTab({
     });
 
   const leaveCluster = () => {
-    if (isOwner && !window.confirm(t("Destroy the local Owner vault permanently? Transfer ownership or export a backup first. Without a backup, ownership cannot be recovered."))) return;
     return runBusy(
       "leave",
       async () => {
-        await clusterApi.leaveCluster(isOwner);
+        await clusterApi.leaveCluster();
         setIssued(null);
         setShowAddDevice(false);
         setShowSwitchBox(false);
@@ -341,7 +340,7 @@ export function ClusterTab({
 
   const busyLeave = busyKey === "leave";
   const isClustered = status?.mode === "cluster";
-  const isOwner = localAdmin && status?.owner_node_id === status?.self.node_id && isClustered;
+  const canManage = localAdmin && isClustered && status.has_vault && !status.self.revoked;
   const activePeers = status?.peers || [];
   const onlineCount = activePeers.filter((p) => p.online).length;
 
@@ -349,22 +348,6 @@ export function ClusterTab({
     <div class="tab-stack">
       {(err || clusterError) && <div class="err-inline">{err || clusterError}</div>}
       {notice && <div class="probe-box probe-ok small">{notice}</div>}
-
-      {status?.conflict_digest && (
-        <div class="err-inline" role="alert">
-          {t("Membership conflict. Review this list before signing it with the Owner password.")} (v{status.version})
-          {isOwner && <form class="row gap-1" onSubmit={(event) => {
-            event.preventDefault();
-            const form = event.currentTarget;
-            const key = String(new FormData(form).get("password"));
-            form.reset();
-            void runBusy("resolve", async () => { await clusterApi.resolveMembership(key); });
-          }}>
-            <input name="password" type="password" required autocomplete="off" aria-label={t("Owner password")} placeholder={t("Enter Owner password")} />
-            <button type="submit" class="btn-primary btn-xs" disabled={!!busyKey}>{t("Sign member list")}</button>
-          </form>}
-        </div>
-      )}
 
       {status?.self.revoked && (
         <div class="err-inline">
@@ -404,7 +387,7 @@ export function ClusterTab({
                 <button type="button" class="btn-ghost btn-xs" disabled={busyKey !== null} onClick={() => void refreshClusterBadge()}>
                   <Icon n="refresh" s={12} />{t("Refresh")}
                 </button>
-                {isOwner && !status.conflict_digest && (
+                {canManage && (
                   <button
                     type="button"
                     class={showAddDevice ? "btn-ghost btn-xs" : "btn-primary btn-xs"}
@@ -447,7 +430,7 @@ export function ClusterTab({
               </div>
             </div>
 
-            {isOwner && !status.conflict_digest && showAddDevice && (
+            {canManage && showAddDevice && (
               <AddDeviceDrawer busyKey={busyKey} runBusy={runBusy} onIssued={setIssued} />
             )}
 
@@ -460,7 +443,6 @@ export function ClusterTab({
                 onNotice={setNotice}
                 onSuccess={() => setShowSwitchBox(false)}
                 allowForce
-                isOwner={isOwner}
               />
             )}
 
@@ -474,8 +456,7 @@ export function ClusterTab({
                 <ClusterPeerRow
                   key={p.node_id}
                   peer={p}
-                  owner={p.node_id === status.owner_node_id}
-                  canManage={isOwner && !status.conflict_digest}
+                  canManage={canManage}
                   hostClusterStatus={hostClusterStatus}
                   revoking={revokeNodeId === p.node_id}
                   busyKey={busyKey}
@@ -486,7 +467,7 @@ export function ClusterTab({
             </div>
 
           </section>
-          {localAdmin && !status.self.revoked && <OwnerPanel key={`${status.cluster_id}:${status.owner_node_id}`} status={status} runBusy={runBusy} busy={!!busyKey} />}
+          {localAdmin && !status.self.revoked && <OwnerPanel key={`${status.cluster_id}:${status.has_vault}`} status={status} runBusy={runBusy} busy={!!busyKey} />}
         </>
       )}
     </div>

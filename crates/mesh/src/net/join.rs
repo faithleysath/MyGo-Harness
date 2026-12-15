@@ -4,7 +4,7 @@ use super::auth::{
 use super::{ADMISSION_MAX_BYTES, ClusterNet, DIAL_TIMEOUT, HANDSHAKE_TIMEOUT, JOIN_ALPN};
 use crate::{Error, Result};
 use iroh::{
-    EndpointId,
+    EndpointAddr, EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
 };
 use mygo_state::{
@@ -29,11 +29,16 @@ fn pairing_challenge(
     Ok(mygo_trust::crypto::pairing_digest(&raw))
 }
 
-fn encode_admission(membership: Membership, occupied: OccupiedNames) -> Result<Vec<u8>> {
+fn encode_admission(
+    membership: Membership,
+    vault: Option<String>,
+    occupied: OccupiedNames,
+) -> Result<Vec<u8>> {
     let reply = AuthMsg::JoinAdmission {
         ok: true,
         reason: None,
         membership: Some(membership),
+        vault,
         occupied: Some(occupied),
     };
     let frame = encode_auth(&reply)?;
@@ -47,7 +52,7 @@ impl ClusterNet {
     pub(crate) async fn request_ticket_admission(
         self: &Arc<Self>,
         ticket: &TicketWire,
-    ) -> Result<(PeerInfo, Membership, OccupiedNames)> {
+    ) -> Result<(PeerInfo, Membership, Option<String>, OccupiedNames)> {
         let cluster_id = ticket.cluster_id()?;
         let issuer_ep = ticket.issuer_endpoint_id()?;
         let issuer_ep_str = issuer_ep.to_string();
@@ -55,7 +60,7 @@ impl ClusterNet {
         let local = self.db.local_node().await?;
         let self_info = self_peer_info(&local);
 
-        let addr = self.dial_addr(&ticket.issuer_node_id)?;
+        let addr = EndpointAddr::new(issuer_ep);
         let unavailable =
             |msg: &str| Error::new(http::StatusCode::SERVICE_UNAVAILABLE, msg.to_owned());
         let conn = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, JOIN_ALPN))
@@ -97,7 +102,7 @@ impl ClusterNet {
         issuer_ep_str: &str,
         local: &LocalNode,
         self_info: &PeerInfo,
-    ) -> Result<(PeerInfo, Membership, OccupiedNames)> {
+    ) -> Result<(PeerInfo, Membership, Option<String>, OccupiedNames)> {
         let client_nonce = *generate_random_32()?;
         write_auth(
             send,
@@ -178,9 +183,10 @@ impl ClusterNet {
             Ok(Ok(AuthMsg::JoinAdmission {
                 ok: true,
                 membership: Some(membership),
+                vault,
                 occupied,
                 ..
-            })) => Ok((issuer_peer, membership, occupied.unwrap_or_default())),
+            })) => Ok((issuer_peer, membership, vault, occupied.unwrap_or_default())),
             Ok(Ok(AuthMsg::JoinAdmission { reason, .. })) => {
                 Err(Error::conflict(reason.unwrap_or_else(|| {
                     "ticket issuer could not admit this peer".into()
@@ -240,6 +246,7 @@ impl ClusterNet {
                         ok: false,
                         reason: Some("invalid join request".into()),
                         membership: None,
+                        vault: None,
                         occupied: None,
                     },
                 )
@@ -270,6 +277,7 @@ impl ClusterNet {
                     ok: false,
                     reason: Some(reason.to_owned()),
                     membership: None,
+                    vault: None,
                     occupied: None,
                 },
             )
@@ -377,9 +385,9 @@ impl ClusterNet {
             .admit_ticket(
                 gov::TicketAdmission {
                     generation: mgen,
-                    version: ticket.version,
+                    baseline: ticket.baseline,
                     deadline: ticket.ticket_expires_at,
-                    next_sig: ticket.next_sig,
+
                     member: ticket.member,
                     peer: remote_peer,
                 },
@@ -388,10 +396,6 @@ impl ClusterNet {
             .await;
         match admission {
             Ok(frame) => {
-                self.active_tickets
-                    .lock()
-                    .unwrap()
-                    .retain(|_, t| t.version > ticket.version);
                 if send.write_all(&frame).await.is_err() {
                     return false;
                 }

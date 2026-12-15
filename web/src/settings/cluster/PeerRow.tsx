@@ -65,7 +65,7 @@ function PeerRevokeForm({
 }
 
 export function ClusterPeerRow({
-  peer, owner,
+  peer,
   canManage,
   hostClusterStatus,
   revoking,
@@ -74,7 +74,6 @@ export function ClusterPeerRow({
   onRevokeChange,
 }: {
   peer: ClusterPeerView;
-  owner: boolean;
   canManage: boolean;
   hostClusterStatus?: ClusterStatus | null;
   revoking: boolean;
@@ -107,7 +106,6 @@ export function ClusterPeerRow({
               aria-hidden="true"
             />
             <strong>{peer.name || peer.node_id.slice(0, 12)}</strong>
-            {owner && <span class="pill">{t("Owner")}</span>}
             {peer.online && <span class="pill pill-succeeded">AI</span>}
             {peer.online && conn && pathLabel && (
               <span class="muted xs mono">

@@ -98,10 +98,6 @@ fn daemon_help() {
         "TCP Bearer token (default: generate and show once on a terminal)",
     );
     s.row(
-        "--cluster-relay-url <HTTPS_URL>",
-        "Use custom iroh relays without n0 discovery (repeat up to 4)",
-    );
-    s.row(
         "--cluster-bind <IP:PORT>",
         &format!(
             "Bind the cluster endpoint to this UDP address (default: dual-stack UDP {})",
@@ -136,7 +132,6 @@ pub(crate) struct DaemonOptions {
     pub(crate) listen: Option<SocketAddr>,
     pub(crate) token: Option<String>,
     pub(crate) cluster_bind: Option<SocketAddr>,
-    pub(crate) cluster_relay_urls: Vec<mygo_mesh::RelayUrl>,
     pub(crate) workers: Vec<mygo_trust::identity::WorkerTarget>,
     pub(crate) allow_db_rollback: bool,
     #[cfg(unix)]
@@ -232,10 +227,8 @@ impl<I: Iterator<Item = OsString>> CliArgs<I> {
             "--socket" => "--unix-socket",
             other => other,
         };
-        if !matches!(
-            canonical,
-            "--cluster-relay-url" | "--worker" | "--caller" | "--stdio"
-        ) && !self.seen.insert(canonical.to_owned())
+        if !matches!(canonical, "--worker" | "--caller" | "--stdio")
+            && !self.seen.insert(canonical.to_owned())
         {
             return Err(format!("duplicate option '{canonical}'"));
         }
@@ -341,7 +334,6 @@ impl DaemonOptions {
         let mut listen: Option<SocketAddr> = None;
         let mut token: Option<String> = None;
         let mut cluster_bind: Option<SocketAddr> = None;
-        let mut cluster_relay_urls = Vec::new();
         let mut workers = Vec::new();
         let mut allow_db_rollback = false;
         #[cfg(unix)]
@@ -381,29 +373,6 @@ impl DaemonOptions {
                         Some(val.parse::<SocketAddr>().map_err(|e| {
                             format!("invalid value '{val}' for '--cluster-bind': {e}")
                         })?);
-                }
-                "--cluster-relay-url" => {
-                    let raw = args.take_str(inline, &flag)?;
-                    if cluster_relay_urls.len() >= 4 {
-                        return Err("at most 4 cluster relay URLs are allowed".into());
-                    }
-                    let invalid = "expected an HTTPS relay origin without credentials, path, query or fragment";
-                    if raw.len() > 500 || raw.contains('@') {
-                        return Err(invalid.into());
-                    }
-                    let url = raw.parse::<mygo_mesh::RelayUrl>().map_err(|_| invalid)?;
-                    if url.scheme() != "https"
-                        || url.host().is_none()
-                        || url.port() == Some(0)
-                        || !url.username().is_empty()
-                        || url.password().is_some()
-                        || url.query().is_some()
-                        || url.fragment().is_some()
-                        || url.path() != "/"
-                    {
-                        return Err(invalid.into());
-                    }
-                    cluster_relay_urls.push(url);
                 }
                 "--worker" => {
                     let w = worker::target(&args.take_str(inline, &flag)?)?;
@@ -451,7 +420,6 @@ impl DaemonOptions {
             listen,
             token,
             cluster_bind,
-            cluster_relay_urls,
             allow_db_rollback,
             #[cfg(unix)]
             unix_socket,

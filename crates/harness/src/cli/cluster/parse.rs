@@ -160,22 +160,25 @@ fn parse_command(
     json_out: &mut bool,
 ) -> Result<Command, CommandParseError> {
     let command = match cmd_name {
-        "init" | "owner-export" | "owner-import" | "owner-password" | "owner-transfer"
-        | "worker-add" | "worker-remove" => {
+        "init" | "owner-export" | "owner-import" | "owner-password" | "worker-add"
+        | "worker-remove" => {
             let mut argument = None;
             let mut password_stdin = false;
-            let needs_arg = matches!(cmd_name, "owner-transfer" | "worker-add" | "worker-remove");
+            let needs_arg = matches!(cmd_name, "worker-add" | "worker-remove");
             scan_args(
                 iter,
                 connect,
                 json_out,
-                if needs_arg {
-                    PosMode::Arg(&mut argument, false)
+                if needs_arg || matches!(cmd_name, "owner-export" | "owner-import") {
+                    PosMode::Arg(&mut argument, !needs_arg)
                 } else {
                     PosMode::None
                 },
                 |flag, inline, _| {
-                    if flag == "--password-stdin" && inline.is_none() {
+                    if !matches!(cmd_name, "owner-export" | "owner-import")
+                        && flag == "--password-stdin"
+                        && inline.is_none()
+                    {
                         password_stdin = true;
                         Ok(true)
                     } else {
@@ -243,8 +246,7 @@ fn parse_command(
                 eager_seed,
             }
         }
-        "resolve" | "join" | "leave" | "revoke" => {
-            let mut destroy_owner_key = false;
+        "join" | "leave" | "revoke" => {
             let (mut target, mut yes, mut force, mut password_stdin) = (None, false, false, false);
             let pos = match cmd_name {
                 "join" => PosMode::Arg(&mut target, true),
@@ -261,10 +263,9 @@ fn parse_command(
                         return Ok(false);
                     }
                     match (cmd_name, flag) {
-                        ("resolve" | "revoke", "--password-stdin") => password_stdin = true,
+                        ("revoke", "--password-stdin") => password_stdin = true,
                         ("leave" | "revoke", "--yes" | "-y") => yes = true,
                         ("join", "--force") => force = true,
-                        ("join" | "leave", "--destroy-owner-key") => destroy_owner_key = true,
                         _ => return Ok(false),
                     }
                     Ok(true)
@@ -272,19 +273,11 @@ fn parse_command(
                 &format!("cluster {cmd_name}"),
             )?;
             match cmd_name {
-                "join" if destroy_owner_key && !force => {
-                    return Err("--destroy-owner-key requires --force when joining".into());
-                }
                 "join" => Command::Join {
                     token: target,
                     force,
-                    destroy_owner_key,
                 },
-                "leave" => Command::Leave {
-                    yes,
-                    destroy_owner_key,
-                },
-                "resolve" => Command::Resolve { password_stdin },
+                "leave" => Command::Leave { yes },
                 _ => Command::Revoke {
                     target: target.ok_or("cluster revoke requires a target <NODE>")?,
                     yes,

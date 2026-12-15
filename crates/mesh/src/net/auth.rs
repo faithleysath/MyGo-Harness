@@ -17,6 +17,7 @@ pub(super) enum AuthMsg {
     Hello {
         peer: PeerInfo,
         membership: Membership,
+        vault: Option<String>,
     },
     JoinInit {
         cluster_id: String,
@@ -37,6 +38,7 @@ pub(super) enum AuthMsg {
         ok: bool,
         reason: Option<String>,
         membership: Option<Membership>,
+        vault: Option<String>,
         occupied: Option<OccupiedNames>,
     },
 }
@@ -107,7 +109,6 @@ pub(super) fn close_auth_failure(conn: &Connection, err: &Error) {
 impl ClusterNet {
     pub(crate) fn apply_change(&self, change: Change) -> Result<bool> {
         if change.changed {
-            self.active_tickets.lock().unwrap().clear();
             for id in change.disconnected {
                 self.disconnect_peer(&id)
             }
@@ -115,26 +116,34 @@ impl ClusterNet {
         }
         if change.paused {
             self.disconnect_all_peers(b"membership suspended");
-            return Err(Error::conflict(
-                "device removed, expired or membership in conflict",
-            ));
+            return Err(Error::conflict("device removed"));
         }
         Ok(change.changed)
     }
-    pub(crate) async fn receive_list(&self, generation: i64, verified: Verified) -> Result<bool> {
-        let change = self.db.merge_membership(generation, verified).await?;
+    pub(crate) async fn receive_list(
+        &self,
+        generation: i64,
+        verified: Verified,
+        sender: &str,
+        vault: Option<String>,
+    ) -> Result<bool> {
+        let change = self
+            .db
+            .merge_membership(generation, verified, sender.to_owned(), vault)
+            .await?;
         self.apply_change(change)
     }
 
     async fn hello(&self, conn: &Connection, generation: i64) -> Result<AuthMsg> {
         let local = self.db.local_node().await?;
-        let membership = self
+        let (membership, vault) = self
             .db
-            .membership(generation, Some(conn.remote_id().to_string()))
+            .member_sync(generation, conn.remote_id().to_string())
             .await?;
         Ok(AuthMsg::Hello {
             peer: self_peer_info(&local),
             membership,
+            vault,
         })
     }
 
@@ -146,7 +155,12 @@ impl ClusterNet {
         owner: TaggedPubKey,
         generation: i64,
     ) -> Result<PeerInfo> {
-        let AuthMsg::Hello { peer, membership } = read_auth(recv).await? else {
+        let AuthMsg::Hello {
+            peer,
+            membership,
+            vault,
+        } = read_auth(recv).await?
+        else {
             return Err(Error::bad("expected membership hello"));
         };
         if peer.node_id != conn.remote_id().to_string() || peer.node_id == self.local.node_id {
@@ -158,10 +172,9 @@ impl ClusterNet {
         if local.cluster_id != cluster_id || local.membership_gen != generation {
             return Err(Error::conflict("cluster switched"));
         }
-        // An older peer can catch up, but its old list never grants access.
-        if verified.list().version >= local.version {
-            self.receive_list(generation, verified).await?;
-        }
+        // Install Owner-signed changes before authorizing this connection against the merged list.
+        self.receive_list(generation, verified, &peer.node_id, vault)
+            .await?;
         self.db
             .check_control_peer(generation, peer.node_id.clone())
             .await?;

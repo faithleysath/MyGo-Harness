@@ -31,14 +31,12 @@ pub fn routes() -> Router<App> {
         .route("/cluster/owner/export", post(export_owner))
         .route("/cluster/owner/import", post(import_owner))
         .route("/cluster/owner/password", post(change_password))
-        .route("/cluster/owner/transfer", post(transfer_owner))
         .route("/cluster/workers", post(set_worker))
         .route("/cluster/workers/{node_id}", delete(remove_worker))
         .route("/cluster/tickets", post(create_ticket))
         .route("/cluster/grants", post(create_grant))
         .route("/cluster/join", post(join))
         .route("/cluster/leave", post(leave))
-        .route("/cluster/resolve", post(resolve_conflict))
         .route("/cluster/nodes/{node_id}", delete(revoke_node))
         .route("/cluster/sync", post(sync_now))
 }
@@ -78,7 +76,6 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         local,
         peers,
         members,
-        owner_node_id,
         workers,
         self_gov_summary,
         hlc_drift_ms,
@@ -115,7 +112,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         if member.is_none() {
             continue;
         }
-        let can_proxy_api = !self_gov_summary.revoked && local.conflict_digest.is_none();
+        let can_proxy_api = !self_gov_summary.revoked;
         let net = app.cluster.exec.presence().peer_net(&p.node_id);
         let workload = app.cluster.exec.presence().peer_workload(&p.node_id);
         let sort_key = (!online, p.name.clone(), p.node_id.clone());
@@ -183,12 +180,10 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
     Ok(json!({
         "mode": mode,
         "cluster_id": cluster_id,
-        "version": local.version,
-        "owner_node_id": owner_node_id,
+        "has_vault": local.has_vault,
         "workers": workers,
         "owner_pubkey": local.owner_pubkey.map(|k|k.key()).transpose()?.map(|key|key.to_string()),
-        "conflict_digest":local.conflict_digest.map(|d|d.iter().map(|b|format!("{b:02x}")).collect::<String>()),
-        "active_ticket_count": app.cluster.net.active_ticket_count(local.version),
+        "active_ticket_count": app.cluster.net.active_ticket_count(),
         "self": build_self_node_status(app, local, hlc_drift_ms, self_gov_summary),
         "peers": peer_list,
     }))
@@ -328,8 +323,6 @@ struct JoinBody {
     token: String,
     #[serde(default)]
     force: bool,
-    #[serde(default)]
-    destroy_owner_key: bool,
 }
 
 async fn join(
@@ -337,10 +330,7 @@ async fn join(
     State(app): State<App>,
     Json(body): Json<JoinBody>,
 ) -> ApiResult<Json<Value>> {
-    let outcome = app
-        .cluster
-        .join_with_token(body.token, body.force, body.destroy_owner_key)
-        .await?;
+    let outcome = app.cluster.join_with_token(body.token, body.force).await?;
     Ok(Json(json!({
         "joined": true,
         "cluster_id": outcome.cluster_id,
@@ -355,33 +345,14 @@ async fn join(
     })))
 }
 
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct LeaveBody {
-    #[serde(default)]
-    destroy_owner_key: bool,
-}
-
 async fn leave(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
-    body: Option<Json<LeaveBody>>,
 ) -> ApiResult<Json<Value>> {
-    let _ = app
-        .cluster
-        .leave_cluster(body.is_some_and(|Json(b)| b.destroy_owner_key))
-        .await?;
+    let _ = app.cluster.leave_cluster().await?;
     Ok(Json(load_cluster_status(&app).await?))
 }
 
-async fn resolve_conflict(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    OwnerJson(body): OwnerJson<OwnerBody>,
-) -> ApiResult<StatusCode> {
-    app.cluster.resolve_conflict(body.password).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnerBody {
@@ -397,8 +368,6 @@ fn secret<'de, D: serde::Deserializer<'de>>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImportBody {
-    #[serde(deserialize_with = "secret")]
-    password: Zeroizing<String>,
     vault: String,
 }
 #[derive(Deserialize)]
@@ -409,13 +378,7 @@ struct PasswordBody {
     #[serde(deserialize_with = "secret")]
     new_password: Zeroizing<String>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TransferBody {
-    #[serde(deserialize_with = "secret")]
-    password: Zeroizing<String>,
-    node_id: String,
-}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkerBody {
@@ -426,11 +389,10 @@ struct WorkerBody {
 async fn export_owner(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
-    OwnerJson(body): OwnerJson<OwnerBody>,
 ) -> ApiResult<Response> {
     Ok(no_store_json(
         StatusCode::OK,
-        json!({"vault":app.cluster.export_vault(body.password).await?}),
+        json!({"vault":app.cluster.export_vault().await?}),
     ))
 }
 async fn import_owner(
@@ -438,7 +400,7 @@ async fn import_owner(
     State(app): State<App>,
     OwnerJson(body): OwnerJson<ImportBody>,
 ) -> ApiResult<StatusCode> {
-    app.cluster.import_vault(body.password, body.vault).await?;
+    app.cluster.import_vault(body.vault).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn change_password(
@@ -451,16 +413,7 @@ async fn change_password(
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn transfer_owner(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    OwnerJson(body): OwnerJson<TransferBody>,
-) -> ApiResult<StatusCode> {
-    app.cluster
-        .transfer_owner(body.password, body.node_id)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
+
 async fn set_worker(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,

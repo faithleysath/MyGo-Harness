@@ -2,7 +2,7 @@ use super::{CAP_ALPN, CLUSTER_ALPN, ClusterNet, EXEC_ALPN, JOIN_ALPN, RPC_BYTE_U
 use crate::{DEFAULT_P2P_PORT, DEFAULT_P2P_PORT_ATTEMPTS, Error, Result};
 use bytes::Bytes;
 use iroh::{
-    Endpoint, RelayMode,
+    Endpoint,
     endpoint::{BindOpts, IdleTimeout, QuicTransportConfig, RecvStream, SendStream, presets},
 };
 use serde::Serialize;
@@ -223,20 +223,15 @@ pub(crate) async fn read_frame_bounded(
 
 impl ClusterNet {
     fn make_endpoint_builder(&self, transport: QuicTransportConfig) -> iroh::endpoint::Builder {
-        if !self.config.relay_urls.is_empty() {
-            Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::custom(self.config.relay_urls.clone()))
-        } else {
-            Endpoint::builder(presets::N0)
-        }
-        .secret_key(self.secret_key.clone())
-        .transport_config(transport)
-        .alpns(vec![
-            CLUSTER_ALPN.to_vec(),
-            CAP_ALPN.to_vec(),
-            EXEC_ALPN.to_vec(),
-            JOIN_ALPN.to_vec(),
-        ])
+        Endpoint::builder(presets::N0)
+            .secret_key(self.secret_key.clone())
+            .transport_config(transport)
+            .alpns(vec![
+                CLUSTER_ALPN.to_vec(),
+                CAP_ALPN.to_vec(),
+                EXEC_ALPN.to_vec(),
+                JOIN_ALPN.to_vec(),
+            ])
     }
 
     async fn bind_endpoint(&self) -> Result<Endpoint> {

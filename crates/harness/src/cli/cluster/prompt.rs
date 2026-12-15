@@ -116,9 +116,7 @@ pub(super) fn obtain_password(from_stdin: bool, prompt: &str) -> Result<Zeroizin
     } else {
         read_hidden_tty_line(prompt)?
     };
-    if raw.is_empty() || raw.len() > 1024 {
-        return Err("password must contain 1 to 1024 bytes".into());
-    }
+    mygo_trust::vault::validate_password(&raw).map_err(|e| e.to_string())?;
     Ok(raw)
 }
 fn read_token_from_stdin() -> Result<String, String> {
