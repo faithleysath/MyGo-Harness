@@ -342,15 +342,6 @@ a.btn-primary:hover, a.btn-ghost:hover, a.btn-danger:hover, a.btn-danger-solid:h
 .btn-sm { padding: 5px 12px; min-height: 32px; font-size: var(--text-sm); }
 .btn-xs { padding: 4px 8px; min-height: 28px; font-size: var(--text-xs); }
 button:disabled { opacity: 0.42; cursor: not-allowed; }
-.link-btn {
-  background: none;
-  border: none;
-  padding: 0;
-  color: var(--accent);
-  font-size: var(--text-sm);
-  font-weight: 500;
-}
-.link-btn:hover { text-decoration: underline; }
 .full-width-select { width: 100%; }
 .full-width-select .menu-select-trigger { width: 100%; max-width: none; justify-content: space-between; }
 .full-width-select .menu-popover { width: 100%; max-width: none; }
@@ -3138,19 +3129,6 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   gap: 2px;
   flex-shrink: 0;
 }
-.seg-btn {
-  background: transparent;
-  border: var(--hairline) solid transparent;
-  border-radius: var(--r-xs);
-  padding: 4px 10px;
-  font-size: var(--text-sm);
-  color: var(--muted);
-  font-weight: 500;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
-}
-.seg-btn:hover:not(.active):not([aria-selected="true"]) { color: var(--ink); }
-.seg-btn.active,
-.seg-btn[aria-selected="true"] { background: var(--surface); color: var(--ink); border-color: var(--border); }
 
 .mobile-only { display: none; }
 .desktop-only { display: inline-flex; }
@@ -3240,10 +3218,15 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   cursor: pointer;
   transition: background 0.12s, color 0.12s;
 }
+.seg-btn:hover:not(.active):not([aria-selected="true"]) { color: var(--ink); }
 .seg-btn:hover { color: var(--ink); }
-.seg-btn.active {
+.seg-btn.active,
+.seg-btn[aria-selected="true"] {
   background: var(--surface);
   color: var(--ink);
+  border-color: var(--border);
+}
+.seg-btn.active {
   font-weight: 600;
   box-shadow: var(--shadow-sm);
 }
@@ -3257,11 +3240,12 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   padding: 0;
   color: var(--muted);
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
-.link-btn:hover { color: var(--ink); }
+.link-btn:hover { color: var(--ink); text-decoration: underline; }
 
 /* Global Infinite Spatial Canvas (Commit + Branch) */
 .canvas-shell {
@@ -3833,7 +3817,7 @@ textarea.wb-code-textarea:focus {
 }
 .wb-comment-card {
   padding: 10px 12px;
-  border-radius: var(--r-md);
+  border-radius: 8px;
   border: var(--hairline) solid var(--border);
   background: var(--surface-2);
   display: flex;
@@ -3847,7 +3831,7 @@ textarea.wb-code-textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
-.wb-comment-card.is-resolved { opacity: 0.65; }
+.wb-comment-card.is-resolved { opacity: 0.56; }
 .wb-comment-top {
   display: flex;
   align-items: center;
@@ -5710,7 +5694,6 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   align-items: center;
   gap: 5px;
   padding: 4px 8px;
-  margin: 4px 0 6px;
   border: 0;
   border-left: 2px solid var(--accent);
   border-radius: 0 var(--r-sm) var(--r-sm) 0;
@@ -5720,6 +5703,7 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   width: 100%;
   text-align: left;
 }
+.doc-comment-anchor { margin: 4px 0 6px; }
 .doc-comment-anchor.is-clickable {
   cursor: pointer;
   transition: background 120ms ease;
@@ -6051,13 +6035,6 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   flex-direction: column;
   gap: 8px;
 }
-.wb-comment-card {
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: var(--hairline) solid var(--border);
-  background: var(--surface-2);
-}
-.wb-comment-card.is-resolved { opacity: 0.56; }
 .doc-wb-comments-compose {
   padding: 10px 14px 14px;
   border-top: var(--hairline) solid var(--border);

@@ -28,7 +28,16 @@ import type {
   UpdateJobStatus,
 } from "../shared/types.ts";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { ApiError, PROXIED_NODE_ID, getToken, makeIdempotencyKey, persistHashToken, resolveApiPath, scopedStorageKey, setToken, setUnauthorizedHandler } from "../api/http.ts";
+import {
+  ApiError,
+  PROXIED_NODE_ID,
+  getToken,
+  makeIdempotencyKey,
+  persistHashToken,
+  scopedStorageKey,
+  setToken,
+  setUnauthorizedHandler,
+} from "../api/http.ts";
 import { connectSse } from "../api/sse.ts";
 import { errorMessage } from "../shared/errors.ts";
 import { tr } from "../shared/i18n.ts";
@@ -51,8 +60,9 @@ import type { ToastItem } from "../ui/ui.tsx";
 import * as branchesApi from "../api/branches.ts";
 import * as clusterApi from "../api/cluster.ts";
 import * as modelsApi from "../api/models.ts";
-import * as systemApi from "../api/system.ts";
 import * as vfsApi from "../api/vfs.ts";
+import { createTaskPolling } from "./taskPolling.ts";
+import { createSystemUpdates } from "./systemUpdates.ts";
 
 export const EMPTY_ITEMS: HistoryItem[] = [];
 const CALL_BATCH_SIZE = 100;
@@ -152,9 +162,6 @@ const failedCallIds = new Set<string>();
 
 let toastSeq = 0;
 const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
-
-let taskPollTimer: ReturnType<typeof setInterval> | null = null;
-let taskPollKey = "";
 
 let draftState: ActiveDraft | null = null;
 const draftListeners = new Set<() => void>();
@@ -291,51 +298,9 @@ function cleanupComposer(sid: string): void {
   patchState({ composers: next });
 }
 
-let taskRequest = 0;
-let pendingTasks: { bid: string; epoch: number; output: boolean } | null = null;
-
-async function refreshTasks(bid: string, signal?: AbortSignal): Promise<void> {
-  const epoch = branchEpoch;
-  const output = state.tasksOpen;
-  const id = ++taskRequest;
-  pendingTasks = { bid, epoch, output };
-  try {
-    const tasks = await branchesApi.listBranchTasks(bid, output, { signal });
-    if (id !== taskRequest || branchEpoch !== epoch || state.activeId !== bid || state.tasksOpen !== output) return;
-    patchState({ tasks });
-    syncTaskPolling();
-  } catch {
-    // Background refresh keeps the last successful result.
-  } finally {
-    if (id === taskRequest) pendingTasks = null;
-  }
-}
-
-function syncTaskPolling(): void {
-  const bid = state.activeId;
-  const activeBranch = bid ? state.branches.find((b) => b.id === bid) : undefined;
-  const shouldPoll =
-    Boolean(state.authed && bid) &&
-    (state.tasks.length > 0 ||
-      activeBranch?.status === "running" ||
-      activeBranch?.status === "pausing" ||
-      Boolean(activeBranch?.runner_node_id));
-
-  const nextKey = shouldPoll && bid ? `${bid}:${state.tasksOpen ? 1 : 0}` : "";
-  if (nextKey === taskPollKey) return;
-  if (taskPollTimer !== null) {
-    clearInterval(taskPollTimer);
-    taskPollTimer = null;
-  }
-  taskPollKey = nextKey;
-  if (!shouldPoll || !bid) return;
-
-  const includeOutput = state.tasksOpen;
-  taskPollTimer = setInterval(() => {
-    if (pendingTasks?.bid === bid && pendingTasks.epoch === branchEpoch && pendingTasks.output === includeOutput) return;
-    void refreshTasks(bid);
-  }, 2000);
-}
+const { syncTaskPolling, refreshTasks, stopTaskPolling, onToggleTasksOpen } =
+  createTaskPolling(() => state, () => branchEpoch, patchState);
+export { onToggleTasksOpen };
 
 export const selectHostCluster = (s: AppState) => PROXIED_NODE_ID ? s.hostClusterStatus : s.clusterStatus;
 
@@ -370,116 +335,14 @@ async function readCluster(epoch: number): Promise<void> {
   });
 }
 
-let restartPollTimer: ReturnType<typeof setTimeout> | null = null;
-let restartPollToken = 0;
-
-function stopRestartPolling(): void {
-  restartPollToken += 1;
-  if (restartPollTimer !== null) {
-    clearTimeout(restartPollTimer);
-    restartPollTimer = null;
-  }
-}
-
-export function dismissRestartOverlay(): void {
-  stopRestartPolling();
-  const needReauth = state.restartState === "reauth" && !PROXIED_NODE_ID;
-  patchState({ restartState: "idle", restartTargetVersion: null });
-  if (needReauth) {
-    setToken("");
-    setAuthed(false);
-  }
-}
-
-function beginRestartRecovery(targetVersion: string | null): void {
-  if (state.restartState === "restarting") return;
-  stopRestartPolling();
-  const myToken = ++restartPollToken;
-  const authToken = getToken();
-  patchState({ restartState: "restarting", restartTargetVersion: targetVersion });
-  let sawDisconnect = false;
-  let attempts = 0;
-
-  const poll = async () => {
-    if (restartPollToken !== myToken) return;
-    attempts += 1;
-    try {
-      const headers = new Headers();
-      if (authToken) headers.set("Authorization", `Bearer ${authToken}`);
-      const res = await fetch(resolveApiPath("/system/info", "view"), { headers, cache: "no-store" });
-      if (restartPollToken !== myToken) return;
-      if (res.status === 401) {
-        stopRestartPolling();
-        patchState({ restartState: "reauth" });
-        return;
-      }
-      if (res.ok) {
-        const info = (await res.json()) as SystemInfo;
-        if (info.update_status.phase !== "restarting" || sawDisconnect) {
-          stopRestartPolling();
-          location.reload();
-          return;
-        }
-      } else {
-        sawDisconnect = true;
-      }
-    } catch {
-      sawDisconnect = true;
-    }
-    if (restartPollToken !== myToken) return;
-    if (attempts >= 45) {
-      stopRestartPolling();
-      patchState({ restartState: "reauth" });
-      return;
-    }
-    restartPollTimer = setTimeout(() => void poll(), 1000);
-  };
-
-  restartPollTimer = setTimeout(() => void poll(), 1200);
-}
-
-export async function refreshSystemInfo(): Promise<SystemInfo | null> {
-  try {
-    const info = await systemApi.getSystemInfo();
-    patchState({ systemInfo: info });
-    return info;
-  } catch {
-    return null;
-  }
-}
-
-export async function checkForUpdates(refresh = false, silent = false): Promise<UpdateCheck | null> {
-  if (!silent) patchState({ updateChecking: true, updateCheckErr: "" });
-  try {
-    const data = await systemApi.checkSystemUpdates(refresh);
-    patchState({ updateCheck: data, updateCheckErr: "" });
-    return data;
-  } catch (e) {
-    if (!silent) patchState({ updateCheckErr: errorMessage(e) });
-    return null;
-  } finally {
-    if (!silent) patchState({ updateChecking: false });
-  }
-}
-
-export async function triggerSystemUpdate(): Promise<void> {
-  const status = await systemApi.startSystemUpdate();
-  patchState((cur) => ({
-    systemInfo: cur.systemInfo ? { ...cur.systemInfo, update_status: status } : cur.systemInfo,
-  }));
-}
-
-export async function triggerSystemRestart(): Promise<void> {
-  const status = await systemApi.restartSystemService();
-  patchState((cur) => ({
-    systemInfo: cur.systemInfo ? { ...cur.systemInfo, update_status: status } : cur.systemInfo,
-  }));
-  beginRestartRecovery(null);
-}
-
-export function notifyServiceRestarting(): void {
-  beginRestartRecovery(null);
-}
+const {
+  stopRestartPolling, beginRestartRecovery, dismissRestartOverlay, refreshSystemInfo,
+  checkForUpdates, triggerSystemUpdate, triggerSystemRestart, notifyServiceRestarting,
+} = createSystemUpdates(() => state, patchState, setAuthed);
+export {
+  dismissRestartOverlay, refreshSystemInfo, checkForUpdates,
+  triggerSystemUpdate, triggerSystemRestart, notifyServiceRestarting,
+};
 
 let catalogRequest = 0;
 export async function loadCatalog(): Promise<void> {
@@ -956,18 +819,12 @@ export function selectBranch(bid: string | null): void {
 
 function stopGlobal(): void {
   catalogRequest++;
-  taskRequest++;
-  pendingTasks = null;
   globalStop?.();
   globalStop = null;
   globalSync?.dispose();
   globalSync = null;
   stopActiveBranch();
-  if (taskPollTimer !== null) {
-    clearInterval(taskPollTimer);
-    taskPollTimer = null;
-  }
-  taskPollKey = "";
+  stopTaskPolling();
   clearAllToasts();
 }
 
@@ -1221,13 +1078,6 @@ export function onChangeRunNode(bid: string, node: string): void {
   if (node) next[bid] = node;
   else delete next[bid];
   patchState({ runNodeByBid: next });
-}
-
-export function onToggleTasksOpen(open: boolean): void {
-  patchState({ tasksOpen: open });
-  syncTaskPolling();
-  const bid = state.activeId;
-  if (open && bid) void refreshTasks(bid);
 }
 
 export interface CreateBranchOpts {

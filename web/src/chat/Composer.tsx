@@ -3,16 +3,14 @@ import type { TargetedClipboardEvent, TargetedDragEvent, TargetedKeyboardEvent }
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PROXIED_NODE_ID } from "../api/http.ts";
 import { errorMessage } from "../shared/errors.ts";
-import { formatBytesCompact, formatCost, formatDuration, formatTokens, formatTps, totalCallTokens, totalInputTokens } from "../shared/format.ts";
-import { getBranchDiagnostics } from "../api/branches.ts";
+import { formatTokens } from "../shared/format.ts";
 import { useI18n } from "../shared/i18n.ts";
 import { Icon, type IconName } from "../ui/Icons.tsx";
 import { SavePart } from "./MessagePart.tsx";
-import { CopyBtn, MenuSelect, Spinner, useImeGuard } from "../ui/ui.tsx";
+import { MenuSelect, Spinner, useImeGuard } from "../ui/ui.tsx";
 import type { MenuSelectOption } from "../ui/ui.tsx";
 import type {
   ActiveTask,
-  BranchDiagnostics,
   BranchInfo,
   CallsSummary,
   ComposerAttachment,
@@ -25,14 +23,8 @@ import type {
 } from "../shared/types.ts";
 import * as skillsApi from "../api/skills.ts";
 import * as vfsApi from "../api/vfs.ts";
-
-
-function formatRem(sec: number | null | undefined): string {
-  if (sec == null) return "";
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  return `${Math.floor(sec / 3600)}h${Math.floor((sec % 3600) / 60)}m`;
-}
+import { ComposerTasks } from "./ComposerTasks.tsx";
+import { ComposerTelemetry } from "./ComposerTelemetry.tsx";
 
 export interface ClusterNodeOption {
   id: string;
@@ -113,8 +105,6 @@ export interface ComposerProps {
   onOpenModels?: () => void;
 }
 
-const RING_CIRCUMFERENCE = 2 * Math.PI * 5.5;
-
 export function Composer({
   branch,
   providers,
@@ -150,10 +140,6 @@ export function Composer({
 }: ComposerProps) {
   const { locale, t } = useI18n();
   const [dragging, setDragging] = useState(false);
-  const [diagOpen, setDiagOpen] = useState(false);
-  const [diag, setDiag] = useState<BranchDiagnostics | null>(null);
-  const [diagLoading, setDiagLoading] = useState(false);
-  const [diagErr, setDiagErr] = useState("");
   const [caretPos, setCaretPos] = useState(0);
 
   const [dismissedSig, setDismissedSig] = useState("");
@@ -164,8 +150,6 @@ export function Composer({
   const dragDepthRef = useRef(0);
   const fileRef = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
-  const tasksAnchorRef = useRef<HTMLDivElement>(null);
-  const diagAnchorRef = useRef<HTMLDivElement>(null);
   const mentionBoxRef = useRef<HTMLDivElement>(null);
   const ime = useImeGuard();
 
@@ -269,40 +253,10 @@ export function Composer({
   const currentModel = models.find((m) => m.id === branch.model_id);
   const efforts = currentModel?.reasoning_efforts || [];
   const cacheTtls = currentModel?.cache_ttls || [];
-  const ctxLimit = currentModel?.context_window_tokens;
-  const lastIn = summary?.last_input_tokens;
-  const ctxPct =
-    lastIn != null && ctxLimit ? Math.min(100, Math.round((lastIn / ctxLimit) * 100)) : null;
-  const totalTokens = totalCallTokens(summary);
-  const totalInput = totalInputTokens(summary);
-  const cachePct =
-    totalInput > 0 && summary ? Math.round((summary.cache_read_tokens / totalInput) * 100) : null;
-  const ringLevel = ctxPct == null ? "" : ctxPct >= 90 ? "danger" : ctxPct >= 75 ? "warn" : "";
-
-  const { turnCount, latestTps } = useMemo(() => {
-
-    let turns = 0;
-    let tps: number | null = null;
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      const it = items[i];
-      if (it.kind === "user" && !it.inbox_id) turns += 1;
-      if (tps == null && it.run_id && callsById) {
-        const c = callsById.get(it.run_id);
-        if (c && c.net_tps != null && c.net_tps > 0) tps = c.net_tps;
-      }
-    }
-    if (tps == null && summary?.avg_net_tps != null && summary.avg_net_tps > 0) {
-      tps = summary.avg_net_tps;
-    }
-    return { turnCount: turns, latestTps: tps };
-  }, [items, callsById, summary?.avg_net_tps]);
 
   useEffect(() => {
     dragDepthRef.current = 0;
     setDragging(false);
-    setDiagOpen(false);
-    setDiag(null);
-    setDiagErr("");
     setCaretPos(0);
     setDismissedSig("");
     if (
@@ -314,56 +268,6 @@ export function Composer({
       requestAnimationFrame(() => taRef.current?.focus({ preventScroll: true }));
     }
   }, [branch.id]);
-
-  useEffect(() => {
-    if (!diagOpen) return;
-    const ctrl = new AbortController();
-    setDiagLoading(true);
-    setDiagErr("");
-    getBranchDiagnostics(branch.id, ctrl.signal)
-      .then((res) => {
-        if (!ctrl.signal.aborted) setDiag(res);
-      })
-      .catch((e) => {
-        if (!ctrl.signal.aborted) setDiagErr(errorMessage(e));
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setDiagLoading(false);
-      });
-    const onDown = (e: MouseEvent) => {
-      if (diagAnchorRef.current && !diagAnchorRef.current.contains(e.target as Node)) {
-        setDiagOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDiagOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      ctrl.abort();
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [diagOpen, branch.id]);
-
-  useEffect(() => {
-    if (!tasksOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (tasksAnchorRef.current && !tasksAnchorRef.current.contains(e.target as Node)) {
-        onToggleTasksOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onToggleTasksOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [tasksOpen, onToggleTasksOpen]);
 
   useLayoutEffect(() => {
     const el = taRef.current;
@@ -517,142 +421,9 @@ export function Composer({
     }
   };
 
-  const primaryTask = tasks[0];
-
   return (
     <div class="composer-wrap">
-      {tasks.length > 0 && (
-        <div class="tasks-anchor" ref={tasksAnchorRef}>
-          {tasksOpen && (
-            <div class="tasks-popover no-scrollbar" role="region" aria-label={t("active codemode")}>
-              <div class="tasks-list">
-                {tasks.map((task) => (
-                  <div key={task.id} class="task-row">
-                    <div class="task-row-head">
-                      <span class="mono small">{task.id}</span>
-                      {task.label && <span class="small">{task.label}</span>}
-                      <span class="pill">{task.delivery}</span>
-                      {task.remaining_seconds != null && (
-                        <span class="pill mono task-ttl">
-                          <Icon n="clock" s={11} />
-                          <span>{formatRem(task.remaining_seconds)}</span>
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        class="btn-danger btn-xs"
-                        disabled={task.state === "stopping"}
-                        onClick={() => onKillTask(task.id)}
-                      >
-                        <Icon n="stop" s={11} />
-                        <span>{task.state === "stopping" ? t("Stopping…") : t("Kill")}</span>
-                      </button>
-                    </div>
-                    {(task.js_memory || task.host_calls || task.io_slots_used != null) && (
-                      <div class="task-metrics-row mono xs muted">
-                        {task.js_memory && (
-                          <span class="pill">
-                            JS {formatBytesCompact(task.js_memory.malloc_size)} / {formatBytesCompact(task.js_memory.malloc_limit)}
-                          </span>
-                        )}
-                        {task.io_slots_limit != null && (
-                          <span class="pill">
-                            I/O {task.io_slots_used ?? 0}/{task.io_slots_limit}
-                          </span>
-                        )}
-                        {task.host_calls && (
-                          <span>
-                            {[
-                              task.host_calls.fs ? `fs:${task.host_calls.fs}` : "",
-                              task.host_calls.http ? `http:${task.host_calls.http}` : "",
-                              task.host_calls.proc ? `proc:${task.host_calls.proc}` : "",
-                              task.host_calls.mcp ? `mcp:${task.host_calls.mcp}` : "",
-                              task.host_calls.mygo ? `mygo:${task.host_calls.mygo}` : "",
-                            ]
-                              .filter(Boolean)
-                              .join(" ") || "0 host calls"}
-                            {task.host_calls.io_bytes > 0 ? ` (${formatBytesCompact(task.host_calls.io_bytes)})` : ""}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                    {(task.js_memory || (task.running_mcp_calls && task.running_mcp_calls.length > 0)) && (
-                      <details class="obs-l3-details">
-                        <summary class="obs-l3-summary xs" style="justify-content:flex-start">
-                          <Icon n="chevron" s={11} cls="chev" />
-                          <span>{t("JS Kernel")}</span>
-                        </summary>
-                        <div class="meta-inline mono xs muted" style="padding-top:4px">
-                          {task.js_memory && (
-                            <>
-                              <span>used {formatBytesCompact(task.js_memory.memory_used_size)}</span>
-                              <span>objs {task.js_memory.obj_count}</span>
-                              <span>str {formatBytesCompact(task.js_memory.str_size)}</span>
-                              <span>atoms {task.js_memory.atom_count}</span>
-                            </>
-                          )}
-                          {task.completed_commands != null && task.completed_commands > 0 && (
-                            <span>cmds {task.completed_commands}</span>
-                          )}
-                        </div>
-                        {task.running_mcp_calls?.map((mc) => (
-                          <div key={mc.id} class="mono xs muted" style="padding-top:3px">
-                            MCP [{mc.node}] {mc.server || ""} {mc.tool || mc.operation} ({mc.phase}, {formatDuration(mc.elapsed_ms)})
-                          </div>
-                        ))}
-                      </details>
-                    )}
-                    {task.running_commands?.map((c) => (
-                      <div key={c.id} class="task-cmd">
-                        <div class="mono muted xs">
-                          {c.node ? `[${c.node}] ` : ""}$ {c.program}
-                        </div>
-                        {c.stdout && <pre class="code-box">{c.stdout}</pre>}
-                        {c.stderr && <pre class="code-box err-text">{c.stderr}</pre>}
-                      </div>
-                    ))}
-                    {task.console?.output && (
-                      <div>
-                        {task.console.truncated && (
-                          <div class="muted xs">
-                            {t("Console tail")} ({task.console.total_bytes || 0} B)
-                          </div>
-                        )}
-                        <pre class="code-box">{task.console.output}</pre>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <button
-            type="button"
-            class={`tasks-bar-head ${tasksOpen ? "is-open" : ""}`}
-            aria-expanded={tasksOpen}
-            onClick={() => onToggleTasksOpen(!tasksOpen)}
-          >
-            <span class="pulse-dot" />
-            <span class="tasks-bar-count">
-              {tasks.length} {t("active codemode")} {tasks.length === 1 ? t("task") : t("tasks")}
-            </span>
-            {primaryTask?.label && (
-              <span class="muted truncate">{primaryTask.label}</span>
-            )}
-            {primaryTask?.remaining_seconds != null && (
-              <span class="muted small mono" style="flex-shrink:0">
-                {formatRem(primaryTask.remaining_seconds)}
-              </span>
-            )}
-            <span class="card-spacer" />
-            <span class="muted small" style="flex-shrink:0">
-              {tasksOpen ? t("Hide") : t("Inspect")}
-            </span>
-            <Icon n="chevronDown" s={12} cls={`chev-flip ${tasksOpen ? "open" : ""}`} />
-          </button>
-        </div>
-      )}
+      <ComposerTasks tasks={tasks} tasksOpen={tasksOpen} onToggleTasksOpen={onToggleTasksOpen} onKillTask={onKillTask} />
 
       {error && <div class="composer-err" role="alert">{error}</div>}
 
@@ -980,222 +751,10 @@ export function Composer({
         </div>
       </div>
 
-      {summary && summary.call_count > 0 && (
-        <div class="telemetry-anchor" ref={diagAnchorRef}>
-          {diagOpen && (
-            <div class="diag-popover no-scrollbar" role="dialog" aria-label={t("Context Diagnostics")}>
-              <div class="diag-popover-head">
-                <div class="row gap-1">
-                  <strong>{t("Context Diagnostics")}</strong>
-                  {diag && <span class="pill mono">{diag.protocol}</span>}
-                </div>
-                <div class="row gap-1">
-                  {diag && <CopyBtn text={JSON.stringify(diag, null, 2)} label={t("Copy JSON")} />}
-                  <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={() => setDiagOpen(false)}>
-                    <Icon n="x" s={12} />
-                  </button>
-                </div>
-              </div>
-              {diagErr && <div class="err-inline small">{diagErr}</div>}
-              {diagLoading && !diag && <div class="muted small">{t("Loading…")}</div>}
-              {diag && (() => {
-                const cb = diag.context_breakdown;
-                const kinds = Object.entries(cb.by_kind).sort((a, b) => b[1].payload_bytes - a[1].payload_bytes);
-                const totalBytes = Math.max(1, cb.payload_bytes);
-                return (
-                  <div class="diag-body small">
-                    <div class="obs-section">
-                      <div class="obs-sec-head">
-                        <span class="muted">{t("Context composition")}</span>
-                        <span class="mono muted">
-                          {cb.truncated ? cb.sampled_messages + "/" + cb.total_messages : cb.total_messages} {t("items")} / {formatBytesCompact(cb.payload_bytes)}
-                          {cb.referenced_media_bytes > 0 ? ` + ${formatBytesCompact(cb.referenced_media_bytes)} ${t("media")}` : ""}
-                        </span>
-                      </div>
-                      {kinds.length > 0 && (
-                        <>
-                          <div class="stage-bar">
-                            {kinds.map(([k, v]) => (
-                              <div
-                                key={k}
-                                class={`stage-seg kind-seg-${k}`}
-                                style={`flex:${Math.max(1, v.payload_bytes)}`}
-                                title={`${k}: ${v.count} (${formatBytesCompact(v.payload_bytes)}, ${Math.round((v.payload_bytes / totalBytes) * 100)}%)`}
-                              />
-                            ))}
-                          </div>
-                          <div class="stage-legend">
-                            {kinds.map(([k, v]) => (
-                              <span key={k} class="stage-chip">
-                                <i class={`stage-dot kind-seg-${k}`} />
-                                <span class="mono">{k}</span>
-                                <span class="muted mono">{v.count} ({formatBytesCompact(v.payload_bytes)})</span>
-                              </span>
-                            ))}
-                          </div>
-                        </>
-                      )}
-                    </div>
-
-                    {cb.skipped_reasoning.count > 0 && (
-                      <div class="obs-warn-row xs">
-                        <Icon n="alert" s={12} />
-                        <span>
-                          {t("Skipped cross-protocol reasoning")}:{" "}
-                          <strong class="mono">{cb.skipped_reasoning.count}</strong> (
-                          <span class="mono">{formatBytesCompact(cb.skipped_reasoning.payload_bytes)}</span>)
-                        </span>
-                      </div>
-                    )}
-
-                    {cb.missing_parts.length > 0 && (
-                      <div class="obs-warn-row xs">
-                        <Icon n="alert" s={12} />
-                        <span>
-                          {t("Missing attachments")}:{" "}
-                          <strong class="mono">{cb.missing_parts.length}</strong>
-                        </span>
-                      </div>
-                    )}
-
-                    {cb.cache_breaks.length > 0 && (() => {
-                      const lastBreak = cb.cache_breaks[cb.cache_breaks.length - 1];
-                      return (
-                        <div class="obs-warn-row xs">
-                          <Icon n="alert" s={12} />
-                          <span>
-                            {t("Prompt cache breaks")}:{" "}
-                            <strong class="mono">{cb.cache_breaks.length}</strong> ({locale === "zh" ? "最近位置" : "Last position"} #{lastBreak.input_end_position}, {locale === "zh" ? "上次命中" : "Previously cached"} {formatTokens(lastBreak.prev_cache_read_tokens)} tok)
-                          </span>
-                        </div>
-                      );
-                    })()}
-
-                    {diag.state_machine.pending_codemode_events.length > 0 && (
-                      <div class="obs-section">
-                        <div class="muted xs">
-                          {t("Pending background events")} ({diag.state_machine.pending_codemode_events.length})
-                        </div>
-                        {diag.state_machine.pending_codemode_events.slice(0, 5).map((ev) => (
-                          <div key={ev.inbox_id} class="meta-inline mono xs muted">
-                            <span>{ev.task_id}</span>
-                            <span>{ev.event} #{ev.sequence}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    <div class="meta-inline mono xs muted">
-                      <span>needs_model:{diag.state_machine.needs_model ? "yes" : "no"}</span>
-                      <span>subs:{diag.state_machine.active_subscribers}</span>
-                      <span>{locale === "zh" ? "分支头" : "Heads"} {diag.heads.length}</span>
-                    </div>
-
-                    {cb.top_messages.length > 0 && (
-                      <details class="obs-l3-details">
-                        <summary class="obs-l3-summary xs" style="justify-content:flex-start">
-                          <Icon n="chevron" s={11} cls="chev" />
-                          <span>{t("Top heavy items")} ({cb.top_messages.length})</span>
-                        </summary>
-                        <div class="diag-top-list">
-                          {cb.top_messages.map((it) => {
-                            return (
-                              <div key={it.message_id} class="diag-top-row xs">
-                                <div class="row gap-1" style="justify-content:space-between">
-                                  <span class="row gap-1" style="min-width:0">
-                                    <span class="pill mono">#{it.position}</span>
-                                    <span class={`kind-badge kind-${it.kind} mono`}>{it.kind}</span>
-
-                                  </span>
-                                  <span class="mono muted" style="flex-shrink:0">
-                                    {formatBytesCompact(it.payload_bytes)}
-                                    {it.media_bytes > 0 ? ` + ${formatBytesCompact(it.media_bytes)}` : ""}
-                                  </span>
-                                </div>
-                                {it.preview && <div class="muted truncate">{it.preview}</div>}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </details>
-                    )}
-                  </div>
-                );
-              })()}
-            </div>
-          )}
-
-          <div class="telemetry-bar-wrap">
-            <button type="button" class="telemetry-bar" onClick={() => onOpenUsage(branch.id)}>
-              <span class="telemetry-group">
-                <Icon n="activity" s={12} />
-                <span class="mono">
-                  {turnCount > 0
-                    ? locale === "zh"
-                      ? `${turnCount} ${t("turns")} ${summary.call_count} ${t("steps")}`
-                      : `${turnCount} ${turnCount === 1 ? t("turn") : t("turns")} ${summary.call_count} ${summary.call_count === 1 ? t("step") : t("steps")}`
-                    : `${summary.call_count} ${summary.call_count === 1 ? t("step") : t("steps")}`}
-                </span>
-                {latestTps != null && (
-                  <span class="telemetry-sub mono">{formatTps(latestTps)}</span>
-                )}
-              </span>
-
-              <span class="telemetry-group">
-                <Icon n="database" s={12} />
-                <span class="mono">{formatTokens(totalTokens)} tok</span>
-                {cachePct != null && (
-                  <span class={`telemetry-sub ${cachePct >= 50 ? "is-good" : ""}`}>
-                    {t("cache hit")} {cachePct}%
-                  </span>
-                )}
-                {summary.cost_nano_usd > 0 && (
-                  <span class="telemetry-sub mono">{formatCost(summary.cost_nano_usd)}</span>
-                )}
-              </span>
-            </button>
-
-            {onOpenContextXRay && (
-              <button
-                type="button"
-                class="telemetry-bar telemetry-diag-btn"
-                title={locale === "zh" ? "上下文透视" : "Context X-Ray"}
-                onClick={onOpenContextXRay}
-              >
-                <Icon n="eye" s={12} />
-                <span>{locale === "zh" ? "透视" : "X-Ray"}</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              class={`telemetry-bar telemetry-diag-btn ${diagOpen ? "is-open" : ""} ${ringLevel}`}
-              title={t("Inspect context diagnostics")}
-              aria-expanded={diagOpen}
-              onClick={() => setDiagOpen((v) => !v)}
-            >
-              {ctxPct != null ? (
-                <>
-                  <svg width="14" height="14" viewBox="0 0 14 14" class="ring-meter" aria-hidden="true">
-                    <circle cx="7" cy="7" r="5.5" class="ring-track" />
-                    <circle
-                      cx="7"
-                      cy="7"
-                      r="5.5"
-                      class={`ring-fill ${ringLevel}`}
-                      stroke-dasharray={RING_CIRCUMFERENCE}
-                      stroke-dashoffset={RING_CIRCUMFERENCE * (1 - ctxPct / 100)}
-                    />
-                  </svg>
-                  <span class="mono">{ctxPct}%</span>
-                </>
-              ) : (
-                <Icon n="layers" s={12} />
-              )}
-            </button>
-          </div>
-        </div>
-      )}
+      <ComposerTelemetry
+        branch={branch} summary={summary} items={items} callsById={callsById} currentModel={currentModel}
+        onOpenUsage={onOpenUsage} onOpenContextXRay={onOpenContextXRay}
+      />
     </div>
   );
 }
