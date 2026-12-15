@@ -257,9 +257,9 @@ impl MessageRecord {
         let targets: NodeSelector = serde_json::from_value(metadata["targets"].clone())
             .map_err(|_| Error::forbidden("invalid consumed input targets"))?;
         if author != self.origin_node_id {
-            let issuer = gov::load_gov_node(tx, &author)?.filter(gov::GovNodeRecord::is_active);
+            let issuer = gov::load_member(tx, &author)?.filter(gov::Member::is_active);
             let consumer =
-                gov::load_gov_node(tx, &self.origin_node_id)?.filter(gov::GovNodeRecord::is_active);
+                gov::load_member(tx, &self.origin_node_id)?.filter(gov::Member::is_active);
             if !issuer.is_some_and(|n| {
                 n.acl.exec.control && n.acl.cap.invoke_targets.matches(&self.origin_node_id)
             }) || !consumer.is_some_and(|n| n.acl.exec.run)

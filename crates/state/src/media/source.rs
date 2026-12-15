@@ -90,7 +90,7 @@ fn peer_scopes(conn: &Connection, principal: &str, permits: fn(&DataScopes) -> b
         return Err(Error::forbidden("invalid remote caller"));
     }
     for id in [peer, &local] {
-        if !gov::load_gov_node(conn, id)?
+        if !gov::load_member(conn, id)?
             .is_some_and(|node| node.is_active() && permits(&node.acl.data))
         {
             return Err(Error::forbidden(

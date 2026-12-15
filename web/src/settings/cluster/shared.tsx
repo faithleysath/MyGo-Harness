@@ -1,5 +1,4 @@
 import type { ComponentChildren } from "preact";
-import { PROXIED_NODE_ID } from "../../api.ts";
 import { useI18n } from "../../i18n.ts";
 import type { Msg } from "../../i18n.ts";
 import type { AclPreset, CapPrimitives, NodeAcl, PortMapView } from "../../types.ts";
@@ -120,7 +119,7 @@ export const allPrims = (v: boolean): CapPrimitives => ({
 });
 
 export function defaultAclForPreset(preset: AclPreset): NodeAcl {
-  if (preset === "admin" || preset === "member") {
+  if (preset === "member") {
     return {
       data: {
         catalog_read: true,
@@ -164,7 +163,6 @@ export function defaultAclForPreset(preset: AclPreset): NodeAcl {
 }
 
 const PRESET_LABELS: Record<AclPreset, Msg> = {
-  admin: "Admin",
   member: "Member",
   worker: "Worker",
   observer: "Observer",
@@ -173,8 +171,8 @@ const PRESET_LABELS: Record<AclPreset, Msg> = {
 
 export const presetLabelKey = (preset: AclPreset): Msg => PRESET_LABELS[preset] || "Custom";
 
-export function presetPillCls(preset: AclPreset, isAdmin?: boolean): string {
-  if (isAdmin || preset === "admin") return "pill-succeeded";
+export function presetPillCls(preset: AclPreset): string {
+  if (preset === "member") return "pill-succeeded";
   if (preset === "worker") return "pill-paused";
   return "";
 }
@@ -222,16 +220,6 @@ export function Kv({ label, children }: { label: string; children: ComponentChil
     <div class="obs-kv">
       <span class="muted">{label}</span>
       {children}
-    </div>
-  );
-}
-
-export function RemotePasswordHint() {
-  const { t } = useI18n();
-  if (!PROXIED_NODE_ID) return null;
-  return (
-    <div class="remote-hint xs">
-      {t("In remote view, this password is encrypted and forwarded through the host node.")}
     </div>
   );
 }

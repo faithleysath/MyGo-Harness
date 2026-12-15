@@ -25,6 +25,6 @@ pub(crate) use catalog::{
     merge_provider_secret, merge_public_provider, random_ref, tombstone_shared_mcp, valid_ref,
 };
 pub(crate) use context::{branch_complete, probe_heads, tombstone_branch};
-pub(crate) use hlc::{HlcClock, hlc_wall_ms};
+pub(crate) use hlc::HlcClock;
 pub use wire::McpServerWire;
 pub(crate) use wire::{McpChange, McpOAuthGrantWire, ModelWire, ProviderSecretWire, ProviderWire};

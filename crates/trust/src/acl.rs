@@ -7,7 +7,6 @@ const MAX_SELECTOR_NODES: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AclPreset {
-    Admin,
     Member,
     Worker,
     Observer,
@@ -17,7 +16,6 @@ pub enum AclPreset {
 impl AclPreset {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Admin => "admin",
             Self::Member => "member",
             Self::Worker => "worker",
             Self::Observer => "observer",
@@ -25,19 +23,25 @@ impl AclPreset {
         }
     }
 
-    pub fn from_str_name(s: &str) -> Self {
-        match s {
-            "admin" => Self::Admin,
-            "member" => Self::Member,
-            "worker" => Self::Worker,
-            "observer" => Self::Observer,
-            _ => Self::Custom,
+    pub fn validate_acl(self, acl: &NodeAcl) -> Result<()> {
+        acl.validate()?;
+        if self == Self::Worker
+            && (acl.data != DataScopes::none()
+                || acl.exec != ExecScopes::default()
+                || acl.cap.invoke_targets != NodeSelector::none()
+                || acl.cap.invoke_primitives != CapPrimitives::none()
+                || acl.allow_relay)
+        {
+            return Err(Error::bad(
+                "worker cannot sync data, run sessions, invoke tools or relay",
+            ));
         }
+        Ok(())
     }
 
     pub fn default_acl(self) -> NodeAcl {
         match self {
-            Self::Admin | Self::Member => NodeAcl::full_member(),
+            Self::Member => NodeAcl::full_member(),
             Self::Worker => NodeAcl::worker(),
             Self::Observer => NodeAcl::observer(),
             Self::Custom => NodeAcl::worker(),
@@ -90,20 +94,6 @@ impl DataScopes {
             sessions_read: true,
             sessions_write: false,
         }
-    }
-
-    pub fn read_mask(&self) -> i64 {
-        let mut mask = 0i64;
-        if self.catalog_read {
-            mask |= 1 << 0;
-        }
-        if self.secrets_read {
-            mask |= 1 << 1;
-        }
-        if self.sessions_read {
-            mask |= 1 << 2;
-        }
-        mask
     }
 }
 
@@ -237,7 +227,7 @@ impl NodeSelector {
                 }
                 for id in &self.nodes {
                     if !is_valid_node_id(id) {
-                        return Err(Error::bad(format!("invalid node_id in ACL selector: {id}")));
+                        return Err(Error::bad("invalid node_id in ACL selector"));
                     }
                 }
             }

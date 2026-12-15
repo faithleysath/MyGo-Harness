@@ -2,7 +2,7 @@ use super::{LocalNode, list_peers, load_local_node, update_self_meta};
 use crate::{
     Error, Result,
     cluster::{
-        gov::{self, GovAdminRecord, GovNodeRecord},
+        gov::{self, Member},
         records,
     },
     store::Db,
@@ -11,16 +11,12 @@ use mygo_trust::{
     acl::{AclPreset, LocalCapCeiling, NodeAcl, effective_remote_capabilities},
     identity::{NodeIdentityExport, PeerInfo},
 };
-use rusqlite::OptionalExtension;
 
 pub struct SelfGovernanceSummary {
     pub preset: AclPreset,
     pub acl: NodeAcl,
     pub expires_at: Option<i64>,
     pub revoked: bool,
-    pub has_admin_vault: bool,
-    pub local_admin_key_id: Option<String>,
-    pub is_active_admin: bool,
     pub missing_blobs: i64,
     pub missing_bytes: i64,
 }
@@ -29,28 +25,12 @@ fn load_self_gov_summary(
     conn: &rusqlite::Connection,
     local: &LocalNode,
     ceiling: &LocalCapCeiling,
-    admins: &[GovAdminRecord],
-    self_gov: Option<&GovNodeRecord>,
+    self_gov: Option<&Member>,
 ) -> Result<SelfGovernanceSummary> {
-    let now_ms = mygo_base::utc::now_ms();
-    let local_admin_key_id: Option<String> = if local.is_clustered() {
-        conn.prepare_cached(
-            "SELECT admin_key_id FROM local_admin_vault WHERE cluster_id=?1 LIMIT 1",
-        )?
-        .query_row([&local.cluster_id], |r| r.get(0))
-        .optional()?
-    } else {
-        None
-    };
-    let is_active_admin = local_admin_key_id.as_deref().is_some_and(|aid| {
-        admins.iter().any(|a| {
-            a.admin_key_id == aid && !a.revoked && a.expires_at.is_none_or(|exp| now_ms < exp)
-        })
-    });
     let (preset, acl, expires_at, revoked) = if local.is_clustered() {
         let (preset, expires_at, revoked) = self_gov
-            .map(|n| (n.preset, n.expires_at, n.revoked))
-            .unwrap_or((AclPreset::Custom, None, false));
+            .map(|n| (n.preset, n.expires_at, false))
+            .unwrap_or((AclPreset::Custom, None, true));
         (
             preset,
             gov::self_effective_acl(conn, ceiling)?,
@@ -61,7 +41,7 @@ fn load_self_gov_summary(
         let preset = if ceiling.worker_mode {
             AclPreset::Worker
         } else {
-            AclPreset::Admin
+            AclPreset::Member
         };
         (
             preset,
@@ -79,9 +59,6 @@ fn load_self_gov_summary(
         acl,
         expires_at,
         revoked,
-        has_admin_vault: local_admin_key_id.is_some(),
-        local_admin_key_id,
-        is_active_admin,
         missing_blobs,
         missing_bytes,
     })
@@ -89,10 +66,8 @@ fn load_self_gov_summary(
 
 pub struct ClusterSnapshot {
     pub local: LocalNode,
-    pub gov_rev: i64,
     pub peers: Vec<PeerInfo>,
-    pub gov_nodes: Vec<GovNodeRecord>,
-    pub admins: Vec<GovAdminRecord>,
+    pub members: Vec<Member>,
     pub self_gov_summary: SelfGovernanceSummary,
     pub hlc_drift_ms: i64,
 }
@@ -106,8 +81,7 @@ impl Db {
         let local = self.local_node().await?;
         Ok(NodeIdentityExport {
             node_id: local.node_id,
-            node_pq_pubkey: local.node_pq_pubkey,
-            iroh_endpoint_id: local.iroh_endpoint_id,
+            alg: mygo_trust::crypto::ED25519,
             name: local.name,
         })
     }
@@ -115,24 +89,15 @@ impl Db {
     pub async fn cluster_snapshot(&self) -> Result<ClusterSnapshot> {
         self.call(move |s| {
             let local = load_local_node(&s.conn)?;
-            let gov_rev: i64 =
-                s.conn
-                    .query_row("SELECT gov_rev FROM local_node WHERE id=1", [], |r| {
-                        r.get(0)
-                    })?;
             let peers = list_peers(&s.conn)?;
-            let gov_nodes = gov::list_gov_nodes(&s.conn)?;
-            let admins = gov::list_gov_admins(&s.conn)?;
-            let self_gov = gov_nodes.iter().find(|n| n.node_id == local.node_id);
-            let self_gov_summary =
-                load_self_gov_summary(&s.conn, &local, &s.ceiling, &admins, self_gov)?;
+            let members = gov::members(&s.conn)?;
+            let self_gov = members.iter().find(|n| n.node_id == local.node_id);
+            let self_gov_summary = load_self_gov_summary(&s.conn, &local, &s.ceiling, self_gov)?;
             let drift = s.hlc_drift_ms();
             Ok(ClusterSnapshot {
                 local,
-                gov_rev,
                 peers,
-                gov_nodes,
-                admins,
+                members,
                 self_gov_summary,
                 hlc_drift_ms: drift,
             })
@@ -171,15 +136,9 @@ impl Db {
                 if public_meta {
                     s.sync_tx.notify_self_meta();
                 }
-                let admins = gov::list_gov_admins(&s.conn)?;
-                let self_gov = gov::load_gov_node(&s.conn, &updated.node_id)?;
-                let summary = load_self_gov_summary(
-                    &s.conn,
-                    &updated,
-                    &s.ceiling,
-                    &admins,
-                    self_gov.as_ref(),
-                )?;
+                let members = gov::members(&s.conn)?;
+                let self_gov = members.iter().find(|m| m.node_id == updated.node_id);
+                let summary = load_self_gov_summary(&s.conn, &updated, &s.ceiling, self_gov)?;
                 Ok((updated, s.hlc_drift_ms(), summary))
             },
         )
@@ -203,7 +162,7 @@ impl Db {
             else {
                 return Err(Error::not_found("node not found"));
             };
-            let Some(target_gov) = gov::load_gov_node(&s.conn, &target_id)? else {
+            let Some(target_gov) = gov::load_member(&s.conn, &target_id)? else {
                 return Err(Error::forbidden(
                     "target node is not admitted in cluster governance",
                 ));

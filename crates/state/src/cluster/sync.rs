@@ -98,7 +98,7 @@ impl Db {
                 return Err(Error::conflict("membership changed"));
             }
             let self_acl = gov::self_effective_acl(&s.conn, &s.ceiling)?;
-            let peer_relay = gov::load_gov_node(&s.conn, &peer)?
+            let peer_relay = gov::load_member(&s.conn, &peer)?
                 .is_some_and(|g| g.is_active() && g.acl.allow_relay);
             let my_peers = sample_peers_for_pex(list_peers(&s.conn)?, MAX_PEX_PEERS);
             Ok((

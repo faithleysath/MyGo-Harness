@@ -343,6 +343,7 @@ impl ClusterNet {
         // Only the initializer starts the loops, after publication. Hold its tracker
         // token until all loops are registered so shutdown can await them.
         if starting_loops.is_some() {
+            self.tasks.spawn(self.clone().expire_tickets());
             self.tasks.spawn(self.clone().accept_loop(endpoint.clone()));
             self.tasks.spawn(self.clone().dial_loop(endpoint.clone()));
             self.tasks

@@ -5,10 +5,10 @@ use super::{
 };
 use crate::{
     Error, Result,
-    cluster::gov::{self, LocalAdminVaultRecord, VerifiedEvents},
+    cluster::gov,
     store::{Db, DbTx},
 };
-use mygo_trust::{acl::DataScopes, crypto::TaggedPubKey, identity::PeerInfo};
+use mygo_trust::{acl::DataScopes, gov::Verified, identity::PeerInfo};
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 
@@ -235,17 +235,8 @@ fn resolve_join_collisions(
 fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
     crate::cluster::records::reset(tx)?;
     let conn = tx.conn;
-    for table in [
-        "local_admin_vault",
-        "gov_events",
-        "gov_admins",
-        "gov_nodes",
-        "gov_consumed_tickets",
-        "cluster_peers",
-        "peer_gov_cursors",
-    ] {
-        conn.execute(&format!("DELETE FROM {table}"), [])?;
-    }
+    conn.execute("DELETE FROM cluster_membership", [])?;
+    conn.execute("DELETE FROM cluster_peers", [])?;
     Ok(())
 }
 
@@ -268,14 +259,8 @@ fn set_record_publication(
     crate::cluster::records::initialize(tx, &shared)
 }
 
-fn apply_init_cluster(
-    tx: &mut DbTx<'_>,
-    root_pubkey: &TaggedPubKey,
-    admin_vault: LocalAdminVaultRecord,
-    genesis_events: VerifiedEvents,
-    import_existing: bool,
-) -> Result<i64> {
-    let cluster_id = &admin_vault.cluster_id;
+fn apply_init_cluster(tx: &mut DbTx<'_>, genesis: Verified, import_existing: bool) -> Result<i64> {
+    let cluster_id = mygo_trust::crypto::derive_cluster_id(&genesis.list().owner_pubkey)?;
     let local = load_local_node(tx.conn)?;
     if local.is_clustered() {
         return Err(Error::conflict(
@@ -284,27 +269,12 @@ fn apply_init_cluster(
     }
     let next_gen = local.membership_gen + 1;
     clear_cluster_state_tables(tx)?;
-    tx.conn.execute(
-        "UPDATE local_node
-         SET cluster_id=?1, root_pubkey_alg=?2, root_pubkey=?3,
-             membership_gen=?4, gov_rev=0, effective_read_mask=0
-         WHERE id=1",
-        params![
-            cluster_id,
-            root_pubkey.alg as i64,
-            root_pubkey.bytes,
-            next_gen,
-        ],
+    tx.execute(
+        "UPDATE local_node SET cluster_id=?,membership_gen=? WHERE id=1",
+        params![cluster_id, next_gen],
     )?;
-    admin_vault.insert(tx)?;
-    gov::insert_verified(tx, genesis_events)?;
-    let self_gov = gov::load_gov_node(tx.conn, &local.node_id)?
-        .filter(|n| n.is_active())
-        .ok_or_else(|| Error::internal("genesis governance failed to admit local node"))?;
-    tx.conn.execute(
-        "UPDATE local_node SET effective_read_mask=?1 WHERE id=1",
-        [self_gov.acl.data.read_mask()],
-    )?;
+    gov::install(tx, genesis)?;
+    let self_gov = gov::active_peer(tx, &local.node_id)?;
     let allowed = tx.ceiling.apply_to_self_acl(&self_gov.acl).data;
     if allowed.sessions_write {
         crate::cluster::proofs::bind_local_records(tx)?;
@@ -315,71 +285,42 @@ fn apply_init_cluster(
     Ok(next_gen)
 }
 
-fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(bool, i64, JoinOutcome)> {
+fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(i64, JoinOutcome)> {
     let JoinCluster {
         cluster_id,
-        root_pubkey,
         issuer_peer,
         bootstrap_peers,
-        gov_events,
+        membership,
         occupied,
         force,
         import_existing,
     } = join;
     let ceiling = tx.ceiling;
     let mut local = load_local_node(tx.conn)?;
-    let cluster_changed =
-        local.cluster_id != cluster_id || local.root_pubkey.as_ref() != Some(&root_pubkey);
-    if cluster_changed && local.is_clustered() && !force {
+    if local.cluster_id == cluster_id {
+        return Err(Error::conflict("cluster changed during admission"));
+    }
+    if local.is_clustered() && !force {
         return Err(Error::conflict(
             "node already belongs to another cluster; pass force=true to switch clusters",
         ));
     }
-    let old_scopes = if cluster_changed && import_existing {
+    let old_scopes = if import_existing {
         gov::self_effective_acl(tx, ceiling)?.data
     } else {
         DataScopes::none()
     };
-    let next_gen = if cluster_changed {
-        let next_gen = local.membership_gen + 1;
-        clear_cluster_state_tables(tx)?;
-        tx.conn.execute(
-            "UPDATE local_node
-             SET cluster_id=?1, root_pubkey_alg=?2, root_pubkey=?3,
-                 membership_gen=?4, gov_rev=0, effective_read_mask=0
-             WHERE id=1",
-            params![
-                cluster_id,
-                root_pubkey.alg as i64,
-                root_pubkey.bytes,
-                next_gen,
-            ],
-        )?;
-        local.cluster_id = cluster_id.clone();
-        local.root_pubkey = Some(root_pubkey.clone());
-        local.membership_gen = next_gen;
-        next_gen
-    } else {
-        local.membership_gen
-    };
-
-    gov::insert_verified(tx, gov_events)?;
-    let self_gov = gov::load_gov_node(tx.conn, &local.node_id)?
-        .filter(|n| {
-            n.is_active()
-                && n.node_pq_pubkey == local.node_pq_pubkey
-                && n.iroh_endpoint_id == local.iroh_endpoint_id
-        })
-        .ok_or_else(|| Error::forbidden("governance log does not admit this node identity"))?;
-
-    if !gov::load_gov_node(tx, &issuer_peer.node_id)?
-        .is_some_and(|n| n.is_active() && n.iroh_endpoint_id == issuer_peer.iroh_endpoint_id)
-    {
-        return Err(Error::forbidden(
-            "governance proof does not admit the issuer",
-        ));
-    }
-    let renamed = if cluster_changed {
+    let next_gen = local.membership_gen + 1;
+    clear_cluster_state_tables(tx)?;
+    tx.execute(
+        "UPDATE local_node SET cluster_id=?,membership_gen=? WHERE id=1",
+        params![cluster_id, next_gen],
+    )?;
+    gov::install(tx, membership)?;
+    local = load_local_node(tx)?;
+    let self_gov = gov::active_peer(tx, &local.node_id)?;
+    gov::active_peer(tx, &issuer_peer.node_id)?;
+    let renamed = {
         let effective = ceiling.apply_to_self_acl(&self_gov.acl).data;
         let renamed = if let Some(occ) = occupied {
             let scoped = OccupiedNames {
@@ -406,8 +347,6 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(bool, i64
         let allowed = effective.intersect(&old_scopes);
         set_record_publication(tx, &allowed, import_existing)?;
         renamed
-    } else {
-        JoinRenames::default()
     };
 
     let now = mygo_base::utc::now_ms();
@@ -423,7 +362,6 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(bool, i64
     tx.stage_gov();
     tx.stage_peers_changed();
     Ok((
-        cluster_changed,
         next_gen,
         JoinOutcome {
             cluster_id,
@@ -442,9 +380,7 @@ fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
     clear_cluster_state_tables(tx)?;
     tx.conn.execute(
         "UPDATE local_node
-         SET cluster_id='', root_pubkey_alg=0, root_pubkey=X'',
-             membership_gen=?1, gov_rev=0, effective_read_mask=0
-         WHERE id=1",
+         SET cluster_id='',membership_gen=?1 WHERE id=1",
         params![next_gen],
     )?;
     if local.is_clustered() {
@@ -457,50 +393,25 @@ fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
 
 pub struct JoinCluster {
     pub cluster_id: String,
-    pub root_pubkey: TaggedPubKey,
     pub issuer_peer: PeerInfo,
     pub bootstrap_peers: Vec<PeerInfo>,
-    pub gov_events: VerifiedEvents,
+    pub membership: Verified,
     pub occupied: Option<OccupiedNames>,
     pub force: bool,
     pub import_existing: bool,
 }
 
 impl Db {
-    pub async fn prepare_genesis(&self) -> Result<(LocalNode, String, String, String)> {
-        self.call(|s| {
-            let local = load_local_node(&s.conn)?;
-            if local.is_clustered() {
-                return Err(Error::conflict(
-                    "node already belongs to a cluster; leave the current cluster first",
-                ));
-            }
-            s.transaction(|tx| {
-                let t1 = tx.tick_hlc()?;
-                let t2 = tx.tick_hlc()?;
-                let t3 = tx.tick_hlc()?;
-                Ok((local, t1, t2, t3))
-            })
-        })
-        .await
-    }
-
-    // Creation installs transport membership before the next queued job can run.
     pub async fn commit_genesis(
         &self,
-        vault: LocalAdminVaultRecord,
-        root: TaggedPubKey,
-        events: VerifiedEvents,
+        genesis: Verified,
         import_existing: bool,
-        activate: impl FnOnce(i64, TaggedPubKey) + Send + 'static,
+        activate: impl FnOnce(i64) + Send + 'static,
     ) -> Result<()> {
         self.write(
-            move |tx| {
-                let generation = apply_init_cluster(tx, &root, vault, events, import_existing)?;
-                Ok((generation, root))
-            },
-            move |s, (generation, root)| {
-                activate(generation, root);
+            move |tx| apply_init_cluster(tx, genesis, import_existing),
+            move |s, generation| {
+                activate(generation);
                 s.presence.clear_all_remote();
                 s.publish_global("cluster.updated", serde_json::json!({}));
                 Ok(())
@@ -522,13 +433,40 @@ impl Db {
         .await
     }
 
-    pub async fn join_cluster(&self, join: JoinCluster) -> Result<(bool, i64, JoinOutcome)> {
+    pub async fn current_join_outcome(
+        &self,
+        peer: PeerInfo,
+        bootstrap: Vec<PeerInfo>,
+        generation: i64,
+    ) -> Result<JoinOutcome> {
+        self.call(move |s| {
+            s.transaction(|tx| {
+                super::assert_membership_gen(tx, generation)?;
+                let local = load_local_node(tx)?;
+                let me = gov::active_peer(tx, &local.node_id)?;
+                gov::active_peer(tx, &peer.node_id)?;
+                let now = mygo_base::utc::now_ms();
+                upsert_peer(tx, &local.node_id, &peer, now, true)?;
+                for bp in bootstrap {
+                    upsert_peer(tx, &local.node_id, &bp, now, false)?;
+                }
+                Ok(JoinOutcome {
+                    cluster_id: local.cluster_id,
+                    peer,
+                    preset: me.preset,
+                    acl: me.acl,
+                    expires_at: me.expires_at,
+                    renamed: JoinRenames::default(),
+                })
+            })
+        })
+        .await
+    }
+    pub async fn join_cluster(&self, join: JoinCluster) -> Result<(i64, JoinOutcome)> {
         self.write(
             move |tx| apply_join_cluster(tx, join),
-            move |s, (changed, next_gen, outcome)| {
-                if changed {
-                    s.presence.clear_all_remote();
-                }
+            move |s, (next_gen, outcome)| {
+                s.presence.clear_all_remote();
                 if !outcome.renamed.providers.is_empty() {
                     s.publish_global("catalog.updated", serde_json::json!({}));
                 }
@@ -536,7 +474,7 @@ impl Db {
                     s.publish_global("mcp.updated", serde_json::json!({ "id": r.id }));
                 }
                 s.publish_global("cluster.updated", serde_json::json!({}));
-                Ok((changed, next_gen, outcome))
+                Ok((next_gen, outcome))
             },
         )
         .await

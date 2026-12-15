@@ -8,7 +8,7 @@ pub(crate) fn remote(
     target: &str,
     ceiling: &LocalCapCeiling,
 ) -> Result<DelegationContext> {
-    let caller_acl = gov::load_gov_node(conn, caller)?
+    let caller_acl = gov::load_member(conn, caller)?
         .filter(|n| n.is_active())
         .ok_or_else(|| Error::forbidden("caller is not an active cluster member"))?
         .acl;
@@ -25,7 +25,7 @@ pub(crate) fn remote(
 pub(crate) fn check_origins(ctx: &DelegationContext, conn: &Connection) -> Result<()> {
     ctx.validate_chain()?;
     for id in ctx.origins() {
-        if !gov::load_gov_node(conn, id)?
+        if !gov::load_member(conn, id)?
             .is_some_and(|n| n.is_active() && n.acl.data.sessions_read && n.acl.data.sessions_write)
         {
             return Err(Error::forbidden(

@@ -1,6 +1,4 @@
-mod handshake;
 mod start;
-pub use handshake::{Handshake, HandshakeLabel, HandshakeSigner};
 pub use start::{RunAnchor, RunInput, StartRun, StartedRun};
 mod signals;
 use signals::CommitSignals;
@@ -56,9 +54,10 @@ use std::{
     time::Instant,
 };
 
+use iroh_base::SecretKey;
 use mygo_events::Hub;
 use mygo_model::retry::MAX_ERROR_SUMMARY_BYTES;
-use mygo_trust::{acl::LocalCapCeiling, crypto::MlDsaKeyPair};
+use mygo_trust::acl::LocalCapCeiling;
 use mygo_types::{
     Branch, BranchStatus,
     id::{BranchId, HistoryId, MessageId},
@@ -77,7 +76,7 @@ use crate::cluster::{
 // Replaces ambient thread-locals so savepoint rollbacks never leak sync signals or cache proofs.
 pub(crate) struct DbTx<'a> {
     pub(crate) conn: &'a Connection,
-    pub(crate) node_key: &'a MlDsaKeyPair,
+    pub(crate) node_key: &'a SecretKey,
     pub node_id: &'a str,
     pub(crate) ceiling: &'a LocalCapCeiling,
     pub hlc: &'a mut HlcClock,
@@ -283,7 +282,6 @@ impl WriterStats {
 pub struct NetworkIdentity {
     pub local: crate::cluster::identity::LocalNode,
     pub transport: iroh_base::SecretKey,
-    pub signer: HandshakeSigner,
 }
 
 // The transport owns a Db handle. Keep only its weak reverse link, and
@@ -388,7 +386,7 @@ pub(crate) struct Store {
     last_marked_changes: u64,
     pub local_node_id: String,
     pub(crate) ceiling: LocalCapCeiling,
-    node_key: Arc<MlDsaKeyPair>,
+    node_key: Arc<SecretKey>,
     pub hlc: HlcClock,
     pub(crate) skill_cache: crate::vfs::SkillCache,
     pub presence: Arc<PresenceState>,
@@ -457,22 +455,19 @@ impl Db {
         if !local.cluster_id.is_empty() {
             crate::cluster::records::install(&tx)?;
         }
-        let (node_key, transport) = {
-            let (pq, iroh) = tx.query_row(
-                "SELECT node_pq_seed, iroh_secret_key FROM local_node WHERE id=1",
-                [],
-                |r| {
-                    Ok((
-                        zeroize::Zeroizing::new(r.get::<_, [u8; 32]>(0)?),
-                        zeroize::Zeroizing::new(r.get::<_, [u8; 32]>(1)?),
-                    ))
-                },
-            )?;
-            (
-                Arc::new(MlDsaKeyPair::from_seed(&pq)?),
-                iroh_base::SecretKey::from_bytes(&iroh),
-            )
-        };
+        crate::cluster::gov::verify_stored(&tx, &local)?;
+        let transport = tx.query_row(
+            "SELECT iroh_secret_key FROM local_node WHERE id=1",
+            [],
+            |r| {
+                let seed = zeroize::Zeroizing::new(r.get::<_, [u8; 32]>(0)?);
+                Ok(SecretKey::from_bytes(&seed))
+            },
+        )?;
+        if transport.public().to_string() != local.node_id {
+            return Err(Error::internal("local endpoint identity mismatch"));
+        }
+        let node_key = Arc::new(transport.clone());
         let local_node_id = local.node_id.clone();
         presence.set_local_node_id(local_node_id.clone());
         let peer_count = crate::cluster::identity::count_peers(&tx)?;
@@ -607,14 +602,7 @@ impl Db {
             db_path,
             writer,
         };
-        Ok((
-            db,
-            NetworkIdentity {
-                local,
-                transport,
-                signer: HandshakeSigner(node_key),
-            },
-        ))
+        Ok((db, NetworkIdentity { local, transport }))
     }
 
     pub async fn flush_wal_mark(&self) -> Result<()> {
@@ -1384,7 +1372,7 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

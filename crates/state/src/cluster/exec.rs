@@ -38,8 +38,8 @@ impl Db {
         caller_id: String,
     ) -> Result<(NodeAcl, NodeAcl, DelegationContext)> {
         self.call(move |s| {
-            let peer_gov = gov::load_gov_node(&s.conn, &caller_id)?
-                .filter(gov::GovNodeRecord::is_active)
+            let peer_gov = gov::load_member(&s.conn, &caller_id)?
+                .filter(gov::Member::is_active)
                 .ok_or_else(|| Error::forbidden("peer is not active in governance"))?;
             let self_acl = gov::self_effective_acl(&s.conn, &s.ceiling)?;
             let ctx = delegation::remote(&s.conn, &caller_id, &s.local_node_id, &s.ceiling)?;
@@ -56,7 +56,7 @@ impl Db {
             }
             let mut out = Vec::new();
             for pid in online {
-                if let Some(g) = gov::load_gov_node(&s.conn, &pid)?
+                if let Some(g) = gov::load_member(&s.conn, &pid)?
                     && g.is_active()
                     && g.acl.exec.run
                 {
@@ -72,7 +72,7 @@ impl Db {
         self.call(move |s| {
             let mut set = HashSet::new();
             for pid in target_ids {
-                if let Some(g) = gov::load_gov_node(&s.conn, &pid)?
+                if let Some(g) = gov::load_member(&s.conn, &pid)?
                     && g.is_active()
                     && (g.acl.data.sessions_read || g.acl.exec.control)
                 {
@@ -86,7 +86,7 @@ impl Db {
 
     pub async fn peer_can_run(&self, peer_id: String) -> Result<bool> {
         self.call(move |s| {
-            Ok(gov::load_gov_node(&s.conn, &peer_id)?
+            Ok(gov::load_member(&s.conn, &peer_id)?
                 .is_some_and(|g| g.is_active() && g.acl.exec.run))
         })
         .await

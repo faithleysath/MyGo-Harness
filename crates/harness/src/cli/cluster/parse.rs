@@ -6,10 +6,6 @@ use std::{ffi::OsString, process::ExitCode};
 
 fn parse_role(raw: &str) -> Result<AclPreset, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "admin" => Err(
-            "role 'admin' cannot be assigned via --role; run 'mygo cluster admin prepare' on that device and approve it with 'mygo cluster root grant-admin'"
-                .into(),
-        ),
         "member" => Ok(AclPreset::Member),
         "worker" => Ok(AclPreset::Worker),
         "observer" => Ok(AclPreset::Observer),
@@ -421,27 +417,8 @@ fn parse_command(
             Command::Identity
         }
         "init" => {
-            let (mut label, mut passphrase_stdin) = (None, false);
-            scan_args(
-                iter,
-                connect,
-                json_out,
-                None,
-                PosMode::None,
-                |flag, inline, it| {
-                    match flag {
-                        "--label" => label = Some(it.take_str(inline, flag)?),
-                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                        _ => return Ok(false),
-                    }
-                    Ok(true)
-                },
-                "cluster init",
-            )?;
-            Command::Init {
-                label,
-                passphrase_stdin,
-            }
+            parse_no_args(iter, connect, json_out, "cluster init")?;
+            Command::Init
         }
         "join" => {
             let (mut token, mut force, mut import_existing) = (None, false, false);
@@ -509,41 +486,9 @@ fn parse_command(
             Command::Sync { branch_id }
         }
         "ticket" => {
+            let mut target_identity = None;
             let mut acl = AclOverrides::default();
-            let (mut node_expires_secs, mut ticket_ttl_secs, mut passphrase_stdin) =
-                (None, None, false);
-            scan_args(
-                iter,
-                connect,
-                json_out,
-                Some(&mut acl),
-                PosMode::None,
-                |flag, inline, it| {
-                    match flag {
-                        "--expires" => {
-                            parse_optional_expires(it, flag, inline, &mut node_expires_secs)?
-                        }
-                        "--ttl" => {
-                            ticket_ttl_secs =
-                                Some(parse_duration_secs(&it.take_str(inline, flag)?, "--ttl")?)
-                        }
-                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                        _ => return Ok(false),
-                    }
-                    Ok(true)
-                },
-                "cluster ticket",
-            )?;
-            Command::Ticket {
-                acl,
-                node_expires_secs,
-                ticket_ttl_secs,
-                passphrase_stdin,
-            }
-        }
-        "grant" => {
-            let mut acl = AclOverrides::default();
-            let (mut target_identity, mut node_expires_secs, mut passphrase_stdin) =
+            let (mut node_expires_secs, mut ticket_ttl_secs, mut owner_key_stdin) =
                 (None, None, false);
             scan_args(
                 iter,
@@ -556,16 +501,56 @@ fn parse_command(
                         "--expires" => {
                             parse_optional_expires(it, flag, inline, &mut node_expires_secs)?
                         }
-                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+                        "--ttl" => {
+                            ticket_ttl_secs =
+                                Some(parse_duration_secs(&it.take_str(inline, flag)?, "--ttl")?)
+                        }
+                        "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
+                        _ => return Ok(false),
+                    }
+                    Ok(true)
+                },
+                "cluster ticket",
+            )?;
+            let target_identity = target_identity.ok_or("cluster ticket requires <IDENTITY>")?;
+            if owner_key_stdin && target_identity == "-" {
+                return Err(
+                    "pass the identity as an argument when reading the Owner key from stdin".into(),
+                );
+            }
+            Command::Ticket {
+                target_identity,
+                acl,
+                node_expires_secs,
+                ticket_ttl_secs,
+                owner_key_stdin,
+            }
+        }
+        "grant" => {
+            let mut acl = AclOverrides::default();
+            let (mut target_identity, mut node_expires_secs, mut owner_key_stdin) =
+                (None, None, false);
+            scan_args(
+                iter,
+                connect,
+                json_out,
+                Some(&mut acl),
+                PosMode::Arg(&mut target_identity, true),
+                |flag, inline, it| {
+                    match flag {
+                        "--expires" => {
+                            parse_optional_expires(it, flag, inline, &mut node_expires_secs)?
+                        }
+                        "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
                         _ => return Ok(false),
                     }
                     Ok(true)
                 },
                 "cluster grant",
             )?;
-            if passphrase_stdin && target_identity.as_deref().is_none_or(|t| t == "-") {
+            if owner_key_stdin && target_identity.as_deref().is_none_or(|t| t == "-") {
                 return Err(
-                    "cannot read both target identity and passphrase from stdin; pass the identity as an argument"
+                    "cannot read both target identity and Owner key from stdin; pass the identity as an argument"
                         .into(),
                 );
             }
@@ -573,11 +558,11 @@ fn parse_command(
                 target_identity,
                 acl,
                 node_expires_secs,
-                passphrase_stdin,
+                owner_key_stdin,
             }
         }
         "acl" => {
-            let (mut target, mut acl, mut expires, mut passphrase_stdin) =
+            let (mut target, mut acl, mut expires, mut owner_key_stdin) =
                 (None, AclOverrides::default(), ExpirySpec::Keep, false);
             scan_args(
                 iter,
@@ -590,7 +575,7 @@ fn parse_command(
                         "--expires" => {
                             expires = parse_expiry_spec(&it.take_str(inline, flag)?, "--expires")?
                         }
-                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+                        "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
                         _ => return Ok(false),
                     }
                     Ok(true)
@@ -612,23 +597,21 @@ fn parse_command(
                 target,
                 acl,
                 expires,
-                passphrase_stdin,
+                owner_key_stdin,
             }
         }
         "revoke" => {
-            let (mut target, mut reason, mut yes, mut passphrase_stdin) =
-                (None, String::new(), false, false);
+            let (mut target, mut yes, mut owner_key_stdin) = (None, false, false);
             scan_args(
                 iter,
                 connect,
                 json_out,
                 None,
                 PosMode::Arg(&mut target, false),
-                |flag, inline, it| {
+                |flag, inline, _| {
                     match flag {
-                        "--reason" => reason = it.take_str(inline, flag)?,
                         "-y" | "--yes" if inline.is_none() => yes = true,
-                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+                        "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
                         _ => return Ok(false),
                     }
                     Ok(true)
@@ -639,204 +622,8 @@ fn parse_command(
                 target.ok_or_else(|| "cluster revoke requires a target <NODE>".to_owned())?;
             Command::Revoke {
                 target,
-                reason,
                 yes,
-                passphrase_stdin,
-            }
-        }
-        "admin" => {
-            let sub = iter
-                .next_raw()
-                .map(|s| s.into_string().map_err(|_| "unexpected non-UTF-8 argument"))
-                .transpose()?
-                .ok_or_else(|| {
-                    "cluster admin requires a subcommand: 'list' or 'prepare'".to_owned()
-                })?;
-            match sub.as_str() {
-                "--help" | "-h" => return Err(CommandParseError::Help),
-                "list" => {
-                    parse_no_args(iter, connect, json_out, "cluster admin list")?;
-                    Command::AdminList
-                }
-                "prepare" => {
-                    let mut force = false;
-                    let (mut label, mut cluster_id, mut passphrase_stdin) = (None, None, false);
-                    scan_args(
-                        iter,
-                        connect,
-                        json_out,
-                        None,
-                        PosMode::None,
-                        |flag, inline, it| {
-                            match flag {
-                                "--label" => label = Some(it.take_str(inline, flag)?),
-                                "--force" if inline.is_none() => force = true,
-                                "--cluster-id" => cluster_id = Some(it.take_str(inline, flag)?),
-                                "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                                _ => return Ok(false),
-                            }
-                            Ok(true)
-                        },
-                        "cluster admin prepare",
-                    )?;
-                    Command::AdminPrepare {
-                        force,
-                        label,
-                        cluster_id,
-                        passphrase_stdin,
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "unknown 'cluster admin' subcommand {other:?} (expected 'list' or 'prepare')"
-                    ).into());
-                }
-            }
-        }
-        "root" => {
-            let sub = iter.next_raw().map(|s|s.into_string().map_err(|_|"unexpected non-UTF-8 argument")).transpose()?.ok_or_else(|| {
-                "cluster root requires a subcommand: 'grant-admin', 'revoke-admin', or 'override'"
-                    .to_owned()
-            })?;
-            match sub.as_str() {
-                "--help" | "-h" => return Err(CommandParseError::Help),
-                "grant-admin" => {
-                    let (mut request, mut expires_secs, mut mnemonic_stdin) = (None, None, false);
-                    scan_args(
-                        iter,
-                        connect,
-                        json_out,
-                        None,
-                        PosMode::Arg(&mut request, true),
-                        |flag, inline, it| {
-                            match flag {
-                                "--expires" => {
-                                    parse_optional_expires(it, flag, inline, &mut expires_secs)?
-                                }
-                                "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
-                                _ => return Ok(false),
-                            }
-                            Ok(true)
-                        },
-                        "cluster root grant-admin",
-                    )?;
-                    if mnemonic_stdin && request.as_deref().is_none_or(|r| r == "-") {
-                        return Err(
-                            "cannot read both admin request and mnemonic from stdin; pass the request code as an argument"
-                                .into(),
-                        );
-                    }
-                    Command::RootGrantAdmin {
-                        request,
-                        expires_secs,
-                        mnemonic_stdin,
-                    }
-                }
-                "revoke-admin" => {
-                    let (mut target, mut valid_through_seq, mut reason) =
-                        (None, None, String::new());
-                    let (mut all, mut keep_node, mut yes, mut mnemonic_stdin) =
-                        (false, false, false, false);
-                    scan_args(
-                        iter,
-                        connect,
-                        json_out,
-                        None,
-                        PosMode::Arg(&mut target, false),
-                        |flag, inline, it| {
-                            match flag {
-                                "--all" if inline.is_none() => all = true,
-                                "--valid-through" => {
-                                    let v = it.take_str(inline, flag)?;
-                                    valid_through_seq = Some(v.parse().map_err(|_| {
-                                        format!("invalid --valid-through value {v:?}")
-                                    })?);
-                                }
-                                "--keep-node" if inline.is_none() => keep_node = true,
-                                "--reason" => reason = it.take_str(inline, flag)?,
-                                "-y" | "--yes" if inline.is_none() => yes = true,
-                                "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
-                                _ => return Ok(false),
-                            }
-                            Ok(true)
-                        },
-                        "cluster root revoke-admin",
-                    )?;
-                    let target = target.ok_or_else(|| {
-                        "cluster root revoke-admin requires <ADMIN> (label or admin_key_id)"
-                            .to_owned()
-                    })?;
-                    Command::RootRevokeAdmin {
-                        target,
-                        valid_through_seq,
-                        all,
-                        keep_node,
-                        reason,
-                        yes,
-                        mnemonic_stdin,
-                    }
-                }
-                "override" => {
-                    let (mut target, mut acl, mut expires, mut reason) = (
-                        None,
-                        AclOverrides::default(),
-                        ExpirySpec::Keep,
-                        String::new(),
-                    );
-                    let (mut revoke, mut yes, mut mnemonic_stdin) = (false, false, false);
-                    scan_args(
-                        iter,
-                        connect,
-                        json_out,
-                        Some(&mut acl),
-                        PosMode::Arg(&mut target, false),
-                        |flag, inline, it| {
-                            match flag {
-                                "--revoke" if inline.is_none() => revoke = true,
-                                "--expires" => {
-                                    expires =
-                                        parse_expiry_spec(&it.take_str(inline, flag)?, "--expires")?
-                                }
-                                "--reason" => reason = it.take_str(inline, flag)?,
-                                "-y" | "--yes" if inline.is_none() => yes = true,
-                                "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
-                                _ => return Ok(false),
-                            }
-                            Ok(true)
-                        },
-                        "cluster root override",
-                    )?;
-                    let target = target.ok_or_else(|| {
-                        "cluster root override requires a target <NODE>".to_owned()
-                    })?;
-                    if revoke
-                        && (acl.role.is_some()
-                            || acl.tools.is_some()
-                            || acl.has_non_tool_overrides())
-                    {
-                        return Err("--revoke cannot be combined with --role or ACL flags".into());
-                    }
-                    if !revoke && acl.role.is_none() {
-                        return Err(
-                            "cluster root override requires either --revoke or --role <ROLE>"
-                                .into(),
-                        );
-                    }
-                    Command::RootOverride {
-                        target,
-                        revoke,
-                        acl,
-                        expires,
-                        reason,
-                        yes,
-                        mnemonic_stdin,
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "unknown 'cluster root' subcommand {other:?} (expected grant-admin, revoke-admin, or override)"
-                    ).into());
-                }
+                owner_key_stdin,
             }
         }
         other => {

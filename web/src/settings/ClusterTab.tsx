@@ -12,7 +12,6 @@ import {
   StandalonePanel,
   type IssuedTokenInfo,
 } from "./cluster/EnrollAndJoin.tsx";
-import { ClusterGovernancePanel } from "./cluster/GovernancePanel.tsx";
 import { ClusterPeerRow } from "./cluster/PeerRow.tsx";
 import { refreshClusterAfterMutation, refreshClusterBadge, useAppSelector } from "../appStore.ts";
 import {
@@ -140,8 +139,8 @@ function SelfDevicePanel({
         <div class="row gap-1" style="flex-wrap:wrap">
           <h4>{status.self.name || t("This Node")}</h4>
           {isClustered ? (
-            <span class={`pill ${presetPillCls(status.self.preset, status.self.is_active_admin)}`}>
-              {status.self.is_active_admin ? t("Admin") : t(presetLabelKey(status.self.preset))}
+            <span class={`pill ${presetPillCls(status.self.preset)}`}>
+              {t(presetLabelKey(status.self.preset))}
             </span>
           ) : (
             <span class="pill">{t("Standalone")}</span>
@@ -232,9 +231,14 @@ function SelfDevicePanel({
                 <CopyBtn text={status.self.node_id} />
               </span>
             </Kv>
-            <Kv label="iroh ID">
-              <span class="truncate">{status.self.iroh_endpoint_id}</span>
-            </Kv>
+            {status.owner_pubkey && (
+              <Kv label={`Owner · v${status.version}`}>
+                <span class="row gap-1" style="min-width:0">
+                  <span class="truncate">{status.owner_pubkey}</span>
+                  <CopyBtn text={status.owner_pubkey} />
+                </span>
+              </Kv>
+            )}
             {status.self.bound_addrs.length > 0 && (
               <Kv label={t("Bound UDP")}><span>{status.self.bound_addrs.join(", ")}</span></Kv>
             )}
@@ -320,7 +324,7 @@ export function ClusterTab({
   const { locale, t } = useI18n();
   const clusterError = useAppSelector(s => s.clusterError);
   const status = useAppSelector(s => s.clusterStatus);
-  const [createdMnemonic, setCreatedMnemonic] = useState("");
+  const [createdOwnerKey, setCreatedOwnerKey] = useState("");
   const [showAddDevice, setShowAddDevice] = useState(false);
   const [issued, setIssued] = useState<IssuedTokenInfo | null>(null);
   const [showSwitchBox, setShowSwitchBox] = useState(false);
@@ -390,41 +394,38 @@ export function ClusterTab({
   const busyLeave = busyKey === "leave";
   const isClustered = status?.mode === "cluster";
   const activePeers = (status?.peers || []).filter((p) => !p.revoked);
-  const revokedPeers = (status?.peers || []).filter((p) => p.revoked);
   const onlineCount = activePeers.filter((p) => p.online && !p.expired).length;
-  const mnemonicWords = createdMnemonic ? createdMnemonic.trim().split(/\s+/) : [];
 
   return (
     <div class="tab-stack">
       {(err || clusterError) && <div class="err-inline">{err || clusterError}</div>}
       {notice && <div class="probe-box probe-ok small">{notice}</div>}
 
-      {createdMnemonic && (
-        <section class="panel mnemonic-panel">
+      {createdOwnerKey && (
+        <section class="panel owner-key-panel">
           <div class="panel-head">
             <div class="row gap-1">
-              <h4>{t("Recovery phrase (24 words)")}</h4>
-              <HelpTip text={t("Master key for the cluster — never stored on disk. Only needed to add/disable admins or force-remove a device.")} />
+              <h4>{t("Owner key")}</h4>
+              <HelpTip text={t("Use this key on a paired device to add or remove devices and change permissions.")} />
             </div>
-            <CopyBtn text={createdMnemonic} label={t("Copy all")} />
+            <CopyBtn text={createdOwnerKey} label={t("Copy all")} />
           </div>
           <div class="small muted">
-            {t("Shown once. Save these 24 words offline — they are never stored on disk.")}
+            {t("Save the Owner key when it appears. It is shown only once.")}
           </div>
-          <div class="mnemonic-grid">
-            {mnemonicWords.map((w, idx) => (
-              <div key={`${idx}-${w}`} class="mnemonic-word">
-                <span class="mnemonic-idx">{idx + 1}.</span>
-                <span>{w}</span>
-              </div>
-            ))}
-          </div>
+          <code style="overflow-wrap:anywhere">{createdOwnerKey}</code>
           <div class="row gap-1">
-            <button type="button" class="btn-primary btn-xs" onClick={() => setCreatedMnemonic("")}>
+            <button type="button" class="btn-primary btn-xs" onClick={() => setCreatedOwnerKey("")}>
               {t("Saved, hide this")}
             </button>
           </div>
         </section>
+      )}
+
+      {status?.conflict_digest && (
+        <div class="err-inline" role="alert">
+          {t("Membership conflict. Review this list and use the Owner key to update permissions or remove a device.")} (v{status.version})
+        </div>
       )}
 
       {status?.self.revoked && (
@@ -444,11 +445,11 @@ export function ClusterTab({
         />
       )}
 
-      {status && !isClustered && (
+      {status && !isClustered && !PROXIED_NODE_ID && (
         <StandalonePanel
           busyKey={busyKey}
           runBusy={runBusy}
-          onCreatedMnemonic={setCreatedMnemonic}
+          onCreatedOwnerKey={setCreatedOwnerKey}
           onNotice={setNotice}
           onCopyMyIdentity={() => void copyMyIdentity()}
         />
@@ -466,7 +467,7 @@ export function ClusterTab({
                 <button type="button" class="btn-ghost btn-xs" disabled={busyKey !== null} onClick={() => void refreshClusterBadge()}>
                   <Icon n="refresh" s={12} />{t("Refresh")}
                 </button>
-                {!PROXIED_NODE_ID && status.self.is_active_admin && (
+                {!PROXIED_NODE_ID && !status.self.revoked && !status.conflict_digest && (
                   <button
                     type="button"
                     class={showAddDevice ? "btn-ghost btn-xs" : "btn-primary btn-xs"}
@@ -509,7 +510,7 @@ export function ClusterTab({
               </div>
             </div>
 
-            {!PROXIED_NODE_ID && status.self.is_active_admin && showAddDevice && (
+            {!PROXIED_NODE_ID && !status.self.revoked && !status.conflict_digest && showAddDevice && (
               <AddDeviceDrawer busyKey={busyKey} runBusy={runBusy} onIssued={setIssued} />
             )}
 
@@ -535,7 +536,7 @@ export function ClusterTab({
                 <ClusterPeerRow
                   key={p.node_id}
                   peer={p}
-                  isSelfAdmin={!PROXIED_NODE_ID && status.self.is_active_admin}
+                  canManage={!PROXIED_NODE_ID && !status.self.revoked}
                   hostClusterStatus={hostClusterStatus}
                   activeMode={peerAction?.nodeId === p.node_id ? peerAction.mode : null}
                   busyKey={busyKey}
@@ -547,29 +548,7 @@ export function ClusterTab({
               ))}
             </div>
 
-            {revokedPeers.length > 0 && (
-              <details class="release-settings-details">
-                <summary class="release-settings-summary xs muted">
-                  <Icon n="chevron" s={11} cls="chev" />
-                  <span>{t("Removed devices")} ({revokedPeers.length})</span>
-                </summary>
-                <div class="item-list" style="padding-top:6px">
-                  {revokedPeers.map((p) => (
-                    <div key={p.node_id} class="list-row" style="opacity:0.65">
-                      <div class="row gap-1" style="min-width:0">
-                        <span class="small">{p.name || p.node_id.slice(0, 12)}</span>
-                        <span class="pill pill-failed">{t("Revoked")}</span>
-                        <span class="mono xs muted">{p.node_id.slice(0, 14)}…</span>
-                      </div>
-                      <CopyBtn text={p.node_id} />
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
           </section>
-
-          <ClusterGovernancePanel status={status} busyKey={busyKey} runBusy={runBusy} />
         </>
       )}
     </div>

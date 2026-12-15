@@ -16,7 +16,7 @@ use super::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use mygo_base::net_addr::is_global_ip;
 use mygo_trust::{
     acl::{AclPreset, NodeAcl},
-    crypto::{ALG_ML_DSA_65, MlDsaKeyPair, TaggedPubKey, derive_node_id, generate_random_32},
+    crypto::{TaggedPubKey, generate_random_32},
     identity::{
         MAX_ADDRS_PER_PEER, PeerInfo, validate_node_description, validate_node_domain,
         validate_node_name,
@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
-pub const MAX_CLUSTER_PEERS: usize = 256;
+pub const MAX_CLUSTER_PEERS: usize = mygo_trust::gov::MAX_MEMBERS - 1;
 pub const MAX_PEX_PEERS: usize = 64;
 const MAX_LOCAL_PUBLIC_ADDRS: usize = 4;
 const MAX_ENTITY_NAME_BYTES: usize = 128;
@@ -80,31 +80,28 @@ pub struct JoinOutcome {
 
 #[derive(Clone)]
 pub struct LocalNode {
-    pub iroh_endpoint_id: String,
-    pub node_pq_pubkey: TaggedPubKey,
     pub node_id: String,
     pub cluster_id: String,
-    pub root_pubkey: Option<TaggedPubKey>,
+    pub owner_pubkey: Option<TaggedPubKey>,
     pub name: String,
     pub description: String,
     pub domain: String,
     pub last_public_addrs: Vec<SocketAddr>,
     pub eager_seed: bool,
-    pub db_epoch: String,
     pub meta_seq: i64,
+    pub version: i64,
+    pub conflict_digest: Option<[u8; 32]>,
     pub membership_gen: i64,
 }
 
 impl LocalNode {
     pub fn is_clustered(&self) -> bool {
-        !self.cluster_id.is_empty() && self.root_pubkey.is_some()
+        !self.cluster_id.is_empty() && self.owner_pubkey.is_some()
     }
 }
 
 pub(crate) fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
-    Ok(mygo_trust::identity::validate_peer_fields::<EndpointId>(
-        peer,
-    )?)
+    Ok(mygo_trust::identity::validate_peer_fields(peer)?)
 }
 
 pub(crate) fn ensure_local_node(
@@ -120,11 +117,7 @@ pub(crate) fn ensure_local_node(
         return Ok(());
     }
     let iroh_secret = generate_random_32()?;
-    let iroh_endpoint_id = SecretKey::from_bytes(&iroh_secret).public().to_string();
-    let pq_seed = generate_random_32()?;
-    let pq_kp = MlDsaKeyPair::from_seed(&pq_seed)?;
-    let pq_pk = pq_kp.public_key();
-    let node_id = derive_node_id(&pq_pk)?;
+    let node_id = SecretKey::from_bytes(&iroh_secret).public().to_string();
     let mut epoch_bytes = [0u8; 16];
     getrandom::fill(&mut epoch_bytes).map_err(|_| Error::internal("entropy unavailable"))?;
     let mut db_epoch = String::with_capacity(32);
@@ -134,22 +127,8 @@ pub(crate) fn ensure_local_node(
     }
     let name = default_node_name();
     conn.execute(
-        "INSERT INTO local_node(
-            id, iroh_secret_key, iroh_endpoint_id,
-            node_pq_alg, node_pq_seed, node_pq_pubkey, node_id,
-            cluster_id, root_pubkey_alg, root_pubkey,
-            name, description, db_epoch, meta_seq, membership_gen, gov_rev
-         ) VALUES(1,?1,?2,?3,?4,?5,?6,'',0,X'',?7,'',?8,1,1,0)",
-        params![
-            iroh_secret.as_slice(),
-            iroh_endpoint_id,
-            ALG_ML_DSA_65 as i64,
-            pq_seed.as_slice(),
-            pq_pk.bytes,
-            node_id,
-            name,
-            db_epoch,
-        ],
+        "INSERT INTO local_node(id,iroh_secret_key,node_id,name,db_epoch) VALUES(1,?1,?2,?3,?4)",
+        params![iroh_secret.as_slice(), node_id, name, db_epoch],
     )?;
     Ok(())
 }
@@ -163,29 +142,16 @@ impl crate::store::Db {
 
 pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
     conn.query_row(
-        "SELECT iroh_endpoint_id, node_pq_alg, node_pq_pubkey,
-                node_id, cluster_id, root_pubkey_alg, root_pubkey,
-                name, description, domain, last_public_addrs, db_epoch, meta_seq, membership_gen, eager_seed
-         FROM local_node WHERE id=1",
+        "SELECT n.node_id,n.cluster_id,m.alg,m.owner_pubkey,n.name,n.description,n.domain,
+         n.last_public_addrs,n.meta_seq,n.membership_gen,n.eager_seed,coalesce(m.version,0),m.conflict_digest
+         FROM local_node n LEFT JOIN cluster_membership m ON m.id=n.id WHERE n.id=1",
         [],
         |r| {
-            let node_pq_alg: i64 = r.get(1)?;
-            let node_pq_pubkey = TaggedPubKey {
-                alg: node_pq_alg as u8,
-                bytes: r.get(2)?,
+            let owner_pubkey = match r.get::<_, Option<u8>>(2)? {
+                Some(alg) => Some(TaggedPubKey { alg, bytes: r.get(3)? }),
+                None => None,
             };
-            let cluster_id: String = r.get(4)?;
-            let root_alg: i64 = r.get(5)?;
-            let root_bytes: Vec<u8> = r.get(6)?;
-            let root_pubkey = if cluster_id.is_empty() {
-                None
-            } else {
-                Some(TaggedPubKey {
-                    alg: root_alg as u8,
-                    bytes: root_bytes,
-                })
-            };
-            let raw_public: String = r.get(10)?;
+            let raw_public: String = r.get(7)?;
             let last_public_addrs = serde_json::from_str::<Vec<String>>(&raw_public)
                 .unwrap_or_default()
                 .into_iter()
@@ -199,19 +165,18 @@ pub(crate) fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                 .take(MAX_LOCAL_PUBLIC_ADDRS)
                 .collect();
             Ok(LocalNode {
-                iroh_endpoint_id: r.get(0)?,
-                node_pq_pubkey,
-                node_id: r.get(3)?,
-                cluster_id,
-                root_pubkey,
-                name: r.get(7)?,
-                description: r.get(8)?,
-                domain: r.get(9)?,
+                node_id: r.get(0)?,
+                cluster_id: r.get(1)?,
+                owner_pubkey,
+                name: r.get(4)?,
+                description: r.get(5)?,
+                domain: r.get(6)?,
                 last_public_addrs,
-                db_epoch: r.get(11)?,
-                meta_seq: r.get(12)?,
-                membership_gen: r.get(13)?,
-                eager_seed: r.get(14)?,
+                meta_seq: r.get(8)?,
+                membership_gen: r.get(9)?,
+                eager_seed: r.get(10)?,
+                version: r.get(11)?,
+                conflict_digest: r.get(12)?,
             })
         },
     )
@@ -388,7 +353,6 @@ pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
     let now = mygo_base::utc::now_ms();
     PeerInfo {
         node_id: local.node_id.clone(),
-        iroh_endpoint_id: local.iroh_endpoint_id.clone(),
         name: local.name.clone(),
         description: local.description.clone(),
         domain: local.domain.clone(),

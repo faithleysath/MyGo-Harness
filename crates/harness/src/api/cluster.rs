@@ -17,12 +17,11 @@ use crate::{Error, Result, daemon::App};
 use futures_util::{StreamExt, TryStreamExt};
 use mygo_mesh::SyncSummary;
 use mygo_state::{
-    cluster::gov::{GovNodeRecord, encode_identity_export},
+    cluster::gov::{Member, encode_identity_export},
     cluster::identity::{ClusterSnapshot, LocalNode, SelfGovernanceSummary},
     cluster::presence::PeerWorkload,
 };
 use mygo_trust::acl::{AclPreset, LocalCapCeiling, NodeAcl, effective_remote_capabilities};
-use mygo_trust::gov::RootNodeOverride;
 
 pub fn routes() -> Router<App> {
     Router::new()
@@ -36,10 +35,6 @@ pub fn routes() -> Router<App> {
         .route("/cluster/leave", post(leave))
         .route("/cluster/nodes/{node_id}/acl", patch(update_node_acl))
         .route("/cluster/nodes/{node_id}", delete(revoke_node))
-        .route("/cluster/admin/prepare", post(prepare_admin))
-        .route("/cluster/root/grant-admin", post(root_grant_admin))
-        .route("/cluster/root/revoke-admin", post(root_revoke_admin))
-        .route("/cluster/root/override-node", post(root_override_node))
         .route("/cluster/sync", post(sync_now))
 }
 
@@ -63,7 +58,7 @@ fn build_self_node_status(
     }
     json!({
         "node_id": local.node_id,
-        "iroh_endpoint_id": local.iroh_endpoint_id,
+        "iroh_endpoint_id": local.node_id,
         "name": local.name,
         "description": local.description,
         "domain": local.domain,
@@ -84,9 +79,6 @@ fn build_self_node_status(
         "acl": gov_summary.acl,
         "expires_at": gov_summary.expires_at,
         "revoked": gov_summary.revoked,
-        "has_admin_vault": gov_summary.has_admin_vault,
-        "local_admin_key_id": gov_summary.local_admin_key_id,
-        "is_active_admin": gov_summary.is_active_admin,
         "cap_ceiling": app.cluster.local.ceiling,
         "net": app.cluster.net.self_net_report(),
         "iroh_metrics": app.cluster.net.iroh_metrics(),
@@ -97,10 +89,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
     let online_set: HashSet<String> = app.cluster.net.online_peer_ids().into_iter().collect();
     let ClusterSnapshot {
         local,
-        gov_rev,
         peers,
-        gov_nodes,
-        admins,
+        members,
         self_gov_summary,
         hlc_drift_ms,
     } = app.db.cluster_snapshot().await?;
@@ -113,22 +103,15 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
     let cluster_id = local.cluster_id.clone();
     let self_id = local.node_id.clone();
     let now_ms = mygo_base::utc::now_ms();
-    let active_admin_nodes: HashSet<&str> = admins
-        .iter()
-        .filter(|a| !a.revoked && a.expires_at.is_none_or(|exp| now_ms < exp))
-        .map(|a| a.bound_node_id.as_str())
-        .collect();
-
-    let mut gov_by_id: HashMap<String, GovNodeRecord> = gov_nodes
+    let mut members_by_id: HashMap<String, Member> = members
         .into_iter()
         .map(|n| (n.node_id.clone(), n))
         .collect();
-    type PeerSortKey = (bool, bool, String, String);
+    type PeerSortKey = (bool, String, String);
     let mut peer_map: BTreeMap<String, (PeerSortKey, Value)> = BTreeMap::new();
 
-    let can_proxy_peer = |nid: &str, acl: &NodeAcl, revoked: bool, expired: bool| {
-        !revoked
-            && !expired
+    let can_proxy_peer = |nid: &str, acl: &NodeAcl, expired: bool| {
+        !expired
             && !self_gov_summary.revoked
             && effective_remote_capabilities(
                 &self_gov_summary.acl,
@@ -144,7 +127,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         if p.node_id == self_id {
             continue;
         }
-        let gov_rec = gov_by_id.remove(&p.node_id);
+        let member = members_by_id.remove(&p.node_id);
         let online = online_set.contains(&p.node_id);
         let connection = online
             .then(|| app.cluster.net.peer_connection_info(&p.node_id))
@@ -154,39 +137,27 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             .sync
             .peer_sync_stats(&p.node_id)
             .unwrap_or_default();
-        let (iroh_endpoint_id, preset, acl, expires_at, revoked) = match gov_rec {
-            Some(g) => (
-                if p.iroh_endpoint_id.is_empty() {
-                    g.iroh_endpoint_id
-                } else {
-                    p.iroh_endpoint_id
-                },
-                g.preset,
-                g.acl,
-                g.expires_at,
-                g.revoked,
-            ),
-            None => (
-                p.iroh_endpoint_id,
-                AclPreset::Custom,
-                NodeAcl::worker(),
-                None,
-                false,
-            ),
+        let Some(Member {
+            preset,
+            acl,
+            expires_at,
+            ..
+        }) = member
+        else {
+            continue;
         };
         let expired = expires_at.is_some_and(|exp| now_ms >= exp);
-        let is_admin = active_admin_nodes.contains(p.node_id.as_str());
-        let can_proxy_api = can_proxy_peer(&p.node_id, &acl, revoked, expired);
+        let can_proxy_api = can_proxy_peer(&p.node_id, &acl, expired);
         let net = app.cluster.exec.presence().peer_net(&p.node_id);
         let workload = app.cluster.exec.presence().peer_workload(&p.node_id);
-        let sort_key = (revoked, !online, p.name.clone(), p.node_id.clone());
+        let sort_key = (!online, p.name.clone(), p.node_id.clone());
         peer_map.insert(
             p.node_id.clone(),
             (
                 sort_key,
                 json!({
                     "node_id": p.node_id,
-                    "iroh_endpoint_id": iroh_endpoint_id,
+                    "iroh_endpoint_id": p.node_id,
                     "name": p.name,
                     "description": p.description,
                     "domain": p.domain,
@@ -199,9 +170,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                     "preset": preset,
                     "acl": acl,
                     "expires_at": expires_at,
-                    "revoked": revoked,
+                    "revoked": false,
                     "expired": expired,
-                    "is_admin": is_admin,
                     "can_proxy_api": can_proxy_api,
                     "net": net,
                     "connection": connection,
@@ -212,27 +182,26 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         );
     }
 
-    // Include governance-known nodes not yet in cluster_peers (e.g. pending offline grants or revoked history).
-    for (nid, g) in gov_by_id {
+    // Show paired devices that have not connected yet.
+    for (nid, g) in members_by_id {
         if nid == self_id {
             continue;
         }
         let expired = g.expires_at.is_some_and(|exp| now_ms >= exp);
-        let is_admin = active_admin_nodes.contains(nid.as_str());
-        let can_proxy_api = can_proxy_peer(&nid, &g.acl, g.revoked, expired);
+        let can_proxy_api = can_proxy_peer(&nid, &g.acl, expired);
         let name = if nid.len() > 12 {
             format!("{}…", &nid[..12])
         } else {
             nid.clone()
         };
-        let sort_key = (g.revoked, true, name.clone(), nid.clone());
+        let sort_key = (true, name.clone(), nid.clone());
         peer_map.insert(
             nid.clone(),
             (
                 sort_key,
                 json!({
                     "node_id": nid,
-                    "iroh_endpoint_id": g.iroh_endpoint_id,
+                    "iroh_endpoint_id": nid,
                     "name": name,
                     "description": "",
                     "domain": "",
@@ -245,9 +214,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                     "preset": g.preset,
                     "acl": g.acl,
                     "expires_at": g.expires_at,
-                    "revoked": g.revoked,
+                    "revoked": false,
                     "expired": expired,
-                    "is_admin": is_admin,
                     "can_proxy_api": can_proxy_api,
                     "net": null,
                     "connection": null,
@@ -265,11 +233,12 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
     Ok(json!({
         "mode": mode,
         "cluster_id": cluster_id,
-        "gov_rev": gov_rev,
-        "active_ticket_count": app.cluster.net.active_ticket_count(),
+        "version": local.version,
+        "owner_pubkey": local.owner_pubkey.map(|k|k.key()).transpose()?.map(|key|key.to_string()),
+        "conflict_digest":local.conflict_digest.map(|d|d.iter().map(|b|format!("{b:02x}")).collect::<String>()),
+        "active_ticket_count": app.cluster.net.active_ticket_count(local.version),
         "self": build_self_node_status(app, local, hlc_drift_ms, self_gov_summary),
         "peers": peer_list,
-        "admins": admins,
     }))
 }
 
@@ -308,7 +277,7 @@ async fn get_identity(State(app): State<App>) -> ApiResult<Json<Value>> {
     let identity = encode_identity_export(&local)?;
     Ok(Json(json!({
         "node_id": local.node_id,
-        "iroh_endpoint_id": local.iroh_endpoint_id,
+        "iroh_endpoint_id": local.node_id,
         "name": local.name,
         "identity": identity,
     })))
@@ -317,10 +286,8 @@ async fn get_identity(State(app): State<App>) -> ApiResult<Json<Value>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InitClusterBody {
-    admin_passphrase: String,
     #[serde(default = "init_import_default")]
     import_existing: bool,
-    label: Option<String>,
 }
 
 fn init_import_default() -> bool {
@@ -332,18 +299,15 @@ async fn init_cluster(
     State(app): State<App>,
     Json(body): Json<InitClusterBody>,
 ) -> ApiResult<Response> {
-    let passphrase = Zeroizing::new(body.admin_passphrase);
-    let outcome = app
-        .cluster
-        .init_cluster(passphrase, body.label, body.import_existing)
-        .await?;
+    let outcome = app.cluster.init_cluster(body.import_existing).await?;
     Ok(no_store_json(StatusCode::CREATED, outcome))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateTicketBody {
-    admin_passphrase: String,
+    owner_key: String,
+    target_identity: String,
     #[serde(default = "default_ticket_preset")]
     preset: AclPreset,
     acl: Option<NodeAcl>,
@@ -360,11 +324,12 @@ async fn create_ticket(
     State(app): State<App>,
     Json(body): Json<CreateTicketBody>,
 ) -> ApiResult<Response> {
-    let passphrase = Zeroizing::new(body.admin_passphrase);
+    let owner_key = Zeroizing::new(body.owner_key);
     let outcome = app
         .cluster
         .create_enrollment_ticket(
-            passphrase,
+            owner_key,
+            body.target_identity,
             body.preset,
             body.acl,
             body.node_expires_in_secs,
@@ -377,7 +342,7 @@ async fn create_ticket(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateGrantBody {
-    admin_passphrase: String,
+    owner_key: String,
     target_identity: String,
     #[serde(default = "default_ticket_preset")]
     preset: AclPreset,
@@ -390,11 +355,11 @@ async fn create_grant(
     State(app): State<App>,
     Json(body): Json<CreateGrantBody>,
 ) -> ApiResult<Response> {
-    let passphrase = Zeroizing::new(body.admin_passphrase);
+    let owner_key = Zeroizing::new(body.owner_key);
     let outcome = app
         .cluster
         .create_offline_grant(
-            passphrase,
+            owner_key,
             body.target_identity,
             body.preset,
             body.acl,
@@ -431,7 +396,7 @@ async fn join(
         "expires_at": outcome.expires_at,
         "peer": {
             "node_id": outcome.peer.node_id,
-            "iroh_endpoint_id": outcome.peer.iroh_endpoint_id,
+            "iroh_endpoint_id": outcome.peer.node_id,
             "name": outcome.peer.name,
             "description": outcome.peer.description,
             "os": outcome.peer.os,
@@ -452,7 +417,7 @@ async fn leave(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateNodeAclBody {
-    admin_passphrase: String,
+    owner_key: String,
     preset: AclPreset,
     acl: Option<NodeAcl>,
     expires_at: Option<i64>,
@@ -465,7 +430,11 @@ fn resolve_expires_at(
 ) -> Result<Option<i64>> {
     match expires_in_secs {
         Some(secs) if secs <= 0 => Err(Error::bad("expires_in_secs must be positive")),
-        Some(secs) => Ok(Some(mygo_base::utc::now_ms() + secs * 1000)),
+        Some(secs) => secs
+            .checked_mul(1000)
+            .and_then(|v| mygo_base::utc::now_ms().checked_add(v))
+            .map(Some)
+            .ok_or_else(|| Error::bad("invalid expiry")),
         None => Ok(expires_at),
     }
 }
@@ -476,10 +445,10 @@ async fn update_node_acl(
     Path(node_id): Path<String>,
     Json(body): Json<UpdateNodeAclBody>,
 ) -> ApiResult<Json<Value>> {
-    let passphrase = Zeroizing::new(body.admin_passphrase);
+    let owner_key = Zeroizing::new(body.owner_key);
     let expires_at = resolve_expires_at(body.expires_in_secs, body.expires_at)?;
     app.cluster
-        .update_node_acl(passphrase, node_id, body.preset, body.acl, expires_at)
+        .update_node_acl(owner_key, node_id, body.preset, body.acl, expires_at)
         .await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -487,9 +456,7 @@ async fn update_node_acl(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevokeNodeBody {
-    admin_passphrase: String,
-    #[serde(default)]
-    reason: String,
+    owner_key: String,
 }
 
 async fn revoke_node(
@@ -498,135 +465,9 @@ async fn revoke_node(
     Path(node_id): Path<String>,
     Json(body): Json<RevokeNodeBody>,
 ) -> ApiResult<StatusCode> {
-    let passphrase = Zeroizing::new(body.admin_passphrase);
-    app.cluster
-        .revoke_node(passphrase, node_id, body.reason)
-        .await?;
+    let owner_key = Zeroizing::new(body.owner_key);
+    app.cluster.revoke_node(owner_key, node_id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrepareAdminBody {
-    #[serde(default)]
-    force: bool,
-    admin_passphrase: String,
-    cluster_id: Option<String>,
-    label: Option<String>,
-}
-
-async fn prepare_admin(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    Json(body): Json<PrepareAdminBody>,
-) -> ApiResult<Response> {
-    let passphrase = Zeroizing::new(body.admin_passphrase);
-    let outcome = app
-        .cluster
-        .prepare_admin_vault(passphrase, body.cluster_id, body.label, body.force)
-        .await?;
-    Ok(no_store_json(StatusCode::CREATED, outcome))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RootGrantAdminBody {
-    mnemonic: String,
-    admin_request: String,
-    expires_in_secs: Option<i64>,
-}
-
-async fn root_grant_admin(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    Json(body): Json<RootGrantAdminBody>,
-) -> ApiResult<Json<Value>> {
-    let mnemonic = Zeroizing::new(body.mnemonic);
-    let outcome = app
-        .cluster
-        .root_grant_admin(mnemonic, body.admin_request, body.expires_in_secs)
-        .await?;
-    Ok(Json(json!(outcome)))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RootRevokeAdminBody {
-    mnemonic: String,
-    admin_key_id: String,
-    valid_through_seq: Option<u64>,
-    #[serde(default)]
-    reason: String,
-    #[serde(default)]
-    also_revoke_node: bool,
-}
-
-async fn root_revoke_admin(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    Json(body): Json<RootRevokeAdminBody>,
-) -> ApiResult<Json<Value>> {
-    let mnemonic = Zeroizing::new(body.mnemonic);
-    app.cluster
-        .root_revoke_admin(
-            mnemonic,
-            body.admin_key_id,
-            body.valid_through_seq,
-            body.reason,
-            body.also_revoke_node,
-        )
-        .await?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RootOverrideAction {
-    SetAcl,
-    Revoke,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RootOverrideNodeBody {
-    mnemonic: String,
-    node_id: String,
-    action: RootOverrideAction,
-    preset: Option<AclPreset>,
-    acl: Option<NodeAcl>,
-    expires_at: Option<i64>,
-    expires_in_secs: Option<i64>,
-    #[serde(default)]
-    reason: String,
-}
-
-async fn root_override_node(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    Json(body): Json<RootOverrideNodeBody>,
-) -> ApiResult<Json<Value>> {
-    let mnemonic = Zeroizing::new(body.mnemonic);
-    let state = match body.action {
-        RootOverrideAction::SetAcl => {
-            let preset = body
-                .preset
-                .ok_or_else(|| Error::bad("preset is required when action is set_acl"))?;
-            let acl = body.acl.unwrap_or_else(|| preset.default_acl());
-            let expires_at = resolve_expires_at(body.expires_in_secs, body.expires_at)?;
-            RootNodeOverride::SetAcl {
-                preset,
-                acl,
-                expires_at,
-            }
-        }
-        RootOverrideAction::Revoke => RootNodeOverride::Revoke {
-            reason: body.reason,
-        },
-    };
-    app.cluster
-        .root_override_node(mnemonic, body.node_id, state)
-        .await?;
-    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize, Default)]

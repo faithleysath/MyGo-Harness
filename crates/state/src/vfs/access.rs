@@ -63,7 +63,7 @@ impl Db {
                 Err(("ENODENOTFOUND", msg)) => return Err(Error::not_found(msg)),
                 Err((_, msg)) => return Err(Error::internal(msg)),
             };
-            let Some(target_gov) = gov::load_gov_node(&s.conn, &peer.node_id)? else {
+            let Some(target_gov) = gov::load_member(&s.conn, &peer.node_id)? else {
                 return Err(Error::forbidden(
                     "target node is not admitted in governance",
                 ));

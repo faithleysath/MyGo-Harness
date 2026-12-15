@@ -2311,63 +2311,7 @@
             "$ref": "#/components/responses/Error403"
           }
         },
-        "description": "返回当前节点处于 standalone 单机态还是 cluster 集群态、本机后量子身份与有效 ACL、已知对等节点（含在线状态、权限档位与吊销标记）及全部 Admin 副章列表。 握手会拒绝线版本不同的节点。每个对端的 sync 返回最近一次记录对账的时间、耗时和错误。本机状态包含自动预取设置、可见域中待下载的对象数和字节数。"
-      }
-    },
-    "/cluster/admin/prepare": {
-      "post": {
-        "tags": [
-          "集群"
-        ],
-        "summary": "在本机准备新的 Admin 副章请求",
-        "description": "仅限直接连接本机的管理员。在目标机器本地生成一对独立的 ML-DSA-65 Admin 副章并以口令加密保存至 local_admin_vault，返回公开的 mygo-admin-req-v1:... 申请串供 Root 助记词审批。响应附带 Cache-Control: no-store。",
-        "operationId": "prepare_cluster_admin",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ClusterAdminPrepareRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "公开 Admin 申请串",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterAdminPrepareResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          }
-        }
+        "description": "返回本机 Ed25519 身份、有效 ACL、已配对设备与同步状态。version 为 Owner 签名名单版本，conflict_digest 非空时暂停同步，等待 Owner 核对名单后签发更高版本。"
       }
     },
     "/cluster/grants": {
@@ -2376,7 +2320,7 @@
           "集群"
         ],
         "summary": "签发离线入群工牌",
-        "description": "仅限直接连接本机的管理员。凭目标节点导出的 mygo-identity-v1:... 公开身份串，经本机 Admin 口令直接签发 AdmitNode 事件并导出 mygo-grant-v1:... 离线工牌。响应附带 Cache-Control: no-store。",
+        "description": "仅限直连本机。使用 Owner 密钥和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v2 离线授权码。",
         "operationId": "create_cluster_grant",
         "requestBody": {
           "required": true,
@@ -2408,6 +2352,9 @@
           "403": {
             "$ref": "#/components/responses/Error403"
           },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
           "413": {
             "$ref": "#/components/responses/Error413"
           },
@@ -2429,7 +2376,7 @@
           "集群"
         ],
         "summary": "导出本节点公开身份凭证",
-        "description": "返回本节点的 PQ node_id、iroh 传输层 ID 与编码后的 mygo-identity-v1:... 公开身份串（不含任何私钥），供管理员离线签发工牌。",
+        "description": "返回 Ed25519 EndpointId 与 mygo-identity-v2 公开身份串，供离线授权使用。",
         "operationId": "cluster_identity",
         "responses": {
           "200": {
@@ -2462,8 +2409,8 @@
         "tags": [
           "集群"
         ],
-        "summary": "创建私有后量子集群",
-        "description": "在单机态下生成 24 词 BIP-39 Root 恢复助记词（SLH-DSA-SHA2-128s，不落盘，仅本次返回一次）、本机 ML-DSA-65 Admin 副章（以 Argon2id + ChaCha20-Poly1305 加密存储）及创世治理事件。响应附带 Cache-Control: no-store。",
+        "summary": "创建私有集群",
+        "description": "生成 Ed25519 Owner 密钥并签发首份设备名单。私钥仅返回一次，不落盘。响应附带 Cache-Control: no-store。",
         "operationId": "init_cluster",
         "requestBody": {
           "required": true,
@@ -2477,7 +2424,7 @@
         },
         "responses": {
           "201": {
-            "description": "集群已创建，返回 cluster_id、admin_key_id 与仅显示一次的 24 词 Root 助记词",
+            "description": "集群已创建，返回 cluster_id 和 owner_key。",
             "content": {
               "application/json": {
                 "schema": {
@@ -2519,7 +2466,7 @@
           "集群"
         ],
         "summary": "凭入群券或离线工牌加入集群",
-        "description": "支持粘贴一次性在线入群券（mygo-ticket-v1:...）或离线工牌（mygo-grant-v1:...）。加入前验证集群 Root 公钥、签发链与本机准入证明；对不具备目录/密钥读权限的 Worker 节点不会暴露集群厂商或 MCP 名单。",
+        "description": "支持粘贴一次性在线入群券（mygo-ticket-v2:...）或离线工牌（mygo-grant-v2:...）。加入前验证Owner 签名、名单版本与本机准入权限；对不具备目录/密钥读权限的 Worker 节点不会暴露集群厂商或 MCP 名单。",
         "operationId": "join_cluster",
         "requestBody": {
           "required": true,
@@ -2592,7 +2539,7 @@
           "集群"
         ],
         "summary": "退出当前集群并恢复单机态",
-        "description": "清空本机集群治理日志、对等节点列表与本地 Admin 副章锁盒，断开全部集群连接并切回 standalone 单机态（保留本机已有会话与模型数据）。",
+        "description": "清空本机集群名单与对等节点列表，断开全部集群连接并切回 standalone 单机态（保留本机已有会话与模型数据）。",
         "operationId": "leave_cluster",
         "responses": {
           "200": {
@@ -2625,15 +2572,15 @@
         "tags": [
           "集群"
         ],
-        "summary": "硬吊销普通节点",
-        "description": "仅限直接连接本机的管理员。由本机有效 Admin 签名写入 RevokeNode 治理事件、立刻断开连接并广播全网驱逐该节点；吊销 Admin 节点必须通过 Root 助记词接口完成。",
+        "summary": "移出设备",
+        "description": "仅限直连本机。用 Owner 密钥签发移除目标设备的新名单，立即断开目标设备，向其他成员同步。",
         "operationId": "revoke_cluster_node",
         "parameters": [
           {
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标节点 PQ node_id（nod_...）",
+            "description": "目标节点 node_id（64 位小写十六进制 Ed25519 EndpointId）",
             "schema": {
               "type": "string"
             }
@@ -2662,6 +2609,9 @@
           "403": {
             "$ref": "#/components/responses/Error403"
           },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
           "413": {
             "$ref": "#/components/responses/Error413"
           },
@@ -2686,14 +2636,14 @@
           "集群"
         ],
         "summary": "动态更新节点角色与 ACL",
-        "description": "仅限直接连接本机的管理员。由本机有效 Admin 签名写入 UpdateNodeAcl 治理事件并全网扩散，节点无需重连即可热生效；Admin 无权修改其他有效 Admin 节点。",
+        "description": "仅限直连本机。使用 Owner 密钥签发更高版本的设备名单，更新权限和有效期。名单冲突时以本机核对后的名单为准。",
         "operationId": "update_cluster_node_acl",
         "parameters": [
           {
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标节点 PQ node_id（nod_...）",
+            "description": "目标节点 node_id（64 位小写十六进制 Ed25519 EndpointId）",
             "schema": {
               "type": "string"
             }
@@ -2746,171 +2696,6 @@
           },
           "409": {
             "$ref": "#/components/responses/Error409"
-          }
-        }
-      }
-    },
-    "/cluster/root/grant-admin": {
-      "post": {
-        "tags": [
-          "集群"
-        ],
-        "summary": "使用 Root 助记词授予 Admin 副章",
-        "description": "临时派生 SLH-DSA Root 私钥批准 mygo-admin-req-v1:... 申请并写入 GrantAdmin（若该节点尚未入群则一并签发 AdmitNode），签完立即擦除内存中的 Root 私钥。",
-        "operationId": "root_grant_cluster_admin",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ClusterRootGrantAdminRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "已授予 Admin 副章",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterRootGrantAdminResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      }
-    },
-    "/cluster/root/override-node": {
-      "post": {
-        "tags": [
-          "集群"
-        ],
-        "summary": "使用 Root 助记词强制覆盖或吊销任意节点",
-        "description": "写入高优先级 RootOverrideNode 治理事件抬高目标节点的 root_epoch，无条件压制任意 Admin 事件（包括伪造未来 HLC 时间戳）。",
-        "operationId": "root_override_cluster_node",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ClusterRootOverrideNodeRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "节点状态已由 Root 强制覆盖",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OkResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          }
-        }
-      }
-    },
-    "/cluster/root/revoke-admin": {
-      "post": {
-        "tags": [
-          "集群"
-        ],
-        "summary": "使用 Root 助记词吊销失陷/丢失的 Admin 副章",
-        "description": "临时派生 SLH-DSA Root 私钥写入 RevokeAdmin（可通过 valid_through_seq 精确截断历史或填 0 整把作废），并可选联动吊销其绑定节点。",
-        "operationId": "root_revoke_cluster_admin",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ClusterRootRevokeAdminRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Admin 副章已吊销",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OkResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
           }
         }
       }
@@ -3074,7 +2859,7 @@
             }
           }
         },
-        "description": "与在线对端同步治理记录，并按键对账授权域内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
+        "description": "与在线对端同步签名设备名单，并按键对账授权域内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
       }
     },
     "/cluster/tickets": {
@@ -3083,7 +2868,7 @@
           "集群"
         ],
         "summary": "签发一次性入群券（在线登记）",
-        "description": "仅限直接连接本机的管理员。输入本机 Admin 口令临时解锁副章，签发一张绑定精确角色/ACL、单次使用且短时有效的 mygo-ticket-v1:... 入群券（缺省为最小权限 worker）。响应附带 Cache-Control: no-store。",
+        "description": "仅限直连本机。使用 Owner 密钥为指定的 Ed25519 设备预签下一版名单，默认权限为 worker。仅目标设备可兑换一次性 mygo-ticket-v2 入群券，兑换成功后名单生效。名单变化、冲突、超时或重启后失效。",
         "operationId": "create_cluster_ticket",
         "requestBody": {
           "required": true,
@@ -4079,7 +3864,7 @@
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标集群节点 ID（nod_...）。",
+            "description": "目标集群节点 ID（64 位小写十六进制 Ed25519 EndpointId）。",
             "schema": {
               "type": "string"
             }
@@ -4160,7 +3945,7 @@
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标集群节点 ID（nod_...）。",
+            "description": "目标集群节点 ID（64 位小写十六进制 Ed25519 EndpointId）。",
             "schema": {
               "type": "string"
             }
@@ -4306,7 +4091,7 @@
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标集群节点 ID（nod_...）。",
+            "description": "目标集群节点 ID（64 位小写十六进制 Ed25519 EndpointId）。",
             "schema": {
               "type": "string"
             }
@@ -4373,7 +4158,7 @@
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标集群节点 ID（nod_...）。",
+            "description": "目标集群节点 ID（64 位小写十六进制 Ed25519 EndpointId）。",
             "schema": {
               "type": "string"
             }
@@ -4440,7 +4225,7 @@
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标集群节点 ID（nod_...）。",
+            "description": "目标集群节点 ID（64 位小写十六进制 Ed25519 EndpointId）。",
             "schema": {
               "type": "string"
             }
@@ -4513,7 +4298,7 @@
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标集群节点 ID（nod_...）。",
+            "description": "目标集群节点 ID（64 位小写十六进制 Ed25519 EndpointId）。",
             "schema": {
               "type": "string"
             }
@@ -4594,7 +4379,7 @@
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标集群节点 ID（nod_...）。",
+            "description": "目标集群节点 ID（64 位小写十六进制 Ed25519 EndpointId）。",
             "schema": {
               "type": "string"
             }
@@ -4675,7 +4460,7 @@
             "name": "node_id",
             "in": "path",
             "required": true,
-            "description": "目标集群节点 ID（nod_...）。",
+            "description": "目标集群节点 ID（64 位小写十六进制 Ed25519 EndpointId）。",
             "schema": {
               "type": "string"
             }
@@ -12207,7 +11992,6 @@
       "AclPreset": {
         "type": "string",
         "enum": [
-          "admin",
           "member",
           "worker",
           "observer",
@@ -13021,63 +12805,16 @@
           }
         }
       },
-      "ClusterAdminPrepareRequest": {
-        "type": "object",
-        "required": [
-          "admin_passphrase"
-        ],
-        "properties": {
-          "admin_passphrase": {
-            "type": "string",
-            "minLength": 8
-          },
-          "cluster_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "label": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "force": {
-            "type": "boolean",
-            "default": false,
-            "description": "显式替换该集群在本机的已有锁盒。省略或为 false 时，已有锁盒返回 409。"
-          }
-        }
-      },
-      "ClusterAdminPrepareResponse": {
-        "type": "object",
-        "required": [
-          "cluster_id",
-          "admin_key_id",
-          "admin_request"
-        ],
-        "properties": {
-          "cluster_id": {
-            "type": "string"
-          },
-          "admin_key_id": {
-            "type": "string"
-          },
-          "admin_request": {
-            "type": "string"
-          }
-        }
-      },
       "ClusterGrantRequest": {
         "type": "object",
         "required": [
-          "admin_passphrase",
+          "owner_key",
           "target_identity"
         ],
         "properties": {
-          "admin_passphrase": {
-            "type": "string"
+          "owner_key": {
+            "type": "string",
+            "writeOnly": true
           },
           "target_identity": {
             "type": "string"
@@ -13153,24 +12890,11 @@
       },
       "ClusterInitRequest": {
         "type": "object",
-        "required": [
-          "admin_passphrase"
-        ],
         "properties": {
           "import_existing": {
             "type": "boolean",
             "default": true,
             "description": "建群时发布授权域内的既有记录。设为 false 可将既有对象及其后续修订保留在本机。"
-          },
-          "admin_passphrase": {
-            "type": "string",
-            "minLength": 8
-          },
-          "label": {
-            "type": [
-              "string",
-              "null"
-            ]
           }
         }
       },
@@ -13178,19 +12902,15 @@
         "type": "object",
         "required": [
           "cluster_id",
-          "admin_key_id",
-          "mnemonic"
+          "owner_key"
         ],
         "properties": {
           "cluster_id": {
             "type": "string"
           },
-          "admin_key_id": {
-            "type": "string"
-          },
-          "mnemonic": {
+          "owner_key": {
             "type": "string",
-            "description": "24 词 BIP-39 Root 恢复助记词，仅本次返回"
+            "description": "Owner 私钥，仅本次返回"
           }
         }
       },
@@ -13202,7 +12922,7 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "一次性入群券（mygo-ticket-v1:...）或离线工牌（mygo-grant-v1:...）"
+            "description": "一次性入群券（mygo-ticket-v2:...）或离线工牌（mygo-grant-v2:...）"
           },
           "import_existing": {
             "type": "boolean",
@@ -13354,12 +13074,13 @@
       "ClusterNodeAclPatch": {
         "type": "object",
         "required": [
-          "admin_passphrase",
+          "owner_key",
           "preset"
         ],
         "properties": {
-          "admin_passphrase": {
-            "type": "string"
+          "owner_key": {
+            "type": "string",
+            "writeOnly": true
           },
           "preset": {
             "$ref": "#/components/schemas/AclPreset"
@@ -13386,15 +13107,12 @@
       "ClusterNodeRevoke": {
         "type": "object",
         "required": [
-          "admin_passphrase"
+          "owner_key"
         ],
         "properties": {
-          "admin_passphrase": {
-            "type": "string"
-          },
-          "reason": {
+          "owner_key": {
             "type": "string",
-            "default": ""
+            "writeOnly": true
           }
         }
       },
@@ -13416,7 +13134,6 @@
           "acl",
           "revoked",
           "expired",
-          "is_admin",
           "workload",
           "sync",
           "can_proxy_api",
@@ -13509,130 +13226,9 @@
           "expired": {
             "type": "boolean"
           },
-          "is_admin": {
-            "type": "boolean"
-          },
           "can_proxy_api": {
             "type": "boolean",
             "description": "当前节点按治理 ACL 是否有权经由单跳代理调用该对端节点的 mygo_api（供远程 WebUI 视角切换）。"
-          }
-        }
-      },
-      "ClusterRootGrantAdminRequest": {
-        "type": "object",
-        "required": [
-          "mnemonic",
-          "admin_request"
-        ],
-        "properties": {
-          "mnemonic": {
-            "type": "string"
-          },
-          "admin_request": {
-            "type": "string"
-          },
-          "expires_in_secs": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          }
-        }
-      },
-      "ClusterRootGrantAdminResponse": {
-        "type": "object",
-        "required": [
-          "admin_key_id",
-          "bound_node_id",
-          "node_admitted"
-        ],
-        "properties": {
-          "admin_key_id": {
-            "type": "string"
-          },
-          "bound_node_id": {
-            "type": "string"
-          },
-          "node_admitted": {
-            "type": "boolean"
-          }
-        }
-      },
-      "ClusterRootOverrideNodeRequest": {
-        "type": "object",
-        "required": [
-          "mnemonic",
-          "node_id",
-          "action"
-        ],
-        "properties": {
-          "mnemonic": {
-            "type": "string"
-          },
-          "node_id": {
-            "type": "string"
-          },
-          "action": {
-            "type": "string",
-            "enum": [
-              "set_acl",
-              "revoke"
-            ]
-          },
-          "preset": {
-            "$ref": "#/components/schemas/AclPreset"
-          },
-          "acl": {
-            "$ref": "#/components/schemas/NodeAcl"
-          },
-          "expires_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "expires_in_secs": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "reason": {
-            "type": "string",
-            "default": ""
-          }
-        }
-      },
-      "ClusterRootRevokeAdminRequest": {
-        "type": "object",
-        "required": [
-          "mnemonic",
-          "admin_key_id"
-        ],
-        "properties": {
-          "mnemonic": {
-            "type": "string"
-          },
-          "admin_key_id": {
-            "type": "string"
-          },
-          "valid_through_seq": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "reason": {
-            "type": "string",
-            "default": ""
-          },
-          "also_revoke_node": {
-            "type": "boolean",
-            "default": false
           }
         }
       },
@@ -13662,11 +13258,12 @@
         "required": [
           "mode",
           "cluster_id",
-          "gov_rev",
+          "version",
           "active_ticket_count",
           "self",
           "peers",
-          "admins"
+          "owner_pubkey",
+          "conflict_digest"
         ],
         "properties": {
           "mode": {
@@ -13679,7 +13276,7 @@
           "cluster_id": {
             "type": "string"
           },
-          "gov_rev": {
+          "version": {
             "type": "integer",
             "format": "int64"
           },
@@ -13696,11 +13293,17 @@
               "$ref": "#/components/schemas/ClusterPeerView"
             }
           },
-          "admins": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GovAdminRecord"
-            }
+          "owner_pubkey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conflict_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -13747,11 +13350,17 @@
       "ClusterTicketRequest": {
         "type": "object",
         "required": [
-          "admin_passphrase"
+          "owner_key",
+          "target_identity"
         ],
         "properties": {
-          "admin_passphrase": {
-            "type": "string"
+          "owner_key": {
+            "type": "string",
+            "writeOnly": true
+          },
+          "target_identity": {
+            "type": "string",
+            "description": "目标设备从 /cluster/identity 导出的 mygo-identity-v2 公开身份串。"
           },
           "preset": {
             "$ref": "#/components/schemas/AclPreset"
@@ -13778,6 +13387,7 @@
       "ClusterTicketResponse": {
         "type": "object",
         "required": [
+          "target_node_id",
           "ticket_id",
           "ticket",
           "preset",
@@ -13786,6 +13396,9 @@
           "node_expires_at"
         ],
         "properties": {
+          "target_node_id": {
+            "type": "string"
+          },
           "ticket_id": {
             "type": "string"
           },
@@ -14195,55 +13808,6 @@
           "content"
         ],
         "additionalProperties": false
-      },
-      "GovAdminRecord": {
-        "type": "object",
-        "required": [
-          "admin_key_id",
-          "bound_node_id",
-          "alg",
-          "label",
-          "revoked",
-          "granted_root_seq",
-          "expires_at",
-          "valid_through_seq"
-        ],
-        "properties": {
-          "admin_key_id": {
-            "type": "string"
-          },
-          "bound_node_id": {
-            "type": "string"
-          },
-          "alg": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "label": {
-            "type": "string"
-          },
-          "expires_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "revoked": {
-            "type": "boolean"
-          },
-          "valid_through_seq": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "granted_root_seq": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
       },
       "HistoryId": {
         "oneOf": [{ "$ref": "#/components/schemas/MessageId" }, { "$ref": "#/components/schemas/InboxId" }]
@@ -17180,12 +16744,9 @@
           "preset",
           "acl",
           "revoked",
-          "has_admin_vault",
-          "is_active_admin",
           "cap_ceiling",
           "expires_at",
           "iroh_metrics",
-          "local_admin_key_id",
           "net",
           "p2p_port"
         ],
@@ -17312,18 +16873,6 @@
             "format": "int64"
           },
           "revoked": {
-            "type": "boolean"
-          },
-          "has_admin_vault": {
-            "type": "boolean"
-          },
-          "local_admin_key_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "is_active_admin": {
             "type": "boolean"
           },
           "cap_ceiling": {
@@ -24291,7 +23840,7 @@
         "description": "The operation conflicts with the current MCP configuration or OAuth state."
       },
       "Error403": {
-        "description": "权限不足或管理员口令/Root 助记词校验失败。",
+        "description": "权限不足或 Owner 密钥校验失败。",
         "content": {
           "application/json": {
             "schema": {

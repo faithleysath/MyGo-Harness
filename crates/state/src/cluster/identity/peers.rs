@@ -213,7 +213,6 @@ fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
     let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
     Ok(PeerInfo {
         node_id: r.get(0)?,
-        iroh_endpoint_id: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
         name: r.get(1)?,
         description: r.get(2)?,
         domain: r.get(3)?,
@@ -230,9 +229,8 @@ pub(crate) fn get_peer(conn: &Connection, node_id: &str) -> Result<Option<PeerIn
     Ok(conn
         .prepare_cached(
             "SELECT p.node_id, p.name, p.description, p.domain, p.os, p.arch, p.meta_seq,
-                    p.addrs_json, p.addrs_ts, p.last_seen_at, g.iroh_endpoint_id
+                    p.addrs_json, p.addrs_ts, p.last_seen_at
              FROM cluster_peers p
-             LEFT JOIN gov_nodes g ON g.node_id = p.node_id
              WHERE p.node_id=?1",
         )?
         .query_row([node_id], peer_from_row)
@@ -249,9 +247,8 @@ pub(crate) fn count_peers(conn: &Connection) -> Result<usize> {
 pub(crate) fn list_peers(conn: &Connection) -> Result<Vec<PeerInfo>> {
     let mut stmt = conn.prepare_cached(
         "SELECT p.node_id, p.name, p.description, p.domain, p.os, p.arch, p.meta_seq,
-                p.addrs_json, p.addrs_ts, p.last_seen_at, g.iroh_endpoint_id
+                p.addrs_json, p.addrs_ts, p.last_seen_at
          FROM cluster_peers p
-         LEFT JOIN gov_nodes g ON g.node_id = p.node_id
          ORDER BY p.name, p.node_id",
     )?;
     let rows = stmt
@@ -337,9 +334,9 @@ impl Db {
             let local = load_local_node(conn)?;
             let self_acl = gov::self_effective_acl(conn, ceiling)?;
             let self_preset =
-                gov::load_gov_node(conn, &local.node_id)?.map_or(AclPreset::Admin, |n| n.preset);
+                gov::load_member(conn, &local.node_id)?.map_or(AclPreset::Member, |n| n.preset);
             let peers = list_peers(conn)?;
-            let gov_map: HashMap<String, gov::GovNodeRecord> = gov::list_gov_nodes(conn)?
+            let gov_map: HashMap<String, gov::Member> = gov::members(conn)?
                 .into_iter()
                 .map(|g| (g.node_id.clone(), g))
                 .collect();
@@ -360,7 +357,7 @@ impl Db {
                 let Some(g) = gov_map.get(&peer.node_id) else {
                     continue;
                 };
-                if !g.is_active() {
+                if local.conflict_digest.is_some() || !g.is_active() {
                     continue;
                 }
 
@@ -422,7 +419,7 @@ pub(crate) fn sample_peers_for_pex(mut peers: Vec<PeerInfo>, limit: usize) -> Ve
 }
 
 pub(crate) fn is_peer_active_in_gov(conn: &Connection, node_id: &str) -> Result<bool> {
-    let Some(g) = gov::load_gov_node(conn, node_id)? else {
+    let Some(g) = gov::load_member(conn, node_id)? else {
         return Ok(false);
     };
     Ok(g.is_active())
@@ -432,10 +429,7 @@ pub(crate) fn purge_peer_local_records(tx: &mut DbTx<'_>, node_id: &str) -> Resu
     let changed = tx
         .conn
         .execute("DELETE FROM cluster_peers WHERE node_id=?", [node_id])?;
-    tx.conn.execute(
-        "DELETE FROM peer_gov_cursors WHERE peer_node_id=?",
-        [node_id],
-    )?;
+
     if changed > 0 {
         tx.stage_peers_changed();
     }

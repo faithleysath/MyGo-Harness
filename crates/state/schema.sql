@@ -428,19 +428,13 @@ CREATE TABLE branch_subscriptions (
 ) WITHOUT ROWID;
 
 -- =============================================================================
--- Cluster Identity, Governance, Peers & Sync Cursors
+-- Cluster Identity, Membership & Peers
 -- =============================================================================
 CREATE TABLE local_node (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     iroh_secret_key BLOB NOT NULL CHECK (length(iroh_secret_key) = 32),
-    iroh_endpoint_id TEXT NOT NULL,
-    node_pq_alg INTEGER NOT NULL DEFAULT 2,
-    node_pq_seed BLOB NOT NULL CHECK (length(node_pq_seed) = 32),
-    node_pq_pubkey BLOB NOT NULL,
-    node_id TEXT NOT NULL,
+    node_id TEXT NOT NULL CHECK(length(node_id)=64),
     cluster_id TEXT NOT NULL DEFAULT '',
-    root_pubkey_alg INTEGER NOT NULL DEFAULT 0,
-    root_pubkey BLOB NOT NULL DEFAULT X'',
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     domain TEXT NOT NULL DEFAULT '',
@@ -448,8 +442,6 @@ CREATE TABLE local_node (
     db_epoch TEXT NOT NULL CHECK (db_epoch != ''),
     meta_seq INTEGER NOT NULL DEFAULT 1 CHECK (meta_seq > 0),
     membership_gen INTEGER NOT NULL DEFAULT 1 CHECK (membership_gen > 0),
-    gov_rev INTEGER NOT NULL DEFAULT 0 CHECK (gov_rev >= 0),
-    effective_read_mask INTEGER NOT NULL DEFAULT 0 CHECK (effective_read_mask >= 0),
     eager_seed INTEGER NOT NULL DEFAULT 0 CHECK (eager_seed IN (0,1)),
     hlc_high_water TEXT NOT NULL DEFAULT '',
     release_channel TEXT NOT NULL DEFAULT 'stable' CHECK (release_channel IN ('stable','prerelease')),
@@ -458,69 +450,16 @@ CREATE TABLE local_node (
     wal_mark INTEGER NOT NULL DEFAULT 0 CHECK (wal_mark >= 0)
 );
 
-CREATE TABLE local_admin_vault (
-    admin_key_id TEXT PRIMARY KEY,
-    cluster_id TEXT NOT NULL,
+CREATE TABLE cluster_membership (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    format INTEGER NOT NULL,
     alg INTEGER NOT NULL,
-    public_key BLOB NOT NULL,
-    vault_envelope BLOB NOT NULL,
-    next_admin_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_admin_seq > 0),
-    created_at INTEGER NOT NULL
+    owner_pubkey BLOB NOT NULL CHECK(length(owner_pubkey)=32),
+    version INTEGER NOT NULL CHECK(version>0),
+    member_ids TEXT NOT NULL CHECK(json_type(member_ids)='array'),
+    owner_sig BLOB NOT NULL CHECK(length(owner_sig)=64),
+    conflict_digest BLOB CHECK(length(conflict_digest)=32)
 );
-
-CREATE TABLE gov_events (
-    event_id TEXT PRIMARY KEY,
-    cluster_id TEXT NOT NULL,
-    signer_kind TEXT NOT NULL CHECK (signer_kind IN ('root','admin','ticket')),
-    signer_id TEXT NOT NULL,
-    signer_seq INTEGER NOT NULL CHECK (signer_seq > 0),
-    hlc_ts TEXT NOT NULL,
-    body_bytes BLOB NOT NULL,
-    sig_alg INTEGER NOT NULL,
-    sig_bytes BLOB NOT NULL,
-    sync_rev INTEGER NOT NULL CHECK (sync_rev > 0)
-);
-CREATE INDEX gov_events_by_rev ON gov_events(sync_rev, event_id);
-CREATE INDEX gov_events_by_signer ON gov_events(signer_kind, signer_id, signer_seq, event_id);
-CREATE INDEX gov_events_by_hlc ON gov_events(hlc_ts, event_id) WHERE signer_kind<>'root';
-
-CREATE TABLE gov_admins (
-    admin_key_id TEXT PRIMARY KEY,
-    bound_node_id TEXT NOT NULL,
-    alg INTEGER NOT NULL,
-    public_key BLOB NOT NULL,
-    label TEXT NOT NULL DEFAULT '',
-    expires_at INTEGER,
-    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
-    valid_through_seq INTEGER,
-    revoked_root_seq INTEGER,
-    granted_root_seq INTEGER NOT NULL
-);
-
-CREATE TABLE gov_nodes (
-    node_id TEXT PRIMARY KEY,
-    node_pq_alg INTEGER NOT NULL,
-    node_pq_pubkey BLOB NOT NULL,
-    iroh_endpoint_id TEXT NOT NULL,
-    preset TEXT NOT NULL DEFAULT 'custom',
-    acl_json TEXT NOT NULL CHECK (json_type(acl_json) = 'object'),
-    expires_at INTEGER,
-    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
-    root_epoch INTEGER NOT NULL DEFAULT 0,
-    last_hlc_ts TEXT NOT NULL DEFAULT '',
-    last_event_id TEXT NOT NULL DEFAULT '',
-    admit_event_id TEXT NOT NULL,
-    acl_event_id TEXT NOT NULL,
-    transport_event_id TEXT NOT NULL,
-    root_admit_event_id TEXT
-);
-CREATE INDEX gov_nodes_by_iroh ON gov_nodes(iroh_endpoint_id);
-
-CREATE TABLE gov_consumed_tickets (
-    ticket_id TEXT PRIMARY KEY,
-    admitted_node_id TEXT NOT NULL,
-    event_id TEXT NOT NULL
-) WITHOUT ROWID;
 
 CREATE TABLE cluster_peers (
     node_id TEXT PRIMARY KEY,
@@ -535,10 +474,4 @@ CREATE TABLE cluster_peers (
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE peer_gov_cursors (
-    peer_node_id TEXT PRIMARY KEY,
-    remote_db_epoch TEXT NOT NULL,
-    last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
-) WITHOUT ROWID;
-
-PRAGMA user_version = 19;
+PRAGMA user_version = 20;

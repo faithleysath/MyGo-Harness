@@ -20,10 +20,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
 
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        return Err(
-            "stdin is not a TTY; pass --passphrase-stdin / --mnemonic-stdin to read from stdin"
-                .into(),
-        );
+        return Err("stdin is not a TTY; pass --owner-key-stdin to read from stdin".into());
     }
     let orig = tcgetattr(&stdin).map_err(|e| format!("failed to read terminal attributes: {e}"))?;
     let mut noecho = orig.clone();
@@ -74,10 +71,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
 
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        return Err(
-            "stdin is not a TTY; pass --passphrase-stdin / --mnemonic-stdin to read from stdin"
-                .into(),
-        );
+        return Err("stdin is not a TTY; pass --owner-key-stdin to read from stdin".into());
     }
     // SAFETY: `GetStdHandle(STD_INPUT_HANDLE)` returns the process's standard input handle without allocating.
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
@@ -123,46 +117,13 @@ fn read_secret_from_stdin() -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(trimmed))
 }
 
-pub(super) fn obtain_passphrase(
-    prompt: &str,
-    confirm: bool,
-    from_stdin: bool,
-) -> Result<Zeroizing<String>, String> {
+pub(super) fn obtain_owner_key(from_stdin: bool) -> Result<Zeroizing<String>, String> {
     if from_stdin {
-        let p = read_secret_from_stdin()?;
-        if confirm && p.len() < 8 {
-            return Err("admin password must be at least 8 characters".into());
-        }
-        return Ok(p);
+        read_secret_from_stdin()
+    } else {
+        read_hidden_tty_line("Owner key: ")
     }
-    let p1 = read_hidden_tty_line(prompt)?;
-    if p1.is_empty() {
-        return Err("admin password cannot be empty".into());
-    }
-    if confirm {
-        if p1.len() < 8 {
-            return Err("admin password must be at least 8 characters".into());
-        }
-        let p2 = read_hidden_tty_line("Confirm admin password: ")?;
-        if *p1 != *p2 {
-            return Err("passwords do not match".into());
-        }
-    }
-    Ok(p1)
 }
-
-pub(super) fn obtain_mnemonic(from_stdin: bool) -> Result<Zeroizing<String>, String> {
-    if from_stdin {
-        return read_secret_from_stdin();
-    }
-    let m = read_hidden_tty_line("24-word recovery phrase: ")?;
-    let trimmed = m.trim().to_owned();
-    if trimmed.is_empty() {
-        return Err("recovery phrase cannot be empty".into());
-    }
-    Ok(Zeroizing::new(trimmed))
-}
-
 fn read_token_from_stdin() -> Result<String, String> {
     let mut buf = String::new();
     io::stdin()

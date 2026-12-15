@@ -389,8 +389,8 @@ impl ClusterNet {
         target_addr: TransportAddr,
         label: &str,
     ) -> Result<()> {
-        let (mgen, cluster_id, root_pubkey, gen_cancel) = self.auth_context();
-        let Some(root_pk) = root_pubkey else {
+        let (mgen, cluster_id, owner_pubkey, gen_cancel) = self.auth_context();
+        let Some(owner) = owner_pubkey else {
             return Err(Error::bad("node not in cluster"));
         };
         let addr = EndpointAddr::new(peer_ep).with_addrs([target_addr]);
@@ -417,11 +417,10 @@ impl ClusterNet {
                 HANDSHAKE_TIMEOUT,
                 self.authenticate_outbound(
                     &conn,
-                    CLUSTER_ALPN,
                     &cluster_id,
-                    &root_pk,
-                    Some(peer_node_id),
-                    super::Handshake::CLUSTER,
+                    &owner,
+                    peer_node_id,
+                    mgen,
                 ),
             ) => r,
         };

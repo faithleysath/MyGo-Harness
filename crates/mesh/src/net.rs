@@ -45,16 +45,16 @@ use crate::{
 use mygo_state::{
     cluster::ClusterSignal,
     cluster::presence::PresenceState,
-    store::{Db, Handshake, HandshakeSigner, NetworkIdentity},
+    store::{Db, NetworkIdentity},
 };
-use mygo_trust::acl::{AclPreset, NodeAcl};
-use mygo_trust::crypto::{TaggedPubKey, TaggedSig};
+use mygo_trust::crypto::TaggedPubKey;
+use mygo_trust::gov::Member;
 
 pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 24;
+pub const CLUSTER_WIRE_VERSION: u16 = 25;
 const MAX_WITNESS_SESSIONS: usize = 4;
 const MAX_JOIN_PROXY_SESSIONS: usize = 4;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
@@ -82,12 +82,9 @@ pub struct ActiveTicket {
     pub cluster_id: String,
     pub membership_gen: i64,
     pub ticket_secret: Zeroizing<[u8; 32]>,
-    pub enroll_seed: Zeroizing<[u8; 32]>,
-    pub auth_body_bytes: Vec<u8>,
-    pub admin_sig: TaggedSig,
-    pub preset: AclPreset,
-    pub acl: NodeAcl,
-    pub node_expires_at: Option<i64>,
+    pub next_sig: iroh::Signature,
+    pub version: i64,
+    pub member: Member,
     pub ticket_expires_at: i64,
 }
 
@@ -113,7 +110,7 @@ type AuxLockMap = WeakMap<String, tokio::sync::Mutex<()>>;
 
 struct NetAuthState {
     cluster_id: String,
-    root_pubkey: Option<TaggedPubKey>,
+    owner_pubkey: Option<TaggedPubKey>,
     membership_gen: i64,
     gen_cancel: CancellationToken,
 }
@@ -134,13 +131,6 @@ impl AuxKind {
         match self {
             Self::Cap => CAP_ALPN,
             Self::Exec => EXEC_ALPN,
-        }
-    }
-
-    fn handshake(self) -> Handshake {
-        match self {
-            Self::Cap => Handshake::CAP,
-            Self::Exec => Handshake::EXEC,
         }
     }
 
@@ -174,11 +164,10 @@ pub struct ClusterNet {
     // Shutdown stores None if it wins the race with the first bind.
     endpoint: OnceCell<Option<Endpoint>>,
     secret_key: SecretKey,
-    signer: HandshakeSigner,
-    local_iroh_id: String,
     config: crate::ClusterConfig,
     auth: Mutex<NetAuthState>,
     active_tickets: Mutex<HashMap<String, ActiveTicket>>,
+    ticket_changed: Notify,
     membership_gen_fast: AtomicI64,
     pub(super) local: Arc<crate::LocalNodePolicy>,
     relay_hub: Arc<PeerRelayHub>,
@@ -234,7 +223,6 @@ impl ClusterNet {
         NetworkIdentity {
             local,
             transport: secret_key,
-            signer,
         }: NetworkIdentity,
         policy: Arc<crate::LocalNodePolicy>,
         config: crate::ClusterConfig,
@@ -243,24 +231,22 @@ impl ClusterNet {
         stopping: CancellationToken,
     ) -> Arc<Self> {
         let gen_cancel = stopping.child_token();
-        let local_iroh_id = secret_key.public().to_string();
         let relay_hub = PeerRelayHub::new(secret_key.public());
         let punch_hub = Nat4DirectHub::new();
         Arc::new(Self {
             db,
             endpoint: OnceCell::new(),
             secret_key,
-            signer,
-            local_iroh_id,
             config,
             membership_gen_fast: AtomicI64::new(local.membership_gen),
             auth: Mutex::new(NetAuthState {
                 cluster_id: local.cluster_id,
-                root_pubkey: local.root_pubkey,
+                owner_pubkey: local.owner_pubkey,
                 membership_gen: local.membership_gen,
                 gen_cancel,
             }),
             active_tickets: Mutex::default(),
+            ticket_changed: Notify::new(),
             local: policy,
             relay_hub,
             punch_hub,
@@ -380,14 +366,39 @@ impl ClusterNet {
             return Err(Error::conflict("too many active enrollment tickets"));
         }
         map.insert(ticket.ticket_id.clone(), ticket);
+        self.ticket_changed.notify_one();
         Ok(())
     }
 
-    pub fn active_ticket_count(&self) -> usize {
+    // Discard unredeemed invitations even on an idle daemon.
+    async fn expire_tickets(self: Arc<Self>) {
+        loop {
+            let next = {
+                let mut tickets = self.active_tickets.lock().unwrap();
+                let now = mygo_base::utc::now_ms();
+                tickets.retain(|_, t| t.ticket_expires_at > now);
+                tickets
+                    .values()
+                    .map(|t| (t.ticket_expires_at - now) as u64)
+                    .min()
+            };
+            tokio::select! {
+                _ = self.stopping.cancelled() => return,
+                _ = self.ticket_changed.notified() => (),
+                _ = tokio::time::sleep(Duration::from_millis(next.unwrap_or_default())), if next.is_some() => (),
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_tickets(&self) {
+        self.active_tickets.lock().unwrap().clear();
+    }
+
+    pub fn active_ticket_count(&self, version: i64) -> usize {
         let now = mygo_base::utc::now_ms();
         let mut map = self.active_tickets.lock().unwrap();
         map.retain(|_, t| t.ticket_expires_at > now);
-        map.len()
+        map.values().filter(|t| t.version == version).count()
     }
 
     pub fn is_local_only(&self) -> bool {
@@ -403,7 +414,7 @@ impl ClusterNet {
         (
             st.membership_gen,
             st.cluster_id.clone(),
-            st.root_pubkey.clone(),
+            st.owner_pubkey,
             st.gen_cancel.clone(),
         )
     }

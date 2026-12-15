@@ -24,8 +24,6 @@ pub(super) fn print_status(st: &Value) {
         "standalone"
     } else if v_bool(me, "revoked") {
         "revoked"
-    } else if v_bool(me, "is_active_admin") {
-        "admin"
     } else {
         v_str(me, "preset")
     };
@@ -41,8 +39,8 @@ pub(super) fn print_status(st: &Value) {
             "  Cluster ID: {} {}",
             v_str(st, "cluster_id"),
             s.dim(&format!(
-                "(gov rev #{})",
-                st["gov_rev"].as_i64().unwrap_or(0)
+                "(membership #{})",
+                st["version"].as_i64().unwrap_or(0)
             ))
         );
     } else {
@@ -143,9 +141,12 @@ pub(super) fn print_status(st: &Value) {
     if mode != "cluster" {
         return;
     }
-    let admins = v_arr(st, "admins");
+    if !st["conflict_digest"].is_null() {
+        println!(
+            "  Membership conflict. Review this list and sign a higher version with the Owner key."
+        );
+    }
     let peers = v_arr(st, "peers");
-    let active_admins = admins.iter().filter(|a| !v_bool(a, "revoked")).count();
     let active_peers: Vec<&Value> = peers.iter().filter(|p| !v_bool(p, "revoked")).collect();
     let revoked_count = peers.len() - active_peers.len();
     let online_peers = active_peers
@@ -154,10 +155,9 @@ pub(super) fn print_status(st: &Value) {
         .count();
     let ticket_cnt = st["active_ticket_count"].as_u64().unwrap_or(0);
     println!(
-        "  Summary:    {}/{} devices online, {} active admin(s){}",
+        "  Summary:    {}/{} devices online{}",
         online_peers + 1,
         active_peers.len() + 1,
-        active_admins,
         if ticket_cnt > 0 {
             format!(", {ticket_cnt} pending ticket(s)")
         } else {
@@ -196,11 +196,7 @@ pub(super) fn print_status(st: &Value) {
             } else {
                 "offline".to_owned()
             };
-            let role = if v_bool(p, "is_admin") {
-                "admin"
-            } else {
-                v_str(p, "preset")
-            };
+            let role = v_str(p, "preset");
             let p_os = v_str(p, "os");
             let os = if p_os.is_empty() {
                 String::new()
@@ -233,53 +229,6 @@ pub(super) fn print_status(st: &Value) {
                 "({revoked_count} revoked device(s) hidden; use --json to view all)"
             ))
         );
-    }
-}
-
-pub(super) fn print_admins(st: &Value) {
-    let s = Style::stdout();
-    let admins = v_arr(st, "admins");
-    if admins.is_empty() {
-        println!("{}", s.dim("No admin keys recorded."));
-        return;
-    }
-    let self_id = v_str(&st["self"], "node_id");
-    s.section("Cluster Admins:");
-    for a in admins {
-        let state = if v_bool(a, "revoked") {
-            "revoked"
-        } else {
-            "active"
-        };
-        let bound = v_str(a, "bound_node_id");
-        let self_tag = if bound == self_id {
-            " (this device)"
-        } else {
-            ""
-        };
-        println!(
-            "  {:<18} {:<8} root#{:<3} {} -> {}{}",
-            v_str(a, "label"),
-            state,
-            a["granted_root_seq"].as_u64().unwrap_or(0),
-            short_id(v_str(a, "admin_key_id")),
-            short_id(bound),
-            s.dim(self_tag)
-        );
-    }
-}
-
-pub(super) fn print_mnemonic_grid(phrase: &str) {
-    let words: Vec<&str> = phrase.split_whitespace().collect();
-    for row in 0..6 {
-        let mut cols = Vec::with_capacity(4);
-        for col in 0..4 {
-            let idx = row * 4 + col;
-            if let Some(w) = words.get(idx) {
-                cols.push(format!("{:>2}. {:<12}", idx + 1, w));
-            }
-        }
-        println!("  {}", cols.join(" "));
     }
 }
 

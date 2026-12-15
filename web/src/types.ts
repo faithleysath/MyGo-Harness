@@ -306,7 +306,7 @@ export interface PeerSyncView {
   last_sync_error: string | null;
 }
 
-export type AclPreset = "admin" | "member" | "worker" | "observer" | "custom";
+export type AclPreset = "member" | "worker" | "observer" | "custom";
 
 export interface DataScopes {
   catalog_read: boolean;
@@ -354,16 +354,6 @@ export interface LocalCapCeiling {
   allowed_provide: CapPrimitives;
 }
 
-export interface GovAdminRecord {
-  admin_key_id: string;
-  bound_node_id: string;
-  alg: number;
-  label: string;
-  expires_at: number | null;
-  revoked: boolean;
-  valid_through_seq: number | null;
-  granted_root_seq: number;
-}
 
 export interface SelfNodeStatus {
   node_id: string;
@@ -388,9 +378,6 @@ export interface SelfNodeStatus {
   acl: NodeAcl;
   expires_at: number | null;
   revoked: boolean;
-  has_admin_vault: boolean;
-  local_admin_key_id: string | null;
-  is_active_admin: boolean;
   cap_ceiling: LocalCapCeiling;
   net: SelfNetReport | null;
   iroh_metrics: IrohMetricsSnapshot | null;
@@ -413,7 +400,6 @@ export interface ClusterPeerView {
   expires_at: number | null;
   revoked: boolean;
   expired: boolean;
-  is_admin: boolean;
   can_proxy_api: boolean;
   net: PeerNetSummary | null;
   connection: PeerConnectionInfo | null;
@@ -424,11 +410,12 @@ export interface ClusterPeerView {
 export interface ClusterStatus {
   mode: "standalone" | "cluster";
   cluster_id: string;
-  gov_rev: number;
+  version: number;
+  owner_pubkey: string | null;
+  conflict_digest: string | null;
   active_ticket_count: number;
   self: SelfNodeStatus;
   peers: ClusterPeerView[];
-  admins: GovAdminRecord[];
 }
 
 export interface ClusterSyncSummary {
@@ -1188,7 +1175,6 @@ export interface EntryQuery extends VfsEntryInfo { commit_cursor: number }
 export interface MergeResult extends VfsEntryInfo { new_revision: string }
 export type FileWriteReceipt = VfsEntryInfo & Omit<CommandReceipt, "command_id"> & { command_id: string | null };
 export interface VfsListing { entries: VfsEntryInfo[]; directory_id: string | null; commit_cursor: number }
-export interface PrepareAdminRequest { admin_passphrase: string; cluster_id?: string | null; label?: string | null; force?: boolean }
 export interface ClusterJoinResult {
   joined: boolean;
   cluster_id: string;
@@ -1249,8 +1235,8 @@ export interface SavedMediaFile extends VfsEntryInfo {
   heads_truncated: false;
 }
 
-export interface ClusterInitRequest { admin_passphrase: string; import_existing?: boolean; label?: string | null }
-export interface ClusterTicket { ticket_id: string; ticket: string; preset: AclPreset; acl: NodeAcl; node_expires_at: number | null; ticket_expires_at: number }
+export interface ClusterInitRequest { import_existing?: boolean }
+export interface ClusterTicket { target_node_id: string; ticket_id: string; ticket: string; preset: AclPreset; acl: NodeAcl; node_expires_at: number | null; ticket_expires_at: number }
 export interface ClusterGrant { target_node_id: string; grant: string; preset: AclPreset; acl: NodeAcl; expires_at: number | null }
 export interface HeadChange { head_message_id: string; appended: number }
 

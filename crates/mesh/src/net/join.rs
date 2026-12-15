@@ -4,8 +4,8 @@ use super::auth::{
 };
 use super::report::{conn_direct_remote_addr, conn_global_remote_addr, conn_selected_rtt_ms};
 use super::{
-    ADMISSION_MAX_BYTES, CLUSTER_WIRE_VERSION, ClusterNet, DIAL_TIMEOUT, HANDSHAKE_MAX_BYTES,
-    HANDSHAKE_TIMEOUT, Handshake, JOIN_ALPN, control,
+    ADMISSION_MAX_BYTES, ClusterNet, DIAL_TIMEOUT, HANDSHAKE_MAX_BYTES, HANDSHAKE_TIMEOUT,
+    JOIN_ALPN, control,
 };
 use crate::{Error, Result};
 use iroh::{
@@ -21,11 +21,8 @@ use mygo_state::{
     },
     cluster::identity::{LocalNode, OccupiedNames, self_peer_info},
 };
-use mygo_trust::crypto::{
-    MlDsaKeyPair, auth_transcript, derive_node_id, generate_random_32, is_valid_node_id,
-    ticket_mac, verify_ticket_mac,
-};
-use mygo_trust::gov::{GovAction, SignedGovEvent, sign_gov_event_ticket};
+use mygo_trust::crypto::{generate_random_32, is_valid_node_id, ticket_mac, verify_ticket_mac};
+use mygo_trust::gov::Membership;
 use mygo_trust::identity::PeerInfo;
 use std::{
     collections::{HashMap, HashSet},
@@ -34,15 +31,29 @@ use std::{
     time::Duration,
 };
 
+// Authenticate the single-use invitation even through a one-hop proxy.
+// The target signs this domain-separated challenge, including both endpoints and fresh nonces.
+fn pairing_challenge(
+    cluster: &str,
+    issuer: &str,
+    client: &str,
+    a: [u8; 32],
+    b: [u8; 32],
+) -> Result<[u8; 32]> {
+    let raw = postcard::to_allocvec(&(super::CLUSTER_WIRE_VERSION, cluster, issuer, client, a, b))
+        .map_err(|_| Error::bad("invalid ticket challenge"))?;
+    Ok(mygo_trust::crypto::pairing_digest(&raw))
+}
+
 fn encode_admission(
-    gov_events: Vec<SignedGovEvent>,
+    membership: Membership,
     occupied: OccupiedNames,
     bootstrap_peers: Vec<PeerInfo>,
 ) -> Result<Vec<u8>> {
     let reply = AuthMsg::JoinAdmission {
         ok: true,
         reason: None,
-        gov_events,
+        membership: Some(membership),
         occupied: Some(occupied),
         bootstrap_peers,
     };
@@ -196,7 +207,7 @@ impl ClusterNet {
             .await;
         let mut out = Vec::with_capacity(peer_infos.len());
         for p in peer_infos {
-            let Ok(ep) = p.iroh_endpoint_id.parse::<EndpointId>() else {
+            let Ok(ep) = p.node_id.parse::<EndpointId>() else {
                 continue;
             };
             let addrs = Self::compact_addrs_for_ticket(&p.addrs, None, false, local_only);
@@ -215,13 +226,12 @@ impl ClusterNet {
     pub(crate) async fn request_ticket_admission(
         self: &Arc<Self>,
         ticket: &TicketWire,
-    ) -> Result<(PeerInfo, Vec<PeerInfo>, Vec<SignedGovEvent>, OccupiedNames)> {
+    ) -> Result<(PeerInfo, Vec<PeerInfo>, Membership, OccupiedNames)> {
         let cluster_id = ticket.cluster_id()?;
         let issuer_ep = ticket.issuer_endpoint_id()?;
         let issuer_ep_str = issuer_ep.to_string();
         let issuer_stub = PeerInfo {
             node_id: ticket.issuer_node_id.clone(),
-            iroh_endpoint_id: issuer_ep_str.clone(),
             name: ticket.issuer_name.clone(),
             description: String::new(),
             domain: ticket.issuer_domain.clone(),
@@ -301,8 +311,7 @@ impl ClusterNet {
                 continue;
             };
             let bp_stub = PeerInfo {
-                node_id: String::new(),
-                iroh_endpoint_id: bp_ep.to_string(),
+                node_id: bp_ep.to_string(),
                 name: String::new(),
                 description: String::new(),
                 domain: bp.domain.clone(),
@@ -416,16 +425,13 @@ impl ClusterNet {
         local: &LocalNode,
         self_info: &PeerInfo,
         observed_remote: Option<String>,
-    ) -> Result<(PeerInfo, Vec<PeerInfo>, Vec<SignedGovEvent>, OccupiedNames)> {
+    ) -> Result<(PeerInfo, Vec<PeerInfo>, Membership, OccupiedNames)> {
         let client_nonce = *generate_random_32()?;
         write_auth(
             send,
             &AuthMsg::JoinInit {
                 cluster_id: cluster_id.to_owned(),
                 ticket_id: ticket.ticket_id.clone(),
-                node_id: local.node_id.clone(),
-                node_pq_pubkey: local.node_pq_pubkey.clone(),
-                iroh_endpoint_id: local.iroh_endpoint_id.clone(),
                 nonce: client_nonce,
                 peer: self_info.clone(),
                 observed_addr: observed_remote,
@@ -441,29 +447,13 @@ impl ClusterNet {
                     "join handshake timed out".into(),
                 )
             })??;
-        let (
-            server_node_id,
-            server_pq_pk,
-            server_nonce,
-            server_sig,
-            mut issuer_peer,
-            observed_self,
-        ) = match challenge {
+        let (server_nonce, server_mac, issuer_peer, observed_self) = match challenge {
             AuthMsg::JoinChallenge {
-                server_node_id,
-                server_node_pq_pubkey,
                 nonce,
-                server_sig,
+                ticket_mac,
                 peer,
                 observed_addr,
-            } => (
-                server_node_id,
-                server_node_pq_pubkey,
-                nonce,
-                server_sig,
-                peer,
-                observed_addr,
-            ),
+            } => (nonce, ticket_mac, peer, observed_addr),
             AuthMsg::JoinAdmission { reason, .. } => {
                 conn.close(1u32.into(), b"join rejected");
                 let msg = reason.unwrap_or_else(|| "ticket rejected by issuer".into());
@@ -477,57 +467,33 @@ impl ClusterNet {
                 return Err(Error::bad("unexpected join challenge"));
             }
         };
-        server_pq_pk.validate_ml_dsa()?;
-        if derive_node_id(&server_pq_pk)? != server_node_id
-            || server_node_id != ticket.issuer_node_id
-            || issuer_peer.node_id != server_node_id
+        let challenge = pairing_challenge(
+            cluster_id,
+            issuer_ep_str,
+            &local.node_id,
+            client_nonce,
+            server_nonce,
+        )?;
+        if issuer_peer.node_id != ticket.issuer_node_id
+            || !verify_ticket_mac(
+                &ticket.ticket_secret,
+                &ticket.ticket_id,
+                &challenge,
+                &server_mac,
+            )
         {
-            conn.close(1u32.into(), b"issuer identity mismatch");
-            return Err(Error::bad("issuer PQ identity mismatch"));
+            return Err(Error::forbidden("invalid ticket issuer"));
         }
-        issuer_peer.iroh_endpoint_id = issuer_ep_str.to_owned();
-        let srv_transcript = auth_transcript(
-            Handshake::JOIN.server.bytes(),
-            CLUSTER_WIRE_VERSION,
-            JOIN_ALPN,
-            cluster_id,
-            &server_node_id,
-            issuer_ep_str,
-            &local.node_id,
-            &local.iroh_endpoint_id,
-            &client_nonce,
-            &server_nonce,
-        );
-        Self::verify_transcript(
-            server_pq_pk,
-            Handshake::JOIN.server,
-            srv_transcript,
-            server_sig,
-        )
-        .await?;
+        mygo_trust::identity::validate_peer_fields(&issuer_peer)?;
         self.record_observed_addr(observed_self.as_deref()).await;
-
-        let cli_transcript = auth_transcript(
-            Handshake::JOIN.client.bytes(),
-            CLUSTER_WIRE_VERSION,
-            JOIN_ALPN,
-            cluster_id,
-            &local.node_id,
-            &local.iroh_endpoint_id,
-            &server_node_id,
-            issuer_ep_str,
-            &server_nonce,
-            &client_nonce,
-        );
-        let client_sig = self
-            .sign_node_transcript(Handshake::JOIN.client, cli_transcript)
-            .await?;
-        let mac = ticket_mac(&ticket.ticket_secret, &ticket.ticket_id, &cli_transcript);
+        let mac = ticket_mac(&ticket.ticket_secret, &ticket.ticket_id, &server_mac);
+        // A proxy terminates QUIC. Prove possession of the target endpoint key end to end.
+        let device_sig = self.secret_key.sign(&challenge);
         write_auth(
             send,
             &AuthMsg::JoinProve {
-                client_sig,
                 ticket_mac: mac,
+                device_sig,
             },
         )
         .await?;
@@ -546,14 +512,14 @@ impl ClusterNet {
         match reply {
             Ok(Ok(AuthMsg::JoinAdmission {
                 ok: true,
-                gov_events,
+                membership: Some(membership),
                 occupied,
                 bootstrap_peers,
                 ..
-            })) => Ok((
+            })) if bootstrap_peers.len() <= MAX_GRANT_BOOTSTRAP_PEERS => Ok((
                 issuer_peer,
                 bootstrap_peers,
-                gov_events,
+                membership,
                 occupied.unwrap_or_default(),
             )),
             Ok(Ok(AuthMsg::JoinAdmission { reason, .. })) => {
@@ -580,8 +546,8 @@ impl ClusterNet {
 
 impl ClusterNet {
     pub(super) async fn admit_joining_peer(self: Arc<Self>, conn: Connection) {
-        let (_, _, root_pubkey, gen_cancel) = self.auth_context();
-        if root_pubkey.is_none() {
+        let (_, _, owner_pubkey, gen_cancel) = self.auth_context();
+        if owner_pubkey.is_none() {
             conn.close(2u32.into(), b"not in a cluster");
             return;
         }
@@ -631,7 +597,7 @@ impl ClusterNet {
                     &AuthMsg::JoinAdmission {
                         ok: false,
                         reason: Some("invalid join request".into()),
-                        gov_events: Vec::new(),
+                        membership: None,
                         occupied: None,
                         bootstrap_peers: Vec::new(),
                     },
@@ -658,7 +624,7 @@ impl ClusterNet {
                 &AuthMsg::JoinAdmission {
                     ok: false,
                     reason: Some(format!("proxy: {reason}")),
-                    gov_events: Vec::new(),
+                    membership: None,
                     occupied: None,
                     bootstrap_peers: Vec::new(),
                 },
@@ -668,8 +634,8 @@ impl ClusterNet {
             let _ = tokio::time::timeout(Duration::from_secs(1), s.stopped()).await;
         }
 
-        let (mgen, cluster_id, root_pubkey, gen_cancel) = self.auth_context();
-        if root_pubkey.is_none()
+        let (mgen, cluster_id, owner_pubkey, gen_cancel) = self.auth_context();
+        if owner_pubkey.is_none()
             || peer_cid != cluster_id
             || target_node_id == self.local.node_id
             || !is_valid_node_id(&target_node_id)
@@ -742,7 +708,7 @@ impl ClusterNet {
                 &AuthMsg::JoinAdmission {
                     ok: false,
                     reason: Some("invalid proxied joiner identity".into()),
-                    gov_events: Vec::new(),
+                    membership: None,
                     occupied: None,
                     bootstrap_peers: Vec::new(),
                 },
@@ -763,7 +729,7 @@ impl ClusterNet {
                     &AuthMsg::JoinAdmission {
                         ok: false,
                         reason: Some("invalid proxied join request".into()),
-                        gov_events: Vec::new(),
+                        membership: None,
                         occupied: None,
                         bootstrap_peers: Vec::new(),
                     },
@@ -783,8 +749,8 @@ impl ClusterNet {
         live_direct: Option<SocketAddr>,
         init_msg: AuthMsg,
     ) -> bool {
-        let (mgen, cluster_id, root_pubkey, _) = self.auth_context();
-        let Some(root_pk) = root_pubkey else {
+        let (mgen, cluster_id, owner_pubkey, _) = self.auth_context();
+        let Some(_) = owner_pubkey else {
             return false;
         };
 
@@ -794,7 +760,7 @@ impl ClusterNet {
                 &AuthMsg::JoinAdmission {
                     ok: false,
                     reason: Some(reason.to_owned()),
-                    gov_events: Vec::new(),
+                    membership: None,
                     occupied: None,
                     bootstrap_peers: Vec::new(),
                 },
@@ -805,54 +771,31 @@ impl ClusterNet {
             false
         }
 
-        let (
-            peer_cid,
+        let AuthMsg::JoinInit {
+            cluster_id: peer_cid,
             ticket_id,
-            client_node_id,
-            client_pq_pk,
-            claimed_ep,
-            client_nonce,
-            mut remote_peer,
-            observed_self,
-        ) = match init_msg {
-            AuthMsg::JoinInit {
-                cluster_id: cid,
-                ticket_id,
-                node_id,
-                node_pq_pubkey,
-                iroh_endpoint_id,
-                nonce,
-                peer,
-                observed_addr,
-            } => (
-                cid,
-                ticket_id,
-                node_id,
-                node_pq_pubkey,
-                iroh_endpoint_id,
-                nonce,
-                peer,
-                observed_addr,
-            ),
-            _ => return reject(send, "invalid join request").await,
+            nonce: client_nonce,
+            peer: remote_peer,
+            observed_addr: observed_self,
+        } = init_msg
+        else {
+            return reject(send, "invalid join request").await;
         };
-        remote_peer.iroh_endpoint_id = remote_ep.clone();
         if peer_cid != cluster_id
-            || claimed_ep != remote_ep
-            || remote_peer.node_id != client_node_id
-            || client_node_id == self.local.node_id
-            || client_pq_pk.validate_ml_dsa().is_err()
-            || derive_node_id(&client_pq_pk).ok().as_deref() != Some(client_node_id.as_str())
+            || remote_peer.node_id != remote_ep
+            || remote_ep == self.local.node_id
+            || mygo_trust::identity::validate_peer_fields(&remote_peer).is_err()
         {
-            return reject(send, "invalid joining peer identity").await;
+            return reject(send, "invalid joining endpoint").await;
         }
-
         let now_ms = mygo_base::utc::now_ms();
         let ticket_preview = {
             let mut map = self.active_tickets.lock().unwrap();
             map.retain(|_, t| t.ticket_expires_at > now_ms);
             map.get(&ticket_id).and_then(|t| {
-                (t.cluster_id == cluster_id && t.membership_gen == mgen)
+                (t.cluster_id == cluster_id
+                    && t.membership_gen == mgen
+                    && t.member.node_id == remote_ep)
                     .then(|| t.ticket_secret.clone())
             })
         };
@@ -871,32 +814,22 @@ impl ClusterNet {
         let Ok(server_nonce) = generate_random_32().map(|v| *v) else {
             return reject(send, "entropy unavailable").await;
         };
-        let srv_transcript = auth_transcript(
-            Handshake::JOIN.server.bytes(),
-            CLUSTER_WIRE_VERSION,
-            JOIN_ALPN,
+        let Ok(challenge) = pairing_challenge(
             &cluster_id,
             &local.node_id,
-            &local.iroh_endpoint_id,
-            &client_node_id,
             &remote_ep,
-            &client_nonce,
-            &server_nonce,
-        );
-        let Ok(server_sig) = self
-            .sign_node_transcript(Handshake::JOIN.server, srv_transcript)
-            .await
-        else {
-            return reject(send, "signing failed").await;
+            client_nonce,
+            server_nonce,
+        ) else {
+            return false;
         };
+        let server_mac = ticket_mac(&expected_ticket_secret, &ticket_id, &challenge);
         let self_info = self_peer_info(&local, &self.endpoint_addr());
         if write_auth(
             send,
             &AuthMsg::JoinChallenge {
-                server_node_id: local.node_id.clone(),
-                server_node_pq_pubkey: local.node_pq_pubkey.clone(),
                 nonce: server_nonce,
-                server_sig,
+                ticket_mac: server_mac,
                 peer: self_info,
                 observed_addr: observed_remote,
             },
@@ -907,46 +840,22 @@ impl ClusterNet {
             return false;
         }
 
-        let (client_sig, supplied_mac) =
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_auth(recv)).await {
-                Ok(Ok(AuthMsg::JoinProve {
-                    client_sig,
-                    ticket_mac,
-                })) => (client_sig, ticket_mac),
-                _ => return reject(send, "missing join proof").await,
-            };
-        let cli_transcript = auth_transcript(
-            Handshake::JOIN.client.bytes(),
-            CLUSTER_WIRE_VERSION,
-            JOIN_ALPN,
-            &cluster_id,
-            &client_node_id,
-            &remote_ep,
-            &local.node_id,
-            &local.iroh_endpoint_id,
-            &server_nonce,
-            &client_nonce,
-        );
-        if !verify_ticket_mac(
-            &expected_ticket_secret,
-            &ticket_id,
-            &cli_transcript,
-            &supplied_mac,
-        ) {
-            return reject(send, "invalid enrollment ticket secret").await;
+        let Ok(Ok(AuthMsg::JoinProve {
+            ticket_mac: proof,
+            device_sig,
+        })) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_auth(recv)).await
+        else {
+            return reject(send, "missing ticket proof").await;
+        };
+        if !verify_ticket_mac(&expected_ticket_secret, &ticket_id, &server_mac, &proof) {
+            return reject(send, "invalid ticket proof").await;
         }
-        if Self::verify_transcript(
-            client_pq_pk.clone(),
-            Handshake::JOIN.client,
-            cli_transcript,
-            client_sig,
-        )
-        .await
-        .is_err()
+        if !remote_ep
+            .parse::<EndpointId>()
+            .is_ok_and(|id| id.verify(&challenge, &device_sig).is_ok())
         {
-            return reject(send, "invalid joining peer PQ signature").await;
+            return reject(send, "invalid target device proof").await;
         }
-
         let consumed = {
             let now = mygo_base::utc::now_ms();
             let mut map = self.active_tickets.lock().unwrap();
@@ -958,55 +867,30 @@ impl ClusterNet {
         };
 
         self.record_observed_addr(observed_self.as_deref()).await;
-        let ticket_scopes = ticket.acl.data.clone();
-        let target = client_node_id;
-        let cid = cluster_id.clone();
-        let admission = async {
-            let hlc_ts = self.db.ticket_admission_hlc(mgen).await?;
-            let admit_ev = crate::run_crypto(move || {
-                let enroll_kp = MlDsaKeyPair::from_seed(&ticket.enroll_seed)?;
-                Ok(sign_gov_event_ticket(
-                    &enroll_kp,
-                    ticket.auth_body_bytes,
-                    ticket.admin_sig,
-                    cid,
-                    hlc_ts,
-                    GovAction::AdmitNode {
-                        node_id: target,
-                        node_pq_pubkey: client_pq_pk,
-                        iroh_endpoint_id: remote_ep,
-                        preset: ticket.preset,
-                        acl: ticket.acl,
-                        expires_at: ticket.node_expires_at,
-                        ticket_id: Some(ticket.ticket_id),
-                    },
-                )?)
-            })
-            .await?;
-            let event_id = admit_ev.event_id.clone();
-            let verified =
-                crate::verify_events(&self.db, &cluster_id, &root_pk, vec![admit_ev]).await?;
-            let bootstrap_peers = self
-                .collect_bootstrap_peer_infos(MAX_GRANT_BOOTSTRAP_PEERS)
-                .await;
-            self.db
-                .admit_ticket(
-                    gov::TicketAdmission {
-                        generation: mgen,
-                        cluster_id,
-                        verified,
-                        event_id,
-                        scopes: ticket_scopes,
-                        peer: remote_peer,
-                        live_direct,
-                    },
-                    move |events, names| encode_admission(events, names, bootstrap_peers),
-                )
-                .await
-        }
-        .await;
+        let bootstrap_peers = self
+            .collect_bootstrap_peer_infos(MAX_GRANT_BOOTSTRAP_PEERS)
+            .await;
+        let admission = self
+            .db
+            .admit_ticket(
+                gov::TicketAdmission {
+                    generation: mgen,
+                    version: ticket.version,
+                    deadline: ticket.ticket_expires_at,
+                    next_sig: ticket.next_sig,
+                    member: ticket.member,
+                    peer: remote_peer,
+                    live_direct,
+                },
+                move |list, names| encode_admission(list, names, bootstrap_peers),
+            )
+            .await;
         match admission {
             Ok(frame) => {
+                self.active_tickets
+                    .lock()
+                    .unwrap()
+                    .retain(|_, t| t.version > ticket.version);
                 if send.write_all(&frame).await.is_err() {
                     return false;
                 }

@@ -5,9 +5,10 @@ use crate::{
     delegation::DelegationContext,
 };
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+use iroh_base::{EndpointId, SecretKey, Signature};
 use serde_json::Value;
 
-const DOMAIN: &[u8] = b"mygo/canonical-origin/v1";
+const DOMAIN: &[u8] = b"mygo/canonical-origin/ed25519/v2";
 
 pub fn transcript(cluster: &str, table: &str, fields: &str) -> blake3::Hasher {
     let mut hash = blake3::Hasher::new_derive_key("mygo/record-fields/v1");
@@ -41,20 +42,24 @@ pub fn add_field(hash: &mut blake3::Hasher, value: Field<'_>) {
     }
 }
 
-pub fn sign_envelope(
-    key: &crypto::MlDsaKeyPair,
-    cluster: &str,
-    digest: blake3::Hash,
-) -> Result<String> {
-    let sig = key.sign(DOMAIN, digest.as_bytes())?;
+fn origin_digest(digest: blake3::Hash) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(DOMAIN);
+    hash.update(digest.as_bytes());
+    *hash.finalize().as_bytes()
+}
+
+pub fn sign_envelope(key: &SecretKey, cluster: &str, digest: blake3::Hash) -> Result<String> {
+    let sig = key.sign(&origin_digest(digest));
     Ok(format!(
-        "{cluster}.{}",
-        BASE64_URL_SAFE_NO_PAD.encode(sig.bytes)
+        "{cluster}.{}.{}",
+        crypto::ED25519,
+        BASE64_URL_SAFE_NO_PAD.encode(sig.to_bytes())
     ))
 }
 
 pub fn verify_envelope(
-    key: &crypto::TaggedPubKey,
+    key: &EndpointId,
     cluster: &str,
     envelope: &str,
     digest: blake3::Hash,
@@ -62,24 +67,21 @@ pub fn verify_envelope(
     let (bound, sig) = envelope
         .split_once('.')
         .ok_or_else(|| Error::forbidden("missing origin signature"))?;
-    if bound != cluster || sig.len() != crypto::ML_DSA_65_SIG_LEN * 4 / 3 {
-        return Err(Error::forbidden(
-            "invalid origin signature or cluster binding",
-        ));
+    let invalid = || Error::forbidden("invalid origin signature");
+    let (alg, sig) = sig.split_once('.').ok_or_else(invalid)?;
+    if bound != cluster || alg != crypto::ED25519.to_string() {
+        return Err(invalid());
     }
-    let bytes = BASE64_URL_SAFE_NO_PAD
-        .decode(sig)
-        .map_err(|_| Error::forbidden("invalid origin signature"))?;
-    crypto::verify_tagged(
-        key,
-        DOMAIN,
-        digest.as_bytes(),
-        &crypto::TaggedSig {
-            alg: crypto::ALG_ML_DSA_65,
-            bytes,
-        },
-    )
-    .map_err(|_| Error::forbidden("invalid origin signature"))
+    let mut bytes = [0u8; 64];
+    if BASE64_URL_SAFE_NO_PAD
+        .decode_slice(sig, &mut bytes)
+        .map_err(|_| invalid())?
+        != 64
+    {
+        return Err(invalid());
+    }
+    key.verify(&origin_digest(digest), &Signature::from_bytes(&bytes))
+        .map_err(|_| invalid())
 }
 
 pub fn parse_delegation(

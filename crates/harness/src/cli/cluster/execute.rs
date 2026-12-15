@@ -1,6 +1,6 @@
-use super::display::{print_admins, print_json, print_mnemonic_grid, print_status, short_id};
+use super::display::{print_json, print_status, short_id};
 use super::display::{v_arr, v_bool, v_str};
-use super::prompt::{confirm_action, obtain_mnemonic, obtain_passphrase, obtain_public_token};
+use super::prompt::{confirm_action, obtain_owner_key, obtain_public_token};
 use super::{Command, ExpirySpec, Options};
 use crate::cli::{
     daemon_client::{ApiClient, Endpoint, run_cli_async},
@@ -109,18 +109,6 @@ fn resolve_peer<'a>(status: &'a Value, query: &str) -> Result<&'a Value, String>
     )
 }
 
-fn resolve_admin<'a>(status: &'a Value, query: &str) -> Result<&'a Value, String> {
-    resolve_by_query(
-        v_arr(status, "admins"),
-        query,
-        "admin_key_id",
-        |a| (!v_bool(a, "revoked")).then_some(v_str(a, "label")),
-        "admin",
-        "admin label",
-        "admin_key_id",
-    )
-}
-
 fn parse_peer_acl(peer: &Value) -> Result<(AclPreset, NodeAcl), String> {
     let preset: AclPreset = serde_json::from_value(peer["preset"].clone())
         .map_err(|e| format!("parse peer preset: {e}"))?;
@@ -222,17 +210,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("{id_str}");
             Ok(())
         }
-        Command::Init {
-            label,
-            passphrase_stdin,
-        } => {
-            let pass = obtain_passphrase(
-                "Set local admin password (min 8 chars): ",
-                true,
-                passphrase_stdin,
-            )?;
-            let body = json!({ "admin_passphrase": &*pass, "label": label });
-            drop(pass);
+        Command::Init => {
+            let body = json!({});
             let resp =
                 send_required(&client, reqwest::Method::POST, "/cluster/init", Some(&body)).await?;
             if json_out {
@@ -242,14 +221,11 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             let so = Style::stdout();
             println!("Cluster created.");
             println!("  Cluster ID:   {}", v_str(&resp, "cluster_id"));
-            println!("  Admin Key ID: {}", v_str(&resp, "admin_key_id"));
-            println!();
             println!(
                 "{}",
-                so.heading("24-Word Root Recovery Phrase (shown ONCE — never stored on disk):")
+                so.heading("Save the Owner key offline. It is shown only once.")
             );
-            print_mnemonic_grid(v_str(&resp, "mnemonic"));
-            println!("\n{}", so.dim("Save these 24 words offline in a password manager before closing this terminal."));
+            println!("{}", v_str(&resp, "owner_key"));
             Ok(())
         }
         Command::Join {
@@ -316,15 +292,18 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             Ok(())
         }
         Command::Ticket {
+            target_identity,
             acl: acl_ov,
             node_expires_secs,
             ticket_ttl_secs,
-            passphrase_stdin,
+            owner_key_stdin,
         } => {
+            let target = obtain_public_token(Some(target_identity), "")?;
             let (preset, acl) = acl_ov.build(AclPreset::Worker, None);
-            let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
+            let pass = obtain_owner_key(owner_key_stdin)?;
             let body = json!({
-                "admin_passphrase": &*pass,
+                "owner_key": &*pass,
+                "target_identity": target,
                 "preset": preset,
                 "acl": acl,
                 "node_expires_in_secs": node_expires_secs,
@@ -357,16 +336,16 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             target_identity,
             acl: acl_ov,
             node_expires_secs,
-            passphrase_stdin,
+            owner_key_stdin,
         } => {
             let target_id = obtain_public_token(
                 target_identity,
-                "Paste target device identity (mygo-identity-v1:...): ",
+                "Paste target device identity (mygo-identity-v2:...): ",
             )?;
             let (preset, acl) = acl_ov.build(AclPreset::Worker, None);
-            let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
+            let pass = obtain_owner_key(owner_key_stdin)?;
             let body = json!({
-                "admin_passphrase": &*pass,
+                "owner_key": &*pass,
                 "target_identity": target_id,
                 "preset": preset,
                 "acl": acl,
@@ -402,15 +381,15 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             target,
             acl: acl_ov,
             expires,
-            passphrase_stdin,
+            owner_key_stdin,
         } => {
             let st = client.get_value("/cluster").await?;
             let peer = resolve_peer(&st, &target)?;
             let (cur_preset, cur_acl) = parse_peer_acl(peer)?;
             let (preset, acl) = acl_ov.build(cur_preset, Some(cur_acl));
-            let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
+            let pass = obtain_owner_key(owner_key_stdin)?;
             let mut body = serde_json::Map::new();
-            body.insert("admin_passphrase".into(), json!(&*pass));
+            body.insert("owner_key".into(), json!(&*pass));
             body.insert("preset".into(), json!(preset));
             body.insert("acl".into(), json!(acl));
             insert_expiry_field(&mut body, expires, peer["expires_at"].as_i64());
@@ -437,9 +416,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
         }
         Command::Revoke {
             target,
-            reason,
             yes,
-            passphrase_stdin,
+            owner_key_stdin,
         } => {
             let st = client.get_value("/cluster").await?;
             let peer = resolve_peer(&st, &target)?;
@@ -448,8 +426,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 &format!("Permanently revoke device '{name}' ({})?", short_id(nid)),
                 yes,
             )?;
-            let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
-            let body = json!({ "admin_passphrase": &*pass, "reason": reason });
+            let pass = obtain_owner_key(owner_key_stdin)?;
+            let body = json!({ "owner_key": &*pass });
             drop(pass);
             let _ = client
                 .send_opt_value(
@@ -463,182 +441,6 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 return Ok(());
             }
             println!("Revoked device {name} ({}).", short_id(nid));
-            Ok(())
-        }
-        Command::AdminList => {
-            let val = client.get_value("/cluster").await?;
-            if json_out {
-                print_json(&val["admins"]);
-            } else {
-                print_admins(&val);
-            }
-            Ok(())
-        }
-        Command::AdminPrepare {
-            force,
-            label,
-            cluster_id,
-            passphrase_stdin,
-        } => {
-            let pass = obtain_passphrase(
-                "Set local admin password for this device (min 8 chars): ",
-                true,
-                passphrase_stdin,
-            )?;
-            let body = json!({ "admin_passphrase": &*pass, "cluster_id": cluster_id, "label": label, "force": force });
-            drop(pass);
-            let resp = send_required(
-                &client,
-                reqwest::Method::POST,
-                "/cluster/admin/prepare",
-                Some(&body),
-            )
-            .await?;
-            if json_out {
-                print_json(&resp);
-                return Ok(());
-            }
-            let req_str = resp["admin_request"]
-                .as_str()
-                .ok_or_else(|| "missing admin_request in response".to_owned())?;
-            eprintln!("{}", se.dim(&format!(
-                "Prepared admin key {}. Approve on any cluster node with 'mygo cluster root grant-admin' or WebUI:",
-                short_id(v_str(&resp, "admin_key_id"))
-            )));
-            println!("{req_str}");
-            Ok(())
-        }
-        Command::RootGrantAdmin {
-            request,
-            expires_secs,
-            mnemonic_stdin,
-        } => {
-            let req_str = obtain_public_token(
-                request,
-                "Paste admin request code (mygo-admin-req-v1:...): ",
-            )?;
-            let mnemonic = obtain_mnemonic(mnemonic_stdin)?;
-            let body = json!({ "mnemonic": &*mnemonic, "admin_request": req_str, "expires_in_secs": expires_secs });
-            drop(mnemonic);
-            let resp = send_required(
-                &client,
-                reqwest::Method::POST,
-                "/cluster/root/grant-admin",
-                Some(&body),
-            )
-            .await?;
-            if json_out {
-                print_json(&resp);
-                return Ok(());
-            }
-            println!(
-                "Approved admin {} for node {}.",
-                short_id(v_str(&resp, "admin_key_id")),
-                short_id(v_str(&resp, "bound_node_id"))
-            );
-            Ok(())
-        }
-        Command::RootRevokeAdmin {
-            target,
-            valid_through_seq,
-            all,
-            keep_node,
-            reason,
-            yes,
-            mnemonic_stdin,
-        } => {
-            let st = client.get_value("/cluster").await?;
-            let admin = resolve_admin(&st, &target)?;
-            let (aid, label) = (v_str(admin, "admin_key_id"), v_str(admin, "label"));
-            let also_revoke_node = !keep_node;
-            confirm_action(
-                &format!(
-                    "Disable admin '{label}' ({}){}{}?",
-                    short_id(aid),
-                    if all {
-                        " and invalidate ALL past actions"
-                    } else {
-                        ""
-                    },
-                    if also_revoke_node {
-                        " and remove its bound device"
-                    } else {
-                        ""
-                    }
-                ),
-                yes,
-            )?;
-            let mnemonic = obtain_mnemonic(mnemonic_stdin)?;
-            let body = json!({
-                "mnemonic": &*mnemonic,
-                "admin_key_id": aid,
-                "valid_through_seq": if all { Some(0u64) } else { valid_through_seq },
-                "reason": reason,
-                "also_revoke_node": also_revoke_node,
-            });
-            drop(mnemonic);
-            let resp = send_or_ok(
-                &client,
-                reqwest::Method::POST,
-                "/cluster/root/revoke-admin",
-                Some(&body),
-            )
-            .await?;
-            if json_out {
-                print_json(&resp);
-                return Ok(());
-            }
-            println!("Disabled admin {label} ({}).", short_id(aid));
-            Ok(())
-        }
-        Command::RootOverride {
-            target,
-            revoke,
-            acl: acl_ov,
-            expires,
-            reason,
-            yes,
-            mnemonic_stdin,
-        } => {
-            let st = client.get_value("/cluster").await?;
-            let peer = resolve_peer(&st, &target)?;
-            let (nid, name) = (v_str(peer, "node_id"), v_str(peer, "name"));
-            confirm_action(
-                &format!(
-                    "Apply Root override ({}) to device '{name}' ({})?",
-                    if revoke { "force revoke" } else { "reset ACL" },
-                    short_id(nid)
-                ),
-                yes,
-            )?;
-            let mnemonic = obtain_mnemonic(mnemonic_stdin)?;
-            let mut body = serde_json::Map::new();
-            body.insert("mnemonic".into(), json!(&*mnemonic));
-            body.insert("node_id".into(), json!(nid));
-            if revoke {
-                body.insert("action".into(), json!("revoke"));
-                body.insert("reason".into(), json!(reason));
-            } else {
-                let (cur_preset, cur_acl) = parse_peer_acl(peer)?;
-                let (preset, acl) = acl_ov.build(cur_preset, Some(cur_acl));
-                body.insert("action".into(), json!("set_acl"));
-                body.insert("preset".into(), json!(preset));
-                body.insert("acl".into(), json!(acl));
-                insert_expiry_field(&mut body, expires, peer["expires_at"].as_i64());
-            }
-            drop(mnemonic);
-            let resp = send_or_ok(
-                &client,
-                reqwest::Method::POST,
-                "/cluster/root/override-node",
-                Some(&Value::Object(body)),
-            )
-            .await?;
-            if json_out {
-                print_json(&resp);
-                return Ok(());
-            }
-            println!("Applied Root override to {name} ({}).", short_id(nid));
             Ok(())
         }
     }

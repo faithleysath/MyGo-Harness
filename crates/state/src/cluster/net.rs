@@ -57,7 +57,7 @@ impl Db {
             let mut out = Vec::new();
             for p in list_peers(&s.conn)? {
                 if let Some(path) = online.remove(&p.node_id) {
-                    let allow_relay = gov::load_gov_node(&s.conn, &p.node_id)?
+                    let allow_relay = gov::load_member(&s.conn, &p.node_id)?
                         .is_some_and(|g| g.is_active() && g.acl.allow_relay);
                     out.push((p, allow_relay, path));
                 }
@@ -70,6 +70,7 @@ impl Db {
     pub async fn check_control_peer(&self, generation: i64, peer_id: String) -> Result<()> {
         self.call(move |s| {
             assert_membership_gen(&s.conn, generation)?;
+            gov::active_peer(&s.conn, &s.local_node_id)?;
             gov::active_peer(&s.conn, &peer_id)?;
             Ok(())
         })

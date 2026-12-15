@@ -10,18 +10,18 @@ impl ClusterNet {
             self.admit_joining_peer(conn).await;
             return;
         }
-        let (handshake, aux) = if alpn == CLUSTER_ALPN {
-            (super::Handshake::CLUSTER, None)
+        let aux = if alpn == CLUSTER_ALPN {
+            None
         } else if alpn == CAP_ALPN {
-            (AuxKind::Cap.handshake(), Some(AuxKind::Cap))
+            Some(AuxKind::Cap)
         } else if alpn == EXEC_ALPN {
-            (AuxKind::Exec.handshake(), Some(AuxKind::Exec))
+            Some(AuxKind::Exec)
         } else {
             conn.close(1u32.into(), b"unsupported alpn");
             return;
         };
-        let (mgen, cluster_id, root_pubkey, gen_cancel) = self.auth_context();
-        let Some(root_pk) = root_pubkey else {
+        let (mgen, cluster_id, owner_pubkey, gen_cancel) = self.auth_context();
+        let Some(owner) = owner_pubkey else {
             conn.close(2u32.into(), b"standalone node");
             return;
         };
@@ -32,7 +32,7 @@ impl ClusterNet {
             }
             r = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
-                self.authenticate_inbound(&conn, &alpn, &cluster_id, &root_pk, handshake),
+                self.authenticate_inbound(&conn, &cluster_id, &owner, mgen),
             ) => r,
         };
         let (remote_peer, observed) = match res {

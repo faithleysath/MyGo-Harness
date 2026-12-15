@@ -49,11 +49,6 @@ fn hlc_parts(ts: &str) -> Result<(u64, u32)> {
     parse_hlc(ts).ok_or_else(|| Error::bad("invalid HLC timestamp"))
 }
 
-pub(crate) fn hlc_wall_ms(ts: &str) -> Result<u64> {
-    let (wall_ms, _) = hlc_parts(ts)?;
-    Ok(wall_ms)
-}
-
 impl HlcClock {
     pub(crate) fn observe(&mut self, conn: &Connection, ts: &str) -> Result<()> {
         let parts = hlc_parts(ts)?;

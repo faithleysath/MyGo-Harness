@@ -95,7 +95,7 @@ impl Proof {
         conn: &Connection,
         id: &str,
         cluster: &str,
-        key: &crypto::MlDsaKeyPair,
+        key: &iroh_base::SecretKey,
     ) -> Result<()> {
         let digest = self.stored_digest(conn, id, cluster)?;
         let envelope = sign_envelope(key, cluster, digest)?;
@@ -172,13 +172,16 @@ fn signing_cluster(conn: &Connection) -> Result<String> {
 /// Finalizing an already issued local attempt must work after a ceiling change or restart.
 /// Preserve its signed cluster binding; only the explicit membership transaction can change it.
 pub(crate) fn local_run_binding(tx: &DbTx<'_>, id: mygo_types::id::RunId) -> Result<String> {
-    let (envelope, key): (String, crypto::TaggedPubKey) = tx.prepare_cached("SELECT r.origin_sig,n.node_pq_alg,n.node_pq_pubkey FROM runs r JOIN local_node n ON n.id=1 AND n.node_id=r.origin_node_id WHERE r.id=? AND r.replica_writer=''")?.query_row([id], |r| Ok((r.get(0)?, crypto::TaggedPubKey { alg:r.get(1)?, bytes:r.get(2)? })))?;
+    let envelope: String = tx
+        .prepare_cached(
+            "SELECT origin_sig FROM runs WHERE origin_node_id=? AND id=? AND replica_writer=''",
+        )?
+        .query_row((tx.node_id, id), |r| r.get(0))?;
+    let key = tx.node_key.public();
     let (bound, _) = envelope
         .split_once('.')
         .ok_or_else(|| Error::forbidden("missing local run proof"))?;
-    if crypto::derive_node_id(&key)? != tx.node_id {
-        return Err(Error::forbidden("local run identity mismatch"));
-    }
+
     verify_envelope(
         &key,
         bound,
@@ -194,35 +197,27 @@ fn verification_key(
     proof: Proof,
     id: &str,
     ceiling: &LocalCapCeiling,
-) -> Result<(String, crypto::TaggedPubKey)> {
+) -> Result<(String, iroh_base::EndpointId)> {
     let (cluster, local): (String, String) = conn
         .prepare_cached("SELECT cluster_id,node_id FROM local_node WHERE id=1")?
         .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let (key, acl) = if cluster.is_empty() && author == local {
-        let key = conn
-            .prepare_cached("SELECT node_pq_alg,node_pq_pubkey FROM local_node WHERE id=1")?
-            .query_row([], |r| {
-                Ok(crypto::TaggedPubKey {
-                    alg: r.get(0)?,
-                    bytes: r.get(1)?,
-                })
-            })?;
-        (key, ceiling.apply_to_self_acl(&NodeAcl::full_member()))
+    let key = crypto::node_key(author)?;
+    let acl = if cluster.is_empty() && author == local {
+        ceiling.apply_to_self_acl(&NodeAcl::full_member())
     } else {
-        let node = gov::load_gov_node(conn, author)?
+        let node = gov::load_member(conn, author)?
             .filter(|n| n.is_active() && !cluster.is_empty())
             .ok_or_else(|| Error::forbidden("record author is not an active cluster member"))?;
-        let acl = if author == local {
+        if author == local {
             ceiling.apply_to_self_acl(&node.acl)
         } else {
             node.acl
-        };
-        (node.node_pq_pubkey, acl)
+        }
     };
     if !acl.data.sessions_read || !acl.data.sessions_write
         || (proof == Proof::Run && !acl.exec.run)
         || (proof == Proof::Withdrawal && !acl.exec.control && !(acl.exec.run && conn.prepare_cached("SELECT 1 FROM inbox WHERE id=? AND origin_node_id=? AND kind='codemode_event' AND json_extract(payload_json,'$.event')='lease_warning'")?.exists((id,author))?))
-        || crypto::derive_node_id(&key)? != author
+
     {
         return Err(Error::forbidden("record author is not authorized"));
     }
@@ -233,7 +228,7 @@ fn verification_key(
 pub(crate) fn bind_local_records(tx: &DbTx<'_>) -> Result<()> {
     let cluster = signing_cluster(tx)?;
     let key = tx.node_key;
-    let public = key.public_key();
+    let public = key.public();
     for kind in [Proof::Inbox, Proof::Message, Proof::Run, Proof::Withdrawal] {
         let mut after = String::new();
         let mut sql = format!(
@@ -355,7 +350,7 @@ pub(crate) fn effective_authority(
         ));
     }
     if author != local {
-        let issuer = gov::load_gov_node(conn, author)?
+        let issuer = gov::load_member(conn, author)?
             .filter(|n| n.is_active())
             .ok_or_else(|| Error::forbidden("record origin is inactive"))?;
         if !issuer.acl.cap.invoke_targets.matches(&local) {

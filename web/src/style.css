@@ -3491,27 +3491,10 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   font-size: 12px;
   line-height: 1.45;
 }
-.mnemonic-panel {
+.owner-key-panel {
   border-color: rgba(176, 115, 20, 0.38);
   background: var(--warn-soft);
 }
-.mnemonic-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-}
-.mnemonic-word {
-  display: flex;
-  align-items: baseline;
-  gap: 5px;
-  padding: 5px 8px;
-  border-radius: var(--r-sm);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  font-family: var(--mono);
-  font-size: 12px;
-}
-.mnemonic-idx { color: var(--muted); font-size: var(--text-xs); min-width: 18px; }
 .link-btn {
   background: none;
   border: none;
@@ -6797,7 +6780,6 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   .setting-row { flex-direction: column; align-items: flex-start; }
   .setting-row-info { min-width: 0; width: 100%; }
   .grid-2, .pricing-calendar-grid, .pricing-time-row, .role-grid { grid-template-columns: 1fr; }
-  .mnemonic-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .pricing-tier-header { display: none; }
   .pricing-tier-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -1,43 +1,25 @@
 use super::report::conn_global_remote_addr;
-use super::{CLUSTER_WIRE_VERSION, ClusterNet, HANDSHAKE_MAX_BYTES, Handshake, INCOMPATIBLE_WIRE};
+use super::{CLUSTER_WIRE_VERSION, ClusterNet, HANDSHAKE_MAX_BYTES, INCOMPATIBLE_WIRE};
 use crate::{Error, Result};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use mygo_state::{
-    cluster::gov::{self},
-    cluster::identity::{OccupiedNames, self_peer_info},
-    store::HandshakeLabel,
+use mygo_state::cluster::{
+    gov::Change,
+    identity::{OccupiedNames, self_peer_info},
 };
-use mygo_trust::crypto::{
-    TaggedPubKey, TaggedSig, auth_transcript, generate_random_32, is_valid_node_id, verify_tagged,
+use mygo_trust::{
+    crypto::{ED25519, TaggedPubKey},
+    gov::{Membership, Verified},
+    identity::PeerInfo,
 };
-use mygo_trust::gov::SignedGovEvent;
-use mygo_trust::identity::PeerInfo;
 use serde::{Deserialize, Serialize};
-
-const MAX_ADMISSION_PROOF_EVENTS: usize = 32;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum AuthMsg {
-    Init {
-        cluster_id: String,
-        node_id: String,
-        nonce: [u8; 32],
+    Hello {
         peer: PeerInfo,
         observed_addr: Option<String>,
-        admission_proof: Vec<SignedGovEvent>,
+        membership: Membership,
     },
-    Challenge {
-        server_node_id: String,
-        nonce: [u8; 32],
-        server_sig: TaggedSig,
-        peer: PeerInfo,
-        observed_addr: Option<String>,
-        admission_proof: Vec<SignedGovEvent>,
-    },
-    Finish {
-        client_sig: TaggedSig,
-    },
-    Ok,
     JoinProxyInit {
         cluster_id: String,
         target_node_id: String,
@@ -45,29 +27,24 @@ pub(super) enum AuthMsg {
     JoinInit {
         cluster_id: String,
         ticket_id: String,
-        node_id: String,
-        node_pq_pubkey: TaggedPubKey,
-        iroh_endpoint_id: String,
         nonce: [u8; 32],
         peer: PeerInfo,
         observed_addr: Option<String>,
     },
     JoinChallenge {
-        server_node_id: String,
-        server_node_pq_pubkey: TaggedPubKey,
         nonce: [u8; 32],
-        server_sig: TaggedSig,
+        ticket_mac: [u8; 32],
         peer: PeerInfo,
         observed_addr: Option<String>,
     },
     JoinProve {
-        client_sig: TaggedSig,
         ticket_mac: [u8; 32],
+        device_sig: iroh::Signature,
     },
     JoinAdmission {
         ok: bool,
         reason: Option<String>,
-        gov_events: Vec<SignedGovEvent>,
+        membership: Option<Membership>,
         occupied: Option<OccupiedNames>,
         bootstrap_peers: Vec<PeerInfo>,
     },
@@ -75,13 +52,14 @@ pub(super) enum AuthMsg {
 
 pub(super) fn encode_auth(msg: &AuthMsg) -> Result<Vec<u8>> {
     let body = postcard::to_allocvec(msg).map_err(|e| Error::internal(e.to_string()))?;
-    let total_len = 2usize
+    let total_len = 3usize
         .checked_add(body.len())
         .ok_or_else(|| Error::internal("auth frame too large"))?;
     let len = u32::try_from(total_len).map_err(|_| Error::internal("auth frame too large"))?;
     let mut buf = Vec::with_capacity(4 + total_len);
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(&CLUSTER_WIRE_VERSION.to_be_bytes());
+    buf.push(ED25519);
     buf.extend_from_slice(&body);
     Ok(buf)
 }
@@ -103,7 +81,7 @@ pub(super) async fn read_auth_limit(recv: &mut RecvStream, max_bytes: usize) -> 
         .await
         .map_err(|e| Error::internal(format!("auth read failed: {e}")))?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len < 2 || len > max_bytes {
+    if len < 3 || len > max_bytes {
         return Err(Error::bad("auth frame exceeds limit"));
     }
     let mut buf = vec![0u8; len];
@@ -114,8 +92,11 @@ pub(super) async fn read_auth_limit(recv: &mut RecvStream, max_bytes: usize) -> 
     if wire_version != CLUSTER_WIRE_VERSION {
         return Err(Error::bad(INCOMPATIBLE_WIRE));
     }
+    if buf[2] != ED25519 {
+        return Err(Error::bad("unsupported endpoint algorithm"));
+    }
     let (msg, rest): (AuthMsg, &[u8]) =
-        postcard::take_from_bytes(&buf[2..]).map_err(|_| Error::bad("invalid auth message"))?;
+        postcard::take_from_bytes(&buf[3..]).map_err(|_| Error::bad("invalid auth message"))?;
     if !rest.is_empty() {
         return Err(Error::bad("trailing bytes in auth message"));
     }
@@ -131,7 +112,7 @@ pub(super) async fn read_raw_auth_frame(
         .await
         .map_err(|e| Error::internal(format!("auth proxy read failed: {e}")))?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len < 2 || len > max_bytes {
+    if len < 3 || len > max_bytes {
         return Err(Error::bad("auth frame exceeds limit"));
     }
     let mut frame = vec![0u8; 4 + len];
@@ -153,246 +134,110 @@ pub(super) fn close_auth_failure(conn: &Connection, err: &Error) {
 }
 
 impl ClusterNet {
-    async fn resolve_verified_peer_gov(
+    pub(crate) fn apply_change(&self, change: Change) -> Result<bool> {
+        if change.changed {
+            self.active_tickets.lock().unwrap().clear();
+            for id in change.disconnected {
+                self.disconnect_peer(&id)
+            }
+            self.wake_dialer();
+        }
+        if change.paused {
+            self.disconnect_all_peers(b"membership suspended");
+            return Err(Error::conflict(
+                "device removed, expired or membership in conflict",
+            ));
+        }
+        Ok(change.changed)
+    }
+    pub(crate) async fn receive_list(&self, generation: i64, verified: Verified) -> Result<bool> {
+        let change = self.db.merge_membership(generation, verified).await?;
+        self.apply_change(change)
+    }
+
+    async fn hello(&self, conn: &Connection, generation: i64) -> Result<AuthMsg> {
+        let local = self.db.local_node().await?;
+        let membership = self
+            .db
+            .membership(generation, Some(conn.remote_id().to_string()))
+            .await?;
+        Ok(AuthMsg::Hello {
+            peer: self_peer_info(&local, &self.endpoint_addr()),
+            observed_addr: conn_global_remote_addr(conn).map(|a| a.to_string()),
+            membership,
+        })
+    }
+
+    async fn accept_hello(
         &self,
+        conn: &Connection,
+        recv: &mut RecvStream,
         cluster_id: &str,
-        root_pk: &TaggedPubKey,
-        peer_node_id: &str,
-        remote_ep: &str,
-        proof: Vec<SignedGovEvent>,
-    ) -> Result<gov::GovNodeRecord> {
-        if !is_valid_node_id(peer_node_id) {
-            return Err(Error::bad("invalid peer node_id"));
-        }
-        if proof.len() > MAX_ADMISSION_PROOF_EVENTS {
-            return Err(Error::bad("too many admission proof events"));
-        }
-        let cid = cluster_id.to_owned();
-        let rpk = root_pk.clone();
-        let nid = peer_node_id.to_owned();
-        let ep = remote_ep.to_owned();
-        let generation = self.membership_gen();
-        let needs_proof = !proof.is_empty()
-            && self
-                .db
-                .needs_admission_proof(nid.clone(), ep.clone())
-                .await?;
-        let verified = if needs_proof {
-            Some(crate::verify_events(&self.db, &cid, &rpk, proof).await?)
-        } else {
-            None
+        owner: TaggedPubKey,
+        generation: i64,
+    ) -> Result<(PeerInfo, Option<String>)> {
+        let AuthMsg::Hello {
+            peer,
+            observed_addr,
+            membership,
+        } = read_auth(recv).await?
+        else {
+            return Err(Error::bad("expected membership hello"));
         };
+        if peer.node_id != conn.remote_id().to_string() || peer.node_id == self.local.node_id {
+            return Err(Error::forbidden("endpoint identity mismatch"));
+        }
+        mygo_trust::identity::validate_peer_fields(&peer)?;
+        let verified = crate::run_crypto(move || Ok(membership.verify(owner)?)).await?;
+        let local = self.db.local_node().await?;
+        if local.cluster_id != cluster_id || local.membership_gen != generation {
+            return Err(Error::conflict("cluster switched"));
+        }
+        // An older peer can catch up, but its old list never grants access.
+        if verified.list().version >= local.version {
+            self.receive_list(generation, verified).await?;
+        }
         self.db
-            .authenticate_member(generation, nid, ep, verified)
-            .await
+            .check_control_peer(generation, peer.node_id.clone())
+            .await?;
+        Ok((peer, observed_addr))
     }
-
-    pub(super) async fn sign_node_transcript(
-        &self,
-        label: HandshakeLabel,
-        transcript: [u8; 32],
-    ) -> Result<TaggedSig> {
-        crate::run_crypto(self.signer.signing_job(label, transcript)).await
-    }
-
-    pub(super) async fn verify_transcript(
-        key: TaggedPubKey,
-        label: HandshakeLabel,
-        transcript: [u8; 32],
-        sig: TaggedSig,
-    ) -> Result<()> {
-        crate::run_crypto(move || Ok(verify_tagged(&key, label.bytes(), &transcript, &sig)?)).await
-    }
-
     pub(super) async fn authenticate_outbound(
         &self,
         conn: &Connection,
-        alpn: &[u8],
         cluster_id: &str,
-        root_pk: &TaggedPubKey,
-        expected_node_id: Option<&str>,
-        handshake: Handshake,
+        owner: &TaggedPubKey,
+        expected: &str,
+        generation: i64,
     ) -> Result<(PeerInfo, Option<String>)> {
-        let (local, proof) = self.db.load_local_with_proof(false).await?;
-        let self_info = self_peer_info(&local, &self.endpoint_addr());
-        let observed_remote = conn_global_remote_addr(conn).map(|a| a.to_string());
-        let client_nonce = *generate_random_32()?;
-        let remote_ep = conn.remote_id().to_string();
-
+        if expected != conn.remote_id().to_string() {
+            return Err(Error::bad("unexpected endpoint"));
+        }
         let (mut send, mut recv) = conn
             .open_bi()
             .await
-            .map_err(|e| Error::internal(format!("auth stream open failed: {e}")))?;
-        write_auth(
-            &mut send,
-            &AuthMsg::Init {
-                cluster_id: cluster_id.to_owned(),
-                node_id: local.node_id.clone(),
-                nonce: client_nonce,
-                peer: self_info,
-                observed_addr: observed_remote,
-                admission_proof: proof,
-            },
-        )
-        .await?;
-
-        let AuthMsg::Challenge {
-            server_node_id,
-            nonce: server_nonce,
-            server_sig,
-            peer: mut remote_peer,
-            observed_addr: observed_self,
-            admission_proof: srv_proof,
-        } = read_auth(&mut recv).await?
-        else {
-            return Err(Error::bad("unexpected auth challenge"));
-        };
-        if expected_node_id.is_some_and(|exp| server_node_id != exp) {
-            return Err(Error::bad("remote peer node_id mismatch"));
-        }
-        if remote_peer.node_id != server_node_id {
-            return Err(Error::bad("remote peer identity mismatch"));
-        }
-        remote_peer.iroh_endpoint_id = remote_ep.clone();
-
-        let remote_gov = self
-            .resolve_verified_peer_gov(cluster_id, root_pk, &server_node_id, &remote_ep, srv_proof)
-            .await?;
-        let srv_transcript = auth_transcript(
-            handshake.server.bytes(),
-            CLUSTER_WIRE_VERSION,
-            alpn,
-            cluster_id,
-            &server_node_id,
-            &remote_ep,
-            &local.node_id,
-            &local.iroh_endpoint_id,
-            &client_nonce,
-            &server_nonce,
-        );
-        Self::verify_transcript(
-            remote_gov.node_pq_pubkey,
-            handshake.server,
-            srv_transcript,
-            server_sig,
-        )
-        .await?;
-
-        let cli_transcript = auth_transcript(
-            handshake.client.bytes(),
-            CLUSTER_WIRE_VERSION,
-            alpn,
-            cluster_id,
-            &local.node_id,
-            &local.iroh_endpoint_id,
-            &server_node_id,
-            &remote_ep,
-            &server_nonce,
-            &client_nonce,
-        );
-        let client_sig = self
-            .sign_node_transcript(handshake.client, cli_transcript)
-            .await?;
-        write_auth(&mut send, &AuthMsg::Finish { client_sig }).await?;
+            .map_err(|_| Error::internal("auth stream open failed"))?;
+        write_auth(&mut send, &self.hello(conn, generation).await?).await?;
         let _ = send.finish();
-        match read_auth(&mut recv).await? {
-            AuthMsg::Ok => Ok((remote_peer, observed_self)),
-            _ => Err(Error::bad("cluster authentication rejected")),
-        }
+        self.accept_hello(conn, &mut recv, cluster_id, *owner, generation)
+            .await
     }
-
     pub(super) async fn authenticate_inbound(
         &self,
         conn: &Connection,
-        alpn: &[u8],
         cluster_id: &str,
-        root_pk: &TaggedPubKey,
-        handshake: Handshake,
+        owner: &TaggedPubKey,
+        generation: i64,
     ) -> Result<(PeerInfo, Option<String>)> {
-        let (local, self_proof) = self.db.load_local_with_proof(true).await?;
-        let remote_ep = conn.remote_id().to_string();
         let (mut send, mut recv) = conn
             .accept_bi()
             .await
-            .map_err(|e| Error::internal(format!("auth accept failed: {e}")))?;
-        let AuthMsg::Init {
-            cluster_id: peer_cluster_id,
-            node_id: client_node_id,
-            nonce: client_nonce,
-            peer: mut remote_peer,
-            observed_addr: observed_self,
-            admission_proof: cli_proof,
-        } = read_auth(&mut recv).await?
-        else {
-            return Err(Error::bad("expected auth init"));
-        };
-        if peer_cluster_id != cluster_id {
-            return Err(Error::bad("cluster_id mismatch"));
-        }
-        if remote_peer.node_id != client_node_id || client_node_id == local.node_id {
-            return Err(Error::bad("remote peer identity mismatch"));
-        }
-        remote_peer.iroh_endpoint_id = remote_ep.clone();
-
-        let remote_gov = self
-            .resolve_verified_peer_gov(cluster_id, root_pk, &client_node_id, &remote_ep, cli_proof)
+            .map_err(|_| Error::internal("auth accept failed"))?;
+        let peer = self
+            .accept_hello(conn, &mut recv, cluster_id, *owner, generation)
             .await?;
-
-        let server_nonce = *generate_random_32()?;
-        let srv_transcript = auth_transcript(
-            handshake.server.bytes(),
-            CLUSTER_WIRE_VERSION,
-            alpn,
-            cluster_id,
-            &local.node_id,
-            &local.iroh_endpoint_id,
-            &client_node_id,
-            &remote_ep,
-            &client_nonce,
-            &server_nonce,
-        );
-        let server_sig = self
-            .sign_node_transcript(handshake.server, srv_transcript)
-            .await?;
-        let self_info = self_peer_info(&local, &self.endpoint_addr());
-        let observed_remote = conn_global_remote_addr(conn).map(|a| a.to_string());
-        write_auth(
-            &mut send,
-            &AuthMsg::Challenge {
-                server_node_id: local.node_id.clone(),
-                nonce: server_nonce,
-                server_sig,
-                peer: self_info,
-                observed_addr: observed_remote,
-                admission_proof: self_proof,
-            },
-        )
-        .await?;
-
-        let AuthMsg::Finish { client_sig } = read_auth(&mut recv).await? else {
-            return Err(Error::bad("expected auth finish"));
-        };
-        let cli_transcript = auth_transcript(
-            handshake.client.bytes(),
-            CLUSTER_WIRE_VERSION,
-            alpn,
-            cluster_id,
-            &client_node_id,
-            &remote_ep,
-            &local.node_id,
-            &local.iroh_endpoint_id,
-            &server_nonce,
-            &client_nonce,
-        );
-        Self::verify_transcript(
-            remote_gov.node_pq_pubkey,
-            handshake.client,
-            cli_transcript,
-            client_sig,
-        )
-        .await?;
-        write_auth(&mut send, &AuthMsg::Ok).await?;
+        write_auth(&mut send, &self.hello(conn, generation).await?).await?;
         let _ = send.finish();
-        Ok((remote_peer, observed_self))
+        Ok(peer)
     }
 }

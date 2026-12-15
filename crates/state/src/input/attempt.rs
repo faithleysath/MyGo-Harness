@@ -80,7 +80,7 @@ pub(crate) struct HistoryAuthority {
 impl HistoryAuthority {
     fn verify(&self, tx: &DbTx<'_>) -> Result<()> {
         let unchanged = tx
-            .prepare_cached("SELECT membership_gen=?1 AND gov_rev=?2 FROM local_node WHERE id=1")?
+            .prepare_cached("SELECT membership_gen=?1 AND coalesce((SELECT CASE WHEN conflict_digest IS NULL THEN version ELSE -version END FROM cluster_membership WHERE id=1),0)=?2 FROM local_node WHERE id=1")?
             .query_row((self.membership, self.governance), |r| r.get::<_, bool>(0))?;
         if !unchanged {
             return Err(Error::input_changed("execution authority"));
@@ -243,7 +243,7 @@ pub(super) async fn history_authority(
             let (membership, governance, last_run, last_settlement) = s
                 .conn
                 .prepare_cached(
-                    "SELECT membership_gen,gov_rev,(SELECT coalesce(max(rowid),0) FROM runs),
+                    "SELECT membership_gen,coalesce((SELECT CASE WHEN conflict_digest IS NULL THEN version ELSE -version END FROM cluster_membership WHERE id=1),0),(SELECT coalesce(max(rowid),0) FROM runs),
             (SELECT coalesce(max(rowid),0) FROM turn_settled) FROM local_node WHERE id=1",
                 )?
                 .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;

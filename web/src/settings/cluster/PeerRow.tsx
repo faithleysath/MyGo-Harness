@@ -9,7 +9,6 @@ import {
   AclPermissionGroups,
   ExpiryOptions,
   Kv,
-  RemotePasswordHint,
   defaultAclForPreset,
   formatLossPct,
   formatMs,
@@ -37,16 +36,16 @@ function PeerAclForm({
   const [preset, setPreset] = useState<AclPreset>(peer.preset);
   const [acl, setAcl] = useState<NodeAcl>(() => structuredClone(peer.acl));
   const [expiry, setExpiry] = useState("keep");
-  const [passphrase, setPassphrase] = useState("");
+  const [ownerKey, setOwnerKey] = useState("");
 
   const submit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!passphrase) return;
+    if (!ownerKey) return;
     await runBusy(
       "acl",
       async () => {
         const body: Parameters<typeof clusterApi.updateClusterNodeAcl>[1] = {
-          admin_passphrase: passphrase,
+          owner_key: ownerKey,
           preset,
           acl,
         };
@@ -87,17 +86,16 @@ function PeerAclForm({
         </label>
       </div>
       <AclPermissionGroups preset={preset} acl={acl} onChange={setAcl} />
-      <RemotePasswordHint />
       <div class="row gap-1">
         <input
           type="password"
-          autocomplete="current-password"
+          autocomplete="off" aria-label={t("Owner key")}
           style="flex:1"
-          placeholder={t("Enter local admin password")}
-          value={passphrase}
-          onInput={(e) => setPassphrase(e.currentTarget.value)}
+          placeholder={t("Enter Owner key")}
+          value={ownerKey}
+          onInput={(e) => setOwnerKey(e.currentTarget.value)}
         />
-        <button type="submit" class="btn-primary btn-xs" disabled={busy || !passphrase}>
+        <button type="submit" class="btn-primary btn-xs" disabled={busy || !ownerKey}>
           {busy ? t("Saving…") : t("Save changes")}
         </button>
         <button type="button" class="btn-ghost btn-xs" onClick={onClose}>
@@ -120,16 +118,15 @@ function PeerRevokeForm({
   onClose: () => void;
 }) {
   const { t } = useI18n();
-  const [passphrase, setPassphrase] = useState("");
-  const [reason, setReason] = useState("");
+  const [ownerKey, setOwnerKey] = useState("");
 
   const submit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!passphrase) return;
+    if (!ownerKey) return;
     await runBusy(
       "revoke",
       async () => {
-        await clusterApi.revokeClusterNode(nodeId, { admin_passphrase: passphrase, reason: reason.trim() });
+        await clusterApi.revokeClusterNode(nodeId, { owner_key: ownerKey });
         onClose();
       },
       { toast: "Device removed" }
@@ -138,23 +135,17 @@ function PeerRevokeForm({
 
   return (
     <form class="form-box" style="margin:6px 0" onSubmit={submit}>
-      <RemotePasswordHint />
-      <div class="grid-2">
+      <div class="field">
         <input
           type="password"
-          autocomplete="current-password"
-          placeholder={t("Enter local admin password")}
-          value={passphrase}
-          onInput={(e) => setPassphrase(e.currentTarget.value)}
-        />
-        <input
-          placeholder={t("Optional note")}
-          value={reason}
-          onInput={(e) => setReason(e.currentTarget.value)}
+          autocomplete="off" aria-label={t("Owner key")}
+          placeholder={t("Enter Owner key")}
+          value={ownerKey}
+          onInput={(e) => setOwnerKey(e.currentTarget.value)}
         />
       </div>
       <div class="row gap-1">
-        <button type="submit" class="btn-danger btn-xs" disabled={busy || !passphrase}>
+        <button type="submit" class="btn-danger btn-xs" disabled={busy || !ownerKey}>
           {busy ? t("Removing…") : t("Remove")}
         </button>
         <button type="button" class="btn-ghost btn-xs" onClick={onClose}>
@@ -167,7 +158,7 @@ function PeerRevokeForm({
 
 export function ClusterPeerRow({
   peer,
-  isSelfAdmin,
+  canManage,
   hostClusterStatus,
   activeMode,
   busyKey,
@@ -175,7 +166,7 @@ export function ClusterPeerRow({
   onToggleMode,
 }: {
   peer: ClusterPeerView;
-  isSelfAdmin: boolean;
+  canManage: boolean;
   hostClusterStatus?: ClusterStatus | null;
   activeMode: "edit" | "revoke" | null;
   busyKey: string | null;
@@ -188,7 +179,6 @@ export function ClusterPeerRow({
   const pathLabel = pathKey ? t(pathKey) : conn?.path_type || "";
   const noData =
     !peer.acl.data.catalog_read && !peer.acl.data.secrets_read && !peer.acl.data.sessions_read;
-  const canAdminManage = isSelfAdmin && !peer.is_admin;
   const hasDetail = Boolean(conn || peer.net || peer.sync);
   const isHostPeer = Boolean(PROXIED_NODE_ID && hostClusterStatus?.self.node_id === peer.node_id);
   const canOpenWebui = !PROXIED_NODE_ID
@@ -210,8 +200,8 @@ export function ClusterPeerRow({
               aria-hidden="true"
             />
             <strong>{peer.name || peer.node_id.slice(0, 12)}</strong>
-            <span class={`pill ${presetPillCls(peer.preset, peer.is_admin)}`}>
-              {peer.is_admin ? t("Admin") : t(presetLabelKey(peer.preset))}
+            <span class={`pill ${presetPillCls(peer.preset)}`}>
+              {t(presetLabelKey(peer.preset))}
             </span>
             {peer.expired && <span class="pill pill-failed">{t("Expired")}</span>}
             {noData && <span class="pill">{t("No data sync")}</span>}
@@ -235,7 +225,7 @@ export function ClusterPeerRow({
             )}
           </div>
         </div>
-        {(isHostPeer || canOpenWebui || canAdminManage) && (
+        {(isHostPeer || canOpenWebui || canManage) && (
           <div class="row gap-1">
             {isHostPeer && (
               <a class="btn-ghost btn-xs" href={nodeWebuiUrl(null)}>
@@ -254,7 +244,7 @@ export function ClusterPeerRow({
                 <Icon n="external" s={11} />
               </a>
             )}
-            {canAdminManage && (
+            {canManage && (
               <>
                 <button
                   type="button"

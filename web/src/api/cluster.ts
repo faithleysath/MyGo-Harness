@@ -5,7 +5,6 @@ import type {
   ClusterStatus,
   ClusterSyncSummary,
   NodeAcl,
-  PrepareAdminRequest,
   SelfNodeStatus,
 } from "../types.ts";
 import type { RequestOptions } from "./http.ts";
@@ -41,14 +40,15 @@ export function joinCluster(body: { token: string; import_existing?: boolean; fo
 }
 
 export function initCluster(body: ClusterInitRequest) {
-  return apiFetch<{ cluster_id: string; admin_key_id: string; mnemonic: string }>("/cluster/init", {
+  return apiFetch<{ cluster_id: string; owner_key: string }>("/cluster/init", {
     method: "POST",
     body,
   });
 }
 
 export function createClusterTicket(body: {
-  admin_passphrase: string;
+  owner_key: string;
+  target_identity: string;
   preset?: AclPreset;
   acl?: NodeAcl;
   node_expires_in_secs?: number | null;
@@ -58,7 +58,7 @@ export function createClusterTicket(body: {
 }
 
 export function createClusterGrant(body: {
-  admin_passphrase: string;
+  owner_key: string;
   target_identity: string;
   preset?: AclPreset;
   acl?: NodeAcl;
@@ -67,48 +67,10 @@ export function createClusterGrant(body: {
   return apiFetch<ClusterGrant>("/cluster/grants", { method: "POST", body });
 }
 
-export function prepareClusterAdmin(body: PrepareAdminRequest) {
-  return apiFetch<{ cluster_id: string; admin_key_id: string; admin_request: string }>(
-    "/cluster/admin/prepare",
-    { method: "POST", body },
-  );
-}
-
-export function rootGrantClusterAdmin(body: {
-  mnemonic: string;
-  admin_request: string;
-  expires_in_secs?: number | null;
-}) {
-  return apiFetch<{ admin_key_id: string; bound_node_id: string; node_admitted: boolean }>("/cluster/root/grant-admin", { method: "POST", body });
-}
-
-export function rootRevokeClusterAdmin(body: {
-  mnemonic: string;
-  admin_key_id: string;
-  valid_through_seq?: number | null;
-  reason?: string;
-  also_revoke_node?: boolean;
-}) {
-  return apiFetch<{ ok: boolean }>("/cluster/root/revoke-admin", { method: "POST", body });
-}
-
-export function rootOverrideClusterNode(body: {
-  mnemonic: string;
-  node_id: string;
-  action: string;
-  preset?: AclPreset;
-  acl?: NodeAcl;
-  expires_at?: number | null;
-  expires_in_secs?: number | null;
-  reason?: string;
-}) {
-  return apiFetch<{ ok: boolean }>("/cluster/root/override-node", { method: "POST", body });
-}
-
 export function updateClusterNodeAcl(
   nodeId: string,
   body: {
-    admin_passphrase: string;
+    owner_key: string;
     preset: AclPreset;
     acl?: NodeAcl;
     expires_at?: number | null;
@@ -118,6 +80,6 @@ export function updateClusterNodeAcl(
   return apiFetch<{ ok: boolean }>(`/cluster/nodes/${encodeURIComponent(nodeId)}/acl`, { method: "PATCH", body });
 }
 
-export function revokeClusterNode(nodeId: string, body: { admin_passphrase: string; reason?: string }) {
+export function revokeClusterNode(nodeId: string, body: { owner_key: string }) {
   return apiFetch<void>(`/cluster/nodes/${encodeURIComponent(nodeId)}`, { method: "DELETE", body });
 }

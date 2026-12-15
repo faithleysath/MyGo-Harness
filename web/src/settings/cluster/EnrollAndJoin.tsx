@@ -9,7 +9,6 @@ import {
   ExpiryOptions,
   HelpTip,
   LabelWithTip,
-  RemotePasswordHint,
   SegBar,
   defaultAclForPreset,
   parseExpirySecs,
@@ -109,7 +108,7 @@ export function JoinClusterForm({
         <label class="field">
           <LabelWithTip
             label={t("Join code")}
-            tip={t("Paste a one-time invite code or an offline authorization code from an admin.")}
+            tip={t("Paste a one-time invite code or an offline authorization code from the Owner.")}
           />
           {inputRow}
         </label>
@@ -157,30 +156,25 @@ export function JoinClusterForm({
 export function StandalonePanel({
   busyKey,
   runBusy,
-  onCreatedMnemonic,
+  onCreatedOwnerKey,
   onNotice,
   onCopyMyIdentity,
 }: {
   busyKey: string | null;
   runBusy: RunBusyFn;
-  onCreatedMnemonic: (mnemonic: string) => void;
+  onCreatedOwnerKey: (ownerKey: string) => void;
   onNotice: (text: string) => void;
   onCopyMyIdentity: () => void;
 }) {
   const { t } = useI18n();
   const [tab, setTab] = useState<"create" | "join">("create");
-  const [passphrase, setPassphrase] = useState("");
-  const [label, setLabel] = useState("");
   const busyInit = busyKey === "init";
 
   const handleInitCluster = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!passphrase) return;
     await runBusy("init", async () => {
-      const res = await clusterApi.initCluster({ admin_passphrase: passphrase, label: label.trim() || null });
-      setPassphrase("");
-      setLabel("");
-      onCreatedMnemonic(res.mnemonic);
+      const res = await clusterApi.initCluster({});
+      onCreatedOwnerKey(res.owner_key);
     });
   };
 
@@ -199,38 +193,12 @@ export function StandalonePanel({
 
       {tab === "create" ? (
         <form class="form-box" onSubmit={handleInitCluster}>
-          <div class="grid-2">
-            <label class="field">
-              <LabelWithTip
-                label={t("Admin password")}
-                tip={t("Stored locally to lock this device's admin key. Required when inviting, editing, or removing devices.")}
-              />
-              <input
-                type="password"
-                autocomplete="new-password"
-                placeholder={t("At least 8 characters")}
-                value={passphrase}
-                onInput={(e) => setPassphrase(e.currentTarget.value)}
-              />
-            </label>
-            <label class="field">
-              <LabelWithTip
-                label={t("Device label")}
-                tip={t("Helps you tell admin devices apart (e.g. Work Mac, Home PC). Defaults to this device's name.")}
-              />
-              <input
-                placeholder={t("Optional, e.g. My Mac")}
-                value={label}
-                onInput={(e) => setLabel(e.currentTarget.value)}
-              />
-            </label>
-          </div>
           <div class="row gap-1" style="flex-wrap:wrap;justify-content:space-between">
-            <span class="xs muted">{t("Creates a 24-word recovery phrase shown once.")}</span>
+            <span class="xs muted">{t("Save the Owner key when it appears. It is shown only once.")}</span>
             <button
               type="submit"
               class="btn-primary btn-xs"
-              disabled={busyInit || passphrase.length < 8}
+              disabled={busyInit}
             >
               {busyInit ? t("Creating…") : t("Create cluster")}
             </button>
@@ -265,8 +233,8 @@ export function AddDeviceDrawer({
   const [enrollAcl, setEnrollAcl] = useState<NodeAcl>(() => defaultAclForPreset("worker"));
   const [enrollExpiry, setEnrollExpiry] = useState("never");
   const [ticketTtlSecs, setTicketTtlSecs] = useState(600);
-  const [grantTargetIdentity, setGrantTargetIdentity] = useState("");
-  const [enrollPassphrase, setEnrollPassphrase] = useState("");
+  const [targetIdentity, setTargetIdentity] = useState("");
+  const [enrollOwnerKey, setEnrollOwnerKey] = useState("");
   const busyEnroll = busyKey === "enroll";
 
   const onSelectPreset = (p: AclPreset) => {
@@ -279,30 +247,25 @@ export function AddDeviceDrawer({
 
   const handleEnrollSubmit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!enrollPassphrase) return;
+    if (!enrollOwnerKey || !targetIdentity.trim()) return;
     await runBusy("enroll", async () => {
       const expSecs = parseExpirySecs(enrollExpiry);
+      const request = {
+        owner_key: enrollOwnerKey,
+        target_identity: targetIdentity.trim(),
+        preset: enrollPreset,
+        acl: enrollAcl,
+        node_expires_in_secs: expSecs,
+      };
       if (enrollKind === "ticket") {
-        const res = await clusterApi.createClusterTicket({
-            admin_passphrase: enrollPassphrase,
-            preset: enrollPreset,
-            acl: enrollAcl,
-            node_expires_in_secs: expSecs,
-            ticket_ttl_secs: ticketTtlSecs,
-          });
+        const res = await clusterApi.createClusterTicket({ ...request, ticket_ttl_secs: ticketTtlSecs });
         onIssued({ token: res.ticket, kind: "ticket", ttlMin: Math.round(ticketTtlSecs / 60) });
       } else {
-        const res = await clusterApi.createClusterGrant({
-            admin_passphrase: enrollPassphrase,
-            target_identity: grantTargetIdentity.trim(),
-            preset: enrollPreset,
-            acl: enrollAcl,
-            node_expires_in_secs: expSecs,
-          });
+        const res = await clusterApi.createClusterGrant(request);
         onIssued({ token: res.grant, kind: "grant", ttlMin: 0 });
-        setGrantTargetIdentity("");
       }
-      setEnrollPassphrase("");
+      setTargetIdentity("");
+      setEnrollOwnerKey("");
     });
   };
 
@@ -317,22 +280,21 @@ export function AddDeviceDrawer({
             { value: "grant", label: t("Offline grant") },
           ]}
         />
-        <HelpTip text={t("Online invite: the other device pastes it to join directly (single-use). Offline grant: paste the other device's ID code to authorize it ahead of time.")} />
+        <HelpTip text={t("Online invites take effect when the named device redeems the code. Offline grants add the device immediately.")} />
       </div>
 
-      {enrollKind === "grant" && (
-        <label class="field">
-          <LabelWithTip
-            label={t("Device ID code")}
-            tip={t("Click \"Copy this device's ID code\" on the target machine, then paste it here.")}
-          />
-          <input
-            placeholder={t("Paste device ID code")}
-            value={grantTargetIdentity}
-            onInput={(e) => setGrantTargetIdentity(e.currentTarget.value)}
-          />
-        </label>
-      )}
+      <label class="field">
+        <LabelWithTip
+          label={t("Device ID code")}
+          tip={t("Click \"Copy this device's ID code\" on the target machine, then paste it here.")}
+        />
+        <input
+          required
+          placeholder={t("Paste device ID code")}
+          value={targetIdentity}
+          onInput={(e) => setTargetIdentity(e.currentTarget.value)}
+        />
+      </label>
 
       <div class="field">
         <div class="row gap-1" style="justify-content:space-between">
@@ -398,23 +360,22 @@ export function AddDeviceDrawer({
         )}
       </div>
 
-      <RemotePasswordHint />
       <div class="row gap-1">
         <input
           type="password"
-          autocomplete="current-password"
+          autocomplete="off" aria-label={t("Owner key")}
           style="flex:1"
-          placeholder={t("Enter local admin password")}
-          value={enrollPassphrase}
-          onInput={(e) => setEnrollPassphrase(e.currentTarget.value)}
+          placeholder={t("Enter Owner key")}
+          value={enrollOwnerKey}
+          onInput={(e) => setEnrollOwnerKey(e.currentTarget.value)}
         />
         <button
           type="submit"
           class="btn-primary btn-xs"
           disabled={
             busyEnroll ||
-            !enrollPassphrase ||
-            (enrollKind === "grant" && !grantTargetIdentity.trim())
+            !enrollOwnerKey ||
+            !targetIdentity.trim()
           }
         >
           {busyEnroll ? t("Generating…") : t("Generate code")}

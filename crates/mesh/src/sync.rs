@@ -9,7 +9,6 @@ use std::{
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::json;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -22,8 +21,8 @@ use crate::{
 };
 use mygo_mcp::oauth::{OAuthRefreshOutcome, OAuthRefreshStatus};
 use mygo_state::{
-    cluster::ClusterSignal, cluster::gov::GovDelta, cluster::identity::MAX_PEX_PEERS,
-    cluster::ledger::McpServerWire, store::Db,
+    cluster::ClusterSignal, cluster::identity::MAX_PEX_PEERS, cluster::ledger::McpServerWire,
+    store::Db,
 };
 use mygo_trust::identity::PeerInfo;
 
@@ -52,10 +51,7 @@ const RPC_TIMEOUT_OAUTH: Duration = Duration::from_secs(45);
 
 #[derive(Serialize, Deserialize)]
 enum RpcReq {
-    GovSync {
-        peer_db_epoch: String,
-        since_gov_rev: i64,
-    },
+    MembershipSync,
     ExchangePeers {
         self_info: PeerInfo,
         peers: Vec<PeerInfo>,
@@ -111,7 +107,7 @@ enum RpcReq {
 
 #[derive(Serialize, Deserialize)]
 enum RpcResp {
-    GovDelta(GovDelta),
+    Membership(mygo_trust::gov::Membership),
     Peers {
         self_info: PeerInfo,
         peers: Vec<PeerInfo>,
@@ -591,13 +587,8 @@ impl SyncEngine {
                 if mgen != cur_mgen {
                     return;
                 }
-                if let Ok(inserted) = self.pull_gov_from_peer(&peer_id, mgen).await
-                    && inserted > 0
-                    && self.net.membership_gen() == cur_mgen
-                {
-                    self.broadcast_dirty(true, false, false, Some(&peer_id))
-                        .await;
-                }
+                // The committed change already stages one notification for the cluster.
+                let _ = self.pull_membership(&peer_id, mgen).await;
             }
             InboundWork::Records { mgen, peer_id } => {
                 if mgen == cur_mgen {
@@ -638,7 +629,7 @@ impl SyncEngine {
             RpcReq::RecordRoot { .. } | RpcReq::NotifyDirty { .. } | RpcReq::Reconcile => (1024, 0),
             RpcReq::RecordPrefix { .. } => (reconcile::PREFIX_RESPONSE_MAX, 0),
             RpcReq::ReadRecords { .. } => (index::BATCH_BYTES + 128, 0),
-            RpcReq::GovSync { .. } => (RPC_RESP_HEADER_MAX, 0),
+            RpcReq::MembershipSync => (RPC_RESP_HEADER_MAX, 0),
             RpcReq::MessageChunk { len, .. } | RpcReq::GetBlobChunk { len, .. } => {
                 (1024, (*len as usize).min(RPC_BODY_MAX))
             }
@@ -808,22 +799,23 @@ impl SyncEngine {
         }
         let (peer_acl, self_acl) = self.db.sync_acls(from_peer, conn_gen).await?;
         match req {
-            RpcReq::GovSync {
-                peer_db_epoch,
-                since_gov_rev,
-            } => {
-                let delta = self
-                    .db
-                    .governance_delta(from_peer.to_owned(), conn_gen, peer_db_epoch, since_gov_rev)
-                    .await?;
-                Ok((RpcResp::GovDelta(delta), None))
-            }
+            RpcReq::MembershipSync => Ok((
+                RpcResp::Membership(
+                    self.db
+                        .membership(conn_gen, Some(from_peer.to_owned()))
+                        .await?,
+                ),
+                None,
+            )),
             RpcReq::ExchangePeers {
                 self_info,
                 mut peers,
                 direct_peers,
                 observed_addr,
             } => {
+                if self_info.node_id != from_peer {
+                    return Err(Error::forbidden("peer identity mismatch"));
+                }
                 peers.truncate(MAX_PEX_PEERS);
                 self.net
                     .record_observed_addr(observed_addr.as_deref())
@@ -993,8 +985,8 @@ impl SyncEngine {
 
     async fn on_peer_connected(&self, peer_id: &str) -> Result<()> {
         let mgen = self.net.membership_gen();
-        if let Err(e) = self.pull_gov_from_peer(peer_id, mgen).await {
-            tracing::warn!(%peer_id, status = %e.0, "initial governance sync failed");
+        if let Err(e) = self.pull_membership(peer_id, mgen).await {
+            tracing::warn!(%peer_id, status = %e.0, "initial membership sync failed");
         }
         if !self.net.is_peer_online(peer_id) {
             return Ok(());
@@ -1045,6 +1037,9 @@ impl SyncEngine {
             observed_addr,
         } = resp
         {
+            if self_info.node_id != peer_id {
+                return Err(Error::forbidden("peer identity mismatch"));
+            }
             peers.truncate(MAX_PEX_PEERS);
             self.net
                 .record_observed_addr(observed_addr.as_deref())
@@ -1155,84 +1150,39 @@ impl SyncEngine {
         result
     }
 
-    pub(crate) async fn pull_gov_from_peer(
-        &self,
-        peer_id: &str,
-        expected_mgen: i64,
-    ) -> Result<usize> {
+    async fn pull_membership(&self, peer_id: &str, expected_mgen: i64) -> Result<()> {
         let lock = self
             .gov_locks
             .get_or_insert_with(peer_id, || AsyncMutex::new(()));
         let _guard = lock.lock().await;
-        let mut total_inserted = 0usize;
-
-        for _ in 0..256 {
-            if self.net.membership_gen() != expected_mgen {
-                break;
-            }
-            let (stored_epoch, since_rev) = self
-                .db
-                .governance_cursor(peer_id.to_owned(), expected_mgen)
-                .await?;
-            let (resp, body) = self
-                .rpc(
-                    peer_id,
-                    expected_mgen,
-                    &RpcReq::GovSync {
-                        peer_db_epoch: stored_epoch,
-                        since_gov_rev: since_rev,
-                    },
-                    RPC_TIMEOUT_SHORT,
-                )
-                .await?;
-            if !body.is_empty() {
-                return Err(Error::bad("unexpected governance response body"));
-            }
-            let RpcResp::GovDelta(delta) = resp else {
-                return Err(Error::bad("unexpected GovSync response"));
-            };
-            if self.net.membership_gen() != expected_mgen {
-                break;
-            }
-            let has_more = delta.has_more;
-            let (generation, cid, root, _) = self.net.auth_context();
-            if generation != expected_mgen {
-                break;
-            }
-            let root = root.ok_or_else(|| Error::conflict("missing cluster root"))?;
-            let verified = super::verify_events(&self.db, &cid, &root, delta.events).await?;
-            let (inserted, outcome) = self
-                .db
-                .merge_governance(
-                    peer_id.to_owned(),
-                    expected_mgen,
-                    verified,
-                    delta.db_epoch,
-                    delta.next_gov_rev,
-                )
-                .await?;
-            total_inserted += inserted;
-            if inserted > 0 {
-                self.streams.publish_global("cluster.updated", json!({}));
-            }
-            if outcome.self_revoked {
-                self.net.disconnect_all_peers(b"self revoked");
-                break;
-            }
-            for revoked in &outcome.newly_revoked_peers {
-                self.net.disconnect_peer(revoked);
-            }
-            if !outcome.newly_admitted_peers.is_empty() {
-                self.net.wake_dialer();
-            }
-            if outcome.read_scopes_expanded {
-                self.enqueue_inbound_dirty(expected_mgen, peer_id.to_owned(), false, true, true);
-            }
-            if !has_more {
-                break;
-            }
+        let (generation, _, owner, _) = self.net.auth_context();
+        if generation != expected_mgen {
+            return Ok(());
         }
-        Ok(total_inserted)
+        let owner = owner.ok_or_else(|| Error::conflict("missing Owner"))?;
+        let (resp, body) = self
+            .rpc(
+                peer_id,
+                generation,
+                &RpcReq::MembershipSync,
+                RPC_TIMEOUT_SHORT,
+            )
+            .await?;
+        let RpcResp::Membership(list) = resp else {
+            return Err(Error::bad("expected membership"));
+        };
+        if !body.is_empty() {
+            return Err(Error::bad("unexpected membership body"));
+        }
+        let verified = crate::run_crypto(move || Ok(list.verify(owner)?)).await?;
+        if verified.list().version < self.db.local_node().await?.version {
+            return Ok(());
+        }
+        let changed = self.net.receive_list(generation, verified).await?;
+        if changed {
+            self.enqueue_inbound_dirty(generation, peer_id.to_owned(), false, true, true);
+        }
+        Ok(())
     }
 
     pub(super) async fn catch_up(&self, peer: &str) -> Result<()> {
@@ -1253,7 +1203,7 @@ impl SyncEngine {
         let peers_queried = peers.len();
         let mut pulls = stream::iter(peers)
             .map(|peer| async move {
-                self.pull_gov_from_peer(&peer, mgen).await?;
+                self.pull_membership(&peer, mgen).await?;
                 if finish {
                     return self.finish_peer_sync(&peer, mgen).await;
                 }

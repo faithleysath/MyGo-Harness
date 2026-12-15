@@ -4,7 +4,7 @@ let onUnauthorized: () => void = () => {};
 
 const PROXY_PATH_MATCH =
   typeof location !== "undefined"
-    ? /^\/nodes\/(nod_[a-z0-9]+)(?:\/|$)/.exec(location.pathname)
+    ? /^\/nodes\/([0-9a-f]{64})(?:\/|$)/.exec(location.pathname)
     : null;
 export const PROXIED_NODE_ID: string | null = PROXY_PATH_MATCH ? PROXY_PATH_MATCH[1] : null;
 export const API_BASE = PROXIED_NODE_ID ? `/nodes/${PROXIED_NODE_ID}/api` : "";
