@@ -47,7 +47,7 @@ impl SkillCache {
     }
 
     pub(crate) fn get(&self, conn: &Connection) -> Result<Arc<SkillCatalog>> {
-        crate::media::require_workspace_read(conn, crate::principal::LOCAL_PRINCIPAL)?;
+        crate::media::require_active_caller(conn, crate::principal::LOCAL_PRINCIPAL)?;
         let epoch = Self::epoch(conn)?;
         if let Some(catalog) = self.0.borrow().as_ref().filter(|c| c.epoch == epoch) {
             return Ok(catalog.clone());
@@ -352,7 +352,7 @@ impl Db {
 
     async fn missing_skill_manifests(&self, actor: String) -> Result<Vec<(RevisionId, [u8; 32])>> {
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_active_caller(&s.conn, &actor)?;
             Ok(s.skill_cache.get(&s.conn)?.missing.clone())
         })
         .await
@@ -360,7 +360,7 @@ impl Db {
 
     pub async fn skill_catalog(&self, actor: String) -> Result<Arc<SkillCatalog>> {
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_active_caller(&s.conn, &actor)?;
             s.skill_cache.get(&s.conn)
         })
         .await
@@ -369,7 +369,7 @@ impl Db {
     pub async fn skill_details(&self, name: String, actor: String) -> Result<Value> {
         validate_skill_name(&name)?;
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_active_caller(&s.conn, &actor)?;
             let root = format!("/skills/{name}");
             let entries = list(&s.conn, &root, true)?;
             let skill = one(&s.conn, &root, &entries)?;
@@ -414,7 +414,7 @@ impl Db {
         let root = format!("/skills/{}", req.name);
         self.write(
             move |tx| {
-                crate::media::require_workspace_write(tx, &actor)?;
+                crate::media::require_active_caller(tx, &actor)?;
                 if locate(tx.conn, &root)?.is_some() {
                     return Err(Error::conflict("skill directory already exists"));
                 }
@@ -445,8 +445,7 @@ impl Db {
         let root = format!("/skills/{name}");
         self.write(
             move |tx| {
-                crate::media::require_workspace_read(tx, &actor)?;
-                crate::media::require_workspace_write(tx, &actor)?;
+                crate::media::require_active_caller(tx, &actor)?;
                 if !stat(tx.conn, &root)?.is_some_and(|e| e.entry_type == "dir") {
                     return Err(Error::not_found("skill directory missing"));
                 }
@@ -491,7 +490,7 @@ impl Db {
         let root = format!("/skills/{name}");
         self.write(
             move |tx| {
-                crate::media::require_workspace_write(tx, &actor)?;
+                crate::media::require_active_caller(tx, &actor)?;
                 remove(tx, &root, true)
             },
             move |s, n| {

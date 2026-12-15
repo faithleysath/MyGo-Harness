@@ -7,15 +7,9 @@ use crate::{
     },
     store::Db,
 };
-use mygo_trust::{
-    acl::{AclPreset, LocalCapCeiling, NodeAcl, effective_remote_capabilities},
-    identity::{NodeIdentityExport, PeerInfo},
-};
+use mygo_trust::identity::{NodeIdentityExport, PeerInfo};
 
 pub struct SelfGovernanceSummary {
-    pub preset: AclPreset,
-    pub acl: NodeAcl,
-    pub expires_at: Option<i64>,
     pub revoked: bool,
     pub missing_blobs: i64,
     pub missing_bytes: i64,
@@ -24,41 +18,11 @@ pub struct SelfGovernanceSummary {
 fn load_self_gov_summary(
     conn: &rusqlite::Connection,
     local: &LocalNode,
-    ceiling: &LocalCapCeiling,
     self_gov: Option<&Member>,
 ) -> Result<SelfGovernanceSummary> {
-    let (preset, acl, expires_at, revoked) = if local.is_clustered() {
-        let (preset, expires_at, revoked) = self_gov
-            .map(|n| (n.preset, n.expires_at, false))
-            .unwrap_or((AclPreset::Custom, None, true));
-        (
-            preset,
-            gov::self_effective_acl(conn, ceiling)?,
-            expires_at,
-            revoked,
-        )
-    } else {
-        let preset = if ceiling.worker_mode {
-            AclPreset::Worker
-        } else {
-            AclPreset::Member
-        };
-        (
-            preset,
-            ceiling.apply_to_self_acl(&NodeAcl::full_member()),
-            None,
-            false,
-        )
-    };
-    let visible = crate::delegation::current()?
-        .data_scopes
-        .intersect(&acl.data);
-    let (missing_blobs, missing_bytes) = records::missing_blob_counts(conn, &visible)?;
+    let (missing_blobs, missing_bytes) = records::missing_blob_counts(conn)?;
     Ok(SelfGovernanceSummary {
-        preset,
-        acl,
-        expires_at,
-        revoked,
+        revoked: local.is_clustered() && self_gov.is_none(),
         missing_blobs,
         missing_bytes,
     })
@@ -92,7 +56,7 @@ impl Db {
             let peers = list_peers(&s.conn)?;
             let members = gov::members(&s.conn)?;
             let self_gov = members.iter().find(|n| n.node_id == local.node_id);
-            let self_gov_summary = load_self_gov_summary(&s.conn, &local, &s.ceiling, self_gov)?;
+            let self_gov_summary = load_self_gov_summary(&s.conn, &local, self_gov)?;
             let drift = s.hlc_drift_ms();
             Ok(ClusterSnapshot {
                 local,
@@ -138,7 +102,7 @@ impl Db {
                 }
                 let members = gov::members(&s.conn)?;
                 let self_gov = members.iter().find(|m| m.node_id == updated.node_id);
-                let summary = load_self_gov_summary(&s.conn, &updated, &s.ceiling, self_gov)?;
+                let summary = load_self_gov_summary(&s.conn, &updated, self_gov)?;
                 Ok((updated, s.hlc_drift_ms(), summary))
             },
         )
@@ -162,27 +126,8 @@ impl Db {
             else {
                 return Err(Error::not_found("node not found"));
             };
-            let Some(target_gov) = gov::load_member(&s.conn, &target_id)? else {
-                return Err(Error::forbidden(
-                    "target node is not admitted in cluster governance",
-                ));
-            };
-            if !target_gov.is_active() {
-                return Err(Error::forbidden("target node is revoked or expired"));
-            }
-            let self_acl = gov::self_effective_acl(&s.conn, &s.ceiling)?;
-            let eff = effective_remote_capabilities(
-                &self_acl,
-                &target_gov.acl,
-                &local.node_id,
-                &target_id,
-                &LocalCapCeiling::default(),
-            );
-            if !eff.mygo_api {
-                return Err(Error::forbidden(
-                    "remote API ('mygo_api') is not permitted for this node by cluster ACL",
-                ));
-            }
+            gov::active_peer(&s.conn, &local.node_id)?;
+            gov::active_peer(&s.conn, &target_id)?;
             Ok(peer)
         })
         .await

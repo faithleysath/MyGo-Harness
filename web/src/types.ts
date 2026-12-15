@@ -306,22 +306,6 @@ export interface PeerSyncView {
   last_sync_error: string | null;
 }
 
-export type AclPreset = "member" | "worker" | "observer" | "custom";
-
-export interface DataScopes {
-  catalog_read: boolean;
-  catalog_write: boolean;
-  secrets_read: boolean;
-  secrets_write: boolean;
-  sessions_read: boolean;
-  sessions_write: boolean;
-}
-
-export interface ExecScopes {
-  control: boolean;
-  run: boolean;
-}
-
 export interface CapPrimitives {
   fs: boolean;
   http: boolean;
@@ -330,27 +314,9 @@ export interface CapPrimitives {
   mygo_api: boolean;
 }
 
-export type NodeSelector =
-  | { mode: "none" }
-  | { mode: "any" }
-  | { mode: "nodes"; nodes: string[] };
-
-export interface CapScopes {
-  invoke_targets: NodeSelector;
-  invoke_primitives: CapPrimitives;
-  provide_callers: NodeSelector;
-  provide_primitives: CapPrimitives;
-}
-
-export interface NodeAcl {
-  data: DataScopes;
-  exec: ExecScopes;
-  cap: CapScopes;
-  allow_relay: boolean;
-}
-
+export interface RemoteAccess { run_ai: boolean; relay: boolean; caps: CapPrimitives }
 export interface LocalCapCeiling {
-  worker_mode: boolean;
+  remote: RemoteAccess;
   allowed_provide: CapPrimitives;
 }
 
@@ -374,9 +340,6 @@ export interface SelfNodeStatus {
   public_addrs: string[];
   local_only: boolean;
   hlc_drift_ms: number;
-  preset: AclPreset;
-  acl: NodeAcl;
-  expires_at: number | null;
   revoked: boolean;
   cap_ceiling: LocalCapCeiling;
   net: SelfNetReport | null;
@@ -395,11 +358,7 @@ export interface ClusterPeerView {
   addrs: string[];
   last_seen_at: number;
   online: boolean;
-  preset: AclPreset;
-  acl: NodeAcl;
-  expires_at: number | null;
-  revoked: boolean;
-  expired: boolean;
+  access: RemoteAccess;
   can_proxy_api: boolean;
   net: PeerNetSummary | null;
   connection: PeerConnectionInfo | null;
@@ -1178,9 +1137,6 @@ export interface VfsListing { entries: VfsEntryInfo[]; directory_id: string | nu
 export interface ClusterJoinResult {
   joined: boolean;
   cluster_id: string;
-  preset: AclPreset;
-  acl: NodeAcl;
-  expires_at: number | null;
   peer: Pick<ClusterPeerView, "node_id" | "iroh_endpoint_id" | "name" | "description" | "os" | "arch">;
   renamed: {
     node: { from: string; to: string } | null;
@@ -1235,9 +1191,8 @@ export interface SavedMediaFile extends VfsEntryInfo {
   heads_truncated: false;
 }
 
-export interface ClusterInitRequest { import_existing?: boolean }
-export interface ClusterTicket { target_node_id: string; ticket_id: string; ticket: string; preset: AclPreset; acl: NodeAcl; node_expires_at: number | null; ticket_expires_at: number }
-export interface ClusterGrant { target_node_id: string; grant: string; preset: AclPreset; acl: NodeAcl; expires_at: number | null }
+export interface ClusterTicket { target_node_id: string; ticket_id: string; ticket: string; ticket_expires_at: number }
+export interface ClusterGrant { target_node_id: string; grant: string }
 export interface HeadChange { head_message_id: string; appended: number }
 
 export interface EntryComment {

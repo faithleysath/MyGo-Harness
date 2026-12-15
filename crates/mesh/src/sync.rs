@@ -32,7 +32,7 @@ mod reconcile;
 use mygo_state::cluster::sync::{
     MAX_CHUNK_BYTES,
     blob_state::BlobRequest,
-    index::{self, Leaf, PrefixSummary, RecordValue, Scope},
+    index::{self, Leaf, PrefixSummary, RecordValue},
 };
 use reconcile::{PullRound, Walk};
 
@@ -64,15 +64,11 @@ enum RpcReq {
         graph: bool,
     },
     Reconcile,
-    RecordRoot {
-        scope: Scope,
-    },
+    RecordRoot,
     RecordPrefix {
-        scope: Scope,
         prefix: String,
     },
     ReadRecords {
-        scope: Scope,
         #[serde(deserialize_with = "reconcile::read_page")]
         leaves: Vec<Leaf>,
     },
@@ -218,7 +214,7 @@ pub struct SyncEngine {
     signal: Arc<ClusterSignal>,
     gov_locks: WeakMap<String, AsyncMutex<()>>,
     record_locks: WeakMap<String, AsyncMutex<()>>,
-    walks: Mutex<HashMap<(i64, String, Scope), Walk>>,
+    walks: Mutex<HashMap<(i64, String), Walk>>,
     record_batches: Semaphore,
     record_supplies: Semaphore,
     mcp_locks: WeakMap<McpServerId, AsyncMutex<()>>,
@@ -626,7 +622,7 @@ impl SyncEngine {
             None
         };
         let (header_limit, body_limit) = match req {
-            RpcReq::RecordRoot { .. } | RpcReq::NotifyDirty { .. } | RpcReq::Reconcile => (1024, 0),
+            RpcReq::RecordRoot | RpcReq::NotifyDirty { .. } | RpcReq::Reconcile => (1024, 0),
             RpcReq::RecordPrefix { .. } => (reconcile::PREFIX_RESPONSE_MAX, 0),
             RpcReq::ReadRecords { .. } => (index::BATCH_BYTES + 128, 0),
             RpcReq::MembershipSync => (RPC_RESP_HEADER_MAX, 0),
@@ -661,18 +657,11 @@ impl SyncEngine {
         drop(permits);
         match resp {
             RpcResp::RecordStream(descriptor) => {
-                let RpcReq::ReadRecords { scope, leaves } = req else {
+                let RpcReq::ReadRecords { leaves } = req else {
                     return Err(Error::bad("unexpected record stream"));
                 };
                 let reply = self
-                    .receive_record_stream(
-                        &mut recv,
-                        peer_id,
-                        mgen,
-                        *scope,
-                        leaves.first(),
-                        descriptor,
-                    )
+                    .receive_record_stream(&mut recv, peer_id, mgen, leaves.first(), descriptor)
                     .await?;
                 Ok((reply, body))
             }
@@ -713,11 +702,7 @@ impl SyncEngine {
                         .await.map_err(|_| Error::conflict("record supply queue is busy"))?
                         .map_err(|_| Error::internal("record supply scheduler closed"))?)
                 } else { None };
-                let record_scope = match &req {
-                    RpcReq::RecordRoot { scope } | RpcReq::RecordPrefix { scope, .. } | RpcReq::ReadRecords { scope, .. } => Some(*scope),
-                    RpcReq::MessageChunk { .. } => Some(Scope::Workspace),
-                    _ => None,
-                };
+                let record_reply=matches!(&req,RpcReq::RecordRoot|RpcReq::RecordPrefix{..}|RpcReq::ReadRecords{..}|RpcReq::MessageChunk{..});
                 // Reply while holding only the generation gate, never a DB transaction.
                 // The initiator's commit deadline starts before its request and is shorter.
                 if let RpcReq::OAuthDetach {server_id,stamp} = req {
@@ -731,13 +716,13 @@ impl SyncEngine {
                 }
                 let (reply, body) = self.dispatch_rpc(&from_peer, req, conn_gen).await?;
                 if let RpcResp::RecordStream(descriptor) = reply {
-                    let (Some(scope), Some(raw)) = (record_scope, body) else { return Err(Error::internal("missing record stream")); };
-                    if self.send_record_stream(&mut send, &from_peer, conn_gen, scope, descriptor, raw).await.is_err() {
+                    let Some(raw)=body else{return Err(Error::internal("missing record stream"));};
+                    if self.send_record_stream(&mut send, &from_peer, conn_gen, descriptor, raw).await.is_err() {
                         let _ = send.reset(1u32.into());
                     }
                     return Ok(None);
                 }
-                Ok(Some((reply, body, record_scope, page_slot)))
+                Ok(Some((reply, body, record_reply, page_slot)))
             } => r,
         };
 
@@ -746,15 +731,10 @@ impl SyncEngine {
         }
         match res {
             Ok(None) => {}
-            Ok(Some((resp, bin, record_scope, _page_slot))) => {
+            Ok(Some((resp, bin, record_reply, _page_slot))) => {
                 if let Ok(hdr) = self.encode_resp_owned(resp).await {
                     // A large page may have waited for a codec worker since its SQL read.
-                    if let Some(scope) = record_scope
-                        && !self
-                            .db
-                            .peer_sync_scopes(&from_peer, conn_gen)
-                            .await
-                            .is_ok_and(|(local, remote)| scope.permits(&remote, &local))
+                    if record_reply && self.db.check_sync_peer(&from_peer, conn_gen).await.is_err()
                     {
                         return;
                     }
@@ -797,7 +777,7 @@ impl SyncEngine {
         if self.net.membership_gen() != conn_gen {
             return Err(Error::conflict("membership generation changed"));
         }
-        let (peer_acl, self_acl) = self.db.sync_acls(from_peer, conn_gen).await?;
+        self.db.check_sync_peer(from_peer, conn_gen).await?;
         match req {
             RpcReq::MembershipSync => Ok((
                 RpcResp::Membership(
@@ -821,10 +801,10 @@ impl SyncEngine {
                     .record_observed_addr(observed_addr.as_deref())
                     .await;
                 let live_direct = self.net.peer_direct_remote_addr(from_peer);
-                let helper_found =
-                    peer_acl.allow_relay && self.net.update_peer_helpers(from_peer, direct_peers);
+                let helper_found = self.net.peer_access(from_peer).relay
+                    && self.net.update_peer_helpers(from_peer, direct_peers);
                 let addr = self.net.endpoint_addr();
-                let my_direct_peers = if self_acl.allow_relay {
+                let my_direct_peers = if self.local.ceiling.remote.relay {
                     self.net.direct_peer_ids(Some(from_peer))
                 } else {
                     Vec::new()
@@ -855,19 +835,7 @@ impl SyncEngine {
                 catalog,
                 graph,
             } => {
-                let reader = &self_acl.data;
-                let writer = &peer_acl.data;
-                let want_catalog = catalog
-                    && (Scope::Catalog.permits(reader, writer)
-                        || Scope::Secrets.permits(reader, writer));
-                let want_graph = graph && Scope::Workspace.permits(reader, writer);
-                self.enqueue_inbound_dirty(
-                    conn_gen,
-                    from_peer.to_owned(),
-                    gov,
-                    want_catalog,
-                    want_graph,
-                );
+                self.enqueue_inbound_dirty(conn_gen, from_peer.to_owned(), gov, catalog, graph);
                 Ok((RpcResp::Ack, None))
             }
             RpcReq::MessageChunk { id, offset, len } => Ok((
@@ -892,7 +860,7 @@ impl SyncEngine {
                     ));
                 };
                 let round = self.run_record_round(from_peer, conn_gen).await?;
-                self.db.peer_sync_scopes(from_peer, conn_gen).await?;
+                self.db.check_sync_peer(from_peer, conn_gen).await?;
                 Ok((
                     RpcResp::Reconciled {
                         complete: round.complete,
@@ -902,22 +870,14 @@ impl SyncEngine {
                     None,
                 ))
             }
-            RpcReq::RecordRoot { scope } => Ok((
-                RpcResp::RecordRoot(
-                    self.db
-                        .record_root(from_peer, conn_gen, scope, index::Access::Serve)
-                        .await?,
-                ),
+            RpcReq::RecordRoot => Ok((
+                RpcResp::RecordRoot(self.db.record_root(from_peer, conn_gen).await?),
                 None,
             )),
-            RpcReq::RecordPrefix { scope, prefix } => Ok((
-                self.serve_prefix(from_peer, conn_gen, scope, prefix)
-                    .await?,
-                None,
-            )),
-            RpcReq::ReadRecords { scope, leaves } => {
-                self.serve_records(from_peer, conn_gen, scope, leaves).await
+            RpcReq::RecordPrefix { prefix } => {
+                Ok((self.serve_prefix(from_peer, conn_gen, prefix).await?, None))
             }
+            RpcReq::ReadRecords { leaves } => self.serve_records(from_peer, conn_gen, leaves).await,
             RpcReq::HasBlob { request } => {
                 self.serve_blob(from_peer, conn_gen, request, None).await
             }
@@ -945,14 +905,6 @@ impl SyncEngine {
                 rejected_token_hash,
                 hops_left,
             } => {
-                if !peer_acl.data.secrets_read
-                    || !peer_acl.data.secrets_write
-                    || !self_acl.data.secrets_write
-                {
-                    return Err(Error::forbidden(
-                        "peer lacks secrets permission for OAuth refresh",
-                    ));
-                }
                 match oauth::handle_refresh_rpc(
                     self,
                     (from_peer, conn_gen),
@@ -1007,7 +959,7 @@ impl SyncEngine {
             .net
             .peer_global_remote_addr(peer_id)
             .map(|sa| sa.to_string());
-        let (self_info, peers, self_allow_relay, peer_allow_relay) =
+        let (self_info, peers, self_allow_relay) =
             self.db.prepare_peer_exchange(peer_id, mgen, addr).await?;
         let my_direct_peers = if self_allow_relay {
             self.net.direct_peer_ids(Some(peer_id))
@@ -1045,8 +997,8 @@ impl SyncEngine {
                 .record_observed_addr(observed_addr.as_deref())
                 .await;
             let live_direct = self.net.peer_direct_remote_addr(peer_id);
-            let helper_found =
-                peer_allow_relay && self.net.update_peer_helpers(peer_id, direct_peers);
+            let helper_found = self.net.peer_access(peer_id).relay
+                && self.net.update_peer_helpers(peer_id, direct_peers);
             let discovered = self
                 .db
                 .accept_peer_exchange(mgen, self_info, peers, live_direct)
@@ -1099,31 +1051,23 @@ impl SyncEngine {
 
         stream::iter(targets)
             .for_each_concurrent(8, |peer| async move {
-                let Ok((local, remote)) = self.db.peer_sync_scopes(&peer, mgen).await else {
-                    return;
-                };
-                let send_gov = gov;
-                let send_catalog = catalog
-                    && (Scope::Catalog.permits(&remote, &local)
-                        || Scope::Secrets.permits(&remote, &local));
-                let send_graph = graph && Scope::Workspace.permits(&remote, &local);
-                if !send_gov && !send_catalog && !send_graph {
+                if self.db.check_sync_peer(&peer, mgen).await.is_err() {
                     return;
                 }
                 if self.net.membership_gen() != mgen || !self.net.is_peer_online(&peer) {
                     return;
                 }
                 let req = RpcReq::NotifyDirty {
-                    gov: send_gov,
-                    catalog: send_catalog,
-                    graph: send_graph,
+                    gov,
+                    catalog,
+                    graph,
                 };
                 if matches!(self.rpc(&peer, mgen, &req, RPC_TIMEOUT_SHORT).await,
                     Ok((RpcResp::Ack, body)) if body.is_empty())
                 {
                     return;
                 }
-                self.schedule_retry_dirty(mgen, peer, send_gov, send_catalog, send_graph, attempts);
+                self.schedule_retry_dirty(mgen, peer, gov, catalog, graph, attempts);
             })
             .await;
     }
@@ -1242,11 +1186,7 @@ impl SyncEngine {
             let ours = self.pull_records_from_peer(peer, mgen).await?;
             rows += ours.catalog_rows;
             graph |= ours.graph_changed;
-            let (local, remote) = self.db.peer_sync_scopes(peer, mgen).await?;
-            let supply = [Scope::Catalog, Scope::Secrets, Scope::Workspace]
-                .into_iter()
-                .any(|scope| scope.permits(&remote, &local));
-            let (complete, more, changed) = if supply {
+            let (complete, more, changed) = {
                 let (reply, body) = self
                     .rpc(peer, mgen, &RpcReq::Reconcile, RPC_TIMEOUT_DATA)
                     .await?;
@@ -1261,14 +1201,10 @@ impl SyncEngine {
                 if !body.is_empty() {
                     return Err(Error::bad("unexpected reconciliation body"));
                 }
-                self.db.peer_sync_scopes(peer, mgen).await?;
+                self.db.check_sync_peer(peer, mgen).await?;
                 (complete, more, changed)
-            } else {
-                (true, false, false)
             };
             if ours.complete && complete && !changed {
-                // Both directions visited their supplier's stable set. A receiver may have
-                // explicitly excluded a colliding private key during admission.
                 return Ok((rows, graph));
             }
             if ours.complete && !complete && more && !changed && !ours.changed {
@@ -1311,13 +1247,6 @@ impl SyncEngine {
             || Error::conflict("Cannot confirm shared OAuth grant; sync and retry after refresh");
         let mut checks = stream::iter(self.net.online_peer_ids())
             .map(|peer| async move {
-                let (local, remote) = self.db.peer_sync_scopes(&peer, mgen).await?;
-                if !remote.secrets_write || !remote.secrets_read {
-                    return Ok(());
-                }
-                if !local.secrets_write || !local.secrets_read {
-                    return Err(conflict());
-                }
                 self.db.check_oauth_peer(&peer, mgen, id).await?;
                 match self
                     .rpc(

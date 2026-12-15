@@ -1,12 +1,11 @@
 use super::display::{print_json, print_status, short_id};
 use super::display::{v_arr, v_bool, v_str};
 use super::prompt::{confirm_action, obtain_owner_key, obtain_public_token};
-use super::{Command, ExpirySpec, Options};
+use super::{Command, Options};
 use crate::cli::{
     daemon_client::{ApiClient, Endpoint, run_cli_async},
     style::Style,
 };
-use mygo_trust::acl::{AclPreset, NodeAcl};
 use serde_json::{Value, json};
 use std::{process::ExitCode, time::Duration};
 
@@ -20,36 +19,6 @@ async fn send_required(
         .send_opt_value(method, path, body)
         .await?
         .ok_or_else(|| format!("empty response from {path}"))
-}
-
-async fn send_or_ok(
-    client: &ApiClient,
-    method: reqwest::Method,
-    path: &str,
-    body: Option<&Value>,
-) -> Result<Value, String> {
-    Ok(client
-        .send_opt_value(method, path, body)
-        .await?
-        .unwrap_or_else(|| json!({ "ok": true })))
-}
-
-fn insert_expiry_field(
-    body: &mut serde_json::Map<String, Value>,
-    expires: ExpirySpec,
-    current_expires_at: Option<i64>,
-) {
-    match expires {
-        ExpirySpec::Keep => {
-            body.insert("expires_at".into(), json!(current_expires_at));
-        }
-        ExpirySpec::Never => {
-            body.insert("expires_at".into(), Value::Null);
-        }
-        ExpirySpec::Secs(s) => {
-            body.insert("expires_in_secs".into(), json!(s));
-        }
-    }
 }
 
 fn resolve_by_query<'a>(
@@ -107,14 +76,6 @@ fn resolve_peer<'a>(status: &'a Value, query: &str) -> Result<&'a Value, String>
         "device name",
         "node_id",
     )
-}
-
-fn parse_peer_acl(peer: &Value) -> Result<(AclPreset, NodeAcl), String> {
-    let preset: AclPreset = serde_json::from_value(peer["preset"].clone())
-        .map_err(|e| format!("parse peer preset: {e}"))?;
-    let acl: NodeAcl =
-        serde_json::from_value(peer["acl"].clone()).map_err(|e| format!("parse peer acl: {e}"))?;
-    Ok((preset, acl))
 }
 
 impl Options {
@@ -211,9 +172,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             Ok(())
         }
         Command::Init => {
-            let body = json!({});
-            let resp =
-                send_required(&client, reqwest::Method::POST, "/cluster/init", Some(&body)).await?;
+            let resp = send_required(&client, reqwest::Method::POST, "/cluster/init", None).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -228,13 +187,9 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("{}", v_str(&resp, "owner_key"));
             Ok(())
         }
-        Command::Join {
-            token,
-            force,
-            import_existing,
-        } => {
+        Command::Join { token, force } => {
             let tok = obtain_public_token(token, "Paste invite ticket or offline grant: ")?;
-            let body = json!({"token":tok,"force":force,"import_existing":import_existing});
+            let body = json!({"token":tok,"force":force});
             let resp =
                 send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
             if json_out {
@@ -247,9 +202,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 .or_else(|| resp["peer"]["node_id"].as_str())
                 .unwrap_or("peer");
             println!(
-                "Joined cluster {} via {peer_name} (role: {}).",
-                v_str(&resp, "cluster_id"),
-                resp["preset"].as_str().unwrap_or("custom")
+                "Joined cluster {} via {peer_name}.",
+                v_str(&resp, "cluster_id")
             );
             if let Some(node_ren) = resp["renamed"]["node"].as_object()
                 && let (Some(from), Some(to)) = (
@@ -293,20 +247,14 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
         }
         Command::Ticket {
             target_identity,
-            acl: acl_ov,
-            node_expires_secs,
             ticket_ttl_secs,
             owner_key_stdin,
         } => {
             let target = obtain_public_token(Some(target_identity), "")?;
-            let (preset, acl) = acl_ov.build(AclPreset::Worker, None);
             let pass = obtain_owner_key(owner_key_stdin)?;
             let body = json!({
                 "owner_key": &*pass,
                 "target_identity": target,
-                "preset": preset,
-                "acl": acl,
-                "node_expires_in_secs": node_expires_secs,
                 "ticket_ttl_secs": ticket_ttl_secs,
             });
             drop(pass);
@@ -326,30 +274,23 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 .ok_or_else(|| "missing ticket in response".to_owned())?;
             let ttl_min = (ticket_ttl_secs.unwrap_or(600) / 60).max(1);
             eprintln!("{}", se.dim(&format!(
-                "Single-use ticket issued (role: {}, valid for {ttl_min}m). Paste with 'mygo cluster join':",
-                preset.as_str()
+                "Single-use ticket issued (valid for {ttl_min}m). Paste with 'mygo cluster join':"
             )));
             println!("{ticket}");
             Ok(())
         }
         Command::Grant {
             target_identity,
-            acl: acl_ov,
-            node_expires_secs,
             owner_key_stdin,
         } => {
             let target_id = obtain_public_token(
                 target_identity,
                 "Paste target device identity (mygo-identity-v2:...): ",
             )?;
-            let (preset, acl) = acl_ov.build(AclPreset::Worker, None);
             let pass = obtain_owner_key(owner_key_stdin)?;
             let body = json!({
                 "owner_key": &*pass,
                 "target_identity": target_id,
-                "preset": preset,
-                "acl": acl,
-                "node_expires_in_secs": node_expires_secs,
             });
             drop(pass);
             let resp = send_required(
@@ -369,49 +310,27 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             eprintln!(
                 "{}",
                 se.dim(&format!(
-                    "Offline grant issued for {} (role: {}). Paste with 'mygo cluster join':",
-                    short_id(v_str(&resp, "target_node_id")),
-                    preset.as_str()
+                    "Offline grant issued for {}. Paste with 'mygo cluster join':",
+                    short_id(v_str(&resp, "target_node_id"))
                 ))
             );
             println!("{grant}");
             Ok(())
         }
-        Command::Acl {
-            target,
-            acl: acl_ov,
-            expires,
-            owner_key_stdin,
-        } => {
-            let st = client.get_value("/cluster").await?;
-            let peer = resolve_peer(&st, &target)?;
-            let (cur_preset, cur_acl) = parse_peer_acl(peer)?;
-            let (preset, acl) = acl_ov.build(cur_preset, Some(cur_acl));
+        Command::Resolve { owner_key_stdin } => {
             let pass = obtain_owner_key(owner_key_stdin)?;
-            let mut body = serde_json::Map::new();
-            body.insert("owner_key".into(), json!(&*pass));
-            body.insert("preset".into(), json!(preset));
-            body.insert("acl".into(), json!(acl));
-            insert_expiry_field(&mut body, expires, peer["expires_at"].as_i64());
-            drop(pass);
-            let nid = v_str(peer, "node_id");
-            let resp = send_or_ok(
-                &client,
-                reqwest::Method::PATCH,
-                &format!("/cluster/nodes/{nid}/acl"),
-                Some(&Value::Object(body)),
-            )
-            .await?;
+            client
+                .send_opt_value(
+                    reqwest::Method::POST,
+                    "/cluster/resolve",
+                    Some(&json!({"owner_key":&*pass})),
+                )
+                .await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                print_json(&json!({"resolved":true}));
+            } else {
+                println!("Membership conflict resolved.");
             }
-            println!(
-                "Updated permissions for {} ({}) -> role: {}.",
-                v_str(peer, "name"),
-                short_id(nid),
-                preset.as_str()
-            );
             Ok(())
         }
         Command::Revoke {

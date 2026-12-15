@@ -6,7 +6,6 @@ fn check_transfer(
     conn: &Connection,
     ceiling: &mygo_trust::acl::LocalCapCeiling,
     actor: &str,
-    moving: bool,
     cancel: Option<&CancellationToken>,
 ) -> Result<()> {
     if let Some(token) = cancel {
@@ -16,17 +15,8 @@ fn check_transfer(
         let mut ctx = (*crate::delegation::current()?).clone();
         crate::delegation::refresh(&mut ctx, conn, ceiling)?;
         ctx.require_exec()?;
-        if !ctx.data_scopes.sessions_write || (!moving && !ctx.data_scopes.sessions_read) {
-            return Err(Error::forbidden(
-                "workspace transfer outside delegated scope",
-            ));
-        }
     }
-    crate::media::require_workspace_write(conn, actor)?;
-    if !moving {
-        crate::media::require_workspace_read(conn, actor)?;
-    }
-    Ok(())
+    crate::media::require_active_caller(conn, actor)
 }
 
 pub(super) fn changed(s: &crate::store::Store, path: &str, op: &str, mut event: Value) {
@@ -43,7 +33,7 @@ impl Db {
         let path = normalize_path(&path)?;
         self.write(
             move |tx| {
-                crate::media::require_workspace_write(tx, &actor)?;
+                crate::media::require_active_caller(tx, &actor)?;
                 let n = remove(tx, &path, recursive)?;
                 Ok((n, path))
             },
@@ -60,7 +50,7 @@ impl Db {
     pub async fn create_directory(&self, path: String, actor: String) -> Result<VfsEntryInfo> {
         self.write(
             move |tx| {
-                crate::media::require_workspace_write(tx, &actor)?;
+                crate::media::require_active_caller(tx, &actor)?;
                 mkdir(tx, &path)
             },
             |s, e| {
@@ -96,7 +86,7 @@ impl Db {
                 (from.clone(), to.clone(), actor.clone(), cancel.clone());
             let (entries, parts) = self
                 .call(move |s| {
-                    check_transfer(&s.conn, &s.ceiling, &reader, false, token.as_ref())?;
+                    check_transfer(&s.conn, &s.ceiling, &reader, token.as_ref())?;
                     if locate(&s.conn, &dest)?.is_some() {
                         return Err(Error::conflict("destination already exists"));
                     }
@@ -112,7 +102,7 @@ impl Db {
         };
         self.write(
             move |tx| {
-                check_transfer(tx, tx.ceiling, &actor, moving, cancel.as_ref())?;
+                check_transfer(tx, tx.ceiling, &actor, cancel.as_ref())?;
                 let n = if moving {
                     move_tree(tx, &from, &to)?
                 } else {

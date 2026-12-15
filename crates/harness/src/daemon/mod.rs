@@ -416,6 +416,7 @@ async fn start_daemon_components(
                 presence,
                 config: mygo_mesh::ClusterConfig {
                     local_only: options.cluster_local,
+                    workers: options.workers,
                     bind_addr: options.cluster_bind,
                     public_addrs: options.cluster_public_addrs,
                 },
@@ -559,7 +560,7 @@ async fn start_daemon_components(
     })
 }
 
-fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
+pub(crate) fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

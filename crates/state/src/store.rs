@@ -76,7 +76,6 @@ use crate::cluster::{
 // Replaces ambient thread-locals so savepoint rollbacks never leak sync signals or cache proofs.
 pub(crate) struct DbTx<'a> {
     pub(crate) conn: &'a Connection,
-    pub(crate) node_key: &'a SecretKey,
     pub node_id: &'a str,
     pub(crate) ceiling: &'a LocalCapCeiling,
     pub hlc: &'a mut HlcClock,
@@ -144,7 +143,6 @@ impl DbTx<'_> {
         let res = {
             let mut child = DbTx {
                 conn: self.conn,
-                node_key: self.node_key,
                 node_id: self.node_id,
                 ceiling: self.ceiling,
                 hlc: self.hlc,
@@ -386,7 +384,6 @@ pub(crate) struct Store {
     last_marked_changes: u64,
     pub local_node_id: String,
     pub(crate) ceiling: LocalCapCeiling,
-    node_key: Arc<SecretKey>,
     pub hlc: HlcClock,
     pub(crate) skill_cache: crate::vfs::SkillCache,
     pub presence: Arc<PresenceState>,
@@ -467,7 +464,6 @@ impl Db {
         if transport.public().to_string() != local.node_id {
             return Err(Error::internal("local endpoint identity mismatch"));
         }
-        let node_key = Arc::new(transport.clone());
         let local_node_id = local.node_id.clone();
         presence.set_local_node_id(local_node_id.clone());
         let peer_count = crate::cluster::identity::count_peers(&tx)?;
@@ -479,7 +475,6 @@ impl Db {
             let mut db_tx = DbTx {
                 conn: &tx,
                 node_id: &local_node_id,
-                node_key: &node_key,
                 ceiling: &ceiling,
                 hlc: &mut hlc,
                 staged: &mut startup_staged,
@@ -491,13 +486,7 @@ impl Db {
                     break;
                 }
                 for id in running {
-                    let bound = crate::cluster::proofs::local_run_binding(&db_tx, id)?;
                     db_tx.prepare_cached("UPDATE runs SET outcome='unknown',finished_at=?2,error_summary='daemon restarted before receipt' WHERE id=?1")?.execute((id,now))?;
-                    crate::cluster::proofs::Proof::Run.sign_bound(
-                        &db_tx,
-                        id.as_str(),
-                        Some(&bound),
-                    )?;
                 }
             }
             loop {
@@ -535,7 +524,6 @@ impl Db {
         let writer_ref = writer.clone();
         let (sender, mut receiver) = mpsc::channel::<Command>(64);
         let runtime = tokio::runtime::Handle::current();
-        let store_key = node_key.clone();
         let db_presence = presence.clone();
         let retirement_ready = Arc::new(tokio::sync::Notify::new());
         let retirement_trigger = retirement_ready.clone();
@@ -551,7 +539,6 @@ impl Db {
                     last_marked_changes,
                     local_node_id,
                     ceiling,
-                    node_key: store_key,
                     hlc,
                     skill_cache,
                     presence,
@@ -764,7 +751,6 @@ impl Store {
         let result = f(&mut DbTx {
             conn: &tx,
             node_id: &self.local_node_id,
-            node_key: &self.node_key,
             ceiling: &self.ceiling,
             hlc: &mut self.hlc,
             staged: &mut staged,
@@ -926,7 +912,6 @@ impl Store {
                     Ok(conn) => (write.apply)(
                         Ok(&mut DbTx {
                             conn,
-                            node_key: &self.node_key,
                             node_id: local_node_id,
                             ceiling,
                             hlc,
@@ -1372,7 +1357,7 @@ fn seed_id_clock(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 fn validate_schema_version(version: i64) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(

@@ -11,12 +11,8 @@ use std::{sync::Arc, time::Duration};
 
 impl Engine {
     pub(super) async fn run(self: Arc<Self>, run: StartedRun) {
-        let StartedRun {
-            bid,
-            control,
-            principal,
-        } = run;
-        let outcome = self.run_loop(bid, &control, &principal).await;
+        let StartedRun { bid, control, .. } = run;
+        let outcome = self.run_loop(bid, &control).await;
         if let Err(problem) = outcome {
             let settled = self.db().fail_run(bid, control, problem).await;
             if let Err(err) = settled {
@@ -25,17 +21,12 @@ impl Engine {
         }
     }
 
-    async fn run_loop(
-        self: &Arc<Self>,
-        bid: BranchId,
-        control: &Control,
-        principal: &str,
-    ) -> Result<()> {
+    async fn run_loop(self: &Arc<Self>, bid: BranchId, control: &Control) -> Result<()> {
         let mut retry = RetryState::default();
         let mut attempt = 0u64;
         while let Some(input) = self
             .db()
-            .next_input(bid, control, retry.previous.take(), principal)
+            .next_input(bid, control, retry.previous.take())
             .await?
         {
             attempt += 1;

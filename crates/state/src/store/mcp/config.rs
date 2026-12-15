@@ -396,6 +396,9 @@ fn validate(c: &mut McpServerConfig) -> Result<()> {
             c.url = Some(url.into());
         }
         McpTransport::Stdio => {
+            if c.shared {
+                return Err(Error::bad("stdio MCP servers are local only"));
+            }
             if c.url.is_some() || !c.headers.is_empty() || c.oauth.is_some() {
                 return Err(Error::bad("HTTP fields cannot be used with stdio"));
             }
@@ -520,13 +523,6 @@ fn save(
 ) -> Result<(McpServerInfo, Option<ledger::McpChange>)> {
     if fields.is_empty() {
         return Err(Error::bad("expected MCP configuration fields"));
-    }
-    if ["headers", "env", "oauth"]
-        .iter()
-        .any(|key| fields.contains_key(*key))
-        && !crate::delegation::current()?.data_scopes.secrets_write
-    {
-        return Err(Error::forbidden("MCP credentials require secrets_write"));
     }
     let id = update.as_ref().map(|(id, _)| *id);
     let old = id.map(|id| load(tx, id)).transpose()?;

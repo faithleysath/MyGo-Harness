@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "MyGo Harness API",
-    "description": "TCP 请求使用 Bearer token。业务操作沿调用链校验数据域和能力，超出委托权限时返回 403。",
+    "description": "TCP 请求使用 Bearer token。业务操作沿调用链校验成员身份和执行能力，超出委托权限时返回 403。",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -2298,20 +2298,20 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
           "400": {
             "$ref": "#/components/responses/Error400"
           },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
           "403": {
             "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "返回本机 Ed25519 身份、有效 ACL、已配对设备与同步状态。version 为 Owner 签名名单版本，conflict_digest 非空时暂停同步，等待 Owner 核对名单后签发更高版本。"
+        "description": "返回本机 Ed25519 身份、本机执行开关、已配对设备与同步状态。version 为 Owner 签名名单版本，conflict_digest 非空时暂停同步，等待 Owner 核对名单后签发更高版本。"
       }
     },
     "/cluster/grants": {
@@ -2320,7 +2320,7 @@
           "集群"
         ],
         "summary": "签发离线入群工牌",
-        "description": "仅限直连本机。使用 Owner 密钥和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v2 离线授权码。",
+        "description": "仅限直连本机。使用 Owner 密钥和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v3 离线授权码。",
         "operationId": "create_cluster_grant",
         "requestBody": {
           "required": true,
@@ -2412,16 +2412,6 @@
         "summary": "创建私有集群",
         "description": "生成 Ed25519 Owner 密钥并签发首份设备名单。私钥仅返回一次，不落盘。响应附带 Cache-Control: no-store。",
         "operationId": "init_cluster",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ClusterInitRequest"
-              }
-            }
-          }
-        },
         "responses": {
           "201": {
             "description": "集群已创建，返回 cluster_id 和 owner_key。",
@@ -2442,6 +2432,9 @@
           "403": {
             "$ref": "#/components/responses/Error403"
           },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
           "413": {
             "$ref": "#/components/responses/Error413"
           },
@@ -2453,9 +2446,6 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
           }
         }
       }
@@ -2466,7 +2456,7 @@
           "集群"
         ],
         "summary": "凭入群券或离线工牌加入集群",
-        "description": "支持粘贴一次性在线入群券（mygo-ticket-v2:...）或离线工牌（mygo-grant-v2:...）。加入前验证Owner 签名、名单版本与本机准入权限；对不具备目录/密钥读权限的 Worker 节点不会暴露集群厂商或 MCP 名单。",
+        "description": "验证 mygo-ticket-v3 入群券或 mygo-grant-v3 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
         "operationId": "join_cluster",
         "requestBody": {
           "required": true,
@@ -2630,45 +2620,27 @@
         }
       }
     },
-    "/cluster/nodes/{node_id}/acl": {
-      "patch": {
+    "/cluster/resolve": {
+      "post": {
         "tags": [
           "集群"
         ],
-        "summary": "动态更新节点角色与 ACL",
-        "description": "仅限直连本机。使用 Owner 密钥签发更高版本的设备名单，更新权限和有效期。名单冲突时以本机核对后的名单为准。",
-        "operationId": "update_cluster_node_acl",
-        "parameters": [
-          {
-            "name": "node_id",
-            "in": "path",
-            "required": true,
-            "description": "目标节点 node_id（64 位小写十六进制 Ed25519 EndpointId）",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
+        "summary": "解决设备名单冲突",
+        "description": "仅限直连本机。Owner 核对本机名单后签发更高版本。",
+        "operationId": "resolve_cluster_conflict",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ClusterNodeAclPatch"
+                "$ref": "#/components/schemas/ClusterNodeRevoke"
               }
             }
           }
         },
         "responses": {
-          "200": {
-            "description": "ACL 已更新",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OkResponse"
-                }
-              }
-            }
+          "204": {
+            "description": "已签发新名单"
           },
           "400": {
             "$ref": "#/components/responses/Error400"
@@ -2678,6 +2650,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
           },
           "413": {
             "$ref": "#/components/responses/Error413"
@@ -2690,12 +2665,6 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
           }
         }
       }
@@ -2797,7 +2766,7 @@
             "$ref": "#/components/responses/Error401"
           },
           "403": {
-            "description": "当前治理权限不允许所请求的目录或来源字节读取。",
+            "description": "当前设备不在有效成员名单中，或读取的内容没有可用来源。",
             "content": {
               "application/json": {
                 "schema": {
@@ -2859,7 +2828,7 @@
             }
           }
         },
-        "description": "与在线对端同步签名设备名单，并按键对账授权域内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
+        "description": "与在线对端同步签名设备名单，并按键对账仓库内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
       }
     },
     "/cluster/tickets": {
@@ -2868,7 +2837,7 @@
           "集群"
         ],
         "summary": "签发一次性入群券（在线登记）",
-        "description": "仅限直连本机。使用 Owner 密钥为指定的 Ed25519 设备预签下一版名单，默认权限为 worker。仅目标设备可兑换一次性 mygo-ticket-v2 入群券，兑换成功后名单生效。名单变化、冲突、超时或重启后失效。",
+        "description": "仅限直连本机。使用 Owner 密钥为指定的 Ed25519 设备预签下一版名单。仅目标设备可兑换一次性 mygo-ticket-v3 入群券，兑换成功后名单生效。名单变化、冲突、超时或重启后失效。",
         "operationId": "create_cluster_ticket",
         "requestBody": {
           "required": true,
@@ -2900,6 +2869,9 @@
           "403": {
             "$ref": "#/components/responses/Error403"
           },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
           "413": {
             "$ref": "#/components/responses/Error413"
           },
@@ -2911,9 +2883,6 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
           }
         }
       }
@@ -3857,7 +3826,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（GET）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_get",
         "parameters": [
           {
@@ -3938,7 +3907,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（POST）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_post",
         "parameters": [
           {
@@ -4084,7 +4053,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（PUT）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_put",
         "parameters": [
           {
@@ -4151,7 +4120,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（PATCH）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_patch",
         "parameters": [
           {
@@ -4218,7 +4187,7 @@
           "集群"
         ],
         "summary": "单跳反代远端节点 API（DELETE）",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_delete",
         "parameters": [
           {
@@ -4291,7 +4260,7 @@
           "集群"
         ],
         "summary": "HEAD through the node HTTP proxy",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_head",
         "parameters": [
           {
@@ -4372,7 +4341,7 @@
           "集群"
         ],
         "summary": "OPTIONS through the node HTTP proxy",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_options",
         "parameters": [
           {
@@ -4453,7 +4422,7 @@
           "集群"
         ],
         "summary": "TRACE through the node HTTP proxy",
-        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. Both nodes enforce their capability and data grants, and the target rechecks the delegated actor. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
+        "description": "Forward this method and query to the target daemon over its authenticated single-hop HTTP capability. The target checks membership, its local mygo_api switch and the delegated capabilities. A target 401 maps to 502. Streaming, content types and successful status codes follow the target operation.",
         "operationId": "proxy_node_api_trace",
         "parameters": [
           {
@@ -4730,7 +4699,7 @@
           "供应商"
         ],
         "summary": "更新供应商",
-        "description": "只传需要修改的字段，至少一项。可空字段接受 null。设置或清除密钥及跨源（scheme/host/port）修改 base_url 需要 secrets_write。跨源时必须显式提供新 api_key 或用 null、空字符串清除，只有已确认无钥时才允许省略并自动清空。改名和同源路径变更保留凭据。若新协议与供应商下任一模型的输入模态或推理档位冲突，返回 409。",
+        "description": "只传需要修改的字段，至少一项。可空字段接受 null。传入 api_key 可更新密钥，传 null 或空字符串可清除。修改 base_url 导致跨源（scheme/host/port）时，必须显式设置或清除 api_key，只有已确认无密钥时才可省略。改名和同源路径变更保留凭据。若新协议与供应商下任一模型的输入模态或推理档位冲突，返回 409。",
         "operationId": "patch_provider",
         "parameters": [
           {
@@ -7230,7 +7199,7 @@
         "tags": [
           "nodes"
         ],
-        "summary": "Authenticated live preview of a file on a local or remote host node filesystem (ACL-checked; never stored in SQLite)",
+        "summary": "Authenticated live preview of a file on a local or remote host node filesystem (requires fs access, never stored in SQLite)",
         "parameters": [
           {
             "name": "target",
@@ -8144,7 +8113,7 @@
         ],
         "operationId": "download_message_part",
         "summary": "Download a message part",
-        "description": "Reads an immutable message part by message ID and part index, including after branch deletion. Peer callers require sessions_read on both nodes. Missing bytes are fetched on demand.",
+        "description": "Reads an immutable message part by message ID and part index, including after branch deletion. For peer requests, both nodes must be active members of the same repository. Missing bytes are fetched on demand.",
         "parameters": [
           {
             "name": "id",
@@ -11989,15 +11958,24 @@
   },
   "components": {
     "schemas": {
-      "AclPreset": {
-        "type": "string",
-        "enum": [
-          "member",
-          "worker",
-          "observer",
-          "custom"
+      "RemoteAccess": {
+        "type": "object",
+        "required": [
+          "run_ai",
+          "relay",
+          "caps"
         ],
-        "description": "节点角色档位预设"
+        "properties": {
+          "run_ai": {
+            "type": "boolean"
+          },
+          "relay": {
+            "type": "boolean"
+          },
+          "caps": {
+            "$ref": "#/components/schemas/CapPrimitives"
+          }
+        }
       },
       "ActiveMcpClientView": {
         "type": "object",
@@ -12727,7 +12705,7 @@
           },
           "proc": {
             "type": "boolean",
-            "description": "在目标节点执行受管进程。远端 vfsMount 检查单跳委托、工作区读写权限与同步水位，回写时复核写权限。"
+            "description": "在目标节点执行受管进程。远端 vfsMount 检查单跳委托、成员身份与同步水位，回写时复核委托。独立 Worker 不支持挂载仓库。"
           },
           "mcp": {
             "type": "boolean"
@@ -12735,29 +12713,6 @@
           "mygo_api": {
             "type": "boolean",
             "description": "经已认证的单跳能力连接调用目标节点的内部 HTTP API。目标节点从连接确定媒体主体 peer:<node_id>，校验该主体的来源读取和挂接权限。"
-          }
-        }
-      },
-      "CapScopes": {
-        "type": "object",
-        "required": [
-          "invoke_targets",
-          "invoke_primitives",
-          "provide_callers",
-          "provide_primitives"
-        ],
-        "properties": {
-          "invoke_targets": {
-            "$ref": "#/components/schemas/NodeSelector"
-          },
-          "invoke_primitives": {
-            "$ref": "#/components/schemas/CapPrimitives"
-          },
-          "provide_callers": {
-            "$ref": "#/components/schemas/NodeSelector"
-          },
-          "provide_primitives": {
-            "$ref": "#/components/schemas/CapPrimitives"
           }
         }
       },
@@ -12818,19 +12773,6 @@
           },
           "target_identity": {
             "type": "string"
-          },
-          "preset": {
-            "$ref": "#/components/schemas/AclPreset"
-          },
-          "acl": {
-            "$ref": "#/components/schemas/NodeAcl"
-          },
-          "node_expires_in_secs": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
           }
         }
       },
@@ -12838,10 +12780,7 @@
         "type": "object",
         "required": [
           "target_node_id",
-          "grant",
-          "preset",
-          "acl",
-          "expires_at"
+          "grant"
         ],
         "properties": {
           "target_node_id": {
@@ -12849,19 +12788,6 @@
           },
           "grant": {
             "type": "string"
-          },
-          "preset": {
-            "$ref": "#/components/schemas/AclPreset"
-          },
-          "acl": {
-            "$ref": "#/components/schemas/NodeAcl"
-          },
-          "expires_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
           }
         }
       },
@@ -12885,16 +12811,6 @@
           },
           "identity": {
             "type": "string"
-          }
-        }
-      },
-      "ClusterInitRequest": {
-        "type": "object",
-        "properties": {
-          "import_existing": {
-            "type": "boolean",
-            "default": true,
-            "description": "建群时发布授权域内的既有记录。设为 false 可将既有对象及其后续修订保留在本机。"
           }
         }
       },
@@ -12922,12 +12838,7 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "一次性入群券（mygo-ticket-v2:...）或离线工牌（mygo-grant-v2:...）"
-          },
-          "import_existing": {
-            "type": "boolean",
-            "default": false,
-            "description": "入群时发布当前有权写入的数据域中的本机既有记录。"
+            "description": "一次性入群券（mygo-ticket-v3:...）或离线工牌（mygo-grant-v3:...）"
           },
           "force": {
             "type": "boolean",
@@ -13037,11 +12948,8 @@
         "required": [
           "joined",
           "cluster_id",
-          "preset",
-          "acl",
           "peer",
-          "renamed",
-          "expires_at"
+          "renamed"
         ],
         "properties": {
           "joined": {
@@ -13050,57 +12958,11 @@
           "cluster_id": {
             "type": "string"
           },
-          "preset": {
-            "$ref": "#/components/schemas/AclPreset"
-          },
-          "acl": {
-            "$ref": "#/components/schemas/NodeAcl"
-          },
-          "expires_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
           "peer": {
             "$ref": "#/components/schemas/ClusterJoinPeer"
           },
           "renamed": {
             "$ref": "#/components/schemas/ClusterJoinRenamed"
-          }
-        }
-      },
-      "ClusterNodeAclPatch": {
-        "type": "object",
-        "required": [
-          "owner_key",
-          "preset"
-        ],
-        "properties": {
-          "owner_key": {
-            "type": "string",
-            "writeOnly": true
-          },
-          "preset": {
-            "$ref": "#/components/schemas/AclPreset"
-          },
-          "acl": {
-            "$ref": "#/components/schemas/NodeAcl"
-          },
-          "expires_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "expires_in_secs": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
           }
         }
       },
@@ -13130,16 +12992,12 @@
           "addrs",
           "last_seen_at",
           "online",
-          "preset",
-          "acl",
-          "revoked",
-          "expired",
           "workload",
           "sync",
           "can_proxy_api",
           "connection",
-          "expires_at",
-          "net"
+          "net",
+          "access"
         ],
         "properties": {
           "node_id": {
@@ -13207,28 +13065,12 @@
           "iroh_endpoint_id": {
             "type": "string"
           },
-          "preset": {
-            "$ref": "#/components/schemas/AclPreset"
-          },
-          "acl": {
-            "$ref": "#/components/schemas/NodeAcl"
-          },
-          "expires_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "revoked": {
-            "type": "boolean"
-          },
-          "expired": {
-            "type": "boolean"
-          },
           "can_proxy_api": {
             "type": "boolean",
-            "description": "当前节点按治理 ACL 是否有权经由单跳代理调用该对端节点的 mygo_api（供远程 WebUI 视角切换）。"
+            "description": "当前连接是否允许单跳访问对端 API。"
+          },
+          "access": {
+            "$ref": "#/components/schemas/RemoteAccess"
           }
         }
       },
@@ -13362,19 +13204,6 @@
             "type": "string",
             "description": "目标设备从 /cluster/identity 导出的 mygo-identity-v2 公开身份串。"
           },
-          "preset": {
-            "$ref": "#/components/schemas/AclPreset"
-          },
-          "acl": {
-            "$ref": "#/components/schemas/NodeAcl"
-          },
-          "node_expires_in_secs": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
           "ticket_ttl_secs": {
             "type": [
               "integer",
@@ -13390,10 +13219,7 @@
           "target_node_id",
           "ticket_id",
           "ticket",
-          "preset",
-          "acl",
-          "ticket_expires_at",
-          "node_expires_at"
+          "ticket_expires_at"
         ],
         "properties": {
           "target_node_id": {
@@ -13404,19 +13230,6 @@
           },
           "ticket": {
             "type": "string"
-          },
-          "preset": {
-            "$ref": "#/components/schemas/AclPreset"
-          },
-          "acl": {
-            "$ref": "#/components/schemas/NodeAcl"
-          },
-          "node_expires_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
           },
           "ticket_expires_at": {
             "type": "integer",
@@ -13678,40 +13491,6 @@
         ],
         "additionalProperties": false
       },
-      "DataScopes": {
-        "type": "object",
-        "required": [
-          "catalog_read",
-          "catalog_write",
-          "secrets_read",
-          "secrets_write",
-          "sessions_read",
-          "sessions_write"
-        ],
-        "properties": {
-          "catalog_read": {
-            "type": "boolean",
-            "description": "读取集群目录。"
-          },
-          "catalog_write": {
-            "type": "boolean"
-          },
-          "secrets_read": {
-            "type": "boolean"
-          },
-          "secrets_write": {
-            "type": "boolean"
-          },
-          "sessions_read": {
-            "type": "boolean",
-            "description": "读取工作区数据。远端读取修订或消息媒体时会校验双方的有效权限。消息附件按消息 ID 和部件下标读取，分支删除后仍可读取。补块按内容哈希复用，并校验同步域权限、成员代次、字节长度与 BLAKE3。"
-          },
-          "sessions_write": {
-            "type": "boolean",
-            "description": "写入工作区数据。远端将媒体挂接到消息或保存到工作区时，双方均需有效的工作区写权限。"
-          }
-        }
-      },
       "EffectiveFrom": {
         "oneOf": [
           {
@@ -13731,23 +13510,6 @@
         "properties": {
           "error": {
             "type": "string"
-          }
-        }
-      },
-      "ExecScopes": {
-        "type": "object",
-        "required": [
-          "control",
-          "run"
-        ],
-        "properties": {
-          "control": {
-            "type": "boolean",
-            "description": "控制分支执行。向远端执行节点投递收件箱时，还要双方拥有 sessions_read。请求的 entry_ids 使用 ent_ ID，成功投递返回 inb_ 收件箱 ID，撤回使用该 ID。委托输入再次跨节点转发会被拒绝。"
-          },
-          "run": {
-            "type": "boolean",
-            "description": "参与分支执行和占用探测。远程开跑核对来源委托、目标节点、待执行输入、模型目的端及已应用水位。"
           }
         }
       },
@@ -14174,15 +13936,15 @@
       "LocalCapCeiling": {
         "type": "object",
         "required": [
-          "worker_mode",
-          "allowed_provide"
+          "allowed_provide",
+          "remote"
         ],
         "properties": {
-          "worker_mode": {
-            "type": "boolean"
-          },
           "allowed_provide": {
             "$ref": "#/components/schemas/CapPrimitives"
+          },
+          "remote": {
+            "$ref": "#/components/schemas/RemoteAccess"
           }
         }
       },
@@ -14366,7 +14128,7 @@
           "shared": {
             "type": "boolean",
             "default": false,
-            "description": "是否全集群同步。关闭时仅保留在当前节点本地。"
+            "description": "仅 Streamable HTTP 可共享。stdio 服务仅保留在本机。"
           }
         },
         "additionalProperties": false
@@ -14469,7 +14231,7 @@
           },
           "shared": {
             "type": "boolean",
-            "description": "切换同步开关。从 true 改为 false 会分离为新的本地服务 ID 并删除集群副本。"
+            "description": "仅 Streamable HTTP 可共享。从 true 改为 false 会分离为新的本地服务 ID 并删除集群副本。"
           }
         },
         "additionalProperties": false,
@@ -14822,51 +14584,6 @@
         },
         "additionalProperties": false,
         "minProperties": 1
-      },
-      "NodeAcl": {
-        "type": "object",
-        "required": [
-          "data",
-          "exec",
-          "cap",
-          "allow_relay"
-        ],
-        "properties": {
-          "data": {
-            "$ref": "#/components/schemas/DataScopes"
-          },
-          "exec": {
-            "$ref": "#/components/schemas/ExecScopes"
-          },
-          "cap": {
-            "$ref": "#/components/schemas/CapScopes"
-          },
-          "allow_relay": {
-            "type": "boolean"
-          }
-        }
-      },
-      "NodeSelector": {
-        "type": "object",
-        "required": [
-          "mode"
-        ],
-        "properties": {
-          "mode": {
-            "type": "string",
-            "enum": [
-              "none",
-              "any",
-              "nodes"
-            ]
-          },
-          "nodes": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
       },
       "OAuthStatus": {
         "type": "string",
@@ -16741,11 +16458,8 @@
           "public_addrs",
           "local_only",
           "hlc_drift_ms",
-          "preset",
-          "acl",
           "revoked",
           "cap_ceiling",
-          "expires_at",
           "iroh_metrics",
           "net",
           "p2p_port"
@@ -16858,19 +16572,6 @@
           },
           "iroh_endpoint_id": {
             "type": "string"
-          },
-          "preset": {
-            "$ref": "#/components/schemas/AclPreset"
-          },
-          "acl": {
-            "$ref": "#/components/schemas/NodeAcl"
-          },
-          "expires_at": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
           },
           "revoked": {
             "type": "boolean"

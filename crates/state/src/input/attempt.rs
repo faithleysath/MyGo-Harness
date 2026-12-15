@@ -1,5 +1,4 @@
 use super::*;
-use crate::cluster::proofs::{self, Proof};
 use crate::graph::pending::{self, Point};
 use crate::store::delegation;
 use mygo_trust::delegation::DelegationContext;
@@ -37,9 +36,6 @@ impl Retry {
 fn require_execution(ctx: &DelegationContext, node: &str) -> Result<()> {
     ctx.require_target(node)?;
     ctx.require_exec()?;
-    if !ctx.data_scopes.sessions_read || !ctx.data_scopes.sessions_write {
-        return Err(Error::forbidden("execution requires workspace access"));
-    }
     Ok(())
 }
 
@@ -54,8 +50,7 @@ pub(crate) fn check_media_authority(
         .conn
         .prepare_cached(
             "SELECT 1 FROM runs r JOIN local_node n ON n.id=1 AND n.node_id=r.origin_node_id
-        WHERE r.id=? AND r.replica_writer='' AND r.outcome='running'
-        AND substr(r.origin_sig,1,instr(r.origin_sig,'.')-1)=n.cluster_id",
+        WHERE r.id=? AND r.replica_writer='' AND r.outcome='running'",
         )?
         .exists([run])?
     {
@@ -143,9 +138,11 @@ impl Walk {
             if self.runs.len() > pending::LIMIT {
                 return Err(Error::conflict("too many execution receipts"));
             }
-            self.history
-                .context
-                .intersect(&proofs::authority(&s.conn, Proof::Run, id.as_str(), &s.ceiling)?.0)?;
+            self.history.context.intersect(&delegation::authority(
+                &s.conn,
+                id.as_str(),
+                &s.ceiling,
+            )?)?;
         }
         Ok(())
     }
@@ -187,7 +184,9 @@ impl Walk {
                     }
                 }
                 if self.history.messages.insert(mid) && active {
-                    let author = Proof::Message.verify(conn, mid.as_str(), &s.ceiling)?;
+                    let author: String = conn
+                        .prepare_cached("SELECT origin_node_id FROM messages WHERE id=?")?
+                        .query_row([mid], |r| r.get(0))?;
                     if author != s.local_node_id {
                         self.history.context.intersect(&delegation::remote(
                             conn,
@@ -203,9 +202,11 @@ impl Walk {
                         if let Some(id) = inbox
                             && self.deliveries.insert(id)
                         {
-                            self.history.context.intersect(
-                                &proofs::authority(conn, Proof::Inbox, id.as_str(), &s.ceiling)?.0,
-                            )?;
+                            self.history.context.intersect(&delegation::authority(
+                                conn,
+                                id.as_str(),
+                                &s.ceiling,
+                            )?)?;
                         }
                         if let Some(id) = run {
                             self.run(s, id)?;
@@ -286,43 +287,33 @@ fn authority(
     bid: BranchId,
     sample: &Sample,
     history: HistoryAuthority,
-    principal: &str,
 ) -> Result<(i64, Value)> {
     history.verify(tx)?;
     let mut ctx = history.context;
     let base = &sample.base;
-    let (no, mut metadata) = if let Some(prev) = &sample.retry {
+    let no = if let Some(prev) = &sample.retry {
         let no = prev.check(tx, bid, base.head, base.end, &sample.target, tx.node_id)?;
-        ctx.intersect(&proofs::authority(tx, Proof::Run, prev.previous.as_str(), tx.ceiling)?.0)?;
-        let mut metadata: Value = tx
-            .prepare_cached("SELECT delegation_json FROM runs WHERE id=?")?
-            .query_row([prev.previous], |r| r.get(0))?;
-        metadata["retried_by"] = json!("automatic_retry");
-        (no, metadata)
+        ctx.intersect(&delegation::authority(
+            tx,
+            prev.previous.as_str(),
+            tx.ceiling,
+        )?)?;
+        no
     } else {
-        let mut contributors = BTreeSet::new();
         for id in &base.inbox {
-            let (signed, who) = proofs::authority(tx, Proof::Inbox, id.as_str(), tx.ceiling)?;
-            ctx.intersect(&signed)?;
-            contributors.insert(who);
+            ctx.intersect(&delegation::authority(tx, id.as_str(), tx.ceiling)?)?;
         }
-        (
-            1,
-            json!({"principal":principal,"executor_node_id":tx.node_id,"input_principals":contributors}),
-        )
+        1
     };
     delegation::refresh(&mut ctx, tx, tx.ceiling)?;
     require_execution(&ctx, tx.node_id)?;
-    metadata["targets"] = json!(proofs::targets(tx, &ctx, None)?);
-    metadata["context"] = json!(ctx);
-    Ok((no, metadata))
+    Ok((no, json!({"context":ctx})))
 }
 
 pub(crate) fn begin_attempt(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     (input, history): super::Authorized,
-    principal: &str,
 ) -> Result<(RunInput, Vec<MessageId>)> {
     let Compiled {
         sample,
@@ -334,7 +325,7 @@ pub(crate) fn begin_attempt(
     if sample.base.inbox.is_empty() && !crate::store::needs_model(tx, bid)? {
         return Err(Error::input_changed("no pending model input"));
     }
-    let (no, metadata) = authority(tx, bid, &sample, history, principal)?;
+    let (no, metadata) = authority(tx, bid, &sample, history)?;
     let run = RunId::new()?;
     let mut saved = crate::store::consume_inbox(tx, bid, &sample.base.inbox)?;
     if let Some(mut delta) = sample.materials.delta {
@@ -376,7 +367,7 @@ pub(crate) fn begin_attempt(
         return Err(Error::conflict("unexpected input after queue delivery"));
     }
     if !slots.is_empty() {
-        crate::media::require_workspace_read(tx, crate::principal::LOCAL_PRINCIPAL)?;
+        crate::media::require_active_caller(tx, crate::principal::LOCAL_PRINCIPAL)?;
     }
     let sources = slots
         .into_iter()
@@ -403,7 +394,6 @@ pub(crate) fn begin_attempt(
     tx.prepare_cached("INSERT INTO runs(id,branch_id,delegation_json,attempt_no,input_end_position,input_head_message_id,origin_node_id,
         outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot,retry_count)
         VALUES(?,?,?,?,?,?,?,'running',?,?,?,?,?,?)")?.execute(params![run,bid,metadata,no,end,head,tx.node_id,settings.model_id,settings.effort,settings.cache_ttl,now,pricing,no-1])?;
-    Proof::Run.sign(tx, run.as_str())?;
     tx.stage_graph();
     let retry = Retry {
         previous: run,

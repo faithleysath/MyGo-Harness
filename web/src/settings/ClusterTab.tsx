@@ -22,8 +22,6 @@ import {
   formatPortMap,
   natFilterLabelKey,
   natLabelKey,
-  presetLabelKey,
-  presetPillCls,
   shortRelayHost,
   type RunBusyFn,
   type ToastFn,
@@ -139,14 +137,9 @@ function SelfDevicePanel({
         <div class="row gap-1" style="flex-wrap:wrap">
           <h4>{status.self.name || t("This Node")}</h4>
           {isClustered ? (
-            <span class={`pill ${presetPillCls(status.self.preset)}`}>
-              {t(presetLabelKey(status.self.preset))}
-            </span>
+            <span class="pill pill-succeeded">{t("Member")}</span>
           ) : (
             <span class="pill">{t("Standalone")}</span>
-          )}
-          {status.self.cap_ceiling.worker_mode && (
-            <span class="pill pill-paused">{t("Worker Ceiling")}</span>
           )}
           {status.self.local_only && <span class="pill">{t("Local-only")}</span>}
         </div>
@@ -328,7 +321,7 @@ export function ClusterTab({
   const [showAddDevice, setShowAddDevice] = useState(false);
   const [issued, setIssued] = useState<IssuedTokenInfo | null>(null);
   const [showSwitchBox, setShowSwitchBox] = useState(false);
-  const [peerAction, setPeerAction] = useState<{ nodeId: string; mode: "edit" | "revoke" } | null>(null);
+  const [revokeNodeId, setRevokeNodeId] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [notice, setNotice] = useState("");
@@ -385,7 +378,7 @@ export function ClusterTab({
         setIssued(null);
         setShowAddDevice(false);
         setShowSwitchBox(false);
-        setPeerAction(null);
+        setRevokeNodeId(null);
         setConfirmLeave(false);
         setNotice(t("Left cluster and returned to standalone mode."));
       }
@@ -393,8 +386,8 @@ export function ClusterTab({
 
   const busyLeave = busyKey === "leave";
   const isClustered = status?.mode === "cluster";
-  const activePeers = (status?.peers || []).filter((p) => !p.revoked);
-  const onlineCount = activePeers.filter((p) => p.online && !p.expired).length;
+  const activePeers = status?.peers || [];
+  const onlineCount = activePeers.filter((p) => p.online).length;
 
   return (
     <div class="tab-stack">
@@ -406,7 +399,7 @@ export function ClusterTab({
           <div class="panel-head">
             <div class="row gap-1">
               <h4>{t("Owner key")}</h4>
-              <HelpTip text={t("Use this key on a paired device to add or remove devices and change permissions.")} />
+              <HelpTip text={t("Members share all repository data, including chats and API keys.")} />
             </div>
             <CopyBtn text={createdOwnerKey} label={t("Copy all")} />
           </div>
@@ -424,7 +417,17 @@ export function ClusterTab({
 
       {status?.conflict_digest && (
         <div class="err-inline" role="alert">
-          {t("Membership conflict. Review this list and use the Owner key to update permissions or remove a device.")} (v{status.version})
+          {t("Membership conflict. Review this list before signing it with the Owner key.")} (v{status.version})
+          {!PROXIED_NODE_ID && <form class="row gap-1" onSubmit={(event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const key = String(new FormData(form).get("owner_key"));
+            form.reset();
+            void runBusy("resolve", async () => { await clusterApi.resolveMembership(key); });
+          }}>
+            <input name="owner_key" type="password" required autocomplete="off" aria-label={t("Owner key")} placeholder={t("Enter Owner key")} />
+            <button type="submit" class="btn-primary btn-xs" disabled={!!busyKey}>{t("Sign member list")}</button>
+          </form>}
         </div>
       )}
 
@@ -538,12 +541,10 @@ export function ClusterTab({
                   peer={p}
                   canManage={!PROXIED_NODE_ID && !status.self.revoked}
                   hostClusterStatus={hostClusterStatus}
-                  activeMode={peerAction?.nodeId === p.node_id ? peerAction.mode : null}
+                  revoking={revokeNodeId === p.node_id}
                   busyKey={busyKey}
                   runBusy={runBusy}
-                  onToggleMode={(mode) =>
-                    setPeerAction(mode ? { nodeId: p.node_id, mode } : null)
-                  }
+                  onRevokeChange={(open) => setRevokeNodeId(open ? p.node_id : null)}
                 />
               ))}
             </div>

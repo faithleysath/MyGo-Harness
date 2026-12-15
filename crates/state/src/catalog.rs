@@ -355,28 +355,15 @@ fn save_provider(
     });
 
     // Only the initial binding and a change of origin affect both records.
-    // A privately retained row is still editable by the local administrator.
     let mut write_secret = false;
     if old.is_none() || moved || has_api_key {
-        let delegated = crate::delegation::current()?.data_scopes.secrets_write;
-        let local = crate::cluster::gov::self_effective_acl(tx, tx.ceiling)?.data;
-        let private = !local.secrets_write && tx.prepare_cached(
-            "SELECT 1 FROM sync_excluded WHERE scope='secrets' AND item_key=json_array('llm_provider_secrets',?1)
-                AND EXISTS(SELECT 1 FROM sync_excluded WHERE scope='catalog' AND item_key=json_array('llm_providers',?1))"
-        )?.exists([id])?;
-        let allowed = delegated && (local.secrets_write || private);
-        if !allowed && (has_api_key || moved) {
-            return Err(Error::forbidden(
-                "provider key or origin change requires secrets_write",
-            ));
-        }
         if moved && !has_api_key && (!known || provider.api_key.is_some()) {
             return Err(Error::bad(
                 "set api_key explicitly or clear it when changing the provider origin",
             ));
         }
-        write_secret = allowed
-            && (moved || !known || old.as_ref().is_some_and(|p| p.api_key != provider.api_key));
+        write_secret =
+            moved || !known || old.as_ref().is_some_and(|p| p.api_key != provider.api_key);
     }
     if !catalog_changed && !write_secret {
         return record(tx, PROVIDER, id, public_provider);

@@ -59,7 +59,7 @@ impl Db {
             return Err(Error::bad("merge parents must be distinct"));
         }
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_active_caller(&s.conn, &actor)?;
             let entry = stat_by_id(&s.conn, id)?
                 .filter(|e| e.entry_type == "file")
                 .ok_or_else(|| Error::not_found("file not found"))?;

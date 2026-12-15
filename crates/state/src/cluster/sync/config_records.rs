@@ -1,4 +1,3 @@
-use super::index::Scope;
 use crate::{
     Error, Result,
     cluster::ledger::{
@@ -39,23 +38,19 @@ impl ConfigRecord {
         }
         Ok(true)
     }
-    pub fn decode(scope: Scope, kind: &str, value: Value) -> Result<Option<Self>> {
+    pub fn decode(kind: &str, value: Value) -> Result<Option<Self>> {
         let invalid = |_| Error::bad("invalid configuration operation");
-        Ok(Some(match (scope, kind) {
-            (Scope::Secrets, "provider.secret") => {
+        Ok(Some(match kind {
+            "provider.secret" => {
                 Self::ProviderSecret(serde_json::from_value(value).map_err(invalid)?)
             }
-            (Scope::Catalog, "provider.upsert") => {
-                Self::Provider(serde_json::from_value(value).map_err(invalid)?)
-            }
-            (Scope::Catalog, "model.upsert") => {
+            "provider.upsert" => Self::Provider(serde_json::from_value(value).map_err(invalid)?),
+            "model.upsert" => {
                 let mut model: ModelWire = serde_json::from_value(value).map_err(invalid)?;
                 crate::catalog::validate_synced_model(&mut model)?;
                 Self::Model(model)
             }
-            (Scope::Secrets, "mcp.upsert") => {
-                Self::Mcp(serde_json::from_value(value).map_err(invalid)?)
-            }
+            "mcp.upsert" => Self::Mcp(serde_json::from_value(value).map_err(invalid)?),
             _ => return Ok(None),
         }))
     }

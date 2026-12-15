@@ -423,7 +423,7 @@ pub(crate) fn write_prepared_as(
         mime_type: mime.unwrap_or_else(|| guess_mime(path)).into(),
         filename: base_name(path),
     };
-    crate::media::require_workspace_write(tx, principal)?;
+    crate::media::require_active_caller(tx, principal)?;
     blobs::store_prepared(tx, bytes)?;
     write_file_from_source_as(tx, path, &source, parents, principal)
 }
@@ -447,7 +447,7 @@ fn write_file_from_source_as(
     parents: &[RevisionId],
     principal: &str,
 ) -> Result<WrittenFile> {
-    crate::media::require_workspace_write(tx, principal)?;
+    crate::media::require_active_caller(tx, principal)?;
     let path = normalize_path(raw)?;
     if source.byte_len < 0 || source.byte_len as u64 > MAX_VFS_FILE_BYTES as u64 {
         return Err(Error::bad("VFS file exceeds its byte budget"));

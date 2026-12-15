@@ -39,7 +39,7 @@ static CODEMODE_DESCRIPTION: std::sync::LazyLock<String> = std::sync::LazyLock::
             "- await vfs.snapshot(path,label?), vfs.snapshots(path?), vfs.restore(snapshotId), vfs.fork(snapshotId,destPath).\n",
             "- Use n.mygo.request for directory canvases (/canvas), placements, and revision-anchored comments (/entries/{{id}}/comments). Consult /openapi.json for request shapes.\n\n",
             "Cluster (cluster — host node handles; no bare global fs/http/proc/mcp/mygo):\n",
-            "- await cluster.nodes() returns [{{id,name,description,os,arch,online,role,exec_run,capabilities}}] sorted by (name, id).\n",
+            "- await cluster.nodes() returns [{{id,name,description,os,arch,online,role,exec_run,capabilities}}]. Configured Workers expose only id,name,role=worker,exec_run=false. Use their exact id for host calls.\n",
             "- const n = cluster.node(target) binds a node by exact id or unique name, exposing n.fs, n.http, n.proc, n.mcp, and n.mygo.\n",
             "- Errors set error.code: ENODENOTFOUND, ENODEAMBIGUOUS, EACCES, ENODEUNREACH.\n\n",
             "Host Node Files (n.fs):\n",

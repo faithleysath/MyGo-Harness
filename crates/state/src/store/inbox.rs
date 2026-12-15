@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use super::DbTx;
 use crate::{
     Error, Result,
-    cluster::proofs::{self, Proof},
     graph::{self, NewMessage, Observation},
     media,
 };
@@ -46,7 +45,7 @@ fn pending_batch(
     limit: usize,
 ) -> Result<(Vec<InboxId>, Option<&'static str>)> {
     let mut stmt = conn.prepare_cached(pending_sql!(
-        "SELECT id,kind,json_extract(delegation_json,'$.payload_bytes'),origin_node_id,delegation_json,substr(origin_sig,1,instr(origin_sig,'.')-1)=(SELECT cluster_id FROM local_node WHERE id=1) FROM inbox WHERE branch_id=? AND",
+        "SELECT id,kind,json_extract(delegation_json,'$.payload_bytes'),origin_node_id,delegation_json FROM inbox WHERE branch_id=? AND",
         "ORDER BY created_at,id"
     ))?;
     let mut rows = stmt.query([bid])?;
@@ -55,12 +54,9 @@ fn pending_batch(
     let mut remaining = mygo_model::input::MAX_INPUT_BYTES as i64;
     while let Some(row) = rows.next()? {
         if let Some(ceiling) = ceiling {
-            if !row.get::<_, bool>(5)? {
-                continue;
-            }
             let author = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
             let metadata: Value = row.get(4)?;
-            match proofs::effective_authority(conn, &metadata, author, ceiling) {
+            match crate::delegation::effective_authority(conn, &metadata, author, ceiling) {
                 Err(e) if e.is_forbidden() => continue,
                 result => {
                     result?;
@@ -342,35 +338,42 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     if body.len() > PAYLOAD_LIMIT {
         return Err(Error::bad("inbox payload exceeds storage budget"));
     }
-    let mut delegation = json!({"principal":principal,"payload_hash":digest,"payload_bytes":body.len(),"media_parts":media_parts});
-    let (ctx, issuing_targets, origin_cluster) = if kind == "codemode_event"
+    let mut delegation = json!({"payload_bytes":body.len(),"media_parts":media_parts});
+    if let Some(digest) = digest {
+        delegation["payload_hash"] = digest.into();
+    }
+    let mut ctx: mygo_trust::delegation::DelegationContext = if kind == "codemode_event"
         && let Some(call) = principal.strip_prefix("codemode:")
     {
         // Only the original executor can issue a receipt for its task, including on restart.
-        let (run, saved): (RunId,Value) = tx.prepare_cached("SELECT r.id,r.delegation_json FROM messages m JOIN runs r ON r.id=m.run_id WHERE m.id=?1 AND m.branch_origin_id=?2 AND m.kind='tool_call' AND m.origin_node_id=?3 AND r.origin_node_id=?3 AND r.replica_writer=''")?.query_row((call,bid,tx.node_id), |r| Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(|| Error::conflict("tool receipt requires its original executor"))?;
-        let bound = proofs::local_run_binding(tx, run)?;
-        if let Ok(active) = crate::delegation::current() {
-            delegation["task_context"] = json!(&*active);
-        }
-        let ctx = serde_json::from_value(saved["context"].clone())
-            .map_err(|_| Error::forbidden("invalid issuing run delegation"))?;
-        let targets = serde_json::from_value(saved["targets"].clone())
-            .map_err(|_| Error::forbidden("invalid issuing run targets"))?;
-        (ctx, Some(targets), Some(bound))
+        let saved:Value = tx.prepare_cached("SELECT r.delegation_json FROM messages m JOIN runs r ON r.id=m.run_id WHERE m.id=?1 AND m.branch_origin_id=?2 AND m.kind='tool_call' AND m.origin_node_id=?3 AND r.origin_node_id=?3 AND r.replica_writer=''")?.query_row((call,bid,tx.node_id), |r| r.get(0)).optional()?.ok_or_else(|| Error::conflict("tool receipt requires its original executor"))?;
+        serde::Deserialize::deserialize(&saved["context"])
+            .map_err(|_| Error::forbidden("invalid issuing run delegation"))?
     } else {
-        ((*crate::delegation::current()?).clone(), None, None)
+        (*crate::delegation::current()?).clone()
     };
     if ctx.target_node_id != tx.node_id {
         return Err(Error::forbidden(
             "queued delegation targets another executor",
         ));
     }
-    let targets = proofs::targets(tx, &ctx, turn.as_ref().and_then(|t| t.target))?;
-    delegation["targets"] = json!(
-        issuing_targets
-            .as_ref()
-            .map_or_else(|| targets.clone(), |t| targets.intersect(t))
-    );
+    if kind != "codemode_event" && ctx.require_local_admin().is_err() {
+        ctx.fix_target(tx.node_id)?;
+    }
+    if let Some(target) = turn
+        .as_ref()
+        .and_then(|t| t.target)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        use crate::cluster::identity::{ResolvedNode, resolve_node_target};
+        match resolve_node_target(tx, target)
+            .map_err(|_| Error::bad("unknown or ambiguous execution target"))?
+        {
+            ResolvedNode::Local { .. } => ctx.fix_target(tx.node_id)?,
+            ResolvedNode::Remote(peer) => ctx.fix_target(&peer.node_id)?,
+        }
+    }
     delegation["context"] = json!(ctx);
     if let Some(turn) = turn {
         delegation["request_hash"] = json!(turn.request_hash);
@@ -392,7 +395,6 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     if media_parts > 0 && media::inbox_holds(tx, id)? {
         media::acquire_parts(tx, &attachments)?;
     }
-    Proof::Inbox.sign_bound(tx, id.as_str(), origin_cluster.as_deref())?;
     tx.prepare_cached("UPDATE branches SET updated_at=max(updated_at,?2) WHERE id=?1")?
         .execute((bid, now))?;
     tx.stage_graph();
@@ -436,7 +438,7 @@ pub(super) fn consume_one(
         .optional()?.ok_or_else(|| Error::conflict("input was withdrawn or already consumed"))?;
     // A tool receipt may be published through restart recovery before the next attempt starts.
     if tool_run.is_some() {
-        proofs::authority(tx, Proof::Inbox, id.as_str(), tx.ceiling)?;
+        crate::delegation::authority(tx, id.as_str(), tx.ceiling)?;
     }
     let kind = if tool_run.is_some() {
         if inbox_kind != "codemode_event" || payload["type"] != "function_call_output" {
@@ -503,7 +505,6 @@ pub(crate) fn withdraw_pending(tx: &mut DbTx<'_>, id: InboxId) -> Result<()> {
     if changed != 1 {
         return Err(Error::conflict("input was withdrawn or already consumed"));
     }
-    Proof::Withdrawal.sign(tx, id.as_str())?;
     if let Some(start) = held {
         let (kind, payload): (String, Value) = tx
             .prepare_cached("SELECT kind,payload_json FROM inbox WHERE id=?")?

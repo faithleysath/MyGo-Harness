@@ -62,7 +62,7 @@ CREATE TABLE mcp_servers (
     description TEXT NOT NULL,
     enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
     shared INTEGER NOT NULL DEFAULT 0 CHECK (shared IN (0,1)),
-    transport TEXT NOT NULL CHECK (transport IN ('streamable-http','stdio')),
+    transport TEXT NOT NULL CHECK (transport='streamable-http' OR (transport='stdio' AND shared=0)),
     allowed_tools TEXT CHECK (allowed_tools IS NULL OR json_type(allowed_tools)='array'),
     config_json TEXT NOT NULL CHECK (json_type(config_json)='object'),
     headers_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(headers_json)='object'),
@@ -130,27 +130,20 @@ CREATE TABLE blob_staging (
 );
 CREATE INDEX staging_expiry ON blob_staging(expires_at);
 
--- Per-domain canonical state. Paths are BLAKE3 hashes of the typed object key.
+-- Repository canonical state. Paths are BLAKE3 hashes of the typed object key.
 CREATE TABLE sync_digests (
-    scope TEXT NOT NULL,
     path BLOB NOT NULL CHECK(length(path)=32),
     item_key TEXT NOT NULL,
     state_hash BLOB NOT NULL CHECK(length(state_hash)=32),
-    PRIMARY KEY(scope,path),
-    UNIQUE(scope,item_key)
-) WITHOUT ROWID;
-CREATE TABLE sync_excluded (
-    scope TEXT NOT NULL,
-    item_key TEXT NOT NULL,
-    PRIMARY KEY(scope,item_key)
+    PRIMARY KEY(path),
+    UNIQUE(item_key)
 ) WITHOUT ROWID;
 CREATE TABLE sync_prefixes (
-    scope TEXT NOT NULL,
     prefix TEXT NOT NULL,
     item_count INTEGER NOT NULL CHECK(item_count>0),
     split INTEGER NOT NULL CHECK(split IN (0,1)),
     fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
-    PRIMARY KEY(scope,prefix)
+    PRIMARY KEY(prefix)
 ) WITHOUT ROWID;
 
 CREATE TABLE file_command_receipts (
@@ -314,7 +307,6 @@ CREATE TABLE messages (
     branch_origin_id TEXT NOT NULL,
     inbox_id TEXT,
     origin_node_id TEXT NOT NULL,
-    origin_sig TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL CHECK (kind IN ('user','assistant','reasoning','tool_call','tool_result','external_event','context_delta','merge_import')),
     turn_id TEXT,
     run_id TEXT,
@@ -345,10 +337,8 @@ CREATE TABLE inbox (
     delegation_json TEXT NOT NULL CHECK (json_type(delegation_json)='object'),
     created_at INTEGER NOT NULL,
     origin_node_id TEXT NOT NULL,
-    origin_sig TEXT NOT NULL DEFAULT '',
     withdrawn INTEGER NOT NULL DEFAULT 0 CHECK (withdrawn IN (0,1)),
     withdrawn_by TEXT,
-    withdrawal_sig TEXT,
     terminal_reserved INTEGER NOT NULL DEFAULT 0 CHECK (terminal_reserved IN (0,1)),
     consumed_by_message_id TEXT
 );
@@ -369,7 +359,6 @@ CREATE TABLE runs (
     input_end_position INTEGER NOT NULL CHECK (input_end_position>0),
     input_head_message_id TEXT NOT NULL,
     origin_node_id TEXT NOT NULL,
-    origin_sig TEXT NOT NULL DEFAULT '',
     replica_writer TEXT NOT NULL DEFAULT '',
     outcome TEXT NOT NULL CHECK (outcome IN ('running','ok','error','cancelled','unknown')),
     model_id TEXT NOT NULL,
@@ -474,4 +463,4 @@ CREATE TABLE cluster_peers (
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
-PRAGMA user_version = 20;
+PRAGMA user_version = 21;

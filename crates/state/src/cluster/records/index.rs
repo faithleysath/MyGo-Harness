@@ -33,33 +33,26 @@ fn bounds(prefix: &str) -> Result<(Hash, Hash)> {
     Ok((low, high))
 }
 
-pub(crate) fn leaves(
-    conn: &Connection,
-    scope: &str,
-    prefix: &str,
-    limit: usize,
-) -> Result<Vec<(Hash, Hash)>> {
+pub(crate) fn leaves(conn: &Connection, prefix: &str, limit: usize) -> Result<Vec<(Hash, Hash)>> {
     let (low, high) = bounds(prefix)?;
-    Ok(conn.prepare_cached("SELECT path,state_hash FROM sync_digests WHERE scope=? AND path BETWEEN ? AND ? ORDER BY path LIMIT ?")?.query_map(params![scope,low,high,i64::try_from(limit).map_err(|_| Error::bad("invalid leaf limit"))?], |r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    Ok(conn.prepare_cached("SELECT path,state_hash FROM sync_digests WHERE path BETWEEN ? AND ? ORDER BY path LIMIT ?")?.query_map(params![low,high,i64::try_from(limit).map_err(|_| Error::bad("invalid leaf limit"))?], |r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
 }
 
-fn cached(conn: &Connection, scope: &str, prefix: &str) -> Result<Option<(u64, Hash, bool)>> {
+fn cached(conn: &Connection, prefix: &str) -> Result<Option<(u64, Hash, bool)>> {
     Ok(conn
-        .prepare_cached(
-            "SELECT item_count,fingerprint,split FROM sync_prefixes WHERE scope=? AND prefix=?",
-        )?
-        .query_row((scope, prefix), |r| {
+        .prepare_cached("SELECT item_count,fingerprint,split FROM sync_prefixes WHERE prefix=?")?
+        .query_row([prefix], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?))
         })
         .optional()?)
 }
 
-pub(crate) fn summary(conn: &Connection, scope: &str, prefix: &str) -> Result<(u64, Hash)> {
-    if let Some((count, hash, _)) = cached(conn, scope, prefix)? {
+pub(crate) fn summary(conn: &Connection, prefix: &str) -> Result<(u64, Hash)> {
+    if let Some((count, hash, _)) = cached(conn, prefix)? {
         return Ok((count, hash));
     }
     // A missing materialized prefix is either empty or a subrange of an unsplit leaf.
-    let rows = leaves(conn, scope, prefix, SPLIT_AT as usize + 1)?;
+    let rows = leaves(conn, prefix, SPLIT_AT as usize + 1)?;
     if rows.len() as u64 > SPLIT_AT {
         return Err(Error::internal("inconsistent prefix index"));
     }
@@ -70,21 +63,14 @@ pub(crate) fn summary(conn: &Connection, scope: &str, prefix: &str) -> Result<(u
     Ok((rows.len() as u64, aggregate))
 }
 
-fn store(
-    conn: &Connection,
-    scope: &str,
-    prefix: &str,
-    count: u64,
-    hash: &Hash,
-    split: bool,
-) -> Result<()> {
-    conn.prepare_cached("INSERT INTO sync_prefixes(scope,prefix,item_count,fingerprint,split) VALUES(?,?,?,?,?) ON CONFLICT(scope,prefix) DO UPDATE SET item_count=excluded.item_count,fingerprint=excluded.fingerprint,split=excluded.split")?.execute(params![scope,prefix,count as i64,hash,split])?;
+fn store(conn: &Connection, prefix: &str, count: u64, hash: &Hash, split: bool) -> Result<()> {
+    conn.prepare_cached("INSERT INTO sync_prefixes(prefix,item_count,fingerprint,split) VALUES(?,?,?,?) ON CONFLICT(prefix) DO UPDATE SET item_count=excluded.item_count,fingerprint=excluded.fingerprint,split=excluded.split")?.execute(params![prefix,count as i64,hash,split])?;
     Ok(())
 }
 
 // On the first split the range contains exactly SPLIT_AT + 1 leaves. Long common
 // prefixes materialize only the occupied children, including in the collision case.
-fn split_range(conn: &Connection, scope: &str, prefix: &str, rows: &[(Hash, Hash)]) -> Result<()> {
+fn split_range(conn: &Connection, prefix: &str, rows: &[(Hash, Hash)]) -> Result<()> {
     let nibble = prefix.len();
     let mut offset = 0;
     while offset < rows.len() {
@@ -104,34 +90,34 @@ fn split_range(conn: &Connection, scope: &str, prefix: &str, rows: &[(Hash, Hash
             xor(&mut hash, h);
         }
         let split = len as u64 > SPLIT_AT && child.len() < 64;
-        store(conn, scope, child, len as u64, &hash, split)?;
+        store(conn, child, len as u64, &hash, split)?;
         if split {
-            split_range(conn, scope, child, group)?;
+            split_range(conn, child, group)?;
         }
         offset += len;
     }
     Ok(())
 }
 
-pub(super) fn update(conn: &Connection, scope: &str, key: &str, new: Option<Hash>) -> Result<()> {
+pub(super) fn update(conn: &Connection, key: &str, new: Option<Hash>) -> Result<()> {
     let path = *blake3::hash(key.as_bytes()).as_bytes();
     let old: Option<Hash> = conn
-        .prepare_cached("SELECT state_hash FROM sync_digests WHERE scope=? AND path=?")?
-        .query_row((scope, &path), |r| r.get(0))
+        .prepare_cached("SELECT state_hash FROM sync_digests WHERE path=?")?
+        .query_row([&path], |r| r.get(0))
         .optional()?;
     if old == new {
         return Ok(());
     }
     if let Some(hash) = new {
-        conn.prepare_cached("INSERT INTO sync_digests(scope,path,item_key,state_hash) VALUES(?,?,?,?) ON CONFLICT(scope,path) DO UPDATE SET state_hash=excluded.state_hash")?.execute(params![scope,path,key,hash])?;
+        conn.prepare_cached("INSERT INTO sync_digests(path,item_key,state_hash) VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET state_hash=excluded.state_hash")?.execute(params![path,key,hash])?;
     } else {
-        conn.prepare_cached("DELETE FROM sync_digests WHERE scope=? AND path=?")?
-            .execute((scope, &path))?;
+        conn.prepare_cached("DELETE FROM sync_digests WHERE path=?")?
+            .execute([&path])?;
     }
     let hex = blake3::Hash::from_bytes(path).to_hex();
     for depth in 0..=64 {
         let prefix = &hex[..depth];
-        let (count, mut hash, split) = cached(conn, scope, prefix)?.unwrap_or((0, [0; 32], false));
+        let (count, mut hash, split) = cached(conn, prefix)?.unwrap_or((0, [0; 32], false));
         let count = (count + u64::from(new.is_some()))
             .checked_sub(u64::from(old.is_some()))
             .ok_or_else(|| Error::internal("inconsistent prefix count"))?;
@@ -142,14 +128,14 @@ pub(super) fn update(conn: &Connection, scope: &str, key: &str, new: Option<Hash
             xor(&mut hash, &h)
         }
         if count == 0 {
-            conn.prepare_cached("DELETE FROM sync_prefixes WHERE scope=? AND prefix=?")?
-                .execute((scope, prefix))?;
+            conn.prepare_cached("DELETE FROM sync_prefixes WHERE prefix=?")?
+                .execute([prefix])?;
         } else {
             let expand = !split && count > SPLIT_AT && depth < 64;
-            store(conn, scope, prefix, count, &hash, split || expand)?;
+            store(conn, prefix, count, &hash, split || expand)?;
             if expand {
-                let rows = leaves(conn, scope, prefix, SPLIT_AT as usize + 1)?;
-                split_range(conn, scope, prefix, &rows)?;
+                let rows = leaves(conn, prefix, SPLIT_AT as usize + 1)?;
+                split_range(conn, prefix, &rows)?;
             }
         }
         if !split {

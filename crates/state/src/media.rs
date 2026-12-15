@@ -1,6 +1,6 @@
 mod source;
 pub use source::BlobSource;
-pub(crate) use source::{require_workspace_read, require_workspace_write, resolve_source};
+pub(crate) use source::{require_active_caller, resolve_source};
 mod reader;
 mod stream;
 mod validation;
@@ -77,7 +77,6 @@ impl Db {
         }
         self.write(
             move |tx| {
-                crate::media::require_workspace_write(tx, &principal)?;
                 let r = crate::media::resolve_source(tx, &source, &principal)?;
                 crate::vfs::write_file_from_source(tx, &path, &r, base_revision.as_slice())
             },
@@ -289,7 +288,7 @@ fn check_part_reference(conn: &Connection, part: &Value, r: &ResolvedBlobRef) ->
 
 fn input_source(conn: &Connection, part: &Value, principal: &str) -> Result<BlobSource> {
     if part.get("vfs_path").is_some() || part.get("entry_id").is_some() {
-        crate::media::require_workspace_read(conn, principal)?;
+        crate::media::require_active_caller(conn, principal)?;
     }
     source_for_part(conn, part)
 }
@@ -443,7 +442,7 @@ pub(crate) fn bind_parts(tx: &mut DbTx<'_>, content: &mut Value, principal: &str
         return Err(Error::bad("too many message parts"));
     }
     if parts.iter().any(|p| media_kind(p).is_some()) {
-        require_workspace_write(tx, principal)?;
+        require_active_caller(tx, principal)?;
     }
     let mut uploads = BTreeSet::new();
     for (index, part) in parts.iter_mut().enumerate() {

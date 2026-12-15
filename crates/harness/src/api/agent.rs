@@ -33,8 +33,8 @@ pub async fn start(
         }
         serde_json::from_slice(&body).map_err(|e| Error::bad(e.to_string()))?
     };
-    app.db.require_workspace_write(principal.0.clone()).await?;
-    Ok(Json(app.engine.start(bid, req.node, principal.0).await?))
+    app.db.require_active_caller(principal.0.clone()).await?;
+    Ok(Json(app.engine.start(bid, req.node).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -55,9 +55,7 @@ pub async fn pause(
     Path(bid): Path<BranchId>,
     Query(q): Query<Pause>,
 ) -> ApiResult<Json<Branch>> {
-    if !mygo_state::store::delegation::current()?.can_exec_control {
-        return Err(Error::forbidden("exec.control required").into());
-    }
+    mygo_state::store::delegation::current()?.require_exec()?;
     Ok(Json(
         app.cluster
             .exec

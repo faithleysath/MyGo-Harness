@@ -6,22 +6,17 @@ mod mcp_state;
 pub mod metadata;
 pub mod reconcile;
 
-use mygo_trust::{
-    acl::{DataScopes, NodeAcl},
-    identity::PeerInfo,
-};
+use mygo_trust::identity::PeerInfo;
 use mygo_types::id::BranchId;
 use std::net::SocketAddr;
 
-use self::mcp_state::catalog_scopes;
 use crate::{
     Error, Result,
     cluster::{
-        EndpointAddr,
-        gov::{self, active_peer},
+        EndpointAddr, gov,
         identity::{
-            MAX_PEX_PEERS, assert_membership_gen, list_peers, load_local_node,
-            sample_peers_for_pex, self_peer_info, upsert_peer_if_gen, upsert_peer_if_gen_with_live,
+            MAX_PEX_PEERS, list_peers, load_local_node, sample_peers_for_pex, self_peer_info,
+            upsert_peer_if_gen, upsert_peer_if_gen_with_live,
         },
     },
     store::Db,
@@ -31,30 +26,9 @@ use crate::{
 pub const MAX_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 impl Db {
-    pub async fn peer_sync_scopes(
-        &self,
-        peer: &str,
-        mgen: i64,
-    ) -> Result<(DataScopes, DataScopes)> {
-        let peer = peer.to_owned();
-        self.call(move |s| {
-            assert_membership_gen(&s.conn, mgen)?;
-            catalog_scopes(&s.conn, &peer, &s.ceiling)
-        })
-        .await
+    pub async fn check_sync_peer(&self, peer: &str, mgen: i64) -> Result<()> {
+        self.check_control_peer(mgen, peer.to_owned()).await
     }
-
-    pub async fn sync_acls(&self, peer: &str, mgen: i64) -> Result<(NodeAcl, NodeAcl)> {
-        let peer = peer.to_owned();
-        self.call(move |s| {
-            assert_membership_gen(&s.conn, mgen)?;
-            let remote = active_peer(&s.conn, &peer)?.acl;
-            let local = gov::self_effective_acl(&s.conn, &s.ceiling)?;
-            Ok((remote, local))
-        })
-        .await
-    }
-
     pub async fn reply_peer_exchange(
         &self,
         conn_gen: i64,
@@ -69,6 +43,7 @@ impl Db {
                 if local.membership_gen != conn_gen {
                     return Err(Error::conflict("membership changed during PEX"));
                 }
+                gov::authorize(tx, &self_info.node_id, conn_gen)?;
                 let changed = apply_pex_peers(
                     tx,
                     &local.node_id,
@@ -90,22 +65,19 @@ impl Db {
         peer: &str,
         mgen: i64,
         addr: EndpointAddr,
-    ) -> Result<(PeerInfo, Vec<PeerInfo>, bool, bool)> {
+    ) -> Result<(PeerInfo, Vec<PeerInfo>, bool)> {
         let peer = peer.to_owned();
         self.call(move |s| {
             let local = load_local_node(&s.conn)?;
             if local.membership_gen != mgen {
                 return Err(Error::conflict("membership changed"));
             }
-            let self_acl = gov::self_effective_acl(&s.conn, &s.ceiling)?;
-            let peer_relay = gov::load_member(&s.conn, &peer)?
-                .is_some_and(|g| g.is_active() && g.acl.allow_relay);
+            gov::authorize(&s.conn, &peer, mgen)?;
             let my_peers = sample_peers_for_pex(list_peers(&s.conn)?, MAX_PEX_PEERS);
             Ok((
                 self_peer_info(&local, &addr),
                 my_peers,
-                self_acl.allow_relay,
-                peer_relay,
+                s.ceiling.remote.relay,
             ))
         })
         .await
@@ -124,6 +96,7 @@ impl Db {
                 if local.membership_gen != mgen {
                     return Ok(false);
                 }
+                gov::authorize(tx, &self_info.node_id, mgen)?;
                 apply_pex_peers(tx, &local.node_id, &self_info, &peers, live_direct, mgen)
             })
         })

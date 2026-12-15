@@ -1,13 +1,9 @@
-use super::{
-    MAX_CHUNK_BYTES,
-    index::{Access, Scope},
-};
+use super::MAX_CHUNK_BYTES;
 use crate::{
     Error, Result, blobs,
     cluster::{gov, identity::assert_membership_gen},
     store::Db,
 };
-use mygo_trust::acl::DataScopes;
 use mygo_types::id::BranchId;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -16,17 +12,6 @@ use serde::{Deserialize, Serialize};
 pub struct BlobRequest {
     pub hash: [u8; 32],
     pub byte_len: i64,
-}
-
-impl BlobRequest {
-    pub fn authorize(&self, holder: &DataScopes, reader: &DataScopes) -> Result<()> {
-        if !Scope::Workspace.permits(reader, holder) {
-            return Err(Error::forbidden(
-                "blob transfer outside workspace permissions",
-            ));
-        }
-        Ok(())
-    }
 }
 
 fn seed_enabled(conn: &Connection) -> Result<bool> {
@@ -45,11 +30,7 @@ impl SeedScan {
     pub async fn next(self, db: &Db, mgen: i64) -> Result<Option<(Self, Vec<[u8; 32]>)>> {
         db.call(move |s| {
             assert_membership_gen(&s.conn, mgen)?;
-            if !seed_enabled(&s.conn)?
-                || !gov::self_effective_acl(&s.conn, &s.ceiling)?
-                    .data
-                    .sessions_read
-            {
+            if !seed_enabled(&s.conn)? || !gov::is_active(&s.conn, &s.local_node_id)? {
                 return Ok(None);
             }
             const PAGE: usize = 4;
@@ -103,12 +84,7 @@ impl MissingBlob {
             if eager && !seed_enabled(&s.conn)? {
                 return Ok(None);
             }
-            if !gov::self_effective_acl(&s.conn, &s.ceiling)?
-                .data
-                .sessions_read
-            {
-                return Err(Error::forbidden("workspace read permission required"));
-            }
+            gov::active_peer(&s.conn, &s.local_node_id)?;
             Ok(Some(Self {
                 request: BlobRequest { hash, byte_len },
                 mgen,
@@ -129,7 +105,7 @@ impl MissingBlob {
         }
         db.write(
             move |tx| {
-                Scope::Workspace.authorize(tx, &peer, mgen, tx.ceiling, Access::Pull)?;
+                gov::authorize(tx, &peer, mgen)?;
                 if eager && !seed_enabled(tx)? {
                     return Ok(());
                 }
@@ -162,9 +138,13 @@ impl Db {
     ) -> Result<Option<Vec<u8>>> {
         let peer = peer.to_owned();
         self.call(move |s| {
-            Scope::Workspace.authorize(&s.conn, &peer, mgen, &s.ceiling, Access::Serve)?;
+            gov::authorize(&s.conn, &peer, mgen)?;
             let BlobRequest { hash, byte_len } = request;
-            blobs::require_ready(&s.conn, &hash, byte_len)?;
+            if !s.conn.prepare_cached(
+                "SELECT 1 FROM blobs WHERE content_hash=? AND byte_len=? AND ready=1 AND ref_count>0",
+            )?.exists((hash, byte_len))? {
+                return Err(Error::forbidden("no published blob reference"));
+            }
             let Some((offset, len)) = range else {
                 return Ok(None);
             };
@@ -200,7 +180,7 @@ impl Db {
                 if !blobs::has_missing_blobs(&s.conn)? {
                     return Ok(None);
                 }
-                crate::media::require_workspace_read(&s.conn, crate::principal::LOCAL_PRINCIPAL)?;
+                crate::media::require_active_caller(&s.conn, crate::principal::LOCAL_PRINCIPAL)?;
                 Ok(Some(crate::store::eligible_ids(&s.conn, bid, &s.ceiling)?))
             })
             .await?
@@ -249,7 +229,7 @@ impl Db {
                         let raw = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
                         bytes += raw.len();
                         // Skip decoding text-only bodies. An escaped JSON key can
-                        // spell the field with Unicode escapes in a signed record.
+                        // spell the field with Unicode escapes in a record.
                         if raw.contains("\"blob_hash\"") || raw.contains("\\u") {
                             let body = serde_json::from_str(raw)
                                 .map_err(|_| Error::conflict("invalid stored message"))?;

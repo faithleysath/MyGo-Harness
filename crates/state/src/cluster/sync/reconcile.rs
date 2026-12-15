@@ -1,34 +1,25 @@
 use crate::cluster::sync::{
     config_records, dialogue,
-    index::{Access, Leaf, Scope, fingerprint},
+    index::{Leaf, fingerprint},
     metadata,
 };
 use crate::{
     Error, Result,
-    cluster::{ledger::McpChange, records},
+    cluster::{gov, ledger::McpChange, records},
     store::{Db, DbTx},
 };
-use mygo_trust::acl::LocalCapCeiling;
 use mygo_types::id::{EntryId, RevisionId};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 const DEPENDENCY_PENDING: &str = "record dependency pending";
 
-fn excluded(conn: &Connection, scope: Scope, item_key: &str) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT 1 FROM sync_excluded WHERE scope=? AND item_key=?")?
-        .exists((scope.name(), item_key))?)
-}
-
 // Keep the checked source and digest together across any out-of-transaction content fetch.
 pub struct RecordPull {
     peer: String,
     mgen: i64,
-    scope: Scope,
     leaf: Leaf,
-    item_key: String,
     catalog_id: Option<Value>,
 }
 
@@ -37,31 +28,25 @@ impl RecordPull {
         db: &Db,
         peer: &str,
         mgen: i64,
-        scope: Scope,
         leaf: Leaf,
         kind: &str,
         value: &Value,
     ) -> Result<Option<Self>> {
-        let item_key = records::item_key(scope.name(), kind, value)?;
         let peer = peer.to_owned();
         let (key, hash) = leaf;
         let ready = db
             .call(move |s| {
-                scope.authorize(&s.conn, &peer, mgen, &s.ceiling, Access::Pull)?;
-                if excluded(&s.conn, scope, &item_key)?
-                    || fingerprint(&s.conn, scope, &key)? == Some(hash)
-                {
+                gov::authorize(&s.conn, &peer, mgen)?;
+                if fingerprint(&s.conn, &key)? == Some(hash) {
                     return Ok(None);
                 }
-                Ok(Some((peer, item_key)))
+                Ok(Some(peer))
             })
             .await?;
-        Ok(ready.map(|(peer, item_key)| Self {
+        Ok(ready.map(|peer| Self {
             peer,
             mgen,
-            scope,
             leaf,
-            item_key,
             catalog_id: match kind {
                 "provider.secret" => Some(value["provider_id"].clone()),
                 "provider.upsert" | "model.upsert" | "mcp.upsert" => Some(value["id"].clone()),
@@ -74,9 +59,7 @@ impl RecordPull {
         let Self {
             peer,
             mgen,
-            scope,
             leaf: (key, hash),
-            item_key,
             catalog_id,
         } = self;
         db.call(move |s| {
@@ -89,23 +72,21 @@ impl RecordPull {
             };
             let mut invalidation = None;
             let changed = s.transaction(|tx| {
-                scope.authorize(tx, &peer, mgen, tx.ceiling, Access::Pull)?;
-                if excluded(tx, scope, &item_key)? {
-                    return Ok(false);
-                }
-                let before = fingerprint(tx, scope, &key)?;
+                gov::authorize(tx, &peer, mgen)?;
+                let before = fingerprint(tx, &key)?;
                 if before == Some(hash) {
                     return Ok(false);
                 }
-                if !change.apply(tx, &peer, tx.ceiling, &mut invalidation)? {
+                if !change.apply(tx, &peer, &mut invalidation)? {
                     return Err(Error::conflict(DEPENDENCY_PENDING));
                 }
                 records::flush(tx)?;
-                let changed = before != fingerprint(tx, scope, &key)?;
+                let changed = before != fingerprint(tx, &key)?;
                 if changed {
-                    match scope {
-                        Scope::Workspace | Scope::Calls => tx.stage_graph(),
-                        Scope::Catalog | Scope::Secrets => tx.stage_catalog(),
+                    if catalog_id.is_some() {
+                        tx.stage_catalog()
+                    } else {
+                        tx.stage_graph()
                     }
                 }
                 Ok(changed)
@@ -188,16 +169,15 @@ impl Change {
         self,
         tx: &mut DbTx<'_>,
         writer: &str,
-        ceiling: &LocalCapCeiling,
         invalidation: &mut Option<McpChange>,
     ) -> Result<bool> {
         match self {
-            Self::Metadata(r) => return r.apply(tx, writer, ceiling),
+            Self::Metadata(r) => return r.apply(tx, writer),
             Self::Config(c) => return c.apply(tx, invalidation),
             Self::Branch(b) => return b.apply(tx),
             Self::Head(h, removed) => return h.apply(tx, removed),
-            Self::Message(m) => return m.apply(tx, ceiling),
-            Self::Inbox(i) => return i.apply(tx, writer, ceiling),
+            Self::Message(m) => return m.apply(tx),
+            Self::Inbox(i) => return i.apply(tx),
             Self::Settled(id) => {
                 match tx
                     .prepare_cached("SELECT kind='merge_import' FROM messages WHERE id=?")?

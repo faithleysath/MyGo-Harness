@@ -13,11 +13,10 @@ pub(super) enum MergePolicy {
     Clock,
     Tombstone,
     Immutable,
-    SignedRun,
+    Run,
 }
 
 pub(super) struct Projection {
-    scope: &'static str,
     pub(super) table: &'static str,
     kind: &'static str,
     pub(super) columns: &'static str,
@@ -27,9 +26,8 @@ pub(super) struct Projection {
     sql: OnceLock<String>,
 }
 macro_rules! project {
-    ($scope:literal,$table:literal,$kind:literal,$columns:literal,$keys:literal,$filter:literal $(,$merge:ident)?) => {
+    ($table:literal,$kind:literal,$columns:literal,$keys:literal,$filter:literal $(,$merge:ident)?) => {
         Projection {
-            scope: $scope,
             table: $table,
             kind: $kind,
             columns: $columns,
@@ -44,7 +42,6 @@ macro_rules! project {
 }
 static PROJECTIONS: [Projection; 18] = [
     project!(
-        "workspace",
         "entries",
         "entry.upsert",
         "id,kind,parent_id,name,place_ts,created_at,updated_at,deleted,deleted_ts",
@@ -52,7 +49,6 @@ static PROJECTIONS: [Projection; 18] = [
         "1"
     ),
     project!(
-        "workspace",
         "entry_revisions",
         "entry.revision",
         "id,entry_id,parent_ids_json,blob_hash,byte_len,mime_type,filename,author_principal,created_at",
@@ -60,7 +56,6 @@ static PROJECTIONS: [Projection; 18] = [
         "1"
     ),
     project!(
-        "workspace",
         "snapshots",
         "snapshot.create",
         "id,root_entry_id,root_path_hint,root_kind,branch_id,label,manifest_blob_hash,manifest_byte_len,file_blobs,file_count,created_at",
@@ -69,7 +64,6 @@ static PROJECTIONS: [Projection; 18] = [
         Immutable
     ),
     project!(
-        "workspace",
         "placements",
         "placement.upsert",
         "id,directory_id,target_kind,target_id,x,y,w,h,collapsed,color,deleted,hlc_ts",
@@ -78,7 +72,6 @@ static PROJECTIONS: [Projection; 18] = [
         Tombstone
     ),
     project!(
-        "workspace",
         "canvas_links",
         "link.upsert",
         "id,directory_id,from_placement_id,to_placement_id,label,deleted,hlc_ts",
@@ -87,7 +80,6 @@ static PROJECTIONS: [Projection; 18] = [
         Tombstone
     ),
     project!(
-        "workspace",
         "comments",
         "comment.upsert",
         "id,entry_id,revision_id,anchor_json,author,body,status,reply,resolved_by_message_id,created_at,updated_at,deleted,hlc_ts",
@@ -96,7 +88,6 @@ static PROJECTIONS: [Projection; 18] = [
         Tombstone
     ),
     project!(
-        "workspace",
         "branches",
         "branch.upsert",
         "id,directory_id,directory_ts,title,title_ts,model_id,reasoning_effort,cache_ttl,selection_ts,status,last_error,status_ts,created_at,updated_at,deleted,deleted_ts",
@@ -104,15 +95,13 @@ static PROJECTIONS: [Projection; 18] = [
         "1"
     ),
     project!(
-        "workspace",
         "messages",
         "message.append",
-        "id,parent_id,depth,branch_origin_id,kind,turn_id,run_id,inbox_id,origin_node_id,origin_sig,payload_json,observations_json,source_origin_ids_json,send_to_llm,created_at",
+        "id,parent_id,depth,branch_origin_id,kind,turn_id,run_id,inbox_id,origin_node_id,payload_json,observations_json,source_origin_ids_json,send_to_llm,created_at",
         "id",
         "1"
     ),
     project!(
-        "workspace",
         "branch_head_adds",
         "branch.head_add",
         "branch_id,message_id,tag",
@@ -120,7 +109,6 @@ static PROJECTIONS: [Projection; 18] = [
         "1"
     ),
     project!(
-        "workspace",
         "branch_head_removals",
         "branch.head_remove",
         "branch_id,message_id,tag",
@@ -128,7 +116,6 @@ static PROJECTIONS: [Projection; 18] = [
         "1"
     ),
     project!(
-        "workspace",
         "turn_settled",
         "turn.settled",
         "message_id",
@@ -136,15 +123,13 @@ static PROJECTIONS: [Projection; 18] = [
         "1"
     ),
     project!(
-        "workspace",
         "inbox",
         "inbox.upsert",
-        "id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id,origin_sig,withdrawn,withdrawn_by,withdrawal_sig",
+        "id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id,withdrawn,withdrawn_by",
         "id",
         "1"
     ),
     project!(
-        "workspace",
         "branch_subscriptions",
         "subscription.upsert",
         "branch_id,target_kind,target_id,muted,hlc_ts",
@@ -153,7 +138,6 @@ static PROJECTIONS: [Projection; 18] = [
         Clock
     ),
     project!(
-        "catalog",
         "llm_providers",
         "provider.upsert",
         "id,name,base_url,endpoint_ref,protocol,archived_at,hlc_ts",
@@ -161,7 +145,6 @@ static PROJECTIONS: [Projection; 18] = [
         "1"
     ),
     project!(
-        "catalog",
         "llm_models",
         "model.upsert",
         "id,provider_id,model_key,context_window_tokens,max_output_tokens,input_modalities,reasoning_efforts,cache_ttls,pricing,archived_at,hlc_ts",
@@ -169,7 +152,6 @@ static PROJECTIONS: [Projection; 18] = [
         "1"
     ),
     project!(
-        "secrets",
         "llm_provider_secrets",
         "provider.secret",
         "provider_id,origin,endpoint_ref,api_key,hlc_ts",
@@ -177,21 +159,19 @@ static PROJECTIONS: [Projection; 18] = [
         "1"
     ),
     project!(
-        "secrets",
         "mcp_servers",
         "mcp.upsert",
         "id,name,description,enabled,transport,allowed_tools,config_json,headers_json,timeout_ms,auth_ref,hlc_ts,deleted",
         "id",
-        "shared=1"
+        "shared=1 AND transport='streamable-http'"
     ),
     project!(
-        "calls",
         "runs",
         "run.receipt",
-        "id,branch_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics,input_head_message_id,origin_sig",
+        "id,branch_id,delegation_json,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,retry_count,metrics,input_head_message_id",
         "id",
-        "origin_sig<>''",
-        SignedRun
+        "1",
+        Run
     ),
 ];
 
@@ -203,15 +183,16 @@ impl Projection {
                 .transpose();
         }
         let sql = self.sql.get_or_init(|| {
-            let by_key = self.keys.split(',').map(|k| format!("{k}=?")).collect::<Vec<_>>().join(" AND ");
-            let mut sql = format!("SELECT {} FROM {} WHERE {by_key} AND ({})", self.columns, self.table, self.filter);
-            if matches!(self.table, "inbox" | "messages" | "runs") {
-                sql.push_str(" AND instr(origin_sig,'.')>0 AND substr(origin_sig,1,instr(origin_sig,'.')-1)=(SELECT cluster_id FROM local_node WHERE id=1)");
-            }
-            if self.table == "inbox" {
-                sql.push_str(" AND (withdrawn=0 OR (instr(withdrawal_sig,'.')>0 AND substr(withdrawal_sig,1,instr(withdrawal_sig,'.')-1)=(SELECT cluster_id FROM local_node WHERE id=1)))");
-            }
-            sql
+            let by_key = self
+                .keys
+                .split(',')
+                .map(|k| format!("{k}=?"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!(
+                "SELECT {} FROM {} WHERE {by_key} AND ({})",
+                self.columns, self.table, self.filter
+            )
         });
         let mut stmt = conn.prepare_cached(sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(keys))?;
@@ -264,14 +245,12 @@ fn key_json(parts: &[&str]) -> Result<String> {
     serde_json::to_string(parts).map_err(|e| Error::internal(e.to_string()))
 }
 
-pub(super) fn projection(scope: &str, kind: &str) -> Option<&'static Projection> {
-    PROJECTIONS
-        .iter()
-        .find(|p| p.scope == scope && p.kind == kind)
+pub(super) fn projection(kind: &str) -> Option<&'static Projection> {
+    PROJECTIONS.iter().find(|p| p.kind == kind)
 }
 
-pub(crate) fn item_key(scope: &str, kind: &str, row: &Value) -> Result<String> {
-    let p = projection(scope, kind).ok_or_else(|| Error::bad("unknown record kind for domain"))?;
+pub(crate) fn item_key(kind: &str, row: &Value) -> Result<String> {
+    let p = projection(kind).ok_or_else(|| Error::bad("unknown record kind"))?;
     let mut parts = vec![p.table];
     for key in p.keys.split(',') {
         parts.push(
@@ -283,27 +262,23 @@ pub(crate) fn item_key(scope: &str, kind: &str, row: &Value) -> Result<String> {
     key_json(&parts)
 }
 
-pub(crate) fn identity(scope: &str, kind: &str, row: &Value) -> Result<[u8; 32]> {
-    Ok(*blake3::hash(item_key(scope, kind, row)?.as_bytes()).as_bytes())
+pub(crate) fn identity(kind: &str, row: &Value) -> Result<[u8; 32]> {
+    Ok(*blake3::hash(item_key(kind, row)?.as_bytes()).as_bytes())
 }
 
-pub(crate) fn digest(scope: &str, kind: &str, payload: &str) -> [u8; 32] {
+pub(crate) fn digest(kind: &str, payload: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key("MyGo sync canonical record v1");
-    for value in [scope, kind, payload] {
+    for value in [kind, payload] {
         hasher.update(&(value.len() as u64).to_le_bytes());
         hasher.update(value.as_bytes());
     }
     *hasher.finalize().as_bytes()
 }
 
-pub(crate) fn payload(
-    conn: &Connection,
-    scope: &str,
-    path: &[u8; 32],
-) -> Result<Option<(String, String)>> {
+pub(crate) fn payload(conn: &Connection, path: &[u8; 32]) -> Result<Option<(String, String)>> {
     let key: Option<String> = conn
-        .prepare_cached("SELECT item_key FROM sync_digests WHERE scope=? AND path=?")?
-        .query_row((scope, path), |r| r.get(0))
+        .prepare_cached("SELECT item_key FROM sync_digests WHERE path=?")?
+        .query_row([path], |r| r.get(0))
         .optional()?;
     let Some(key) = key else { return Ok(None) };
     let parts: Vec<String> =
@@ -313,47 +288,20 @@ pub(crate) fn payload(
     };
     let p = PROJECTIONS
         .iter()
-        .find(|p| p.scope == scope && p.table == table)
+        .find(|p| p.table == table)
         .ok_or_else(|| Error::internal("unknown stored record table"))?;
     Ok(p.row(conn, keys)?.map(|raw| (p.kind.into(), raw)))
 }
 
-// Decide publication from source keys, including rows that currently have no wire payload.
-// A later edit can make such a row publishable (e.g. adding a provider secret).
-pub(crate) fn initialize(conn: &Connection, shared: &[&str]) -> Result<()> {
+pub(crate) fn initialize(conn: &Connection) -> Result<()> {
     install(conn)?;
     for (id, p) in PROJECTIONS.iter().enumerate() {
-        let (table, keys) = (p.table, p.keys);
-        if shared.contains(&p.scope) {
-            conn.execute(
-                &format!(
-                    "INSERT INTO sync_dirty SELECT ?,json_array({keys}) FROM {table} WHERE {}",
-                    p.filter
-                ),
-                [id as i64],
-            )?;
-        } else {
-            conn.execute(
-                &format!(
-                    "INSERT INTO sync_excluded SELECT ?,json_array('{table}',{keys}) FROM {table} WHERE true ON CONFLICT DO NOTHING"
-                ),
-                [p.scope],
-            )?;
-        }
-    }
-    // Reserve the counterpart's identity even if only one domain had arrived at join.
-    if !shared.contains(&"secrets") {
         conn.execute(
-            "INSERT OR IGNORE INTO sync_excluded SELECT 'secrets',
-            json_array('llm_provider_secrets',id) FROM llm_providers",
-            [],
-        )?;
-    }
-    if !shared.contains(&"catalog") {
-        conn.execute(
-            "INSERT OR IGNORE INTO sync_excluded SELECT 'catalog',
-            json_array('llm_providers',provider_id) FROM llm_provider_secrets",
-            [],
+            &format!(
+                "INSERT INTO sync_dirty SELECT ?,json_array({}) FROM {} WHERE {}",
+                p.keys, p.table, p.filter
+            ),
+            [id as i64],
         )?;
     }
     Ok(())
@@ -367,7 +315,9 @@ pub(crate) fn reset(conn: &Connection) -> Result<()> {
     for name in names {
         conn.execute_batch(&format!("DROP TRIGGER temp.{name}"))?;
     }
-    conn.execute_batch("DROP TABLE IF EXISTS temp.sync_dirty; DELETE FROM sync_digests; DELETE FROM sync_prefixes; DELETE FROM sync_excluded")?;
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp.sync_dirty; DELETE FROM sync_digests; DELETE FROM sync_prefixes",
+    )?;
     Ok(())
 }
 
@@ -381,7 +331,6 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
             columns.push_str(",shared");
         }
         install_triggers(conn, id, p.table, p.keys, &columns)?;
-        install_owner_guard(conn, id, p)?;
         if p.table == "mcp_servers" {
             install_triggers(
                 conn,
@@ -391,52 +340,6 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
                 "server_id,generation,hlc_ts,auth_ref,auth_fingerprint,binding,credentials,rejected,revoked",
             )?;
         }
-    }
-    Ok(())
-}
-
-// A join without import keeps the existing objects private. A new revision of a
-// private file, or a new turn on a private branch, inherits that publication boundary.
-fn install_owner_guard(conn: &Connection, id: usize, p: &Projection) -> Result<()> {
-    let owners = match p.table {
-        "entries" => "json_array('entries',NEW.parent_id)",
-        "entry_revisions" | "comments" => "json_array('entries',NEW.entry_id)",
-        "branches" | "placements" | "canvas_links" => "json_array('entries',NEW.directory_id)",
-        "snapshots" => {
-            "json_array('entries',NEW.root_entry_id),json_array('branches',NEW.branch_id)"
-        }
-        "messages" => {
-            "json_array('branches',NEW.branch_origin_id),json_array('messages',NEW.parent_id),json_array('inbox',NEW.inbox_id)"
-        }
-        "inbox" | "runs" | "branch_subscriptions" => "json_array('branches',NEW.branch_id)",
-        "branch_head_adds" | "branch_head_removals" => {
-            "json_array('branches',NEW.branch_id),json_array('messages',NEW.message_id)"
-        }
-        "turn_settled" => "json_array('messages',NEW.message_id)",
-        "llm_models" => "json_array('llm_providers',NEW.provider_id)",
-        _ => return Ok(()),
-    };
-    let scope = if p.scope == "calls" || (p.scope == "secrets" && p.table == "branches") {
-        "workspace"
-    } else {
-        p.scope
-    };
-    let keys = p
-        .keys
-        .split(',')
-        .map(|k| format!("NEW.{k}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    for event in ["INSERT", "UPDATE"] {
-        // Local retirement progress cannot change publication ownership.
-        let action = if event == "UPDATE" && matches!(p.table, "entries" | "branches") {
-            format!("UPDATE OF {}", p.columns)
-        } else {
-            event.into()
-        };
-        conn.execute_batch(&format!("CREATE TEMP TRIGGER sync_private_{id}_{event} AFTER {action} ON main.{table} WHEN EXISTS(SELECT 1 FROM sync_excluded WHERE scope='{scope}' AND item_key IN ({owners})) BEGIN
-            INSERT INTO sync_excluded VALUES('{domain}',json_array('{table}',{keys})) ON CONFLICT DO NOTHING;
-            INSERT INTO sync_dirty VALUES({id},json_array({keys})) ON CONFLICT DO NOTHING; END",table=p.table,domain=p.scope))?;
     }
     Ok(())
 }
@@ -492,15 +395,8 @@ pub(crate) fn flush(conn: &Connection) -> Result<()> {
                 .chain(keys.iter().map(String::as_str))
                 .collect::<Vec<_>>();
             let key = key_json(&parts)?;
-            if !conn
-                .prepare_cached("SELECT 1 FROM sync_excluded WHERE scope=? AND item_key=?")?
-                .exists((p.scope, &key))?
-            {
-                let fingerprint = p.row(conn, &keys)?.map(|row| digest(p.scope, p.kind, &row));
-                index::update(conn, p.scope, &key, fingerprint)?;
-            } else {
-                index::update(conn, p.scope, &key, None)?;
-            }
+            let fingerprint = p.row(conn, &keys)?.map(|row| digest(p.kind, &row));
+            index::update(conn, &key, fingerprint)?;
             conn.prepare_cached("DELETE FROM sync_dirty WHERE projection=? AND keys=?")?
                 .execute(params![id, raw])?;
         }

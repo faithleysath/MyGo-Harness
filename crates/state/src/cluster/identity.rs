@@ -3,8 +3,8 @@ pub use status::{ClusterSnapshot, SelfGovernanceSummary};
 mod peers;
 pub use peers::ResolvedNode;
 pub(crate) use peers::{
-    count_peers, get_peer, is_peer_active_in_gov, list_peers, purge_peer_local_records,
-    resolve_node_target, sample_peers_for_pex, upsert_peer_if_gen, upsert_peer_if_gen_with_live,
+    count_peers, get_peer, list_peers, purge_peer_local_records, resolve_node_target,
+    sample_peers_for_pex, upsert_peer_if_gen, upsert_peer_if_gen_with_live,
 };
 mod membership;
 pub use membership::JoinCluster;
@@ -15,7 +15,6 @@ use std::{collections::HashSet, net::SocketAddr};
 use super::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use mygo_base::net_addr::is_global_ip;
 use mygo_trust::{
-    acl::{AclPreset, NodeAcl},
     crypto::{TaggedPubKey, generate_random_32},
     identity::{
         MAX_ADDRS_PER_PEER, PeerInfo, validate_node_description, validate_node_domain,
@@ -72,9 +71,6 @@ pub struct JoinRenames {
 pub struct JoinOutcome {
     pub cluster_id: String,
     pub peer: PeerInfo,
-    pub preset: AclPreset,
-    pub acl: NodeAcl,
-    pub expires_at: Option<i64>,
     pub renamed: JoinRenames,
 }
 
@@ -135,8 +131,13 @@ pub(crate) fn ensure_local_node(
 
 impl crate::store::Db {
     pub async fn local_relay_allowed(&self) -> Result<bool> {
-        self.call(|s| Ok(crate::cluster::gov::self_effective_acl(&s.conn, &s.ceiling)?.allow_relay))
-            .await
+        self.call(|s| {
+            Ok(
+                s.ceiling.remote.relay
+                    && crate::cluster::gov::is_active(&s.conn, &s.local_node_id)?,
+            )
+        })
+        .await
     }
 }
 
@@ -352,6 +353,8 @@ pub fn extract_known_ports(addrs: &[String]) -> Vec<u16> {
 pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
     let now = mygo_base::utc::now_ms();
     PeerInfo {
+        worker_addr: None,
+        access: Default::default(),
         node_id: local.node_id.clone(),
         name: local.name.clone(),
         description: local.description.clone(),

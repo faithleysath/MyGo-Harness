@@ -16,14 +16,13 @@ pub use admission::TicketAdmission;
 use iroh_base::{SecretKey, Signature};
 pub use mygo_trust::gov::Member;
 use mygo_trust::{
-    acl::{DataScopes, LocalCapCeiling, NodeAcl},
     crypto::{TaggedPubKey, derive_cluster_id},
     gov::{Membership, Verified},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub const TICKET_PREFIX: &str = "mygo-ticket-v2:";
-pub const GRANT_PREFIX: &str = "mygo-grant-v2:";
+pub const TICKET_PREFIX: &str = "mygo-ticket-v3:";
+pub const GRANT_PREFIX: &str = "mygo-grant-v3:";
 const IDENTITY_PREFIX: &str = "mygo-identity-v2:";
 const MAX_WIRE_STR_BYTES: usize = 512 * 1024;
 
@@ -81,43 +80,31 @@ pub(crate) fn verify_stored(conn: &Connection, local: &LocalNode) -> Result<()> 
     }
 }
 
-pub(crate) fn load_member(conn: &Connection, id: &str) -> Result<Option<Member>> {
-    let json: Option<String> = conn
-        .prepare_cached(
-            "SELECT j.value FROM cluster_membership m,json_each(m.member_ids) j
- WHERE m.id=1 AND m.conflict_digest IS NULL AND json_extract(j.value,'$.node_id')=? LIMIT 1",
-        )?
-        .query_row([id], |r| r.get(0))
-        .optional()?;
-    json.map(|s| serde_json::from_str(&s).map_err(|_| Error::internal("invalid member")))
-        .transpose()
-}
-
 pub(crate) fn members(conn: &Connection) -> Result<Vec<Member>> {
-    Ok(stored(conn)?.map(|list| list.members).unwrap_or_default())
+    Ok(stored(conn)?.map(|m| m.members).unwrap_or_default())
 }
-
-pub(crate) fn active_peer(conn: &Connection, id: &str) -> Result<Member> {
-    load_member(conn, id)?
-        .filter(Member::is_active)
-        .ok_or_else(|| Error::forbidden("device is absent, expired or membership is in conflict"))
+pub(crate) fn is_active(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM cluster_membership m,json_each(m.member_ids) j
+        WHERE m.id=1 AND m.conflict_digest IS NULL AND j.value=?",
+        )?
+        .exists([id])?)
 }
-pub(crate) fn self_effective_acl(conn: &Connection, ceiling: &LocalCapCeiling) -> Result<NodeAcl> {
-    let (clustered, id): (bool, String) = conn
-        .prepare_cached("SELECT cluster_id<>'',node_id FROM local_node WHERE id=1")?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    if !clustered {
-        return Ok(ceiling.apply_to_self_acl(&NodeAcl::full_member()));
+pub(crate) fn active_peer(conn: &Connection, id: &str) -> Result<()> {
+    if !is_active(conn, id)? {
+        return Err(Error::forbidden("inactive device or membership conflict"));
     }
-    if let Some(member) = load_member(conn, &id)?.filter(Member::is_active) {
-        return Ok(ceiling.apply_to_self_acl(&member.acl));
-    }
-    Ok(NodeAcl {
-        data: DataScopes::none(),
-        ..NodeAcl::observer()
-    })
+    Ok(())
 }
-
+pub(crate) fn authorize(conn: &Connection, peer: &str, generation: i64) -> Result<()> {
+    assert_membership_gen(conn, generation)?;
+    let local: String = conn
+        .prepare_cached("SELECT node_id FROM local_node WHERE id=1")?
+        .query_row([], |r| r.get(0))?;
+    active_peer(conn, &local)?;
+    active_peer(conn, peer)
+}
 #[derive(Default)]
 pub struct Change {
     pub changed: bool,
@@ -160,8 +147,6 @@ pub(super) fn install(tx: &mut DbTx<'_>, verified: Verified) -> Result<Change> {
             let current = list.member(&prior.node_id);
             if current.is_none() {
                 purge_peer_local_records(tx, &prior.node_id)?;
-            }
-            if current.is_none_or(|m| !m.is_active() || m.acl != prior.acl) {
                 change.disconnected.push(prior.node_id.clone())
             }
         }
@@ -182,7 +167,7 @@ pub(super) fn install(tx: &mut DbTx<'_>, verified: Verified) -> Result<Change> {
         ],
     )?;
     change.changed = true;
-    change.paused = !list.member(tx.node_id).is_some_and(Member::is_active);
+    change.paused = list.member(tx.node_id).is_none();
     tx.stage_gov();
     tx.stage_peers_changed();
     Ok(change)
@@ -212,10 +197,7 @@ fn signed_revision(
         return Err(Error::forbidden("wrong Owner key"));
     }
     let mut entries = members(conn)?;
-    if !entries
-        .iter()
-        .any(|m| m.node_id == local.node_id && m.is_active())
-    {
+    if !entries.iter().any(|m| m.node_id == local.node_id) {
         return Err(Error::forbidden("inactive management device"));
     }
     if admit && local.conflict_digest.is_some() {
@@ -223,8 +205,8 @@ fn signed_revision(
             "resolve membership conflict before pairing",
         ));
     }
-    if id == local.node_id && member.as_ref().is_none_or(|m| !m.is_active()) {
-        return Err(Error::bad("cannot remove or expire this device"));
+    if id == local.node_id && member.is_none() {
+        return Err(Error::bad("cannot remove this device"));
     }
     let existing = entries.iter().position(|m| m.node_id == id);
     match (existing, admit, member) {
@@ -242,17 +224,32 @@ fn signed_revision(
     Ok(Membership::sign(key, next, entries)?)
 }
 impl Db {
-    pub async fn change_member(
-        &self,
-        key: SecretKey,
-        id: String,
-        member: Option<Member>,
-    ) -> Result<Change> {
+    pub async fn remove_member(&self, key: SecretKey, id: String) -> Result<Change> {
         self.call(move |s| {
-            if member.as_ref().is_some_and(|m| m.node_id != id) {
-                return Err(Error::bad("member id mismatch"));
-            }
-            let change = s.transaction(|tx| revise(tx, &key, &id, member, false))?;
+            let change = s.transaction(|tx| revise(tx, &key, &id, None, false))?;
+            s.publish_global("cluster.updated", serde_json::json!({}));
+            Ok(change)
+        })
+        .await
+    }
+    pub async fn resolve_conflict(&self, key: SecretKey) -> Result<Change> {
+        self.call(move |s| {
+            let change = s.transaction(|tx| {
+                let local = load_local_node(tx)?;
+                if local.conflict_digest.is_none() {
+                    return Err(Error::conflict("no membership conflict"));
+                }
+                let id = local.node_id.clone();
+                revise(
+                    tx,
+                    &key,
+                    &id,
+                    Some(Member {
+                        node_id: id.clone(),
+                    }),
+                    false,
+                )
+            })?;
             s.publish_global("cluster.updated", serde_json::json!({}));
             Ok(change)
         })
@@ -263,7 +260,7 @@ impl Db {
             assert_membership_gen(&s.conn, generation)?;
             let list = stored(&s.conn)?.ok_or_else(|| Error::forbidden("not clustered"))?;
             for id in std::iter::once(&s.local_node_id).chain(peer.iter()) {
-                if !list.member(id).is_some_and(Member::is_active) {
+                if list.member(id).is_none() {
                     return Err(Error::forbidden("inactive device"));
                 }
             }
@@ -284,7 +281,7 @@ impl Db {
             {
                 return Ok(Change {
                     paused: local.conflict_digest.is_some()
-                        || !list.member(&local.node_id).is_some_and(Member::is_active),
+                        || list.member(&local.node_id).is_none(),
                     ..Change::default()
                 });
             }

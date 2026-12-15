@@ -8,7 +8,7 @@ use crate::{
     cluster::gov,
     store::{Db, DbTx},
 };
-use mygo_trust::{acl::DataScopes, gov::Verified, identity::PeerInfo};
+use mygo_trust::{gov::Verified, identity::PeerInfo};
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 
@@ -66,8 +66,6 @@ fn unique_scoped_name(base: &str, node_name: &str, taken: &HashSet<String>) -> S
 pub(crate) fn collect_occupied_names(
     conn: &Connection,
     exclude_node_id: &str,
-    include_catalog: bool,
-    include_secrets: bool,
 ) -> Result<OccupiedNames> {
     let mut nodes =
         vec![conn.query_row("SELECT name FROM local_node WHERE id=1", [], |r| r.get(0))?];
@@ -79,11 +77,10 @@ pub(crate) fn collect_occupied_names(
         }
     }
     let mut providers = Vec::new();
-    if include_catalog {
+    {
         let mut stmt = conn.prepare_cached(
             "SELECT p.id,p.name FROM llm_providers p WHERE p.archived_at IS NULL AND EXISTS (
-                 SELECT 1 FROM sync_digests d WHERE d.scope='catalog'
-                 AND d.item_key=json_array('llm_providers',p.id)) ORDER BY p.id",
+                 SELECT 1 FROM sync_digests d WHERE d.item_key=json_array('llm_providers',p.id)) ORDER BY p.id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(NamedEntry {
@@ -96,11 +93,10 @@ pub(crate) fn collect_occupied_names(
         }
     }
     let mut mcp_servers = Vec::new();
-    if include_secrets {
+    {
         let mut stmt = conn.prepare_cached(
             "SELECT m.id,m.name FROM mcp_servers m WHERE m.shared=1 AND m.deleted=0 AND EXISTS (
-                 SELECT 1 FROM sync_digests d WHERE d.scope='secrets'
-                 AND d.item_key=json_array('mcp_servers',m.id)) ORDER BY m.id",
+                 SELECT 1 FROM sync_digests d WHERE d.item_key=json_array('mcp_servers',m.id)) ORDER BY m.id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(NamedEntry {
@@ -240,26 +236,7 @@ fn clear_cluster_state_tables(tx: &DbTx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn set_record_publication(
-    tx: &DbTx<'_>,
-    allowed: &DataScopes,
-    import_existing: bool,
-) -> Result<()> {
-    let sessions = allowed.sessions_read && allowed.sessions_write;
-    let scopes = [
-        ("workspace", sessions),
-        ("calls", sessions),
-        ("catalog", allowed.catalog_read && allowed.catalog_write),
-        ("secrets", allowed.secrets_read && allowed.secrets_write),
-    ];
-    let shared: Vec<_> = scopes
-        .into_iter()
-        .filter_map(|(scope, allowed)| (import_existing && allowed).then_some(scope))
-        .collect();
-    crate::cluster::records::initialize(tx, &shared)
-}
-
-fn apply_init_cluster(tx: &mut DbTx<'_>, genesis: Verified, import_existing: bool) -> Result<i64> {
+fn apply_init_cluster(tx: &mut DbTx<'_>, genesis: Verified) -> Result<i64> {
     let cluster_id = mygo_trust::crypto::derive_cluster_id(&genesis.list().owner_pubkey)?;
     let local = load_local_node(tx.conn)?;
     if local.is_clustered() {
@@ -274,12 +251,8 @@ fn apply_init_cluster(tx: &mut DbTx<'_>, genesis: Verified, import_existing: boo
         params![cluster_id, next_gen],
     )?;
     gov::install(tx, genesis)?;
-    let self_gov = gov::active_peer(tx, &local.node_id)?;
-    let allowed = tx.ceiling.apply_to_self_acl(&self_gov.acl).data;
-    if allowed.sessions_write {
-        crate::cluster::proofs::bind_local_records(tx)?;
-    }
-    set_record_publication(tx, &allowed, import_existing)?;
+    gov::active_peer(tx, &local.node_id)?;
+    crate::cluster::records::initialize(tx)?;
     tx.stage_gov();
     tx.stage_peers_changed();
     Ok(next_gen)
@@ -293,9 +266,7 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(i64, Join
         membership,
         occupied,
         force,
-        import_existing,
     } = join;
-    let ceiling = tx.ceiling;
     let mut local = load_local_node(tx.conn)?;
     if local.cluster_id == cluster_id {
         return Err(Error::conflict("cluster changed during admission"));
@@ -305,11 +276,6 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(i64, Join
             "node already belongs to another cluster; pass force=true to switch clusters",
         ));
     }
-    let old_scopes = if import_existing {
-        gov::self_effective_acl(tx, ceiling)?.data
-    } else {
-        DataScopes::none()
-    };
     let next_gen = local.membership_gen + 1;
     clear_cluster_state_tables(tx)?;
     tx.execute(
@@ -318,37 +284,14 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(i64, Join
     )?;
     gov::install(tx, membership)?;
     local = load_local_node(tx)?;
-    let self_gov = gov::active_peer(tx, &local.node_id)?;
+    gov::active_peer(tx, &local.node_id)?;
     gov::active_peer(tx, &issuer_peer.node_id)?;
-    let renamed = {
-        let effective = ceiling.apply_to_self_acl(&self_gov.acl).data;
-        let renamed = if let Some(occ) = occupied {
-            let scoped = OccupiedNames {
-                nodes: occ.nodes,
-                providers: if effective.catalog_read {
-                    occ.providers
-                } else {
-                    Vec::new()
-                },
-                mcp_servers: if effective.secrets_read {
-                    occ.mcp_servers
-                } else {
-                    Vec::new()
-                },
-            };
-            resolve_join_collisions(tx, &mut local, &scoped)?
-        } else {
-            JoinRenames::default()
-        };
-        if effective.sessions_write {
-            // Locally authored inputs can still be used on this node after a private join.
-            crate::cluster::proofs::bind_local_records(tx)?;
-        }
-        let allowed = effective.intersect(&old_scopes);
-        set_record_publication(tx, &allowed, import_existing)?;
-        renamed
+    let renamed = if let Some(occ) = occupied {
+        resolve_join_collisions(tx, &mut local, &occ)?
+    } else {
+        JoinRenames::default()
     };
-
+    crate::cluster::records::initialize(tx)?;
     let now = mygo_base::utc::now_ms();
     upsert_peer(tx, &local.node_id, &issuer_peer, now, true)?;
     for bp in &bootstrap_peers {
@@ -366,9 +309,6 @@ fn apply_join_cluster(tx: &mut DbTx<'_>, join: JoinCluster) -> Result<(i64, Join
         JoinOutcome {
             cluster_id,
             peer: issuer_peer,
-            preset: self_gov.preset,
-            acl: self_gov.acl,
-            expires_at: self_gov.expires_at,
             renamed,
         },
     ))
@@ -383,9 +323,6 @@ fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
          SET cluster_id='',membership_gen=?1 WHERE id=1",
         params![next_gen],
     )?;
-    if local.is_clustered() {
-        crate::cluster::proofs::bind_local_records(tx)?;
-    }
     tx.stage_peers_changed();
     let updated = load_local_node(tx.conn)?;
     Ok((next_gen, updated))
@@ -398,18 +335,16 @@ pub struct JoinCluster {
     pub membership: Verified,
     pub occupied: Option<OccupiedNames>,
     pub force: bool,
-    pub import_existing: bool,
 }
 
 impl Db {
     pub async fn commit_genesis(
         &self,
         genesis: Verified,
-        import_existing: bool,
         activate: impl FnOnce(i64) + Send + 'static,
     ) -> Result<()> {
         self.write(
-            move |tx| apply_init_cluster(tx, genesis, import_existing),
+            move |tx| apply_init_cluster(tx, genesis),
             move |s, generation| {
                 activate(generation);
                 s.presence.clear_all_remote();
@@ -443,7 +378,7 @@ impl Db {
             s.transaction(|tx| {
                 super::assert_membership_gen(tx, generation)?;
                 let local = load_local_node(tx)?;
-                let me = gov::active_peer(tx, &local.node_id)?;
+                gov::active_peer(tx, &local.node_id)?;
                 gov::active_peer(tx, &peer.node_id)?;
                 let now = mygo_base::utc::now_ms();
                 upsert_peer(tx, &local.node_id, &peer, now, true)?;
@@ -453,9 +388,6 @@ impl Db {
                 Ok(JoinOutcome {
                     cluster_id: local.cluster_id,
                     peer,
-                    preset: me.preset,
-                    acl: me.acl,
-                    expires_at: me.expires_at,
                     renamed: JoinRenames::default(),
                 })
             })

@@ -93,12 +93,10 @@ impl Db {
                     || cur.conflict_digest.is_some()
                     || now >= deadline
                     || peer.node_id != member.node_id
-                    || !member.is_active()
                 {
                     return Err(Error::conflict("stale or expired ticket"));
                 }
                 identity::validate_peer_fields(&peer)?;
-                let recipient = member.acl.data.clone();
                 super::active_peer(tx, &cur.node_id)?;
                 let mut next = stored(tx)?.ok_or_else(|| Error::conflict("missing membership"))?;
                 let index = match next
@@ -114,15 +112,9 @@ impl Db {
                     .ok_or_else(|| Error::conflict("membership version exhausted"))?;
                 next.owner_sig = next_sig;
                 let owner = next.owner_pubkey;
-                // Verification also binds every unchanged member and ACL to the issuance snapshot.
+                // Verification also binds every unchanged member  to the issuance snapshot.
                 super::install(tx, next.verify(owner)?)?;
-                let issuer = super::self_effective_acl(tx, tx.ceiling)?.data;
-                let occupied = collect_occupied_names(
-                    tx,
-                    &peer.node_id,
-                    recipient.catalog_read && issuer.catalog_read && issuer.catalog_write,
-                    recipient.secrets_read && issuer.secrets_read && issuer.secrets_write,
-                )?;
+                let occupied = collect_occupied_names(tx, &peer.node_id)?;
                 upsert_peer_if_gen_with_live(
                     tx,
                     &cur.node_id,

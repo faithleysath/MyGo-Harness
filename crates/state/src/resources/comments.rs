@@ -25,7 +25,7 @@ impl Db {
             validate_status(status)?;
         }
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &principal)?;
+            crate::media::require_active_caller(&s.conn, &principal)?;
             entry_kind(&s.conn, id)?;
             let mut comments = s.conn.prepare_cached(
                 "SELECT id,entry_id,revision_id,anchor_json,author,body,status,reply,resolved_by_message_id,created_at,updated_at,hlc_ts
@@ -58,7 +58,7 @@ impl Db {
             let actor = principal.clone();
             let (anchor, missing) = self
                 .call(move |s| {
-                    crate::media::require_workspace_write(&s.conn, &actor)?;
+                    crate::media::require_active_caller(&s.conn, &actor)?;
                     entry_kind(&s.conn, entry)?;
                     let missing =
                         validate_anchor(&s.conn, entry, input.revision_id, &anchor, &actor)?;
@@ -73,7 +73,7 @@ impl Db {
             anchor
         };
         self.write(move |tx| {
-            crate::media::require_workspace_write(tx.conn, &principal)?;
+            crate::media::require_active_caller(tx.conn, &principal)?;
             entry_kind(tx.conn, entry)?;
             if validate_anchor(tx.conn,entry,input.revision_id,&anchor,&principal)?.is_some() {
                 return Err(Error::conflict("revision bytes are unavailable locally"));
@@ -100,7 +100,7 @@ impl Db {
     ) -> Result<Comment> {
         self.write(
             move |tx| {
-                crate::media::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_active_caller(tx.conn, &principal)?;
                 update_comment(tx, id, patch)
             },
             publish_comment,
@@ -111,7 +111,7 @@ impl Db {
     pub async fn delete_comment(&self, id: CommentId, principal: String) -> Result<()> {
         self.write(
             move |tx| {
-                crate::media::require_workspace_write(tx.conn, &principal)?;
+                crate::media::require_active_caller(tx.conn, &principal)?;
                 let c = comment(tx.conn, id)?;
                 let ts = tx.tick_hlc()?;
                 tx.prepare_cached(

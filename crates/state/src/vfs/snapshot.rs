@@ -121,8 +121,7 @@ pub(super) fn file_parts(entries: &[SnapshotEntry]) -> Result<Vec<retention::Par
 async fn freeze_ready(db: &Db, path: String, actor: String) -> Result<Vec<SnapshotEntry>> {
     let (entries, parts) = db
         .call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &actor)?;
-            crate::media::require_workspace_write(&s.conn, &actor)?;
+            crate::media::require_active_caller(&s.conn, &actor)?;
             let entries = freeze(&s.conn, &path, true)?;
             let parts = file_parts(&entries)?;
             Ok((entries, parts))
@@ -159,8 +158,7 @@ pub async fn create_as(
     let principal = principal.to_owned();
     db.write(
         move |tx| {
-            crate::media::require_workspace_read(tx, &principal)?;
-            crate::media::require_workspace_write(tx, &principal)?;
+            crate::media::require_active_caller(tx, &principal)?;
             if let Some(bid) = branch_id
                 && !tx
                     .prepare_cached("SELECT 1 FROM branches WHERE id=? AND deleted=0")?
@@ -349,7 +347,7 @@ impl Db {
         actor: String,
     ) -> Result<Value> {
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_active_caller(&s.conn, &actor)?;
             let views = match (entry_id, path) {
                 (Some(_), Some(_)) => return Err(Error::bad("supply entry_id or path")),
                 (Some(id), None) => list_by_entry(&s.conn, id)?,
@@ -367,7 +365,7 @@ impl Db {
     ) -> Result<SnapshotManifest> {
         let reader = principal.to_owned();
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &reader)?;
+            crate::media::require_active_caller(&s.conn, &reader)?;
             let view = s
                 .conn
                 .prepare_cached(&format!("{COLUMNS} WHERE id=?"))?
@@ -403,7 +401,7 @@ impl SnapshotManifest {
         let reader = principal.to_owned();
         let bytes = db
             .call(move |s| {
-                crate::media::require_workspace_read(&s.conn, &reader)?;
+                crate::media::require_active_caller(&s.conn, &reader)?;
                 blobs::require_ready(&s.conn, &hash, len)?;
                 blobs::read_exact_bounded(&s.conn, &hash, MAX_METADATA)?
                     .ok_or_else(|| Error::conflict("snapshot manifest unavailable"))
@@ -533,8 +531,7 @@ pub async fn materialize(
     db
         .write(
             move |tx| {
-                crate::media::require_workspace_read(tx, &principal)?;
-                crate::media::require_workspace_write(tx, &principal)?;
+                crate::media::require_active_caller(tx, &principal)?;
                 let path = match dest {
                     Some(p) => p,
                     None => view

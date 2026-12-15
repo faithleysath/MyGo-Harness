@@ -1,18 +1,9 @@
-use super::{
-    MAX_CHUNK_BYTES,
-    index::{Access, Scope},
-    mcp_state::catalog_scopes,
-};
+use super::MAX_CHUNK_BYTES;
 use crate::{
     Error, Result,
-    cluster::{
-        gov,
-        identity::assert_membership_gen,
-        proofs::{self, Proof},
-    },
+    cluster::gov,
     store::{Db, DbTx},
 };
-use mygo_trust::acl::{LocalCapCeiling, NodeSelector};
 use mygo_types::id::{BranchId, InboxId, MessageId, ModelId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -53,7 +44,6 @@ impl BranchRecord {
         {
             return Ok(false);
         }
-        // Workspace readers can retain the selection even when they cannot read the model catalog.
         for ts in [
             &self.directory_ts,
             &self.title_ts,
@@ -92,7 +82,6 @@ pub struct MessageRecord {
     run_id: Option<mygo_types::id::RunId>,
     inbox_id: Option<InboxId>,
     origin_node_id: String,
-    origin_sig: String,
     payload_hash: String,
     payload_source: MessageId,
     pub payload_bytes: usize,
@@ -102,16 +91,16 @@ pub struct MessageRecord {
     created_at: i64,
 }
 /// Only the blocking verifier can construct a message change. Keep its checked
-/// slot list and exact signed body together through the SQLite commit.
+/// slot list and exact body together through the SQLite commit.
 pub struct VerifiedMessage {
     record: MessageRecord,
     raw: String,
     attachments: Vec<crate::store::retention::Part>,
 }
 impl VerifiedMessage {
-    pub(super) fn apply(self, tx: &mut DbTx<'_>, ceiling: &LocalCapCeiling) -> Result<bool> {
-        tx.savepoint("signed_message", |tx| {
-            self.record.merge(tx, self.raw, &self.attachments, ceiling)
+    pub(super) fn apply(self, tx: &mut DbTx<'_>) -> Result<bool> {
+        tx.savepoint("merge_message", |tx| {
+            self.record.merge(tx, self.raw, &self.attachments)
         })
     }
 }
@@ -147,7 +136,7 @@ impl MessageRecord {
     pub async fn prepare(self, db: &Db, peer: &str, mgen: i64) -> Result<Option<Self>> {
         let peer = peer.to_owned();
         db.call(move |s| {
-            Scope::Workspace.authorize(&s.conn, &peer, mgen, &s.ceiling, Access::Pull)?;
+            gov::authorize(&s.conn, &peer, mgen)?;
             Ok(self.ready(&s.conn)?.then_some(self))
         })
         .await
@@ -161,7 +150,6 @@ impl MessageRecord {
         tx: &mut DbTx<'_>,
         raw: String,
         attachments: &[crate::store::retention::Part],
-        ceiling: &LocalCapCeiling,
     ) -> Result<bool> {
         if self.parent_id == Some(self.id) || !matches!(self.send_to_llm, 0 | 1) {
             return Err(Error::bad("invalid message metadata"));
@@ -204,20 +192,13 @@ impl MessageRecord {
             {
                 return Ok(false);
             }
-            self.check_consumption(tx, inbox, &raw, ceiling)?;
+            self.check_consumption(tx, inbox, &raw)?;
         }
-        let added = tx.prepare_cached("INSERT INTO messages(id,parent_id,depth,branch_origin_id,kind,turn_id,run_id,payload_json,observations_json,source_origin_ids_json,send_to_llm,created_at,inbox_id,origin_node_id,origin_sig) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?.execute(params![self.id,self.parent_id,depth,self.branch_origin_id,self.kind,self.turn_id,self.run_id,raw,self.observations_json,self.source_origin_ids_json,self.send_to_llm,self.created_at,self.inbox_id,self.origin_node_id,self.origin_sig])?;
+        let added = tx.prepare_cached("INSERT INTO messages(id,parent_id,depth,branch_origin_id,kind,turn_id,run_id,payload_json,observations_json,source_origin_ids_json,send_to_llm,created_at,inbox_id,origin_node_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?.execute(params![self.id,self.parent_id,depth,self.branch_origin_id,self.kind,self.turn_id,self.run_id,raw,self.observations_json,self.source_origin_ids_json,self.send_to_llm,self.created_at,self.inbox_id,self.origin_node_id])?;
         if added == 0 && !tx.prepare_cached("SELECT 1 FROM messages WHERE id=? AND parent_id IS ? AND depth=? AND branch_origin_id=? AND kind=? AND turn_id IS ? AND run_id IS ? AND payload_json=? AND observations_json=? AND source_origin_ids_json=? AND send_to_llm=? AND created_at=? AND inbox_id IS ? AND origin_node_id=?")?.exists(params![self.id,self.parent_id,depth,self.branch_origin_id,self.kind,self.turn_id,self.run_id,raw,self.observations_json,self.source_origin_ids_json,self.send_to_llm,self.created_at,self.inbox_id,self.origin_node_id])? {
             return Err(Error::conflict("immutable message ID is already bound"));
         }
-        Proof::Message.verify_signature(
-            tx,
-            self.id.as_str(),
-            &self.origin_node_id,
-            &self.origin_sig,
-            ceiling,
-        )?;
-        // The first consumer takes over the identical signed slots. Concurrent
+        // The first consumer takes over the identical slots. Concurrent
         // consumers, including a late delivery after withdrawal, add new holds.
         if added != 0 && !attachments.is_empty() {
             let acquire = match self.inbox_id {
@@ -234,9 +215,6 @@ impl MessageRecord {
                     .ok_or_else(|| Error::conflict("invalid inbox transfer cursor"))?,
             )?;
         }
-        if added == 0 {
-            tx.prepare_cached("UPDATE messages SET origin_sig=?2 WHERE id=?1 AND (origin_sig>?2 OR substr(origin_sig,1,instr(origin_sig,'.'))<>substr(?2,1,instr(?2,'.')))")?.execute((self.id,&self.origin_sig))?;
-        }
         if let Some(inbox) = self.inbox_id {
             // Concurrent consumers retain their own message on each branch head. The inbox API
             // exposes one stable representative; the messages themselves keep every consumption.
@@ -244,31 +222,8 @@ impl MessageRecord {
         }
         Ok(true)
     }
-    fn check_consumption(
-        &self,
-        tx: &DbTx<'_>,
-        inbox: InboxId,
-        raw: &str,
-        ceiling: &LocalCapCeiling,
-    ) -> Result<()> {
-        let author = Proof::Inbox.verify(tx, inbox.as_str(), ceiling)?;
+    fn check_consumption(&self, tx: &DbTx<'_>, inbox: InboxId, raw: &str) -> Result<()> {
         let (bid, kind, payload, obs, metadata): (BranchId,String,Value,String,Value) = tx.prepare_cached("SELECT branch_id,kind,payload_json,observations_json,delegation_json FROM inbox WHERE id=?")?.query_row([inbox], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-        proofs::check_delegation(tx, &metadata, &author)?;
-        let targets: NodeSelector = serde_json::from_value(metadata["targets"].clone())
-            .map_err(|_| Error::forbidden("invalid consumed input targets"))?;
-        if author != self.origin_node_id {
-            let issuer = gov::load_member(tx, &author)?.filter(gov::Member::is_active);
-            let consumer =
-                gov::load_member(tx, &self.origin_node_id)?.filter(gov::Member::is_active);
-            if !issuer.is_some_and(|n| {
-                n.acl.exec.control && n.acl.cap.invoke_targets.matches(&self.origin_node_id)
-            }) || !consumer.is_some_and(|n| n.acl.exec.run)
-            {
-                return Err(Error::forbidden(
-                    "delivery outside current origin or executor ACL",
-                ));
-            }
-        }
         let message_kind = if kind == "user" {
             "user"
         } else if kind == "codemode_event" && payload["type"] == "function_call_output" {
@@ -285,10 +240,12 @@ impl MessageRecord {
             || self.source_origin_ids_json != "[]"
             || (metadata["new_turn"] == true && self.turn_id != Some(self.id))
             || (self.run_id.is_some() != (self.kind == "tool_result"))
-            || !targets.matches(&self.origin_node_id)
+            || metadata["context"]["fixed_target"]
+                .as_str()
+                .is_some_and(|t| t != self.origin_node_id)
         {
             return Err(Error::forbidden(
-                "message does not match the signed inbox delivery",
+                "message does not match the inbox delivery",
             ));
         }
         if let Some(run) = self.run_id {
@@ -303,7 +260,7 @@ impl MessageRecord {
             serde_json::from_str(raw).map_err(|_| Error::bad("invalid consumed message body"))?;
         if body != payload {
             return Err(Error::forbidden(
-                "consumed message content differs from its signed input",
+                "consumed message content differs from its input",
             ));
         }
         Ok(())
@@ -322,36 +279,31 @@ impl Db {
         if len == 0 || len as usize > MAX_CHUNK_BYTES || end > 8 * 1024 * 1024 {
             return Err(Error::bad("invalid message range"));
         }
-        self
-            .call(move |s| {
-                assert_membership_gen(&s.conn, mgen)?;
-                let (local, remote) = catalog_scopes(&s.conn, &peer, &s.ceiling)?;
-                if !Scope::Workspace.permits(&remote, &local) {
-                    return Err(Error::forbidden("message outside workspace scope"));
-                }
-                let rowid = s
-                    .conn
-                    .prepare_cached(
-                        "SELECT m.rowid FROM messages m JOIN sync_digests d
-                   ON d.scope='workspace' AND d.item_key=json_array('messages',m.id)
+        self.call(move |s| {
+            gov::authorize(&s.conn, &peer, mgen)?;
+            let rowid = s
+                .conn
+                .prepare_cached(
+                    "SELECT m.rowid FROM messages m JOIN sync_digests d
+                   ON d.item_key=json_array('messages',m.id)
                  JOIN branches b ON b.id=m.branch_origin_id
-                 JOIN sync_digests owner ON owner.scope='workspace' AND owner.item_key=json_array('branches',b.id)
+                 JOIN sync_digests owner ON owner.item_key=json_array('branches',b.id)
                  WHERE m.id=?1",
-                    )?
-                    .query_row([id], |r| r.get(0))
-                    .optional()?
-                    .ok_or_else(|| Error::forbidden("message source unavailable"))?;
-                let blob =
-                    s.conn
-                        .blob_open(rusqlite::MAIN_DB, "messages", "payload_json", rowid, true)?;
-                if end > blob.len() as u64 {
-                    return Err(Error::bad("invalid message range"));
-                }
-                let mut bytes = vec![0; len as usize];
-                blob.read_at_exact(&mut bytes, offset as usize)?;
-                Ok(bytes)
-            })
-            .await
+                )?
+                .query_row([id], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| Error::forbidden("message source unavailable"))?;
+            let blob =
+                s.conn
+                    .blob_open(rusqlite::MAIN_DB, "messages", "payload_json", rowid, true)?;
+            if end > blob.len() as u64 {
+                return Err(Error::bad("invalid message range"));
+            }
+            let mut bytes = vec![0; len as usize];
+            blob.read_at_exact(&mut bytes, offset as usize)?;
+            Ok(bytes)
+        })
+        .await
     }
 }
 #[derive(Deserialize)]
@@ -393,21 +345,14 @@ pub struct InboxRecord {
     delegation_json: String,
     created_at: i64,
     origin_node_id: String,
-    origin_sig: String,
     withdrawn: i64,
     withdrawn_by: Option<String>,
-    withdrawal_sig: Option<String>,
 }
 impl InboxRecord {
-    pub(super) fn apply(
-        self,
-        tx: &mut DbTx<'_>,
-        _peer: &str,
-        ceiling: &LocalCapCeiling,
-    ) -> Result<bool> {
-        tx.savepoint("signed_inbox", |tx| self.merge(tx, ceiling))
+    pub(super) fn apply(self, tx: &mut DbTx<'_>) -> Result<bool> {
+        tx.savepoint("merge_inbox", |tx| self.merge(tx))
     }
-    fn merge(self, tx: &mut DbTx<'_>, ceiling: &LocalCapCeiling) -> Result<bool> {
+    fn merge(self, tx: &mut DbTx<'_>) -> Result<bool> {
         if !tx
             .prepare_cached("SELECT 1 FROM branches WHERE id=?")?
             .exists([self.branch_id])?
@@ -427,7 +372,6 @@ impl InboxRecord {
         }
         let metadata: Value = serde_json::from_str(&self.delegation_json)
             .map_err(|_| Error::bad("invalid inbox metadata"))?;
-        proofs::check_delegation(tx, &metadata, &self.origin_node_id)?;
         if metadata["payload_bytes"].as_u64() != Some(self.payload_json.len() as u64)
             || metadata.get("terminal_reserved").is_some()
         {
@@ -453,7 +397,7 @@ impl InboxRecord {
             {
                 "external_event"
             }
-            _ => return Err(Error::bad("invalid signed inbox kind or task origin")),
+            _ => return Err(Error::bad("invalid inbox kind or task origin")),
         };
         crate::graph::validate_prepared_message(kind, &payload)?;
         let reserved = self
@@ -470,19 +414,13 @@ impl InboxRecord {
                     .as_str()
                     .and_then(|s| MessageId::from_task_id(s).ok())
             }
-            .ok_or_else(|| Error::bad("invalid signed tool identity"))?;
-            let issuing: Option<(String, String, mygo_types::id::RunId, Value)> = tx.prepare_cached("SELECT m.origin_node_id,json_extract(m.payload_json,'$.call_id'),r.id,r.delegation_json FROM messages m JOIN runs r ON r.id=m.run_id AND r.origin_node_id=m.origin_node_id WHERE m.id=? AND m.branch_origin_id=? AND m.kind='tool_call'")?.query_row((call,self.branch_id), |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-            let Some((executor, wire_call, run, issuing)) = issuing else {
+            .ok_or_else(|| Error::bad("invalid tool identity"))?;
+            let issuing: Option<(String, String, Value)> = tx.prepare_cached("SELECT m.origin_node_id,json_extract(m.payload_json,'$.call_id'),r.delegation_json FROM messages m JOIN runs r ON r.id=m.run_id AND r.origin_node_id=m.origin_node_id WHERE m.id=? AND m.branch_origin_id=? AND m.kind='tool_call'")?.query_row((call,self.branch_id), |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            let Some((executor, wire_call, issuing)) = issuing else {
                 return Ok(false);
             };
-            Proof::Run.verify(tx, run.as_str(), ceiling)?;
-            let allowed: NodeSelector = serde_json::from_value(issuing["targets"].clone())
-                .map_err(|_| Error::forbidden("invalid issuing run targets"))?;
-            let requested: NodeSelector = serde_json::from_value(metadata["targets"].clone())
-                .map_err(|_| Error::forbidden("invalid receipt targets"))?;
             if executor != self.origin_node_id
                 || metadata["context"] != issuing["context"]
-                || requested.intersect(&allowed) != requested
                 || (kind == "tool_result" && payload["call_id"] != wire_call)
             {
                 return Err(Error::forbidden(
@@ -496,10 +434,8 @@ impl InboxRecord {
             } else {
                 None
             };
-            if metadata["principal"] != crate::principal::task_media(call)
-                || key.as_deref() != reserved
-            {
-                return Err(Error::forbidden("invalid signed tool receipt"));
+            if key.as_deref() != reserved {
+                return Err(Error::forbidden("invalid tool receipt"));
             }
         } else if reserved.is_some() {
             return Err(Error::forbidden("reserved inbox receipt namespace"));
@@ -514,28 +450,17 @@ impl InboxRecord {
         if metadata["media_parts"].as_i64() != Some(media) {
             return Err(Error::bad("invalid inbox attachment count"));
         }
-        let added = tx.prepare_cached("INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id,origin_sig) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?.execute(params![self.id,self.branch_id,self.kind,self.idempotency_key,self.payload_json,self.observations_json,self.delegation_json,self.created_at,self.origin_node_id,self.origin_sig])?;
+        let added = tx.prepare_cached("INSERT INTO inbox(id,branch_id,kind,idempotency_key,payload_json,observations_json,delegation_json,created_at,origin_node_id) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?.execute(params![self.id,self.branch_id,self.kind,self.idempotency_key,self.payload_json,self.observations_json,self.delegation_json,self.created_at,self.origin_node_id])?;
         if added == 0 && !tx.prepare_cached("SELECT 1 FROM inbox WHERE id=? AND branch_id=? AND kind=? AND idempotency_key IS ? AND payload_json=? AND observations_json=? AND delegation_json=? AND created_at=? AND origin_node_id=?")?.exists(params![self.id,self.branch_id,self.kind,self.idempotency_key,self.payload_json,self.observations_json,self.delegation_json,self.created_at,self.origin_node_id])? { return Err(Error::conflict("immutable inbox ID is already bound")); }
-        Proof::Inbox.verify_signature(
-            tx,
-            self.id.as_str(),
-            &self.origin_node_id,
-            &self.origin_sig,
-            ceiling,
-        )?;
-        if added == 0 {
-            tx.prepare_cached("UPDATE inbox SET origin_sig=?2 WHERE id=?1 AND (origin_sig>?2 OR substr(origin_sig,1,instr(origin_sig,'.'))<>substr(?2,1,instr(?2,'.')))")?.execute((self.id,&self.origin_sig))?;
-        }
-        match (self.withdrawn, self.withdrawn_by, self.withdrawal_sig) {
-            (0, None, None) => {}
-            (1, Some(author), Some(sig))
+        match (self.withdrawn, self.withdrawn_by) {
+            (0, None) => {}
+            (1, Some(author))
                 if self.kind == "user"
                     || (self.kind == "codemode_event"
                         && payload["event"] == "lease_warning"
                         && author == self.origin_node_id) =>
             {
-                Proof::Withdrawal.verify_signature(tx, self.id.as_str(), &author, &sig, ceiling)?;
-                tx.prepare_cached("UPDATE inbox SET withdrawn=1,withdrawn_by=?2,withdrawal_sig=?3,terminal_reserved=0 WHERE id=?1 AND (withdrawn=0 OR (withdrawn_by,withdrawal_sig)>(?2,?3) OR substr(withdrawal_sig,1,instr(withdrawal_sig,'.'))<>substr(?3,1,instr(?3,'.')))")?.execute(params![self.id,author,sig])?;
+                tx.prepare_cached("UPDATE inbox SET withdrawn=1,withdrawn_by=?2,terminal_reserved=0 WHERE id=?1 AND (withdrawn=0 OR withdrawn_by>?2)")?.execute(params![self.id,author])?;
             }
             _ => return Err(Error::bad("invalid inbox withdrawal")),
         }

@@ -162,7 +162,10 @@ impl ClusterNet {
             .membership(generation, Some(conn.remote_id().to_string()))
             .await?;
         Ok(AuthMsg::Hello {
-            peer: self_peer_info(&local, &self.endpoint_addr()),
+            peer: PeerInfo {
+                access: self.local.ceiling.remote.clone(),
+                ..self_peer_info(&local, &self.endpoint_addr())
+            },
             observed_addr: conn_global_remote_addr(conn).map(|a| a.to_string()),
             membership,
         })

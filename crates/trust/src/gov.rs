@@ -1,27 +1,18 @@
 use crate::{
     Error, Result,
-    acl::{AclPreset, NodeAcl},
     crypto::{TaggedPubKey, is_valid_node_id},
 };
 use iroh_base::{SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_MEMBERS: usize = 257;
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 const MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
 pub struct Member {
     pub node_id: String,
-    pub preset: AclPreset,
-    pub acl: NodeAcl,
-    pub expires_at: Option<i64>,
-}
-
-impl Member {
-    pub fn is_active(&self) -> bool {
-        self.expires_at.is_none_or(|t| t > mygo_base::utc::now_ms())
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,7 +25,7 @@ pub struct Membership {
 }
 
 // Only this module can construct a verified list. The owner, algorithm, format,
-// version and every permission are bound by the same canonical transcript.
+// version and every member are bound by the same canonical transcript.
 pub struct Verified(Membership);
 impl Verified {
     pub fn list(&self) -> &Membership {
@@ -61,7 +52,6 @@ fn transcript(
         if member.node_id.as_str() <= prev || !is_valid_node_id(&member.node_id) {
             return Err(Error::bad("invalid or unordered member id"));
         }
-        member.preset.validate_acl(&member.acl)?;
         prev = &member.node_id;
     }
     Ok(blake3::derive_key("mygo/cluster/membership/v1", &bytes))

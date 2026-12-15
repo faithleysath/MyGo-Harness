@@ -47,10 +47,10 @@ async fn prepare_vfs_mount(
     let Some((vfs_path, sync_back)) = vfs_mount else {
         return Ok(None);
     };
-    let ctx = crate::delegation::current().map_err(|e| e.to_string())?;
-    if !ctx.data_scopes.sessions_read || (sync_back && !ctx.data_scopes.sessions_write) {
-        return Err("vfsMount outside delegated workspace scope".into());
-    }
+    services
+        .checked_current()
+        .await
+        .map_err(|e| e.to_string())?;
     let norm = mygo_state::vfs::normalize_path(&vfs_path).map_err(|e| e.to_string())?;
     // The worker owns cleanup even if the caller drops this future during creation.
     let create = tokio::task::spawn_blocking(|| {
@@ -112,13 +112,10 @@ async fn finalize_vfs_mount(
             );
         }
     } else if sync_back {
-        let ctx = services
+        services
             .checked_current()
             .await
             .map_err(|e| e.to_string())?;
-        if !ctx.data_scopes.sessions_write {
-            return Err("vfsMount write permission revoked".into());
-        }
         let dir = cleanup.0.as_ref().unwrap().path();
         let report = tokio::select! {
             biased;

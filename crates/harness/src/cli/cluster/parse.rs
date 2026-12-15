@@ -1,124 +1,9 @@
 use super::help::{help, subcommand_help};
-use super::{AclOverrides, Command, ExpirySpec, Options};
+use super::{Command, Options};
 use crate::cli::{Cli, CliArgs, daemon_client::ConnectArgs};
-use mygo_trust::acl::{AclPreset, CapPrimitives, DataScopes, ExecScopes};
 use std::{ffi::OsString, process::ExitCode};
 
-fn parse_role(raw: &str) -> Result<AclPreset, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "member" => Ok(AclPreset::Member),
-        "worker" => Ok(AclPreset::Worker),
-        "observer" => Ok(AclPreset::Observer),
-        "custom" => Ok(AclPreset::Custom),
-        other => Err(format!(
-            "invalid role {other:?} (expected worker, member, observer, or custom)"
-        )),
-    }
-}
-
-fn parse_primitives_list(raw: &str, flag: &str) -> Result<CapPrimitives, String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed == "none" {
-        return Ok(CapPrimitives::none());
-    }
-    if trimmed == "all" {
-        return Ok(CapPrimitives::all());
-    }
-    let mut out = CapPrimitives::none();
-    for item in trimmed.split(',') {
-        let tok = item.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        match tok {
-            "fs" | "files" => out.fs = true,
-            "http" | "net" => out.http = true,
-            "proc" | "exec" | "shell" => out.proc = true,
-            "mcp" => out.mcp = true,
-            "mygo_api" | "mygo" | "api" => out.mygo_api = true,
-            other => {
-                return Err(format!(
-                    "unknown tool {other:?} in {flag} (expected fs,proc,http,mcp,mygo_api,ext, all, or none)"
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn parse_data_scopes(raw: &str) -> Result<DataScopes, String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed == "none" {
-        return Ok(DataScopes::none());
-    }
-    if trimmed == "all" {
-        return Ok(DataScopes::full());
-    }
-    let mut out = DataScopes::none();
-    for item in trimmed.split(',') {
-        let tok = item.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        match tok {
-            "catalog_r" | "catalog_read" => out.catalog_read = true,
-            "catalog_w" | "catalog_write" => out.catalog_write = true,
-            "catalog" => {
-                out.catalog_read = true;
-                out.catalog_write = true;
-            }
-            "secrets_r" | "secrets_read" => out.secrets_read = true,
-            "secrets_w" | "secrets_write" => out.secrets_write = true,
-            "secrets" => {
-                out.secrets_read = true;
-                out.secrets_write = true;
-            }
-            "sessions_r" | "sessions_read" => out.sessions_read = true,
-            "sessions_w" | "sessions_write" => out.sessions_write = true,
-            "sessions" => {
-                out.sessions_read = true;
-                out.sessions_write = true;
-            }
-            other => {
-                return Err(format!(
-                    "unknown data scope {other:?} in --data (expected catalog_r,catalog_w,secrets_r,secrets_w,sessions_r,sessions_w, all, or none)"
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn parse_exec_scopes(raw: &str) -> Result<ExecScopes, String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed == "none" {
-        return Ok(ExecScopes::default());
-    }
-    if trimmed == "all" {
-        return Ok(ExecScopes {
-            control: true,
-            run: true,
-        });
-    }
-    let mut out = ExecScopes::default();
-    for item in trimmed.split(',') {
-        let tok = item.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        match tok {
-            "control" => out.control = true,
-            "run" => out.run = true,
-            other => {
-                return Err(format!(
-                    "unknown exec scope {other:?} in --exec (expected control, run, all, or none)"
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
+type ClusterArgs = CliArgs<std::vec::IntoIter<OsString>>;
 fn parse_duration_secs(raw: &str, flag: &str) -> Result<i64, String> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -147,16 +32,6 @@ fn parse_duration_secs(raw: &str, flag: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("duration {raw:?} for {flag} is too large"))
 }
 
-fn parse_expiry_spec(raw: &str, flag: &str) -> Result<ExpirySpec, String> {
-    let s = raw.trim().to_ascii_lowercase();
-    if matches!(s.as_str(), "never" | "none" | "forever") {
-        return Ok(ExpirySpec::Never);
-    }
-    Ok(ExpirySpec::Secs(parse_duration_secs(&s, flag)?))
-}
-
-type ClusterArgs = CliArgs<std::vec::IntoIter<OsString>>;
-
 fn try_parse_common_flag(
     flag: &str,
     inline: Option<OsString>,
@@ -176,21 +51,6 @@ fn set_single_pos(slot: &mut Option<String>, arg: String, cmd: &str) -> Result<(
         return Err(format!("unexpected extra argument {arg:?} for '{cmd}'"));
     }
     *slot = Some(arg);
-    Ok(())
-}
-
-fn parse_optional_expires(
-    iter: &mut ClusterArgs,
-    flag: &str,
-    inline: Option<OsString>,
-    slot: &mut Option<i64>,
-) -> Result<(), String> {
-    let v = iter.take_str(inline, flag)?;
-    match parse_expiry_spec(&v, "--expires")? {
-        ExpirySpec::Never => *slot = None,
-        ExpirySpec::Secs(s) => *slot = Some(s),
-        ExpirySpec::Keep => {}
-    }
     Ok(())
 }
 
@@ -217,7 +77,6 @@ fn scan_args(
     iter: &mut ClusterArgs,
     connect: &mut ConnectArgs,
     json_out: &mut bool,
-    mut acl: Option<&mut AclOverrides>,
     mut pos: PosMode<'_>,
     mut on_flag: impl FnMut(&str, Option<OsString>, &mut ClusterArgs) -> Result<bool, String>,
     cmd: &str,
@@ -242,11 +101,6 @@ fn scan_args(
         if try_parse_common_flag(flag, inline.clone(), iter, connect, json_out)? {
             continue;
         }
-        if let Some(ref mut a) = acl
-            && try_parse_acl_flag(flag, inline.clone(), iter, a)?
-        {
-            continue;
-        }
         if !on_flag(flag, inline, iter)? {
             let kind = if matches!(pos, PosMode::None) {
                 "argument"
@@ -269,55 +123,10 @@ fn parse_no_args(
         iter,
         connect,
         json_out,
-        None,
         PosMode::None,
         |_, _, _| Ok(false),
         cmd,
     )
-}
-
-fn try_parse_acl_flag(
-    flag: &str,
-    inline: Option<OsString>,
-    iter: &mut ClusterArgs,
-    acl: &mut AclOverrides,
-) -> Result<bool, String> {
-    match flag {
-        "--role" | "--preset" => {
-            let v = iter.take_str(inline, flag)?;
-            acl.role = Some(parse_role(&v)?);
-            Ok(true)
-        }
-        "--tools" => {
-            let v = iter.take_str(inline, flag)?;
-            acl.tools = Some(parse_primitives_list(&v, "--tools")?);
-            Ok(true)
-        }
-        "--data" => {
-            let v = iter.take_str(inline, flag)?;
-            acl.data = Some(parse_data_scopes(&v)?);
-            Ok(true)
-        }
-        "--exec" => {
-            let v = iter.take_str(inline, flag)?;
-            acl.exec = Some(parse_exec_scopes(&v)?);
-            Ok(true)
-        }
-        "--invoke" => {
-            let v = iter.take_str(inline, flag)?;
-            acl.invoke = Some(parse_primitives_list(&v, "--invoke")?);
-            Ok(true)
-        }
-        "--relay" if inline.is_none() => {
-            acl.relay = Some(true);
-            Ok(true)
-        }
-        "--no-relay" if inline.is_none() => {
-            acl.relay = Some(false);
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
 }
 
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
@@ -378,7 +187,6 @@ fn parse_command(
                 iter,
                 connect,
                 json_out,
-                None,
                 PosMode::None,
                 |flag, inline, it| {
                     match flag {
@@ -420,19 +228,33 @@ fn parse_command(
             parse_no_args(iter, connect, json_out, "cluster init")?;
             Command::Init
         }
-        "join" => {
-            let (mut token, mut force, mut import_existing) = (None, false, false);
+        "resolve" => {
+            let mut owner_key_stdin = false;
             scan_args(
                 iter,
                 connect,
                 json_out,
-                None,
+                PosMode::None,
+                |flag, inline, _| {
+                    if flag == "--owner-key-stdin" && inline.is_none() {
+                        owner_key_stdin = true;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                },
+                "cluster resolve",
+            )?;
+            Command::Resolve { owner_key_stdin }
+        }
+        "join" => {
+            let (mut token, mut force) = (None, false);
+            scan_args(
+                iter,
+                connect,
+                json_out,
                 PosMode::Arg(&mut token, true),
                 |flag, inline, _| {
-                    if flag == "--import-existing" && inline.is_none() {
-                        import_existing = true;
-                        return Ok(true);
-                    }
                     if flag == "--force" && inline.is_none() {
                         force = true;
                         return Ok(true);
@@ -441,11 +263,7 @@ fn parse_command(
                 },
                 "cluster join",
             )?;
-            Command::Join {
-                token,
-                force,
-                import_existing,
-            }
+            Command::Join { token, force }
         }
         "leave" => {
             let mut yes = false;
@@ -453,7 +271,6 @@ fn parse_command(
                 iter,
                 connect,
                 json_out,
-                None,
                 PosMode::None,
                 |flag, inline, _| {
                     if matches!(flag, "-y" | "--yes") && inline.is_none() {
@@ -472,7 +289,6 @@ fn parse_command(
                 iter,
                 connect,
                 json_out,
-                None,
                 PosMode::None,
                 |flag, inline, it| {
                     if matches!(flag, "-b" | "--branch") {
@@ -487,20 +303,14 @@ fn parse_command(
         }
         "ticket" => {
             let mut target_identity = None;
-            let mut acl = AclOverrides::default();
-            let (mut node_expires_secs, mut ticket_ttl_secs, mut owner_key_stdin) =
-                (None, None, false);
+            let (mut ticket_ttl_secs, mut owner_key_stdin) = (None, false);
             scan_args(
                 iter,
                 connect,
                 json_out,
-                Some(&mut acl),
                 PosMode::Arg(&mut target_identity, true),
                 |flag, inline, it| {
                     match flag {
-                        "--expires" => {
-                            parse_optional_expires(it, flag, inline, &mut node_expires_secs)?
-                        }
                         "--ttl" => {
                             ticket_ttl_secs =
                                 Some(parse_duration_secs(&it.take_str(inline, flag)?, "--ttl")?)
@@ -520,27 +330,19 @@ fn parse_command(
             }
             Command::Ticket {
                 target_identity,
-                acl,
-                node_expires_secs,
                 ticket_ttl_secs,
                 owner_key_stdin,
             }
         }
         "grant" => {
-            let mut acl = AclOverrides::default();
-            let (mut target_identity, mut node_expires_secs, mut owner_key_stdin) =
-                (None, None, false);
+            let (mut target_identity, mut owner_key_stdin) = (None, false);
             scan_args(
                 iter,
                 connect,
                 json_out,
-                Some(&mut acl),
                 PosMode::Arg(&mut target_identity, true),
-                |flag, inline, it| {
+                |flag, inline, _| {
                     match flag {
-                        "--expires" => {
-                            parse_optional_expires(it, flag, inline, &mut node_expires_secs)?
-                        }
                         "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
                         _ => return Ok(false),
                     }
@@ -556,47 +358,6 @@ fn parse_command(
             }
             Command::Grant {
                 target_identity,
-                acl,
-                node_expires_secs,
-                owner_key_stdin,
-            }
-        }
-        "acl" => {
-            let (mut target, mut acl, mut expires, mut owner_key_stdin) =
-                (None, AclOverrides::default(), ExpirySpec::Keep, false);
-            scan_args(
-                iter,
-                connect,
-                json_out,
-                Some(&mut acl),
-                PosMode::Arg(&mut target, false),
-                |flag, inline, it| {
-                    match flag {
-                        "--expires" => {
-                            expires = parse_expiry_spec(&it.take_str(inline, flag)?, "--expires")?
-                        }
-                        "--owner-key-stdin" if inline.is_none() => owner_key_stdin = true,
-                        _ => return Ok(false),
-                    }
-                    Ok(true)
-                },
-                "cluster acl",
-            )?;
-            let target = target.ok_or_else(|| "cluster acl requires a target <NODE>".to_owned())?;
-            if acl.role.is_none()
-                && acl.tools.is_none()
-                && !acl.has_non_tool_overrides()
-                && matches!(expires, ExpirySpec::Keep)
-            {
-                return Err(
-                    "cluster acl requires at least one of --role, --tools, --data, --exec, --invoke, --relay/--no-relay, or --expires"
-                        .into(),
-                );
-            }
-            Command::Acl {
-                target,
-                acl,
-                expires,
                 owner_key_stdin,
             }
         }
@@ -606,7 +367,6 @@ fn parse_command(
                 iter,
                 connect,
                 json_out,
-                None,
                 PosMode::Arg(&mut target, false),
                 |flag, inline, _| {
                     match flag {

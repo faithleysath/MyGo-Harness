@@ -89,9 +89,20 @@ impl From<HostErrorWire> for HostError {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) enum Authority {
+    Repository {
+        target: String,
+        delegation: mygo_trust::delegation::DelegationContext,
+    },
+    Worker {
+        caps: mygo_trust::acl::CapPrimitives,
+        deadline_ms: Option<i64>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) struct DelegatedRequest<T> {
-    pub(super) target: String,
-    pub(super) delegation: mygo_trust::delegation::DelegationContext,
+    pub(super) authority: Authority,
     pub(super) operation: T,
 }
 
@@ -105,11 +116,21 @@ pub(super) async fn write_request(
     if ctx.is_remote() {
         return Err("multi-hop capabilities are forbidden".into());
     }
+    let authority = if peer.worker_addr.is_some() {
+        Authority::Worker {
+            caps: ctx.effective_caps.clone(),
+            deadline_ms: ctx.deadline_ms,
+        }
+    } else {
+        Authority::Repository {
+            target: peer.node_id.clone(),
+            delegation: (*ctx).clone(),
+        }
+    };
     write_cap_frame(
         send,
         &DelegatedRequest {
-            target: peer.node_id.clone(),
-            delegation: (*ctx).clone(),
+            authority,
             operation: req,
         },
         body,

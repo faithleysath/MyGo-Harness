@@ -29,6 +29,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub struct LocalNodePolicy {
     pub node_id: String,
     pub ceiling: LocalCapCeiling,
+    pub workers: Vec<PeerInfo>,
 }
 
 pub trait Coordinator: Send + Sync {

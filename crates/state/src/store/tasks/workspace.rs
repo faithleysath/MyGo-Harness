@@ -195,7 +195,7 @@ impl Db {
         for _ in 0..3 {
             let (rendered, missing) = self
                 .call(move |s| {
-                    crate::media::require_workspace_read(
+                    crate::media::require_active_caller(
                         &s.conn,
                         crate::principal::LOCAL_PRINCIPAL,
                     )?;

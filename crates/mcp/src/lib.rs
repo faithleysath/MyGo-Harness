@@ -227,11 +227,9 @@ struct DiscoveredTool {
 }
 
 async fn discover(
-    db: &Db,
-    server_id: McpServerId,
-    revision: i64,
+    history: Option<(&Db, McpServerId, i64)>,
     client: &Client,
-    slot: &Slot,
+    slot: Option<&Slot>,
     query: Discovery,
     allowed: Option<&BTreeSet<String>>,
 ) -> std::result::Result<Reply, AttemptError> {
@@ -241,7 +239,9 @@ async fn discover(
     let mut seen = HashSet::new();
     let mut count = 0;
     for _ in 0..64 {
-        slot.check()?;
+        if let Some(slot) = slot {
+            slot.check()?;
+        }
         seen.insert(cursor.clone());
         let page = client.list_tools(cursor).await?;
         let raw_tools = page
@@ -291,10 +291,13 @@ async fn discover(
                 .iter()
                 .map(|t| (t.name.clone(), t.fingerprint))
                 .collect();
-            let observed_map = db
-                .mcp_output_shapes(server_id, revision, lookup_keys)
-                .await
-                .unwrap_or_default();
+            let observed_map = match history {
+                Some((db, server_id, revision)) => db
+                    .mcp_output_shapes(server_id, revision, lookup_keys)
+                    .await
+                    .unwrap_or_default(),
+                None => Default::default(),
+            };
 
             let mut tools = Vec::with_capacity(matched.len());
             for item in matched {
@@ -355,6 +358,36 @@ async fn discover(
     }
     // A sparse name filter can span more pages than one scan. The caller can continue from here.
     Ok(Reply::value(json!({"tools":[],"nextCursor":cursor})))
+}
+
+/// A Worker can run only its locally configured stdio servers, without a repository or OAuth.
+pub async fn execute_stdio(
+    config: mygo_tools::StdioConfig,
+    op: &str,
+    args: Value,
+) -> std::result::Result<Reply, String> {
+    let child = tokio::task::spawn_blocking(move || stdio::spawn(config, std::env::home_dir()))
+        .await
+        .map_err(|_| "MCP launch cancelled")?
+        .map_err(|_| "MCP launch failed")?;
+    let client = Client::connect_stdio(env!("CARGO_PKG_VERSION"), child)
+        .await
+        .map_err(errors::handshake)?;
+    let result = if op == "mcp.tools" {
+        let query = serde_json::from_value(args).map_err(|_| "invalid tools query")?;
+        discover(None, &client, None, query, None).await
+    } else {
+        capabilities::attempt(&client, op, &args, || Ok(())).await
+    };
+    client.close(Duration::from_secs(1)).await;
+    let reply = result.map_err(|e| match e {
+        AttemptError::Local(msg) => msg,
+        AttemptError::Service(_) => "Worker MCP request failed".to_owned(),
+    })?;
+    if json_size(&reply.value, BYTE_LIMIT).is_none() {
+        return Err("MCP result too large".into());
+    }
+    Ok(reply)
 }
 
 pub async fn execute(
@@ -440,11 +473,9 @@ pub async fn execute(
                 let query = serde_json::from_value(args.clone())
                     .map_err(|_| "expected string query, cursor, and optional boolean compact")?;
                 discover(
-                    &mcp.db,
-                    server_id,
-                    server_revision,
+                    Some((&mcp.db, server_id, server_revision)),
                     client,
-                    &slot,
+                    Some(&slot),
                     query,
                     allowed,
                 )

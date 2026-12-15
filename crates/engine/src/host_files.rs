@@ -2,7 +2,7 @@ use crate::{Engine, Error, Result};
 use http::StatusCode;
 use tokio::io::AsyncReadExt;
 /// Reads a bounded file directly from the local or a remote cluster node's host filesystem
-/// while strictly enforcing `LocalCapCeiling` and cluster `fs` ACLs. Never writes bytes to SQLite.
+/// while strictly enforcing `LocalCapCeiling` and target `fs` permissions. Never writes bytes to SQLite.
 pub struct HostFile {
     pub mime: String,
     pub bytes: Vec<u8>,

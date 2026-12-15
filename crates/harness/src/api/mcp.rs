@@ -20,7 +20,7 @@ pub fn routes() -> Router<App> {
             "/mcp/servers/{id}",
             get(get_server).patch(patch_server).delete(delete_server),
         )
-        .merge(crate::api::access::Domain::Secrets.protect(oauth::routes()))
+        .merge(oauth::routes())
 }
 
 pub(crate) async fn test_server(

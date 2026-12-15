@@ -247,8 +247,14 @@ async fn execute_remote_mcp(
         method: op.to_owned(),
         args,
         has_data: false,
-        bid: Some(host.bid.as_str().to_owned()),
-        origin: Some(host.origin.as_str().to_owned()),
+        bid: peer
+            .worker_addr
+            .is_none()
+            .then(|| host.bid.as_str().to_owned()),
+        origin: peer
+            .worker_addr
+            .is_none()
+            .then(|| host.origin.as_str().to_owned()),
     };
     if let Err(e) = write_request(&mut send, peer, &req, None).await {
         let _ = send.reset(1u32.into());
@@ -480,7 +486,7 @@ async fn execute_remote_proc(
 }
 
 /// Reads bounded raw bytes of a file from a remote cluster peer's host filesystem using
-/// `CapReq::FsReadStream`, enforcing remote `CapPrimitive::Fs` ACL and `LocalCapCeiling`.
+/// `CapReq::FsReadStream`, enforcing remote `CapPrimitive::Fs` switch and `LocalCapCeiling`.
 /// Never persists host bytes into SQLite.
 async fn read_remote_fs_bytes(
     net: &Arc<ClusterNet>,

@@ -181,7 +181,6 @@ impl Db {
         bid: BranchId,
         control: &Control,
         input: crate::input::Authorized,
-        principal: String,
     ) -> Result<RunInput> {
         let soft = control.soft.clone();
         let hard = control.hard.clone();
@@ -192,7 +191,7 @@ impl Db {
                 if soft.is_cancelled() || hard.is_cancelled() {
                     return Err(Error::conflict("paused"));
                 }
-                crate::input::begin_attempt(tx, bid, input, &principal)
+                crate::input::begin_attempt(tx, bid, input)
             },
             move |s, (input, saved)| {
                 s.publish_saved(bid, saved);
@@ -203,16 +202,8 @@ impl Db {
     }
 
     pub async fn run_authority(&self, call_id: RunId) -> Result<DelegationContext> {
-        self.call(move |s| {
-            crate::cluster::proofs::authority(
-                &s.conn,
-                crate::cluster::proofs::Proof::Run,
-                call_id.as_str(),
-                &s.ceiling,
-            )
-            .map(|(ctx, _)| ctx)
-        })
-        .await
+        self.call(move |s| crate::delegation::authority(&s.conn, call_id.as_str(), &s.ceiling))
+            .await
     }
 
     pub async fn finish_call(

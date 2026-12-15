@@ -195,12 +195,9 @@ async fn create_turn(
         auto_run: req.auto_run,
         node: req.node.clone(),
     };
-    let (created, mut receipt) = app
-        .db
-        .create_turn(bid, input, key, principal.clone())
-        .await?;
+    let (created, mut receipt) = app.db.create_turn(bid, input, key, principal).await?;
     if req.auto_run && receipt.message_id.is_none() {
-        receipt.branch = app.engine.start(bid, req.node, principal).await?;
+        receipt.branch = app.engine.start(bid, req.node).await?;
         receipt.message_id = app.db.consumed_message(receipt.inbox_id).await?;
     }
     Ok((

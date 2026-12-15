@@ -64,6 +64,7 @@ enum ExecReq {
         hard: bool,
     },
     EnqueueMessage {
+        delegation: Box<mygo_trust::delegation::DelegationContext>,
         branch_id: BranchId,
         content: Value,
         idempotency_key: Option<String>,

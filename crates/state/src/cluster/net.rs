@@ -2,9 +2,7 @@ use crate::{
     Error, Result,
     cluster::{
         gov,
-        identity::{
-            self, assert_membership_gen, list_peers, load_local_node, upsert_peer_if_gen_with_live,
-        },
+        identity::{self, list_peers, load_local_node, upsert_peer_if_gen_with_live},
     },
     store::Db,
 };
@@ -52,14 +50,12 @@ impl Db {
     pub async fn bootstrap_candidates(
         &self,
         mut online: HashMap<String, BootstrapPath>,
-    ) -> Result<Vec<(PeerInfo, bool, BootstrapPath)>> {
+    ) -> Result<Vec<(PeerInfo, BootstrapPath)>> {
         self.call(move |s| {
             let mut out = Vec::new();
             for p in list_peers(&s.conn)? {
                 if let Some(path) = online.remove(&p.node_id) {
-                    let allow_relay = gov::load_member(&s.conn, &p.node_id)?
-                        .is_some_and(|g| g.is_active() && g.acl.allow_relay);
-                    out.push((p, allow_relay, path));
+                    out.push((p, path));
                 }
             }
             Ok(out)
@@ -69,9 +65,7 @@ impl Db {
 
     pub async fn check_control_peer(&self, generation: i64, peer_id: String) -> Result<()> {
         self.call(move |s| {
-            assert_membership_gen(&s.conn, generation)?;
-            gov::active_peer(&s.conn, &s.local_node_id)?;
-            gov::active_peer(&s.conn, &peer_id)?;
+            gov::authorize(&s.conn, &peer_id, generation)?;
             Ok(())
         })
         .await
@@ -89,9 +83,8 @@ impl Db {
                 if local.membership_gen != mgen {
                     return Err(Error::conflict("membership changed during register"));
                 }
-                if !identity::is_peer_active_in_gov(tx.conn, &remote_peer.node_id)? {
-                    return Err(Error::bad("peer revoked"));
-                }
+                gov::active_peer(tx, &local.node_id)?;
+                gov::active_peer(tx, &remote_peer.node_id)?;
                 let now = mygo_base::utc::now_ms();
                 upsert_peer_if_gen_with_live(
                     tx,

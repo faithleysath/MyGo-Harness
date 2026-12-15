@@ -213,49 +213,23 @@ impl ExecPlane {
         self.publish_presence_changes(changed);
     }
 
-    async fn online_exec_run_peers(&self) -> Vec<String> {
-        let online = self.net.online_peer_ids();
-        if online.is_empty() {
-            return online;
-        }
-        self.db.exec_run_peers(online).await.unwrap_or_default()
-    }
-
     async fn push_presence_round(
         &self,
         targets: Vec<(String, bool)>,
         timeout: Duration,
     ) -> Vec<(String, bool)> {
-        let full_snapshot = self.presence.local_snapshot();
-        let seq = full_snapshot.seq;
-        let mut minimal_snapshot = full_snapshot.clone();
-        minimal_snapshot.branches.clear();
-        let target_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
-        let can_see_branches = self
-            .db
-            .presence_readers(target_ids)
-            .await
-            .unwrap_or_default();
-        let mut full_frames = [None, None];
-        let mut min_frames = [None, None];
+        let snapshot = self.presence.local_snapshot();
+        let seq = snapshot.seq;
+        let mut frames = [None, None];
         for reply in [false, true] {
             let full_req = ExecReq::PresenceSync {
-                presence: full_snapshot.clone(),
+                presence: snapshot.clone(),
                 want_reply: reply,
             };
-            full_frames[usize::from(reply)] = serde_json::to_vec(&full_req).ok().map(Bytes::from);
-            let min_req = ExecReq::PresenceSync {
-                presence: minimal_snapshot.clone(),
-                want_reply: reply,
-            };
-            min_frames[usize::from(reply)] = serde_json::to_vec(&min_req).ok().map(Bytes::from);
+            frames[usize::from(reply)] = serde_json::to_vec(&full_req).ok().map(Bytes::from);
         }
         futures_util::future::join_all(targets.into_iter().map(|(peer, reply)| {
-            let bytes = if can_see_branches.contains(&peer) {
-                full_frames[usize::from(reply)].clone()
-            } else {
-                min_frames[usize::from(reply)].clone()
-            };
+            let bytes = frames[usize::from(reply)].clone();
             async move {
                 let ok = match bytes {
                     Some(bytes) => self.push_presence(&peer, bytes, seq, timeout).await,
@@ -274,35 +248,21 @@ impl ExecPlane {
         sent_seq: u64,
         timeout: Duration,
     ) -> bool {
-        match self.exec_rpc_encoded(peer_id, bytes, timeout).await {
-            Ok(ExecResp::Presence { mut presence }) => {
-                if self.net.is_peer_online(peer_id) {
-                    let mut acked = self.acked_seq.lock().unwrap();
-                    let cur = acked.entry(peer_id.to_owned()).or_insert(0);
-                    *cur = (*cur).max(sent_seq);
-                }
-                let peer_can_run = self
-                    .db
-                    .peer_can_run(peer_id.to_owned())
-                    .await
-                    .unwrap_or(false);
-                if !peer_can_run {
-                    presence.branches.clear();
-                }
-                let changed = self.presence.apply_remote_presence(peer_id, presence);
-                self.publish_presence_changes(changed);
-                true
-            }
-            Ok(_) => {
-                if self.net.is_peer_online(peer_id) {
-                    let mut acked = self.acked_seq.lock().unwrap();
-                    let cur = acked.entry(peer_id.to_owned()).or_insert(0);
-                    *cur = (*cur).max(sent_seq);
-                }
-                true
-            }
-            Err(_) => false,
+        let Ok(reply) = self.exec_rpc_encoded(peer_id, bytes, timeout).await else {
+            return false;
+        };
+        if !self.net.is_peer_online(peer_id) {
+            return false;
         }
+        {
+            let mut acked = self.acked_seq.lock().unwrap();
+            let cur = acked.entry(peer_id.to_owned()).or_insert(0);
+            *cur = (*cur).max(sent_seq);
+        }
+        if let ExecResp::Presence { presence } = reply {
+            self.apply_remote_presence(peer_id, presence);
+        }
+        true
     }
 
     fn publish_presence_changes(&self, changed: Vec<BranchId>) {
@@ -521,7 +481,7 @@ impl ExecPlane {
         if let Some((owner, _)) = self.presence.remote_owner(bid) {
             return Ok(Some(owner));
         }
-        let online = self.online_exec_run_peers().await;
+        let online = self.net.online_peer_ids();
         if online.is_empty() {
             return Ok(None);
         }
@@ -742,7 +702,7 @@ impl ExecPlane {
 
         for attempt in 0..max_attempts {
             let known_pre = self.presence.known_peer_count();
-            let online = self.online_exec_run_peers().await;
+            let online = self.net.online_peer_ids();
 
             if online.is_empty() {
                 self.db
@@ -751,7 +711,7 @@ impl ExecPlane {
                 if known_pre > 0 && require_model_caps {
                     self.db.ensure_branch_blobs(bid).await?;
                 }
-                if self.online_exec_run_peers().await.is_empty() {
+                if self.net.online_peer_ids().is_empty() {
                     return Ok(ConnectedGate {
                         online_peers: Vec::new(),
                         claim_guard: None,
@@ -801,7 +761,7 @@ impl ExecPlane {
                 }
             };
 
-            let online = self.online_exec_run_peers().await;
+            let online = self.net.online_peer_ids();
             if online.is_empty() {
                 claim_guard.release_now().await;
                 return Ok(ConnectedGate {
@@ -1076,6 +1036,7 @@ impl ExecPlane {
             .exec_rpc(
                 peer_id,
                 &ExecReq::EnqueueMessage {
+                    delegation: Box::new((*mygo_state::store::delegation::current()?).clone()),
                     branch_id: bid,
                     content,
                     idempotency_key: key,

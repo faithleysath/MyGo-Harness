@@ -7,13 +7,9 @@ use crate::{
     store::{Db, DbTx},
 };
 use mygo_base::net_addr::is_global_ip;
-use mygo_trust::{
-    acl::{AclPreset, CapPrimitives, LocalCapCeiling, effective_remote_capabilities},
-    crypto::is_valid_node_id,
-    identity::PeerInfo,
-};
+use mygo_trust::{acl::CapPrimitives, crypto::is_valid_node_id, identity::PeerInfo};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{collections::HashMap, net::SocketAddr};
+use std::net::SocketAddr;
 
 pub(crate) fn upsert_peer_if_gen(
     tx: &mut DbTx<'_>,
@@ -68,7 +64,7 @@ pub(crate) fn upsert_peer_with_live(
     if peer.node_id == self_node_id || !is_valid_node_id(&peer.node_id) {
         return Ok(false);
     }
-    if !is_peer_active_in_gov(conn, &peer.node_id)? {
+    if !gov::is_active(conn, &peer.node_id)? {
         return Ok(false);
     }
     if validate_peer_fields(peer).is_err() {
@@ -212,6 +208,8 @@ fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
     let addrs_raw: String = r.get(7)?;
     let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
     Ok(PeerInfo {
+        worker_addr: None,
+        access: Default::default(),
         node_id: r.get(0)?,
         name: r.get(1)?,
         description: r.get(2)?,
@@ -332,14 +330,7 @@ impl Db {
             let conn = &s.conn;
             let ceiling = &s.ceiling;
             let local = load_local_node(conn)?;
-            let self_acl = gov::self_effective_acl(conn, ceiling)?;
-            let self_preset =
-                gov::load_member(conn, &local.node_id)?.map_or(AclPreset::Member, |n| n.preset);
             let peers = list_peers(conn)?;
-            let gov_map: HashMap<String, gov::Member> = gov::members(conn)?
-                .into_iter()
-                .map(|g| (g.node_id.clone(), g))
-                .collect();
             let mut nodes = Vec::with_capacity(1 + peers.len());
 
             nodes.push(ClusterNode {
@@ -348,37 +339,24 @@ impl Db {
                 description: local.description,
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
-                role: self_preset.as_str(),
-                exec_run: self_acl.exec.run,
+                role: "local",
+                exec_run: true,
                 capabilities: ceiling.allowed_provide.clone(),
             });
-            let no_ceiling = LocalCapCeiling::default();
-            for peer in peers {
-                let Some(g) = gov_map.get(&peer.node_id) else {
-                    continue;
-                };
-                if local.conflict_digest.is_some() || !g.is_active() {
-                    continue;
+            if gov::is_active(conn, &local.node_id)? {
+                for peer in peers {
+                    gov::active_peer(conn, &peer.node_id)?;
+                    nodes.push(ClusterNode {
+                        id: peer.node_id,
+                        name: peer.name,
+                        description: peer.description,
+                        os: peer.os,
+                        arch: peer.arch,
+                        role: "member",
+                        exec_run: false,
+                        capabilities: CapPrimitives::none(),
+                    });
                 }
-
-                let caps = effective_remote_capabilities(
-                    &self_acl,
-                    &g.acl,
-                    &local.node_id,
-                    &peer.node_id,
-                    &no_ceiling,
-                );
-
-                nodes.push(ClusterNode {
-                    id: peer.node_id,
-                    name: peer.name,
-                    description: peer.description,
-                    os: peer.os,
-                    arch: peer.arch,
-                    role: g.preset.as_str(),
-                    exec_run: g.acl.exec.run,
-                    capabilities: caps,
-                });
             }
             nodes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
             Ok(nodes)
@@ -416,13 +394,6 @@ pub(crate) fn sample_peers_for_pex(mut peers: Vec<PeerInfo>, limit: usize) -> Ve
     }
     peers.truncate(limit);
     peers
-}
-
-pub(crate) fn is_peer_active_in_gov(conn: &Connection, node_id: &str) -> Result<bool> {
-    let Some(g) = gov::load_member(conn, node_id)? else {
-        return Ok(false);
-    };
-    Ok(g.is_active())
 }
 
 pub(crate) fn purge_peer_local_records(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool> {

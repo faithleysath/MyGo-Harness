@@ -67,7 +67,6 @@ pub async fn authorize_tcp(
 }
 
 pub fn routes(app: App) -> Router {
-    use access::Domain;
     let system = system::routes(app.clone());
     let workspace = Router::new()
         .route("/events", get(dialogue::events::subscribe_global))
@@ -83,16 +82,15 @@ pub fn routes(app: App) -> Router {
         .merge(media::routes())
         .merge(calls::routes())
         .merge(preview::routes());
-    Domain::Workspace
-        .protect(workspace)
+    workspace
         .route(
             "/settings/release",
             get(get_release_settings).put(put_release_settings),
         )
         .route("/nodes/{target}/fs/raw", get(host_files::read_node_fs_raw))
         .merge(cluster::routes())
-        .merge(Domain::Catalog.protect(catalog::routes()))
-        .merge(Domain::Catalog.protect(mcp::routes()))
+        .merge(catalog::routes())
+        .merge(mcp::routes())
         .route("/mcp/servers/{id}/test", post(mcp::test_server))
         .merge(observability::routes())
         .route(

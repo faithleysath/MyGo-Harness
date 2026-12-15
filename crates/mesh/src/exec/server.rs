@@ -1,5 +1,6 @@
 use mygo_engine::MediaActor;
 use mygo_events::NextBranchNotice;
+use mygo_trust::delegation::DelegationContext;
 use mygo_types::id::{BranchId, InboxId};
 use std::sync::Arc;
 
@@ -116,29 +117,35 @@ impl ExecServer {
         };
 
         let auth_info = self.plane.db.authorize_exec_peer(from_peer.clone()).await;
-        let (peer_acl, self_acl, ctx) = match auth_info {
+        let ctx = match auth_info {
             Ok(pair) => pair,
             Err(err) => {
                 Self::send_reply(&mut send, &Self::to_wire_err(err)).await;
                 return;
             }
         };
-
+        if matches!(
+            &req,
+            ExecReq::StartRun { .. }
+                | ExecReq::PauseRun { .. }
+                | ExecReq::EnqueueMessage { .. }
+                | ExecReq::WithdrawMessage { .. }
+                | ExecReq::PatchBranch { .. }
+                | ExecReq::KillTask { .. }
+        ) && !ctx.can_exec_run
+        {
+            Self::send_err(&mut send, 403, "remote execution disabled").await;
+            return;
+        }
         mygo_state::store::delegation::scope(std::sync::Arc::new(ctx), async {
             match req {
                 ExecReq::PresenceSync {
-                    mut presence,
+                    presence,
                     want_reply,
                 } => {
-                    if !peer_acl.exec.run {
-                        presence.branches.clear();
-                    }
                     self.plane.apply_remote_presence(&from_peer, presence);
                     let resp = if want_reply {
-                        let mut reply_presence = self.plane.presence().local_snapshot();
-                        if !peer_acl.data.sessions_read && !peer_acl.exec.control {
-                            reply_presence.branches.clear();
-                        }
+                        let reply_presence = self.plane.presence().local_snapshot();
                         ExecResp::Presence {
                             presence: reply_presence,
                         }
@@ -148,17 +155,8 @@ impl ExecServer {
                     Self::send_reply(&mut send, &resp).await;
                 }
                 ExecReq::CheckOccupancy { branch_id, claim } => {
-                    if !peer_acl.exec.run && !peer_acl.exec.control {
-                        Self::send_err(&mut send, 403, "peer lacks exec permission").await;
-                        return;
-                    }
                     let resp = self
-                        .handle_check_occupancy(
-                            &from_peer,
-                            branch_id,
-                            claim,
-                            peer_acl.data.sessions_read && self_acl.data.sessions_read,
-                        )
+                        .handle_check_occupancy(&from_peer, branch_id, claim)
                         .await;
                     Self::send_reply(&mut send, &resp).await;
                 }
@@ -167,10 +165,6 @@ impl ExecServer {
                     holder_node_id,
                     claim_id,
                 } => {
-                    if !peer_acl.exec.run && !peer_acl.exec.control {
-                        Self::send_err(&mut send, 403, "peer lacks exec permission").await;
-                        return;
-                    }
                     if holder_node_id != from_peer {
                         Self::send_err(
                             &mut send,
@@ -191,30 +185,17 @@ impl ExecServer {
                     branch_id,
                     target,
                     anchor,
-                    mut delegation,
+                    delegation,
                 } => {
                     let result = async {
-                        if !peer_acl.exec.control
-                            || !self_acl.exec.run
-                            || !peer_acl.data.sessions_read
-                            || !peer_acl.data.sessions_write
-                            || !self_acl.data.sessions_read
-                            || !self_acl.data.sessions_write
-                            || target != self.plane.net.local.node_id.as_str()
-                            || delegation.is_remote()
-                            || delegation.target_node_id != from_peer
-                        {
+                        if target != self.plane.net.local.node_id {
                             return Err(Error::forbidden("remote execution not authorized"));
                         }
-                        delegation.target_node_id = target;
-                        delegation.intersect(mygo_state::store::delegation::current()?.as_ref())?;
-                        let delegation = self.engine.capabilities().checked(&delegation).await?;
-                        delegation.require_exec()?;
+                        let delegation = self.checked_delegation(&from_peer, *delegation).await?;
                         self.plane.sync.catch_up(&from_peer).await?;
-                        let principal = MediaActor::Peer(&from_peer).principal();
                         mygo_state::store::delegation::scope(
-                            std::sync::Arc::new(delegation),
-                            self.engine.start_remote(branch_id, principal, anchor),
+                            delegation,
+                            self.engine.start_remote(branch_id, anchor),
                         )
                         .await
                     }
@@ -225,10 +206,6 @@ impl ExecServer {
                     .await;
                 }
                 ExecReq::PauseRun { branch_id, hard } => {
-                    if !peer_acl.exec.control {
-                        Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
-                        return;
-                    }
                     let res = self.handle_pause_local(branch_id, hard).await;
                     Self::send_result(&mut send, res, |branch| ExecResp::Branch {
                         branch: json!(branch),
@@ -240,36 +217,24 @@ impl ExecServer {
                     content,
                     idempotency_key,
                     entry_ids,
+                    delegation,
                 } => {
-                    if !peer_acl.exec.control
-                        || !peer_acl.data.sessions_write
-                        || !self_acl.data.sessions_write
-                        || !peer_acl.data.sessions_read
-                        || !self_acl.data.sessions_read
-                    {
-                        Self::send_err(
-                            &mut send,
-                            403,
-                            "enqueue requires branch control and workspace read access",
+                    let res = async {
+                        let ctx = self.checked_delegation(&from_peer, *delegation).await?;
+                        self.prepare_local_write(branch_id)?;
+                        mygo_state::store::delegation::scope(
+                            ctx,
+                            self.plane.db.enqueue_user_local(
+                                branch_id,
+                                content,
+                                entry_ids,
+                                idempotency_key,
+                                MediaActor::Peer(&from_peer).principal(),
+                            ),
                         )
-                        .await;
-                        return;
+                        .await
                     }
-                    let res = match self.prepare_local_write(branch_id) {
-                        Ok(()) => {
-                            self.plane
-                                .db
-                                .enqueue_user_local(
-                                    branch_id,
-                                    content,
-                                    entry_ids,
-                                    idempotency_key,
-                                    MediaActor::Peer(&from_peer).principal(),
-                                )
-                                .await
-                        }
-                        Err(err) => Err(err),
-                    };
+                    .await;
                     Self::send_result(&mut send, res, |(created, id)| ExecResp::MessageEnqueued {
                         id,
                         created,
@@ -280,31 +245,18 @@ impl ExecServer {
                     branch_id,
                     inbox_id,
                 } => {
-                    if !peer_acl.exec.control {
-                        Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
-                        return;
-                    }
                     let res = self.handle_withdraw_local(branch_id, inbox_id).await;
                     Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
                 }
                 ExecReq::PatchBranch {
                     branch_id,
                     fields,
-                    mut delegation,
+                    delegation,
                 } => {
-                    if !peer_acl.exec.control || delegation.target_node_id != from_peer {
-                        Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
-                        return;
-                    }
                     let res = async {
-                        delegation.target_node_id = self.plane.net.local.node_id.clone();
-                        delegation.intersect(mygo_state::store::delegation::current()?.as_ref())?;
-                        let ctx = self.engine.capabilities().checked(&delegation).await?;
-                        if !ctx.data_scopes.sessions_write {
-                            return Err(Error::forbidden("patch requires sessions_write"));
-                        }
+                        let ctx = self.checked_delegation(&from_peer, *delegation).await?;
                         mygo_state::store::delegation::scope(
-                            std::sync::Arc::new(ctx),
+                            ctx,
                             self.handle_patch_local(branch_id, fields),
                         )
                         .await
@@ -319,37 +271,19 @@ impl ExecServer {
                     branch_id,
                     include_output,
                 } => {
-                    if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                        Self::send_err(&mut send, 403, "peer lacks branch read/control permission")
-                            .await;
-                        return;
-                    }
                     let res = self.plane.db.list_tasks(branch_id, include_output).await;
                     Self::send_result(&mut send, res, |tasks| ExecResp::Tasks { tasks }).await;
                 }
                 ExecReq::GetTask { branch_id, task_id } => {
-                    if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                        Self::send_err(&mut send, 403, "peer lacks branch read/control permission")
-                            .await;
-                        return;
-                    }
                     let res = self.plane.db.get_task(branch_id, &task_id).await;
                     Self::send_result(&mut send, res, |task| ExecResp::Task { task }).await;
                 }
                 ExecReq::KillTask { branch_id, task_id } => {
-                    if !peer_acl.exec.control {
-                        Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
-                        return;
-                    }
                     let res = self.plane.db.kill_task(branch_id, &task_id).await;
                     Self::send_result(&mut send, res, |result| ExecResp::TaskKilled { result })
                         .await;
                 }
                 ExecReq::SubscribeBranchEvents { branch_id } => {
-                    if !peer_acl.data.sessions_read && !peer_acl.exec.control {
-                        Self::send_err(&mut send, 403, "peer lacks sessions_read permission").await;
-                        return;
-                    }
                     let Some(_subscription) = self
                         .subscriptions
                         .admit(
@@ -386,19 +320,30 @@ impl ExecServer {
         .await;
     }
 
+    async fn checked_delegation(
+        &self,
+        from_peer: &str,
+        mut delegation: DelegationContext,
+    ) -> Result<Arc<DelegationContext>> {
+        if delegation.is_remote() || delegation.target_node_id != from_peer {
+            return Err(Error::forbidden("invalid delegation"));
+        }
+        delegation
+            .target_node_id
+            .clone_from(&self.plane.net.local.node_id);
+        delegation.intersect(mygo_state::store::delegation::current()?.as_ref())?;
+        let ctx = self.engine.capabilities().checked(&delegation).await?;
+        ctx.require_exec()?;
+        Ok(Arc::new(ctx))
+    }
+
     async fn handle_check_occupancy(
         &self,
         from_peer: &str,
         bid: BranchId,
         claim: Option<RunClaim>,
-        share_heads: bool,
     ) -> ExecResp {
-        match self
-            .plane
-            .db
-            .check_occupancy(from_peer, bid, claim, share_heads)
-            .await
-        {
+        match self.plane.db.check_occupancy(from_peer, bid, claim).await {
             Ok(probe) => ExecResp::Occupancy {
                 occupied: probe.runner_node_id.is_some(),
                 runner_node_id: probe.runner_node_id,

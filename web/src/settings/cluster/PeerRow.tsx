@@ -1,110 +1,19 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useState } from "preact/hooks";
 import { PROXIED_NODE_ID, formatBytesCompact, formatDuration, formatRate, nodeWebuiUrl } from "../../api.ts";
-import { formatRelTimeLoc, formatShortTimeLoc, useI18n } from "../../i18n.ts";
+import { formatRelTimeLoc, useI18n } from "../../i18n.ts";
 import { Icon } from "../../Icons.tsx";
-import type { AclPreset, ClusterPeerView, ClusterStatus, NodeAcl } from "../../types.ts";
+import type { ClusterPeerView, ClusterStatus } from "../../types.ts";
 import { CopyBtn } from "../../ui.tsx";
 import {
-  AclPermissionGroups,
-  ExpiryOptions,
   Kv,
-  defaultAclForPreset,
   formatLossPct,
   formatMs,
   natLabelKey,
-  parseExpirySecs,
   pathKindLabelKey,
-  presetLabelKey,
-  presetPillCls,
   type RunBusyFn,
 } from "./shared.tsx";
 import * as clusterApi from "../../api/cluster.ts";
-
-function PeerAclForm({
-  peer,
-  busy,
-  runBusy,
-  onClose,
-}: {
-  peer: ClusterPeerView;
-  busy: boolean;
-  runBusy: RunBusyFn;
-  onClose: () => void;
-}) {
-  const { t } = useI18n();
-  const [preset, setPreset] = useState<AclPreset>(peer.preset);
-  const [acl, setAcl] = useState<NodeAcl>(() => structuredClone(peer.acl));
-  const [expiry, setExpiry] = useState("keep");
-  const [ownerKey, setOwnerKey] = useState("");
-
-  const submit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!ownerKey) return;
-    await runBusy(
-      "acl",
-      async () => {
-        const body: Parameters<typeof clusterApi.updateClusterNodeAcl>[1] = {
-          owner_key: ownerKey,
-          preset,
-          acl,
-        };
-        if (expiry === "keep") body.expires_at = peer.expires_at;
-        else if (expiry === "never") body.expires_at = null;
-        else body.expires_in_secs = parseExpirySecs(expiry);
-        await clusterApi.updateClusterNodeAcl(peer.node_id, body);
-        onClose();
-      },
-      { toast: "Permissions updated" }
-    );
-  };
-
-  return (
-    <form class="form-box" style="margin:6px 0" onSubmit={submit}>
-      <div class="grid-2">
-        <label class="field">
-          <span>{t("Device role")}</span>
-          <select
-            value={preset}
-            onChange={(e) => {
-              const next = e.currentTarget.value as AclPreset;
-              setPreset(next);
-              if (next !== "custom") setAcl(defaultAclForPreset(next));
-            }}
-          >
-            <option value="worker">{t("Worker only")}</option>
-            <option value="member">{t("Full member")}</option>
-            <option value="observer">{t("Read-only")}</option>
-            <option value="custom">{t("Custom")}</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>{t("Access duration")}</span>
-          <select value={expiry} onChange={(e) => setExpiry(e.currentTarget.value)}>
-            <ExpiryOptions includeKeep />
-          </select>
-        </label>
-      </div>
-      <AclPermissionGroups preset={preset} acl={acl} onChange={setAcl} />
-      <div class="row gap-1">
-        <input
-          type="password"
-          autocomplete="off" aria-label={t("Owner key")}
-          style="flex:1"
-          placeholder={t("Enter Owner key")}
-          value={ownerKey}
-          onInput={(e) => setOwnerKey(e.currentTarget.value)}
-        />
-        <button type="submit" class="btn-primary btn-xs" disabled={busy || !ownerKey}>
-          {busy ? t("Saving…") : t("Save changes")}
-        </button>
-        <button type="button" class="btn-ghost btn-xs" onClick={onClose}>
-          {t("Cancel")}
-        </button>
-      </div>
-    </form>
-  );
-}
 
 function PeerRevokeForm({
   nodeId,
@@ -160,33 +69,31 @@ export function ClusterPeerRow({
   peer,
   canManage,
   hostClusterStatus,
-  activeMode,
+  revoking,
   busyKey,
   runBusy,
-  onToggleMode,
+  onRevokeChange,
 }: {
   peer: ClusterPeerView;
   canManage: boolean;
   hostClusterStatus?: ClusterStatus | null;
-  activeMode: "edit" | "revoke" | null;
+  revoking: boolean;
   busyKey: string | null;
   runBusy: RunBusyFn;
-  onToggleMode: (mode: "edit" | "revoke" | null) => void;
+  onRevokeChange: (open: boolean) => void;
 }) {
   const { locale, t } = useI18n();
   const conn = peer.connection;
   const pathKey = pathKindLabelKey(conn?.path_type);
   const pathLabel = pathKey ? t(pathKey) : conn?.path_type || "";
-  const noData =
-    !peer.acl.data.catalog_read && !peer.acl.data.secrets_read && !peer.acl.data.sessions_read;
   const hasDetail = Boolean(conn || peer.net || peer.sync);
   const isHostPeer = Boolean(PROXIED_NODE_ID && hostClusterStatus?.self.node_id === peer.node_id);
   const canOpenWebui = !PROXIED_NODE_ID
-    ? peer.online && !peer.expired && !peer.revoked && Boolean(peer.can_proxy_api)
+    ? peer.online && Boolean(peer.can_proxy_api)
     : !isHostPeer &&
       Boolean(
         hostClusterStatus?.peers.some(
-          (hp) => hp.node_id === peer.node_id && hp.online && !hp.expired && !hp.revoked && hp.can_proxy_api
+          (hp) => hp.node_id === peer.node_id && hp.online && hp.can_proxy_api
         )
       );
 
@@ -196,20 +103,11 @@ export function ClusterPeerRow({
         <div style="min-width:0;flex:1">
           <div class="row gap-1" style="flex-wrap:wrap">
             <span
-              class={`status-dot ${peer.online && !peer.expired ? "dot-online" : ""}`}
+              class={`status-dot ${peer.online ? "dot-online" : ""}`}
               aria-hidden="true"
             />
             <strong>{peer.name || peer.node_id.slice(0, 12)}</strong>
-            <span class={`pill ${presetPillCls(peer.preset)}`}>
-              {t(presetLabelKey(peer.preset))}
-            </span>
-            {peer.expired && <span class="pill pill-failed">{t("Expired")}</span>}
-            {noData && <span class="pill">{t("No data sync")}</span>}
-            {peer.expires_at != null && !peer.expired && (
-              <span class="pill mono">
-                {t("Valid until")} {formatShortTimeLoc(peer.expires_at, locale)}
-              </span>
-            )}
+            {peer.online && peer.access.run_ai && <span class="pill pill-succeeded">AI</span>}
             {peer.online && conn && pathLabel && (
               <span class="muted xs mono">
                 {pathLabel}
@@ -245,42 +143,24 @@ export function ClusterPeerRow({
               </a>
             )}
             {canManage && (
-              <>
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  onClick={() => onToggleMode(activeMode === "edit" ? null : "edit")}
-                >
-                  {t("Permissions")}
-                </button>
-                <button
-                  type="button"
-                  class="btn-danger-muted btn-xs"
-                  onClick={() => onToggleMode(activeMode === "revoke" ? null : "revoke")}
-                >
-                  {t("Remove")}
-                </button>
-              </>
+              <button
+                type="button"
+                class="btn-danger-muted btn-xs"
+                onClick={() => onRevokeChange(!revoking)}
+              >
+                {t("Remove")}
+              </button>
             )}
           </div>
         )}
       </div>
 
-      {activeMode === "edit" && (
-        <PeerAclForm
-          peer={peer}
-          busy={busyKey === "acl"}
-          runBusy={runBusy}
-          onClose={() => onToggleMode(null)}
-        />
-      )}
-
-      {activeMode === "revoke" && (
+      {revoking && (
         <PeerRevokeForm
           nodeId={peer.node_id}
           busy={busyKey === "revoke"}
           runBusy={runBusy}
-          onClose={() => onToggleMode(null)}
+          onClose={() => onRevokeChange(false)}
         />
       )}
 

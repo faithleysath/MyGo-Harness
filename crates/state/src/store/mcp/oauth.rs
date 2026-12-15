@@ -338,7 +338,9 @@ impl GrantCopy {
 }
 
 fn published(conn: &rusqlite::Connection, id: McpServerId) -> Result<bool> {
-    Ok(conn.prepare_cached("SELECT 1 FROM sync_digests WHERE scope='secrets' AND item_key=json_array('mcp_servers',?)")?.exists([id])?)
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sync_digests WHERE item_key=json_array('mcp_servers',?)")?
+        .exists([id])?)
 }
 
 fn grant_stamp(grant: &crate::cluster::ledger::McpOAuthGrantWire) -> Result<[u8; 32]> {

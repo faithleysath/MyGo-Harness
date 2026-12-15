@@ -1,6 +1,6 @@
 use super::*;
 use crate::{cluster::gov, store::Db};
-use mygo_trust::acl::{LocalCapCeiling, effective_remote_capabilities};
+use mygo_trust::acl::LocalCapCeiling;
 use mygo_trust::delegation::DelegationContext;
 use mygo_types::id::SnapshotId;
 
@@ -63,27 +63,7 @@ impl Db {
                 Err(("ENODENOTFOUND", msg)) => return Err(Error::not_found(msg)),
                 Err((_, msg)) => return Err(Error::internal(msg)),
             };
-            let Some(target_gov) = gov::load_member(&s.conn, &peer.node_id)? else {
-                return Err(Error::forbidden(
-                    "target node is not admitted in governance",
-                ));
-            };
-            if !target_gov.is_active() {
-                return Err(Error::forbidden("target node is revoked or expired"));
-            }
-            let self_acl = gov::self_effective_acl(&s.conn, &ceiling)?;
-            let eff = effective_remote_capabilities(
-                &self_acl,
-                &target_gov.acl,
-                &local.node_id,
-                &peer.node_id,
-                &LocalCapCeiling::default(),
-            );
-            if !eff.fs {
-                return Err(Error::forbidden(
-                    "remote filesystem read denied by cluster ACL",
-                ));
-            }
+            gov::active_peer(&s.conn, &peer.node_id)?;
             Ok(Some(peer))
         })
         .await
@@ -92,7 +72,7 @@ impl Db {
     pub async fn vfs_index(&self, q: ListQuery, actor: String) -> Result<Value> {
         self.call(move |s| {
             let conn = &s.conn;
-            crate::media::require_workspace_read(conn, &actor)?;
+            crate::media::require_active_caller(conn, &actor)?;
             if q.directory_index {
                 if q.directory_id.is_some() || q.path.is_some() || q.recursive || q.glob.is_some() {
                     return Err(Error::bad("directory_index cannot be combined with a directory, path, recursive listing or glob"));
@@ -127,7 +107,7 @@ impl Db {
 
     pub async fn vfs_entry(&self, id: EntryId, actor: String) -> Result<Value> {
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_active_caller(&s.conn, &actor)?;
             let entry =
                 stat_by_id(&s.conn, id)?.ok_or_else(|| Error::not_found("entry not found"))?;
             let mut view = json!(entry);
@@ -144,7 +124,7 @@ impl Db {
         reader: String,
     ) -> Result<RevisionId> {
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &reader)?;
+            crate::media::require_active_caller(&s.conn, &reader)?;
             if let Some(rev) = rev {
                 let ok = s.conn.prepare_cached("SELECT 1 FROM entries e JOIN entry_revisions r ON r.entry_id=e.id WHERE e.id=? AND r.id=? AND e.kind='file' AND e.deleted=0")?.exists(params![id, rev])?;
                 if !ok {
@@ -170,7 +150,7 @@ impl Db {
         let actor = principal.to_owned();
         let e = self
             .call(move |s| {
-                crate::media::require_workspace_read(&s.conn, &actor)?;
+                crate::media::require_active_caller(&s.conn, &actor)?;
                 stat(&s.conn, &path)?.ok_or_else(|| Error::not_found("VFS file not found"))
             })
             .await?;
@@ -240,7 +220,7 @@ impl Db {
         limit: usize,
     ) -> Result<(Bytes, bool)> {
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, &actor)?;
+            crate::media::require_active_caller(&s.conn, &actor)?;
             let reference = match source {
                 PreviewSource::Revision(rev) => crate::media::resolve_source(
                     &s.conn,

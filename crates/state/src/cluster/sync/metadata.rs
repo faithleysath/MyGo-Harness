@@ -1,12 +1,11 @@
-use super::index::Scope;
 use crate::{
     Error, Result, blobs,
     cluster::records::{MergePolicy, Projection},
     store::{DbTx, retention},
 };
-use mygo_trust::acl::LocalCapCeiling;
 use mygo_types::id::{BranchId, CommentId, EntryId, LinkId, PlacementId, RunId, SnapshotId};
 use rusqlite::types::Value as SqlValue;
+use rusqlite::{OptionalExtension, types::ValueRef};
 use serde_json::Value;
 
 pub struct RowChange {
@@ -15,8 +14,8 @@ pub struct RowChange {
     row: Value,
 }
 impl RowChange {
-    pub fn decode(kind: &str, row: Value, scope: Scope) -> Result<Option<Self>> {
-        let Some(projection) = crate::cluster::records::projection(scope.name(), kind) else {
+    pub fn decode(kind: &str, row: Value) -> Result<Option<Self>> {
+        let Some(projection) = crate::cluster::records::projection(kind) else {
             return Ok(None);
         };
         let Some(policy) = projection.merge else {
@@ -67,15 +66,8 @@ impl RowChange {
             row,
         }))
     }
-    pub(super) fn apply(
-        self,
-        tx: &mut DbTx<'_>,
-        writer: &str,
-        ceiling: &LocalCapCeiling,
-    ) -> Result<bool> {
-        if self.policy == MergePolicy::SignedRun
-            && !crate::cluster::proofs::accept_run(tx, &self.row, ceiling)?
-        {
+    pub(super) fn apply(self, tx: &mut DbTx<'_>, writer: &str) -> Result<bool> {
+        if self.policy == MergePolicy::Run && !accept_run(tx, &self.row, self.projection.columns)? {
             return Ok(true);
         }
         if matches!(self.policy, MergePolicy::Tombstone | MergePolicy::Clock) {
@@ -145,12 +137,12 @@ impl RowChange {
         let condition = match self.policy {
             MergePolicy::Tombstone => "excluded.hlc_ts>hlc_ts OR excluded.deleted>deleted",
             MergePolicy::Clock => "excluded.hlc_ts>hlc_ts",
-            MergePolicy::SignedRun => {
+            MergePolicy::Run => {
                 "origin_node_id=excluded.origin_node_id AND outcome='running' AND excluded.outcome<>'running'"
             }
             MergePolicy::Immutable => "0",
         };
-        let replica = if self.policy == MergePolicy::SignedRun {
+        let replica = if self.policy == MergePolicy::Run {
             values.push(SqlValue::Text(writer.to_owned()));
             ",replica_writer"
         } else {
@@ -197,4 +189,75 @@ impl RowChange {
         }
         Ok(())
     }
+}
+
+fn accept_run(tx: &DbTx<'_>, incoming: &Value, columns: &str) -> Result<bool> {
+    let id = incoming["id"]
+        .as_str()
+        .ok_or_else(|| Error::bad("missing run ID"))?;
+    let sql = format!("SELECT {columns} FROM runs WHERE id=?");
+    let saved: Option<Value> = tx
+        .prepare_cached(&sql)?
+        .query_row([id], |r| {
+            let mut out = serde_json::Map::new();
+            for (i, col) in columns.split(',').enumerate() {
+                let v = match r.get_ref(i)? {
+                    ValueRef::Integer(n) => Value::from(n),
+                    ValueRef::Null => Value::Null,
+                    text => Value::from(text.as_str().map_err(rusqlite::Error::from)?),
+                };
+                out.insert(col.into(), v);
+            }
+            Ok(Value::Object(out))
+        })
+        .optional()?;
+    let Some(saved) = saved else {
+        return Ok(true);
+    };
+    for col in [
+        "branch_id",
+        "delegation_json",
+        "attempt_no",
+        "input_end_position",
+        "input_head_message_id",
+        "origin_node_id",
+        "model_id",
+        "reasoning_effort",
+        "cache_ttl",
+        "started_at",
+    ] {
+        if saved[col] != incoming[col] {
+            return Err(Error::conflict("immutable run attempt changed"));
+        }
+    }
+    // Billing can annotate the frozen tariff with the tier actually used at settlement.
+    fn tariff(row: &Value) -> Result<Option<Value>> {
+        row["pricing_snapshot"]
+            .as_str()
+            .map(|raw| {
+                let mut value: Value =
+                    serde_json::from_str(raw).map_err(|_| Error::bad("invalid frozen tariff"))?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.remove("matched_tier_index");
+                }
+                Ok(value)
+            })
+            .transpose()
+    }
+    if tariff(&saved)? != tariff(incoming)? {
+        return Err(Error::conflict("immutable run tariff changed"));
+    }
+    if saved["outcome"] == incoming["outcome"] {
+        if columns.split(',').any(|col| saved[col] != incoming[col]) {
+            return Err(Error::conflict("immutable run receipt changed"));
+        }
+        return Ok(false);
+    }
+    if saved["outcome"] == "running" {
+        return Ok(true);
+    }
+    if incoming["outcome"] == "running" {
+        return Ok(false);
+    }
+    Err(Error::conflict("conflicting final run receipts"))
 }

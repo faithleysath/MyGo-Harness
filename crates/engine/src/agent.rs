@@ -12,32 +12,24 @@ use std::sync::Arc;
 pub struct Start<'a> {
     engine: &'a Arc<Engine>,
     bid: BranchId,
-    principal: String,
     anchor: Option<RunAnchor>,
     ticket: Option<HistoryId>,
 }
 impl Engine {
-    pub async fn start(
-        self: &Arc<Self>,
-        bid: BranchId,
-        node: Option<String>,
-        principal: String,
-    ) -> Result<Branch> {
-        self.launch(bid, node, principal, None).await
+    pub async fn start(self: &Arc<Self>, bid: BranchId, node: Option<String>) -> Result<Branch> {
+        self.launch(bid, node, None).await
     }
     pub async fn start_remote(
         self: &Arc<Self>,
         bid: BranchId,
-        principal: String,
         anchor: RunAnchor,
     ) -> Result<Branch> {
-        self.launch(bid, None, principal, Some(anchor)).await
+        self.launch(bid, None, Some(anchor)).await
     }
     async fn launch(
         self: &Arc<Self>,
         bid: BranchId,
         node: Option<String>,
-        principal: String,
         anchor: Option<RunAnchor>,
     ) -> Result<Branch> {
         self.capabilities()
@@ -47,7 +39,6 @@ impl Engine {
         let start = Start {
             engine: self,
             bid,
-            principal,
             anchor,
             ticket: None,
         };
@@ -77,7 +68,6 @@ impl Engine {
             let start = Start {
                 engine: &engine,
                 bid,
-                principal: "inbox_wake".into(),
                 ticket: Some(ticket),
                 anchor: None,
             };
@@ -125,7 +115,6 @@ impl Start<'_> {
             bid,
             ticket: self.ticket,
             verify_standalone,
-            principal: self.principal.clone(),
             anchor: self.anchor.clone(),
         };
         let worker = engine.clone();

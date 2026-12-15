@@ -74,20 +74,35 @@ pub async fn execute(
         }
     };
 
-    let resolved = host
+    let resolved = if let Some(w) = host
         .services
-        .db
-        .resolve_node(target)
-        .await
-        .map_err(|e| HostError::from(e.to_string()))?
-        .map_err(|(code, msg)| HostError::coded(code, msg))?;
+        .local
+        .workers
+        .iter()
+        .find(|w| w.node_id == target)
+    {
+        ResolvedNode::Remote(w.clone())
+    } else {
+        host.services
+            .db
+            .resolve_node(target)
+            .await
+            .map_err(|e| HostError::from(e.to_string()))?
+            .map_err(|(code, msg)| HostError::coded(code, msg))?
+    };
 
     match resolved {
         ResolvedNode::Local { name, .. } => {
             dispatch_local(&host.services, &host.cap, &name, cap, op, args, data).await
         }
         ResolvedNode::Remote(peer) => {
-            let ctx = crate::delegation::current().map_err(|e| HostError::coded("EACCES", e.1))?;
+            let ctx = host
+                .services
+                .checked_current()
+                .await
+                .map_err(|e| HostError::coded("EACCES", e.1))?;
+            ctx.require_cap(cap)
+                .map_err(|e| HostError::coded("EACCES", e.to_string()))?;
             if ctx.is_remote() {
                 return Err(HostError::coded(
                     "EACCES",
@@ -183,7 +198,10 @@ async fn dispatch_local(
             format!("native capability {op} is not supported on this platform"),
         ));
     }
-    let ctx = crate::delegation::current().map_err(|e| HostError::coded("EACCES", e.1))?;
+    let ctx = services
+        .checked_current()
+        .await
+        .map_err(|e| HostError::coded("EACCES", e.1))?;
     ctx.require_cap(cap)
         .map_err(|e| HostError::coded("EACCES", e.to_string()))?;
     if cap == CapPrimitive::Proc {

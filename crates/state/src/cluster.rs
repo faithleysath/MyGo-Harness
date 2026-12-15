@@ -5,7 +5,6 @@ pub mod identity;
 pub mod ledger;
 pub mod net;
 pub mod presence;
-pub(crate) mod proofs;
 pub(crate) mod records;
 pub mod sync;
 

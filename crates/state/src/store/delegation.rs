@@ -1,6 +1,6 @@
 mod checks;
 use crate::{Error, Result};
-pub(crate) use checks::{check_origins, refresh, remote};
+pub(crate) use checks::{authority, effective_authority, refresh, remote};
 use mygo_trust::delegation::DelegationContext;
 use std::sync::Arc;
 

@@ -79,14 +79,7 @@ async fn dispatch(
     data: Option<Vec<u8>>,
 ) -> Result<Reply, HostError> {
     let services = &host.services;
-    let ctx = crate::delegation::current().map_err(api_error)?;
-    let read = mygo_tools::is_vfs_read(op);
-    if (read && !ctx.data_scopes.sessions_read) || (!read && !ctx.data_scopes.sessions_write) {
-        return Err(HostError::coded(
-            "EACCES",
-            "workspace operation outside delegated scope",
-        ));
-    }
+    services.checked_current().await.map_err(api_error)?;
     match op {
         "vfs.read" => {
             let path = req_str(&args, "path")?;

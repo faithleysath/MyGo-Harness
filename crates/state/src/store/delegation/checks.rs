@@ -8,37 +8,47 @@ pub(crate) fn remote(
     target: &str,
     ceiling: &LocalCapCeiling,
 ) -> Result<DelegationContext> {
-    let caller_acl = gov::load_member(conn, caller)?
-        .filter(|n| n.is_active())
-        .ok_or_else(|| Error::forbidden("caller is not an active cluster member"))?
-        .acl;
-    let target_acl = gov::self_effective_acl(conn, ceiling)?;
-    Ok(DelegationContext::remote(
-        caller,
-        target,
-        &caller_acl,
-        &target_acl,
-        ceiling,
-    ))
+    gov::active_peer(conn, caller)?;
+    gov::active_peer(conn, target)?;
+    Ok(DelegationContext::remote(caller, target, ceiling))
 }
 
-pub(crate) fn check_origins(ctx: &DelegationContext, conn: &Connection) -> Result<()> {
-    ctx.validate_chain()?;
-    for id in ctx.origins() {
-        if !gov::load_member(conn, id)?
-            .is_some_and(|n| n.is_active() && n.acl.data.sessions_read && n.acl.data.sessions_write)
-        {
-            return Err(Error::forbidden(
-                "delegating origin lacks workspace authority",
-            ));
-        }
-    }
-    if let Some(targets) = ctx.allowed_targets() {
-        targets.validate()?;
-    }
-    Ok(())
+pub(crate) fn authority(
+    conn: &Connection,
+    id: &str,
+    ceiling: &LocalCapCeiling,
+) -> Result<DelegationContext> {
+    let sql = "SELECT delegation_json,origin_node_id FROM runs WHERE id=?1
+             UNION ALL SELECT delegation_json,origin_node_id FROM inbox WHERE id=?1";
+    let (metadata, author): (serde_json::Value, String) = conn
+        .prepare_cached(sql)?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    effective_authority(conn, &metadata, &author, ceiling)
 }
 
+pub(crate) fn effective_authority(
+    conn: &Connection,
+    metadata: &serde_json::Value,
+    author: &str,
+    ceiling: &LocalCapCeiling,
+) -> Result<DelegationContext> {
+    let mut ctx: DelegationContext = serde::Deserialize::deserialize(&metadata["context"])
+        .map_err(|_| Error::forbidden("invalid execution context"))?;
+    if ctx.target_node_id != author {
+        return Err(Error::forbidden("invalid delegation origin"));
+    }
+    let local: String = conn
+        .prepare_cached("SELECT node_id FROM local_node WHERE id=1")?
+        .query_row([], |r| r.get(0))?;
+    ctx.target_node_id.clone_from(&local);
+    ctx.require_target(&local)?;
+    if author != local {
+        ctx.intersect(&remote(conn, author, &local, ceiling)?)?;
+    }
+    refresh(&mut ctx, conn, ceiling)?;
+    ctx.require_exec()?;
+    Ok(ctx)
+}
 pub(crate) fn refresh(
     ctx: &mut DelegationContext,
     conn: &Connection,
@@ -50,23 +60,17 @@ pub(crate) fn refresh(
     {
         return Err(Error::forbidden("delegation expired"));
     }
-    let mut caps = ctx.effective_caps.clone();
-    let mut scopes = ctx.data_scopes.clone();
-    let mut control = ctx.can_exec_control;
-    let mut run = ctx.can_exec_run;
-    for node_id in ctx.origins() {
-        let current = remote(conn, node_id, &ctx.target_node_id, ceiling)?;
-        caps = caps.intersect(&current.effective_caps);
-        scopes = scopes.intersect(&current.data_scopes);
-        control &= current.can_exec_control;
-        run &= current.can_exec_run;
+    ctx.validate_chain()?;
+    ctx.require_target(&ctx.target_node_id)?;
+    if ctx.is_remote() {
+        gov::active_peer(conn, &ctx.target_node_id)?;
+        for id in ctx.origins() {
+            gov::active_peer(conn, id)?;
+        }
+        ctx.effective_caps = ctx.effective_caps.intersect(&ceiling.remote.caps);
+        ctx.can_exec_run &= ceiling.remote.run_ai;
     }
-    let local = gov::self_effective_acl(conn, ceiling)?;
-    ctx.effective_caps = caps.intersect(&local.cap.provide_primitives);
-    ctx.data_scopes = scopes.intersect(&local.data);
-    ctx.can_exec_run = run && local.exec.run;
-    ctx.can_exec_control =
-        control && ((ctx.is_remote() && !ceiling.worker_mode) || local.exec.control);
+    ctx.effective_caps = ctx.effective_caps.intersect(&ceiling.allowed_provide);
     Ok(())
 }
 

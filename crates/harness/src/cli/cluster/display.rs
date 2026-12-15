@@ -25,7 +25,7 @@ pub(super) fn print_status(st: &Value) {
     } else if v_bool(me, "revoked") {
         "revoked"
     } else {
-        v_str(me, "preset")
+        "member"
     };
     println!(
         "{} {} {}",
@@ -56,9 +56,6 @@ pub(super) fn print_status(st: &Value) {
     let mut net_flags = Vec::new();
     if v_bool(me, "local_only") {
         net_flags.push("local-only");
-    }
-    if v_bool(&me["cap_ceiling"], "worker_mode") {
-        net_flags.push("worker-mode");
     }
     if net_flags.is_empty() {
         println!("  P2P:        {p2p}");
@@ -147,17 +144,12 @@ pub(super) fn print_status(st: &Value) {
         );
     }
     let peers = v_arr(st, "peers");
-    let active_peers: Vec<&Value> = peers.iter().filter(|p| !v_bool(p, "revoked")).collect();
-    let revoked_count = peers.len() - active_peers.len();
-    let online_peers = active_peers
-        .iter()
-        .filter(|p| v_bool(p, "online") && !v_bool(p, "expired"))
-        .count();
+    let online_peers = peers.iter().filter(|p| v_bool(p, "online")).count();
     let ticket_cnt = st["active_ticket_count"].as_u64().unwrap_or(0);
     println!(
         "  Summary:    {}/{} devices online{}",
         online_peers + 1,
-        active_peers.len() + 1,
+        peers.len() + 1,
         if ticket_cnt > 0 {
             format!(", {ticket_cnt} pending ticket(s)")
         } else {
@@ -165,17 +157,14 @@ pub(super) fn print_status(st: &Value) {
         }
     );
 
-    if active_peers.is_empty() {
+    if peers.is_empty() {
         println!("\n{}", s.dim("No other devices in this cluster yet."));
     } else {
         s.section("Devices:");
-        for p in active_peers {
+        for p in peers {
             let online = v_bool(p, "online");
-            let expired = v_bool(p, "expired");
-            let dot = if online && !expired { "●" } else { "○" };
-            let state = if expired {
-                "expired".to_owned()
-            } else if online {
+            let dot = if online { "●" } else { "○" };
+            let state = if online {
                 if let Some(c) = p["connection"].as_object() {
                     let pt = c.get("path_type").and_then(Value::as_str).unwrap_or("");
                     let strat = c
@@ -196,7 +185,6 @@ pub(super) fn print_status(st: &Value) {
             } else {
                 "offline".to_owned()
             };
-            let role = v_str(p, "preset");
             let p_os = v_str(p, "os");
             let os = if p_os.is_empty() {
                 String::new()
@@ -204,9 +192,8 @@ pub(super) fn print_status(st: &Value) {
                 format!(" {p_os}/{}", v_str(p, "arch"))
             };
             println!(
-                "  {dot} {:<18} {:<9} {:<20} {}{}",
+                "  {dot} {:<18} {:<20} {}{}",
                 v_str(p, "name"),
-                role,
                 state,
                 s.dim(&short_id(v_str(p, "node_id"))),
                 s.dim(&os)
@@ -221,14 +208,6 @@ pub(super) fn print_status(st: &Value) {
                 );
             }
         }
-    }
-    if revoked_count > 0 {
-        println!(
-            "\n{}",
-            s.dim(&format!(
-                "({revoked_count} revoked device(s) hidden; use --json to view all)"
-            ))
-        );
     }
 }
 

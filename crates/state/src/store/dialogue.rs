@@ -51,7 +51,7 @@ fn render_references(
     let mut authorized = false;
     let mut authorize = || -> Result<()> {
         if !authorized {
-            crate::media::require_workspace_read(conn, principal)?;
+            crate::media::require_active_caller(conn, principal)?;
             authorized = true;
         }
         Ok(())
@@ -511,18 +511,8 @@ impl Db {
         let mut input = input;
         let key = input.idempotency_key.take();
         let payload = super::inbox::event_payload(input)?;
-        let check = move |conn: &Connection, actor: &str, payload: &Value| -> Result<()> {
-            crate::media::require_workspace_write(conn, actor)?;
-            if payload["content"].as_array().is_some_and(|parts| {
-                parts.iter().any(|p| {
-                    mygo_model::input::media_kind(p).is_some()
-                        && p.get("upload_id").is_none()
-                        && p.pointer("/source/owner_kind").and_then(Value::as_str)
-                            != Some("temp_upload")
-                })
-            }) {
-                crate::media::require_workspace_read(conn, actor)?;
-            }
+        let check = move |conn: &Connection, actor: &str| -> Result<()> {
+            crate::media::require_active_caller(conn, actor)?;
             branch(conn, bid)?;
             Ok(())
         };
@@ -532,7 +522,7 @@ impl Db {
             let token = key.clone();
             let (payload, refs) = self
                 .call(move |s| {
-                    check(&s.conn, &actor, &payload)?;
+                    check(&s.conn, &actor)?;
                     let refs = if super::inbox::event_receipt(
                         &s.conn,
                         bid,
@@ -560,7 +550,7 @@ impl Db {
         };
         self.write(
             move |tx| {
-                check(tx, &principal, &payload)?;
+                check(tx, &principal)?;
                 // A concurrent request can win while the fetch is in flight.
                 if let Some(error) = failed {
                     return super::inbox::event_receipt(

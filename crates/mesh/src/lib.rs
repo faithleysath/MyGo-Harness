@@ -4,6 +4,7 @@ mod cap;
 mod exec;
 mod net;
 mod sync;
+pub mod worker;
 
 pub use cap::{ProxiedHttpResponse, ProxyBody};
 pub use exec::{DeleteGateGuard, ExecPlane, WriterTarget};
@@ -24,7 +25,7 @@ use std::{
 };
 
 use mygo_state::cluster::{ClusterSignal, gov, identity, presence::PresenceState};
-use mygo_trust::acl::{AclPreset, LocalCapCeiling, NodeAcl};
+use mygo_trust::acl::LocalCapCeiling;
 use mygo_trust::crypto;
 use mygo_trust::gov::{Member, Membership};
 use serde::Serialize;
@@ -166,6 +167,7 @@ impl<K: Ord + Clone, V> WeakMap<K, V> {
 
 #[derive(Clone, Debug, Default)]
 pub struct ClusterConfig {
+    pub workers: Vec<mygo_trust::identity::PeerInfo>,
     pub local_only: bool,
     pub bind_addr: Option<SocketAddr>,
     pub public_addrs: Vec<SocketAddr>,
@@ -193,9 +195,6 @@ pub struct IssuedTicketOutcome {
     pub target_node_id: String,
     pub ticket_id: String,
     pub ticket: String,
-    pub preset: AclPreset,
-    pub acl: NodeAcl,
-    pub node_expires_at: Option<i64>,
     pub ticket_expires_at: i64,
 }
 
@@ -203,9 +202,6 @@ pub struct IssuedTicketOutcome {
 pub struct IssuedGrantOutcome {
     pub target_node_id: String,
     pub grant: String,
-    pub preset: AclPreset,
-    pub acl: NodeAcl,
-    pub expires_at: Option<i64>,
 }
 
 pub struct Cluster {
@@ -264,20 +260,8 @@ pub fn default_node_name() -> String {
         .unwrap_or_else(|| "mygo-node".to_owned())
 }
 
-fn positive_expires_at(secs: Option<i64>, field: &str) -> Result<Option<i64>> {
-    match secs {
-        Some(s) if s <= 0 => Err(Error::bad(format!("{field} must be positive"))),
-        Some(s) => s
-            .checked_mul(1000)
-            .and_then(|v| mygo_base::utc::now_ms().checked_add(v))
-            .map(Some)
-            .ok_or_else(|| Error::bad("invalid expiry")),
-        None => Ok(None),
-    }
-}
-
 impl Cluster {
-    pub async fn start(start: ClusterStart, workers: &TaskTracker) -> Result<Arc<Self>> {
+    pub async fn start(mut start: ClusterStart, workers: &TaskTracker) -> Result<Arc<Self>> {
         let local = &start.identity.local;
         let bind_on_start = local.is_clustered()
             || start.presence.known_peer_count() > 0
@@ -285,6 +269,7 @@ impl Cluster {
         let policy = Arc::new(LocalNodePolicy {
             node_id: local.node_id.clone(),
             ceiling: start.cap_ceiling,
+            workers: std::mem::take(&mut start.config.workers),
         });
         let net = ClusterNet::new(
             start.db.clone(),
@@ -347,22 +332,31 @@ impl Cluster {
 
     async fn list_nodes(&self) -> Result<Vec<serde_json::Value>> {
         let nodes = self.db.list_cluster_nodes().await?;
-        Ok(nodes
+        let mut out: Vec<_> = nodes
             .into_iter()
             .map(|node| {
                 let online = node.id == self.local.node_id || self.net.is_peer_online(&node.id);
                 let mut value = serde_json::json!(node);
+                if node.id != self.local.node_id {
+                    let access = self.net.peer_access(&node.id);
+                    value["exec_run"] = access.run_ai.into();
+                    value["capabilities"] = serde_json::json!(access.caps);
+                }
                 value["online"] = online.into();
                 value
             })
-            .collect())
+            .collect();
+        out.extend(self.local.workers.iter().map(
+            |w| serde_json::json!({"id":w.node_id,"name":w.name,"role":"worker","exec_run":false}),
+        ));
+        Ok(out)
     }
 
     pub async fn shutdown(&self) {
         self.net.shutdown().await;
     }
 
-    pub async fn init_cluster(&self, import_existing: bool) -> Result<InitClusterOutcome> {
+    pub async fn init_cluster(&self) -> Result<InitClusterOutcome> {
         let _guard = self.join_gate.lock().await;
         let local = self.db.local_node().await?;
         if local.is_clustered() {
@@ -376,9 +370,6 @@ impl Cluster {
             1,
             vec![Member {
                 node_id: local.node_id,
-                preset: AclPreset::Member,
-                acl: NodeAcl::full_member(),
-                expires_at: None,
             }],
         )?;
         let net = self.net.clone();
@@ -386,7 +377,7 @@ impl Cluster {
         net.ensure_endpoint().await?;
         let cid = cluster_id.clone();
         self.db
-            .commit_genesis(list, import_existing, move |generation| {
+            .commit_genesis(list, move |generation| {
                 net.switch_membership(generation, cid, Some(public));
                 sync.on_membership_switched();
             })
@@ -400,25 +391,15 @@ impl Cluster {
         &self,
         owner_key: Zeroizing<String>,
         target_identity: String,
-        preset: AclPreset,
-        custom_acl: Option<NodeAcl>,
-        node_expires_in_secs: Option<i64>,
         ticket_ttl_secs: Option<i64>,
     ) -> Result<IssuedTicketOutcome> {
         let target_node_id = decode_identity_export(&target_identity)?.node_id;
-        let acl = custom_acl.unwrap_or_else(|| preset.default_acl());
-        preset.validate_acl(&acl)?;
         let ttl_secs = ticket_ttl_secs
             .unwrap_or(DEFAULT_TICKET_TTL_SECS)
             .clamp(MIN_TICKET_TTL_SECS, MAX_TICKET_TTL_SECS);
         let ticket_expires_at = mygo_base::utc::now_ms() + ttl_secs * 1000;
-        let node_expires_at = positive_expires_at(node_expires_in_secs, "node_expires_in_secs")?;
-
         let member = Member {
             node_id: target_node_id.clone(),
-            preset,
-            acl: acl.clone(),
-            expires_at: node_expires_at,
         };
         let (local, next_sig) = self
             .db
@@ -443,9 +424,6 @@ impl Cluster {
             bootstrap_peers,
             ticket_id: ticket_id.clone(),
             ticket_secret: *ticket_secret,
-            preset,
-            acl: acl.clone(),
-            node_expires_at,
             ticket_expires_at,
         })?;
         self.net.register_active_ticket(ActiveTicket {
@@ -463,9 +441,6 @@ impl Cluster {
             target_node_id,
             ticket_id,
             ticket,
-            preset,
-            acl,
-            node_expires_at,
             ticket_expires_at,
         })
     }
@@ -474,14 +449,8 @@ impl Cluster {
         &self,
         owner_key: Zeroizing<String>,
         target_identity: String,
-        preset: AclPreset,
-        custom_acl: Option<NodeAcl>,
-        node_expires_in_secs: Option<i64>,
     ) -> Result<IssuedGrantOutcome> {
         let target = decode_identity_export(&target_identity)?;
-        let acl = custom_acl.unwrap_or_else(|| preset.default_acl());
-        preset.validate_acl(&acl)?;
-        let expires_at = positive_expires_at(node_expires_in_secs, "node_expires_in_secs")?;
         let endpoint_addr = self.net.ensure_endpoint().await?.addr();
         let target_node_id = target.node_id.clone();
         if target_node_id == self.local.node_id.as_str() {
@@ -498,9 +467,6 @@ impl Cluster {
                 owner,
                 Member {
                     node_id: target_node_id,
-                    preset,
-                    acl: acl.clone(),
-                    expires_at,
                 },
                 endpoint_addr,
                 bootstrap_peers,
@@ -510,9 +476,6 @@ impl Cluster {
         Ok(IssuedGrantOutcome {
             target_node_id: target.node_id,
             grant,
-            preset,
-            acl,
-            expires_at,
         })
     }
 
@@ -520,7 +483,6 @@ impl Cluster {
         &self,
         token: String,
         force: bool,
-        import_existing: bool,
     ) -> Result<identity::JoinOutcome> {
         let trimmed = token.trim().to_owned();
         let local_policy = self.local.clone();
@@ -576,7 +538,7 @@ impl Cluster {
                         )
                     } else {
                         return Err(Error::bad(
-                            "invalid cluster join token (expected mygo-ticket-v2:... or mygo-grant-v2:...)",
+                            "invalid cluster join token (expected mygo-ticket-v3:... or mygo-grant-v3:...)",
                         ));
                     };
 
@@ -599,7 +561,6 @@ impl Cluster {
                         membership,
                         occupied,
                         force,
-                        import_existing,
                     })
                     .await?;
                 net.switch_membership(next_gen, cid_sw, Some(owner));
@@ -613,40 +574,16 @@ impl Cluster {
             .map_err(|e| Error::internal(format!("join task aborted: {e}")))?
     }
 
-    pub async fn update_node_acl(
-        &self,
-        owner_key: Zeroizing<String>,
-        target_node_id: String,
-        preset: AclPreset,
-        custom_acl: Option<NodeAcl>,
-        expires_at: Option<i64>,
-    ) -> Result<()> {
-        if !is_valid_node_id(&target_node_id) {
-            return Err(Error::bad("invalid target node_id"));
-        }
-        let acl = custom_acl.unwrap_or_else(|| preset.default_acl());
-        preset.validate_acl(&acl)?;
-        let member = Member {
-            node_id: target_node_id.clone(),
-            preset,
-            acl,
-            expires_at,
-        };
-        let change = self
-            .db
-            .change_member(import_owner(&owner_key)?, target_node_id, Some(member))
-            .await?;
-        self.net.apply_change(change)?;
+    pub async fn resolve_conflict(&self, owner_key: Zeroizing<String>) -> Result<()> {
+        self.net
+            .apply_change(self.db.resolve_conflict(import_owner(&owner_key)?).await?)?;
         Ok(())
     }
     pub async fn revoke_node(&self, owner_key: Zeroizing<String>, id: String) -> Result<()> {
         if !is_valid_node_id(&id) {
             return Err(Error::bad("invalid endpoint id"));
         }
-        let change = self
-            .db
-            .change_member(import_owner(&owner_key)?, id, None)
-            .await?;
+        let change = self.db.remove_member(import_owner(&owner_key)?, id).await?;
         self.net.apply_change(change)?;
         Ok(())
     }

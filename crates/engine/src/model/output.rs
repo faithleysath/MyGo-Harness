@@ -101,10 +101,6 @@ impl Turn<'_> {
             }
             let parent = crate::delegation::current()?;
             let delegated = parent.narrow(
-                mygo_trust::delegation::ActorKind::Codemode {
-                    branch_id: Some(bid),
-                    run_id: Some(llm_call_id.to_string()),
-                },
                 &self.engine.capabilities().local.ceiling.allowed_provide,
                 None,
             )?;

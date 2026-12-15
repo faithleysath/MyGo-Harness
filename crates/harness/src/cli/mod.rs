@@ -4,6 +4,7 @@ mod exec;
 pub(crate) mod style;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) mod webui;
+pub(crate) mod worker;
 
 #[cfg(target_os = "macos")]
 use crate::platform::macos;
@@ -42,9 +43,10 @@ fn help() {
         "exec",
         "Run a prompt against the daemon or attach to an existing session",
     );
+    s.row("cluster", "Pair and remove repository devices");
     s.row(
-        "cluster",
-        "Manage P2P cluster membership, roles, and governance",
+        "worker",
+        "Run a standalone capability endpoint without a repository",
     );
     s.row(
         "daemon",
@@ -109,11 +111,15 @@ fn daemon_help() {
     );
     s.row(
         "--cap-deny <LIST>",
-        "Deny remote capability primitives locally (comma-separated: fs,http,proc,mcp,mygo_api)",
+        "Deny capability primitives locally (comma-separated: fs,http,proc,mcp,mygo_api)",
     );
     s.row(
-        "--worker-mode",
-        "Enforce a local worker ceiling (no synced data, no session execution, no outbound caps)",
+        "--allow-remote <LIST>",
+        "Enable inbound ai,fs,proc,http,mcp,mygo_api,relay (default none)",
+    );
+    s.row(
+        "--worker <ID@IP:PORT>",
+        "Configure an independent Worker by public key and address (repeatable)",
     );
     s.row(
         "--allow-db-rollback",
@@ -141,6 +147,7 @@ pub(crate) struct DaemonOptions {
     pub(crate) cluster_local: bool,
     pub(crate) cluster_bind: Option<SocketAddr>,
     pub(crate) cluster_public_addrs: Vec<SocketAddr>,
+    pub(crate) workers: Vec<mygo_trust::identity::PeerInfo>,
     pub(crate) cap_ceiling: mygo_trust::acl::LocalCapCeiling,
     pub(crate) allow_db_rollback: bool,
     #[cfg(unix)]
@@ -151,6 +158,7 @@ pub(crate) struct DaemonOptions {
 
 pub(crate) enum Cli {
     Run(DaemonOptions),
+    Worker(worker::Options),
     Exec(exec::Options),
     Cluster(cluster::Options),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -236,7 +244,11 @@ impl<I: Iterator<Item = OsString>> CliArgs<I> {
             "--socket" => "--unix-socket",
             other => other,
         };
-        if canonical != "--cluster-public-addr" && !self.seen.insert(canonical.to_owned()) {
+        if !matches!(
+            canonical,
+            "--cluster-public-addr" | "--worker" | "--caller" | "--stdio"
+        ) && !self.seen.insert(canonical.to_owned())
+        {
             return Err(format!("duplicate option '{canonical}'"));
         }
         Ok((key, inline))
@@ -313,6 +325,7 @@ pub(crate) fn parse() -> std::result::Result<Cli, String> {
         Some("webui") => return webui::parse(args),
         Some("exec") => return exec::parse(args),
         Some("cluster") => return cluster::parse(args),
+        Some("worker") => return worker::parse(args),
         Some("daemon") => return DaemonOptions::parse(args),
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Some("update") => return update::parse(args),
@@ -342,6 +355,7 @@ impl DaemonOptions {
         let mut cluster_local = false;
         let mut cluster_bind: Option<SocketAddr> = None;
         let mut cluster_public_addrs: Vec<SocketAddr> = Vec::new();
+        let mut workers = Vec::new();
         let mut cap_ceiling = mygo_trust::acl::LocalCapCeiling::default();
         let mut allow_db_rollback = false;
         #[cfg(unix)]
@@ -408,8 +422,21 @@ impl DaemonOptions {
                         .map_err(|e| e.to_string())?;
                     cap_ceiling.allowed_provide = cap_ceiling.allowed_provide.intersect(&allowed);
                 }
-                "--worker-mode" if inline.is_none() => {
-                    cap_ceiling.worker_mode = true;
+                "--allow-remote" => {
+                    cap_ceiling.remote =
+                        mygo_trust::acl::RemoteAccess::parse(&args.take_str(inline, &flag)?)
+                            .map_err(|e| e.to_string())?;
+                }
+                "--worker" => {
+                    let w = worker::target(&args.take_str(inline, &flag)?)?;
+                    if workers.len() >= 64
+                        || workers
+                            .iter()
+                            .any(|p: &mygo_trust::identity::PeerInfo| p.node_id == w.node_id)
+                    {
+                        return Err("duplicate Worker or more than 64 Workers".into());
+                    }
+                    workers.push(w);
                 }
                 "--allow-db-rollback" if inline.is_none() => {
                     allow_db_rollback = true;
@@ -439,7 +466,12 @@ impl DaemonOptions {
                 }
             }
         }
+        cap_ceiling.remote.caps = cap_ceiling
+            .remote
+            .caps
+            .intersect(&cap_ceiling.allowed_provide);
         Ok(Cli::Run(Self {
+            workers,
             foreground,
             js_threads,
             listen,

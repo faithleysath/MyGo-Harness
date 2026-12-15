@@ -61,13 +61,11 @@ pub struct StartRun {
     pub ticket: Option<HistoryId>,
     pub verify_standalone: bool,
     pub anchor: Option<RunAnchor>,
-    pub principal: String,
 }
 
 pub struct StartedRun {
     pub bid: BranchId,
     pub control: Control,
-    pub principal: String,
 }
 
 enum StartEffect {
@@ -76,7 +74,6 @@ enum StartEffect {
     Worker {
         saved: Vec<MessageId>,
         updated_at: i64,
-        principal: String,
     },
 }
 
@@ -85,8 +82,8 @@ impl Db {
         self.call(move |s| RunAnchor::read(&s.conn, bid)).await
     }
 
-    pub async fn require_workspace_write(&self, actor: String) -> Result<()> {
-        self.call(move |s| crate::media::require_workspace_write(&s.conn, &actor))
+    pub async fn require_active_caller(&self, actor: String) -> Result<()> {
+        self.call(move |s| crate::media::require_active_caller(&s.conn, &actor))
             .await
     }
 
@@ -158,7 +155,6 @@ impl Db {
             ticket,
             verify_standalone,
             anchor,
-            principal,
         } = request;
         self.grouped_write(
             Some((bid, ticket)),
@@ -220,7 +216,6 @@ impl Db {
                     StartEffect::Worker {
                         saved,
                         updated_at: now,
-                        principal,
                     },
                 ))
             },
@@ -241,11 +236,7 @@ impl Db {
                         s.refresh_local_presence_with(bid, BranchStatus::Idle, "", updated_at);
                         s.notify_status(bid, "idle", "", updated_at);
                     }
-                    StartEffect::Worker {
-                        saved,
-                        updated_at,
-                        principal,
-                    } => {
+                    StartEffect::Worker { saved, updated_at } => {
                         s.publish_saved(bid, saved);
                         let run_gen = s.bump_run_gen(bid);
                         let control = Control {
@@ -258,11 +249,7 @@ impl Db {
                         s.notify_status(bid, "running", "", updated_at);
                         s.publish_global("graph.changed", json!({"branch_id": bid}));
                         // Dispatch inside the committed queue entry, even if its receiver left.
-                        dispatch(StartedRun {
-                            bid,
-                            control,
-                            principal,
-                        });
+                        dispatch(StartedRun { bid, control });
                     }
                 }
                 Ok(s.branch_view(current))

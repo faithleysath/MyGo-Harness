@@ -732,6 +732,7 @@ impl ClusterNet {
             conn.close(2u32.into(), b"cluster changed");
             return;
         }
+        let access = remote_peer.access.clone();
         let remote_id = remote_peer.node_id.clone();
         let remote_ep = conn.remote_id();
         let live_direct = conn_direct_remote_addr(&conn);
@@ -776,6 +777,7 @@ impl ClusterNet {
             peers.insert(
                 remote_id.clone(),
                 PeerEntry {
+                    access,
                     conn_id,
                     membership_gen: mgen,
                     conn: conn.clone(),

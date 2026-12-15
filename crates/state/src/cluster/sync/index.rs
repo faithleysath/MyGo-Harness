@@ -1,10 +1,8 @@
-use super::mcp_state::catalog_scopes;
 use crate::{
     Error, Result,
-    cluster::{identity::assert_membership_gen, records},
+    cluster::{gov, records},
     store::Db,
 };
-use mygo_trust::acl::{DataScopes, LocalCapCeiling};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +13,7 @@ pub type Leaf = (Fingerprint, Fingerprint);
 pub const HEX: &[u8; 16] = b"0123456789abcdef";
 pub const LEAF_LIMIT: usize = 32;
 pub const BATCH_BYTES: usize = 2 * 1024 * 1024;
-// An 8 MiB signed inbox body plus observations can more than double when quoted in JSON.
+// An 8 MiB inbox body plus observations can more than double when quoted in JSON.
 pub const RECORD_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -36,7 +34,7 @@ impl RecordValue {
 pub struct Candidate {
     pub leaf: Leaf,
     pub kind: String,
-    pub raw: String,
+    pub parents: Vec<Fingerprint>,
     pub value: Value,
 }
 impl Candidate {
@@ -54,72 +52,10 @@ impl Candidate {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Scope {
-    Workspace,
-    Catalog,
-    Secrets,
-    Calls,
-}
-impl Scope {
-    pub const ALL: [Self; 4] = [Self::Catalog, Self::Secrets, Self::Workspace, Self::Calls];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Workspace => "workspace",
-            Self::Catalog => "catalog",
-            Self::Secrets => "secrets",
-            Self::Calls => "calls",
-        }
-    }
-
-    pub fn permits(self, reader: &DataScopes, supplier: &DataScopes) -> bool {
-        match self {
-            Self::Workspace | Self::Calls => {
-                reader.sessions_read && supplier.sessions_read && supplier.sessions_write
-            }
-            Self::Catalog => reader.catalog_read && supplier.catalog_read && supplier.catalog_write,
-            Self::Secrets => reader.secrets_read && supplier.secrets_read && supplier.secrets_write,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum Access {
-    Pull,
-    Serve,
-}
-
-impl Scope {
-    pub(super) fn authorize(
-        self,
-        conn: &Connection,
-        peer: &str,
-        mgen: i64,
-        ceiling: &LocalCapCeiling,
-        access: Access,
-    ) -> Result<()> {
-        assert_membership_gen(conn, mgen)?;
-        let (local, remote) = catalog_scopes(conn, peer, ceiling)?;
-        let allowed = match access {
-            Access::Pull => self.permits(&local, &remote),
-            Access::Serve => self.permits(&remote, &local),
-        };
-        if !allowed {
-            return Err(Error::forbidden("record outside authorized data scope"));
-        }
-        Ok(())
-    }
-}
-
-pub(super) fn fingerprint(
-    conn: &Connection,
-    scope: Scope,
-    key: &Fingerprint,
-) -> Result<Option<Fingerprint>> {
+pub(super) fn fingerprint(conn: &Connection, key: &Fingerprint) -> Result<Option<Fingerprint>> {
     Ok(conn
-        .prepare_cached("SELECT state_hash FROM sync_digests WHERE scope=? AND path=?")?
-        .query_row((scope.name(), key), |r| r.get(0))
+        .prepare_cached("SELECT state_hash FROM sync_digests WHERE path=?")?
+        .query_row([key], |r| r.get(0))
         .optional()?)
 }
 
@@ -142,54 +78,126 @@ pub enum Expansion {
     Leaves(Vec<Leaf>),
 }
 
+// Keep only dependency paths in the walk, never record bodies or SQLite handles.
+fn parents(kind: &str, row: &Value) -> Vec<Fingerprint> {
+    let mut keys = Vec::new();
+    let mut add = |table: &str, id: &str| {
+        let mut hasher = blake3::Hasher::new();
+        if serde_json::to_writer(&mut hasher, &[table, id]).is_ok() {
+            keys.push(*hasher.finalize().as_bytes());
+        }
+    };
+    match kind {
+        "message.append" => {
+            if let Some(id) = row["branch_origin_id"].as_str() {
+                add("branches", id);
+            }
+            if let Some(id) = row["parent_id"].as_str() {
+                add("messages", id);
+            }
+            if let Some(id) = row["inbox_id"].as_str() {
+                add("inbox", id);
+            }
+        }
+        "entry.revision" => {
+            if let Some(id) = row["entry_id"].as_str() {
+                add("entries", id);
+            }
+            if let Some(raw) = row["parent_ids_json"].as_str()
+                && raw.len() < 4096
+                && let Ok(ids) = serde_json::from_str::<Vec<mygo_types::id::RevisionId>>(raw)
+            {
+                for id in ids {
+                    add("entry_revisions", id.as_str());
+                }
+            }
+        }
+        "inbox.upsert" => {
+            if let Some(id) = row["branch_id"].as_str() {
+                add("branches", id);
+            }
+            if row["kind"] == "codemode_event"
+                && let Ok(payload) =
+                    serde_json::from_str::<Value>(row["payload_json"].as_str().unwrap_or_default())
+            {
+                if let Some(id) = payload["call_message_id"].as_str() {
+                    add("messages", id);
+                } else if let Some(id) = payload["task_id"]
+                    .as_str()
+                    .and_then(|id| mygo_types::id::MessageId::from_task_id(id).ok())
+                {
+                    add("messages", id.as_str());
+                }
+            }
+        }
+        "branch.upsert" => {
+            if let Some(id) = row["directory_id"].as_str().filter(|s| !s.is_empty()) {
+                add("entries", id);
+            }
+        }
+        "branch.head_add" | "turn.settled" => {
+            if let Some(id) = row["branch_id"].as_str() {
+                add("branches", id);
+            }
+            if let Some(id) = row["message_id"].as_str() {
+                add("messages", id);
+            }
+        }
+        "model.upsert" => {
+            if let Some(id) = row["provider_id"].as_str() {
+                add("llm_providers", id);
+            }
+        }
+        _ => (),
+    }
+    keys
+}
+
 impl Db {
+    pub async fn missing_parent(
+        &self,
+        peer: &str,
+        mgen: i64,
+        parents: Vec<Fingerprint>,
+    ) -> Result<Option<Fingerprint>> {
+        self.record_query(peer, mgen, move |conn| {
+            for parent in parents {
+                if fingerprint(conn, &parent)?.is_none() {
+                    return Ok(Some(parent));
+                }
+            }
+            Ok(None)
+        })
+        .await
+    }
     async fn record_query<T: Send + 'static>(
         &self,
         peer: &str,
         mgen: i64,
-        scope: Scope,
-        access: Access,
         query: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let peer = peer.to_owned();
         self.call(move |s| {
-            scope.authorize(&s.conn, &peer, mgen, &s.ceiling, access)?;
+            gov::authorize(&s.conn, &peer, mgen)?;
             query(&s.conn)
         })
         .await
     }
 
-    pub async fn record_root(
-        &self,
-        peer: &str,
-        mgen: i64,
-        scope: Scope,
-        access: Access,
-    ) -> Result<PrefixSummary> {
-        self.record_query(peer, mgen, scope, access, move |conn| {
-            records::summary(conn, scope.name(), "")
-        })
-        .await
+    pub async fn record_root(&self, peer: &str, mgen: i64) -> Result<PrefixSummary> {
+        self.record_query(peer, mgen, move |conn| records::summary(conn, ""))
+            .await
     }
 
-    pub async fn record_prefix(
-        &self,
-        peer: &str,
-        mgen: i64,
-        scope: Scope,
-        prefix: String,
-    ) -> Result<PrefixPage> {
+    pub async fn record_prefix(&self, peer: &str, mgen: i64, prefix: String) -> Result<PrefixPage> {
         if prefix.len() > 64 || !prefix.bytes().all(|b| HEX.contains(&b)) {
             return Err(Error::bad("invalid record prefix"));
         }
-        self.record_query(peer, mgen, scope, Access::Serve, move |conn| {
-            let (count, _) = records::summary(conn, scope.name(), &prefix)?;
+        self.record_query(peer, mgen, move |conn| {
+            let (count, _) = records::summary(conn, &prefix)?;
             if count <= LEAF_LIMIT as u64 {
                 return Ok(PrefixPage::Leaves(records::leaves(
-                    conn,
-                    scope.name(),
-                    &prefix,
-                    LEAF_LIMIT,
+                    conn, &prefix, LEAF_LIMIT,
                 )?));
             }
             if prefix.len() == 64 {
@@ -199,7 +207,7 @@ impl Db {
             let mut child = prefix;
             for (slot, digit) in children.iter_mut().zip(HEX) {
                 child.push(*digit as char);
-                *slot = records::summary(conn, scope.name(), &child)?;
+                *slot = records::summary(conn, &child)?;
                 child.pop();
             }
             Ok(PrefixPage::Children(children))
@@ -211,7 +219,6 @@ impl Db {
         &self,
         peer: &str,
         mgen: i64,
-        scope: Scope,
         leaves: Vec<Leaf>,
     ) -> Result<RecordPage> {
         if leaves.is_empty()
@@ -220,14 +227,14 @@ impl Db {
         {
             return Err(Error::bad("invalid record key batch"));
         }
-        self.record_query(peer, mgen, scope, Access::Serve, move |conn| {
+        self.record_query(peer, mgen, move |conn| {
             let mut rows = Vec::new();
             let mut bytes = 0;
             for (key, hash) in leaves {
-                let row = if fingerprint(conn, scope, &key)? != Some(hash) {
+                let row = if fingerprint(conn, &key)? != Some(hash) {
                     RecordValue::Stale
                 } else {
-                    match records::payload(conn, scope.name(), &key) {
+                    match records::payload(conn, &key) {
                         Ok(Some((kind, raw))) if kind.len() <= 64 && raw.len() <= RECORD_BYTES => {
                             if raw.len() > BATCH_BYTES {
                                 if !rows.is_empty() {
@@ -261,11 +268,10 @@ impl Db {
         &self,
         peer: &str,
         mgen: i64,
-        scope: Scope,
         (key, hash): Leaf,
     ) -> Result<()> {
-        self.record_query(peer, mgen, scope, Access::Serve, move |conn| {
-            if fingerprint(conn, scope, &key)? != Some(hash) {
+        self.record_query(peer, mgen, move |conn| {
+            if fingerprint(conn, &key)? != Some(hash) {
                 return Err(Error::conflict("record changed during transfer"));
             }
             Ok(())
@@ -273,20 +279,14 @@ impl Db {
         .await
     }
 
-    pub async fn check_record_pull(&self, peer: &str, mgen: i64, scope: Scope) -> Result<()> {
-        self.record_query(peer, mgen, scope, Access::Pull, |_| Ok(()))
-            .await
-    }
-
     pub async fn compare_prefix(
         &self,
         peer: &str,
         mgen: i64,
-        scope: Scope,
         prefix: String,
         reply: PrefixPage,
     ) -> Result<(Expansion, PrefixSummary)> {
-        self.record_query(peer, mgen, scope, Access::Pull, move |conn| match reply {
+        self.record_query(peer, mgen, move |conn| match reply {
             PrefixPage::Children(children) if prefix.len() < 64 => {
                 let actual = combine(children.iter().copied())?;
                 if actual.0 <= LEAF_LIMIT as u64 {
@@ -299,7 +299,7 @@ impl Db {
                         continue;
                     }
                     child.push(HEX[digit] as char);
-                    if records::summary(conn, scope.name(), &child)? != remote {
+                    if records::summary(conn, &child)? != remote {
                         missing.push((digit as u8, remote));
                     }
                     child.pop();
@@ -317,7 +317,7 @@ impl Db {
                 let actual = combine(leaves.iter().map(|&(_, hash)| (1, hash)))?;
                 let mut missing = Vec::new();
                 for (key, hash) in leaves.drain(..) {
-                    if fingerprint(conn, scope, &key)? != Some(hash) {
+                    if fingerprint(conn, &key)? != Some(hash) {
                         missing.push((key, hash));
                     }
                 }
@@ -329,11 +329,7 @@ impl Db {
     }
 }
 
-pub fn verify_batch(
-    scope: Scope,
-    leaves: Vec<Leaf>,
-    rows: Vec<RecordValue>,
-) -> (Vec<Candidate>, usize, usize) {
+pub fn verify_batch(leaves: Vec<Leaf>, rows: Vec<RecordValue>) -> (Vec<Candidate>, usize, usize) {
     let mut pending = 0;
     let mut rejected = 0;
     let mut candidates = Vec::new();
@@ -344,20 +340,19 @@ pub fn verify_batch(
             RecordValue::Value(kind, raw) => {
                 if kind.len() > 64
                     || raw.len() > RECORD_BYTES
-                    || records::digest(scope.name(), &kind, &raw) != leaf.1
+                    || records::digest(&kind, &raw) != leaf.1
                 {
                     rejected += 1;
                     continue;
                 }
                 match serde_json::from_str::<Value>(&raw) {
                     Ok(value)
-                        if records::identity(scope.name(), &kind, &value)
-                            .is_ok_and(|key| key == leaf.0) =>
+                        if records::identity(&kind, &value).is_ok_and(|key| key == leaf.0) =>
                     {
                         candidates.push(Candidate {
                             leaf,
+                            parents: parents(&kind, &value),
                             kind,
-                            raw,
                             value,
                         });
                     }

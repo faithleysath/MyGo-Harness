@@ -1,5 +1,5 @@
 use crate::api::http::{ApiResult, Json, Query};
-use crate::{Error, daemon::App};
+use crate::daemon::App;
 use axum::{
     Router,
     extract::{Path, State},
@@ -44,8 +44,6 @@ async fn kill_task(
     State(app): State<App>,
     Path((bid, tid)): Path<(BranchId, String)>,
 ) -> ApiResult<Json<Value>> {
-    if !mygo_state::store::delegation::current()?.can_exec_control {
-        return Err(Error::forbidden("exec.control required").into());
-    }
+    mygo_state::store::delegation::current()?.require_exec()?;
     Ok(Json(app.cluster.exec.kill_task(bid, tid).await?))
 }

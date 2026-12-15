@@ -8,13 +8,12 @@ use crate::{
     },
     store::{Db, branch, delegation},
 };
-use mygo_trust::{acl::NodeAcl, delegation::DelegationContext, identity::PeerInfo};
+use mygo_trust::{delegation::DelegationContext, identity::PeerInfo};
 use mygo_types::{
     BranchStatus,
     id::{BranchId, MessageId},
 };
 use rusqlite::OptionalExtension;
-use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
 pub enum GatePurpose {
@@ -33,63 +32,9 @@ pub struct Occupancy {
 }
 
 impl Db {
-    pub async fn authorize_exec_peer(
-        &self,
-        caller_id: String,
-    ) -> Result<(NodeAcl, NodeAcl, DelegationContext)> {
-        self.call(move |s| {
-            let peer_gov = gov::load_member(&s.conn, &caller_id)?
-                .filter(gov::Member::is_active)
-                .ok_or_else(|| Error::forbidden("peer is not active in governance"))?;
-            let self_acl = gov::self_effective_acl(&s.conn, &s.ceiling)?;
-            let ctx = delegation::remote(&s.conn, &caller_id, &s.local_node_id, &s.ceiling)?;
-            Ok((peer_gov.acl, self_acl, ctx))
-        })
-        .await
-    }
-
-    pub async fn exec_run_peers(&self, online: Vec<String>) -> Result<Vec<String>> {
-        self.call(move |s| {
-            let self_acl = gov::self_effective_acl(&s.conn, &s.ceiling)?;
-            if !self_acl.exec.run && !self_acl.exec.control {
-                return Ok(Vec::new());
-            }
-            let mut out = Vec::new();
-            for pid in online {
-                if let Some(g) = gov::load_member(&s.conn, &pid)?
-                    && g.is_active()
-                    && g.acl.exec.run
-                {
-                    out.push(pid);
-                }
-            }
-            Ok(out)
-        })
-        .await
-    }
-
-    pub async fn presence_readers(&self, target_ids: Vec<String>) -> Result<HashSet<String>> {
-        self.call(move |s| {
-            let mut set = HashSet::new();
-            for pid in target_ids {
-                if let Some(g) = gov::load_member(&s.conn, &pid)?
-                    && g.is_active()
-                    && (g.acl.data.sessions_read || g.acl.exec.control)
-                {
-                    set.insert(pid);
-                }
-            }
-            Ok(set)
-        })
-        .await
-    }
-
-    pub async fn peer_can_run(&self, peer_id: String) -> Result<bool> {
-        self.call(move |s| {
-            Ok(gov::load_member(&s.conn, &peer_id)?
-                .is_some_and(|g| g.is_active() && g.acl.exec.run))
-        })
-        .await
+    pub async fn authorize_exec_peer(&self, caller_id: String) -> Result<DelegationContext> {
+        self.call(move |s| delegation::remote(&s.conn, &caller_id, &s.local_node_id, &s.ceiling))
+            .await
     }
 
     pub async fn publish_presence_changes(&self, changed: Vec<BranchId>) -> Result<()> {
@@ -107,6 +52,8 @@ impl Db {
 
     pub async fn exec_peer(&self, peer_id: String) -> Result<PeerInfo> {
         self.call(move |s| {
+            gov::active_peer(&s.conn, &s.local_node_id)?;
+            gov::active_peer(&s.conn, &peer_id)?;
             get_peer(&s.conn, &peer_id)?
                 .ok_or_else(|| Error::conflict(format!("unknown cluster node {peer_id}")))
         })
@@ -129,7 +76,6 @@ impl Db {
         from_peer: &str,
         bid: BranchId,
         claim: Option<RunClaim>,
-        share_heads: bool,
     ) -> Result<Occupancy> {
         if claim.as_ref().is_some_and(|c| c.node_id != from_peer) {
             return Err(Error::bad("invalid claim node_id"));
@@ -149,11 +95,7 @@ impl Db {
                 });
             }
             let presence = &s.presence;
-            let heads = if share_heads {
-                probe_heads(&s.conn, bid)?
-            } else {
-                Vec::new()
-            };
+            let heads = probe_heads(&s.conn, bid)?;
             let local_occ = presence.local_owner(bid);
             let local_active_tasks = s.task_count(bid);
             let (runner_node_id, status, active_tasks, occupied_by_claim) =

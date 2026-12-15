@@ -3,7 +3,7 @@ use crate::cli::style::Style;
 pub(super) fn help() {
     let s = Style::stdout();
     s.usage("mygo cluster <COMMAND> [OPTIONS]");
-    println!("Manage the local node's cluster membership and permissions.");
+    println!("Manage the local node's cluster membership and synchronization.");
     s.section("Commands:");
     s.row("status", "Show cluster mode, node info, and devices");
     s.row(
@@ -36,8 +36,8 @@ pub(super) fn help() {
         "Issue an offline grant for a node's public identity (Owner)",
     );
     s.row(
-        "acl <NODE>",
-        "Update a device's role, permissions, or expiry (Owner)",
+        "resolve",
+        "Sign the reviewed local member list to resolve a conflict (Owner)",
     );
     s.row("revoke <NODE>", "Permanently remove a device (Owner)");
     s.section("Connection Options (accepted anywhere):");
@@ -97,12 +97,9 @@ pub(super) fn subcommand_help(cmd: &str) {
             println!("Save the Owner key offline. It is shown only once.");
         }
         "join" => {
-            s.usage("mygo cluster join [TOKEN|-] [--force] [--import-existing] [--json]");
-            s.row(
-                "--import-existing",
-                "Publish existing local records in authorized write scopes",
-            );
-            println!("Join a cluster with an online ticket (mygo-ticket-v2:...) or offline grant.");
+            s.usage("mygo cluster join [TOKEN|-] [--force] [--json]");
+            println!("All existing repository data will be shared with the members.");
+            println!("Join a cluster with an online ticket (mygo-ticket-v3:...) or offline grant.");
             s.section("Options:");
             s.row(
                 "--force",
@@ -129,11 +126,6 @@ pub(super) fn subcommand_help(cmd: &str) {
             println!(
                 "Use the target device's public code from mygo cluster identity. Only that device can redeem the ticket."
             );
-            print_acl_options(&s);
-            s.row(
-                "--expires <DUR>",
-                "Device expiry (e.g. 1h, 24h, 7d, 30d; default: never)",
-            );
             s.row("--ttl <DUR>", "Ticket lifetime (30s..1h; default: 10m)");
             s.row(
                 "--owner-key-stdin",
@@ -143,30 +135,12 @@ pub(super) fn subcommand_help(cmd: &str) {
         "grant" => {
             s.usage("mygo cluster grant [IDENTITY|-] [OPTIONS]");
             println!("Issue an offline grant for a node's mygo-identity-v2:... string.");
-            print_acl_options(&s);
-            s.row(
-                "--expires <DUR>",
-                "Device expiry (e.g. 1h, 24h, 7d, 30d; default: never)",
-            );
             s.row(
                 "--owner-key-stdin",
                 "Read Owner key from stdin instead of TTY prompt",
             );
         }
-        "acl" => {
-            s.usage("mygo cluster acl <NODE> [OPTIONS]");
-            println!("Update an existing device's role, capabilities, or expiry.");
-            println!("NODE may be an exact node_id, unique node_id prefix, or device name.");
-            print_acl_options(&s);
-            s.row(
-                "--expires <DUR|never>",
-                "Set new expiry (e.g. 24h, 7d) or 'never' (default: keep current)",
-            );
-            s.row(
-                "--owner-key-stdin",
-                "Read Owner key from stdin instead of TTY prompt",
-            );
-        }
+        "resolve" => s.usage("mygo cluster resolve [--owner-key-stdin]"),
         "revoke" => {
             s.usage("mygo cluster revoke <NODE> [--yes] [--owner-key-stdin]");
             println!("Permanently revoke a device across the cluster.");
@@ -179,32 +153,4 @@ pub(super) fn subcommand_help(cmd: &str) {
         }
         _ => help(),
     }
-}
-
-fn print_acl_options(s: &Style) {
-    s.section("Role & Permission Options:");
-    s.row(
-        "--role <ROLE>",
-        "worker (default), member, observer, or custom",
-    );
-    s.row(
-        "--tools <LIST>",
-        "Tools others can call on target: fs,proc,http,mcp,mygo_api | all | none",
-    );
-    s.row(
-        "--data <LIST>",
-        "Data scopes: catalog_r,catalog_w,secrets_r,secrets_w,sessions_r,sessions_w | all | none",
-    );
-    s.row(
-        "--exec <LIST>",
-        "Session execution scopes: control,run | all | none",
-    );
-    s.row(
-        "--invoke <LIST>",
-        "Tools target may call on other devices: fs,proc,http,mcp,mygo_api | all | none",
-    );
-    s.row(
-        "--relay / --no-relay",
-        "Allow or disallow 1-hop encrypted peer relay",
-    );
 }

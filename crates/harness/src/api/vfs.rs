@@ -342,7 +342,7 @@ async fn import_nodefs(
     actor: MediaPrincipal,
     Json(req): Json<Import>,
 ) -> ApiResult<(StatusCode, Json<VfsEntryInfo>)> {
-    app.db.require_workspace_write(actor.0.clone()).await?;
+    app.db.require_active_caller(actor.0.clone()).await?;
     let _slot = WRITERS.try_acquire().map_err(|_| {
         Error::new(
             StatusCode::TOO_MANY_REQUESTS,

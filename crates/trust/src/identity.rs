@@ -9,6 +9,9 @@ pub const MAX_ADDRS_PER_PEER: usize = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerInfo {
+    #[serde(skip)]
+    pub worker_addr: Option<Box<std::net::SocketAddr>>,
+    pub access: crate::acl::RemoteAccess,
     pub node_id: String,
     pub name: String,
     pub description: String,

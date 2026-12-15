@@ -230,13 +230,13 @@ export function Sidebar() {
 
   const selfId = clusterStatus?.self.node_id;
   const activePeers = clusterStatus
-    ? clusterStatus.peers.filter((p) => !p.revoked && !p.expired)
+    ? clusterStatus.peers
     : [];
   const totalNodes = clusterStatus ? 1 + activePeers.length : 0;
   const onlineNodes = clusterStatus ? 1 + activePeers.filter((p) => p.online).length : 0;
   const hostStatus = hostClusterStatus || clusterStatus;
   const hostActivePeers = hostStatus
-    ? hostStatus.peers.filter((p) => !p.revoked && !p.expired)
+    ? hostStatus.peers
     : [];
   const showNodeSwitcher = Boolean(
     PROXIED_NODE_ID || (hostStatus && hostStatus.mode === "cluster" && hostActivePeers.length > 0)

@@ -57,7 +57,6 @@ pub(crate) fn finish(
         else {
             return Ok(());
         };
-        let bound = crate::cluster::proofs::local_run_binding(tx, id)?;
         let full_usage = report.usage.as_ref().filter(|v| v.is_object());
         let bill = pricing::settle(
             report.protocol,
@@ -109,7 +108,6 @@ pub(crate) fn finish(
             stored_metrics,
             id
         ])?;
-        crate::cluster::proofs::Proof::Run.sign_bound(tx, id.as_str(), Some(&bound))?;
         tx.stage_graph();
         Ok(())
     })

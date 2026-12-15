@@ -319,6 +319,7 @@ export function McpTab({
                   setForm({
                     ...form,
                     transport: next,
+                    shared: next === "stdio" ? false : form.shared,
                     argsAction: form.id && next === form.orig?.transport ? "keep" : "replace",
                   });
                 }}
@@ -514,7 +515,7 @@ export function McpTab({
               {t("Enabled")}
             </label>
             <label class="check-row">
-              <input type="checkbox" checked={form.shared} onChange={(e) => setForm({ ...form, shared: e.currentTarget.checked })} />
+              <input type="checkbox" disabled={form.transport === "stdio"} checked={form.shared} onChange={(e) => setForm({ ...form, shared: e.currentTarget.checked })} />
               {t("Sync across cluster")}
             </label>
           </div>

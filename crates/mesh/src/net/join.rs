@@ -169,7 +169,8 @@ impl ClusterNet {
             return Vec::new();
         };
         let mut ranked: Vec<(u8, f64, PeerInfo)> = Vec::new();
-        for (mut p, allow_relay, path) in rows {
+        for (mut p, path) in rows {
+            let allow_relay = self.peer_access(&p.node_id).relay;
             let compact = Self::compact_addrs_for_ticket(&p.addrs, path.addr, false, local_only);
             let has_direct_reach = !p.domain.is_empty() || !compact.is_empty();
             if !has_direct_reach {
@@ -231,6 +232,8 @@ impl ClusterNet {
         let issuer_ep = ticket.issuer_endpoint_id()?;
         let issuer_ep_str = issuer_ep.to_string();
         let issuer_stub = PeerInfo {
+            worker_addr: None,
+            access: Default::default(),
             node_id: ticket.issuer_node_id.clone(),
             name: ticket.issuer_name.clone(),
             description: String::new(),
@@ -311,6 +314,8 @@ impl ClusterNet {
                 continue;
             };
             let bp_stub = PeerInfo {
+                worker_addr: None,
+                access: Default::default(),
                 node_id: bp_ep.to_string(),
                 name: String::new(),
                 description: String::new(),

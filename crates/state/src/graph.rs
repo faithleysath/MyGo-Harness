@@ -366,7 +366,6 @@ pub(crate) fn append_prepared(
     if msg.inbox_id.is_none() {
         crate::media::acquire_parts(tx, &crate::media::attachments(msg.kind, msg.payload)?)?;
     }
-    crate::cluster::proofs::Proof::Message.sign(tx, msg.id.as_str())?;
     tx.stage_graph();
     tx.prepare_cached(
         "INSERT INTO branch_context(branch_id,position,message_id)

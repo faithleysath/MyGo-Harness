@@ -11,6 +11,9 @@ pub(super) async fn open_cap_bi(
     peer: &PeerInfo,
     cancel: &CancellationToken,
 ) -> std::result::Result<(Connection, CancellationToken, SendStream, RecvStream), HostError> {
+    if let Some(addr) = peer.worker_addr.as_deref() {
+        return crate::worker::open(net, &peer.node_id, *addr, cancel).await;
+    }
     net.open_aux_stream(crate::net::AuxKind::Cap, peer, cancel)
         .await
         .map_err(|msg| {

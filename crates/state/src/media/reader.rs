@@ -95,7 +95,7 @@ impl MediaBlob {
                 crate::input::check_media_authority(s, run, (*ctx).clone())?;
             } else if handle.0.owner_kind == BlobOwnerKind::MessagePart {
                 // The message was resolved at open and is immutable, even after branch retirement.
-                super::require_workspace_read(&s.conn, &handle.1)?;
+                super::require_active_caller(&s.conn, &handle.1)?;
             } else {
                 let r = crate::media::resolve_source(&s.conn, &handle.0, &handle.1)?;
                 if r.hash != hash || r.byte_len != len {

@@ -181,7 +181,7 @@ async fn compile(db: &Db, bid: BranchId, retry: Option<Retry>) -> Result<Compile
         let (sample, pending, missing, manifests) = db
             .call(move |s| {
                 let conn = &s.conn;
-                crate::media::require_workspace_read(conn, crate::principal::LOCAL_PRINCIPAL)?;
+                crate::media::require_active_caller(conn, crate::principal::LOCAL_PRINCIPAL)?;
                 let head = crate::graph::single_head(conn, bid)?;
                 if !crate::cluster::ledger::branch_complete(conn, bid)? {
                     return Err(Error::conflict("incomplete branch history"));
@@ -337,7 +337,6 @@ impl Db {
         bid: BranchId,
         control: &Control,
         retry: Option<Retry>,
-        principal: &str,
     ) -> Result<Option<RunInput>> {
         for _ in 0..3 {
             if retry.is_none() && !self.needs_run_input(bid, control).await? {
@@ -355,10 +354,7 @@ impl Db {
             // Once queued, the write must complete even on cancellation so that
             // the caller can settle any attempt it opened.
             let started = match result {
-                Ok(compiled) => {
-                    self.begin_run_attempt(bid, control, compiled, principal.to_owned())
-                        .await
-                }
+                Ok(compiled) => self.begin_run_attempt(bid, control, compiled).await,
                 Err(err) => Err(err),
             };
             match started {
@@ -393,13 +389,7 @@ fn xray_slot() -> Result<ResponseSlot> {
 }
 
 fn require_preview_read(s: &crate::store::Store, actor: &str) -> Result<()> {
-    crate::media::require_workspace_read(&s.conn, actor)?;
-    if !crate::cluster::gov::self_effective_acl(&s.conn, &s.ceiling)?
-        .data
-        .sessions_read
-    {
-        return Err(Error::forbidden("workspace read permission required"));
-    }
+    crate::media::require_active_caller(&s.conn, actor)?;
     Ok(())
 }
 

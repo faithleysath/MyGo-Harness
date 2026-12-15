@@ -21,7 +21,6 @@ use mygo_state::{
     cluster::identity::{ClusterSnapshot, LocalNode, SelfGovernanceSummary},
     cluster::presence::PeerWorkload,
 };
-use mygo_trust::acl::{AclPreset, LocalCapCeiling, NodeAcl, effective_remote_capabilities};
 
 pub fn routes() -> Router<App> {
     Router::new()
@@ -33,7 +32,7 @@ pub fn routes() -> Router<App> {
         .route("/cluster/grants", post(create_grant))
         .route("/cluster/join", post(join))
         .route("/cluster/leave", post(leave))
-        .route("/cluster/nodes/{node_id}/acl", patch(update_node_acl))
+        .route("/cluster/resolve", post(resolve_conflict))
         .route("/cluster/nodes/{node_id}", delete(revoke_node))
         .route("/cluster/sync", post(sync_now))
 }
@@ -75,9 +74,6 @@ fn build_self_node_status(
         "public_addrs": public_addrs,
         "local_only": app.cluster.net.is_local_only(),
         "hlc_drift_ms": hlc_drift_ms,
-        "preset": gov_summary.preset,
-        "acl": gov_summary.acl,
-        "expires_at": gov_summary.expires_at,
         "revoked": gov_summary.revoked,
         "cap_ceiling": app.cluster.local.ceiling,
         "net": app.cluster.net.self_net_report(),
@@ -102,26 +98,12 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
     };
     let cluster_id = local.cluster_id.clone();
     let self_id = local.node_id.clone();
-    let now_ms = mygo_base::utc::now_ms();
     let mut members_by_id: HashMap<String, Member> = members
         .into_iter()
         .map(|n| (n.node_id.clone(), n))
         .collect();
     type PeerSortKey = (bool, String, String);
     let mut peer_map: BTreeMap<String, (PeerSortKey, Value)> = BTreeMap::new();
-
-    let can_proxy_peer = |nid: &str, acl: &NodeAcl, expired: bool| {
-        !expired
-            && !self_gov_summary.revoked
-            && effective_remote_capabilities(
-                &self_gov_summary.acl,
-                acl,
-                &self_id,
-                nid,
-                &LocalCapCeiling::default(),
-            )
-            .mygo_api
-    };
 
     for p in peers {
         if p.node_id == self_id {
@@ -137,17 +119,12 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             .sync
             .peer_sync_stats(&p.node_id)
             .unwrap_or_default();
-        let Some(Member {
-            preset,
-            acl,
-            expires_at,
-            ..
-        }) = member
-        else {
+        if member.is_none() {
             continue;
-        };
-        let expired = expires_at.is_some_and(|exp| now_ms >= exp);
-        let can_proxy_api = can_proxy_peer(&p.node_id, &acl, expired);
+        }
+        let access = app.cluster.net.peer_access(&p.node_id);
+        let can_proxy_api =
+            access.caps.mygo_api && !self_gov_summary.revoked && local.conflict_digest.is_none();
         let net = app.cluster.exec.presence().peer_net(&p.node_id);
         let workload = app.cluster.exec.presence().peer_workload(&p.node_id);
         let sort_key = (!online, p.name.clone(), p.node_id.clone());
@@ -167,11 +144,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                     "addrs": p.addrs,
                     "last_seen_at": p.last_seen_at,
                     "online": online,
-                    "preset": preset,
-                    "acl": acl,
-                    "expires_at": expires_at,
-                    "revoked": false,
-                    "expired": expired,
+                    "access":access,
                     "can_proxy_api": can_proxy_api,
                     "net": net,
                     "connection": connection,
@@ -183,12 +156,10 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
     }
 
     // Show paired devices that have not connected yet.
-    for (nid, g) in members_by_id {
+    for nid in members_by_id.into_keys() {
         if nid == self_id {
             continue;
         }
-        let expired = g.expires_at.is_some_and(|exp| now_ms >= exp);
-        let can_proxy_api = can_proxy_peer(&nid, &g.acl, expired);
         let name = if nid.len() > 12 {
             format!("{}…", &nid[..12])
         } else {
@@ -211,12 +182,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                     "addrs": [],
                     "last_seen_at": 0,
                     "online": false,
-                    "preset": g.preset,
-                    "acl": g.acl,
-                    "expires_at": g.expires_at,
-                    "revoked": false,
-                    "expired": expired,
-                    "can_proxy_api": can_proxy_api,
+                    "access":mygo_trust::acl::RemoteAccess::default(),
+                    "can_proxy_api":false,
                     "net": null,
                     "connection": null,
                     "workload": PeerWorkload::default(),
@@ -283,23 +250,11 @@ async fn get_identity(State(app): State<App>) -> ApiResult<Json<Value>> {
     })))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InitClusterBody {
-    #[serde(default = "init_import_default")]
-    import_existing: bool,
-}
-
-fn init_import_default() -> bool {
-    true
-}
-
 async fn init_cluster(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
-    Json(body): Json<InitClusterBody>,
 ) -> ApiResult<Response> {
-    let outcome = app.cluster.init_cluster(body.import_existing).await?;
+    let outcome = app.cluster.init_cluster().await?;
     Ok(no_store_json(StatusCode::CREATED, outcome))
 }
 
@@ -308,15 +263,7 @@ async fn init_cluster(
 struct CreateTicketBody {
     owner_key: String,
     target_identity: String,
-    #[serde(default = "default_ticket_preset")]
-    preset: AclPreset,
-    acl: Option<NodeAcl>,
-    node_expires_in_secs: Option<i64>,
     ticket_ttl_secs: Option<i64>,
-}
-
-fn default_ticket_preset() -> AclPreset {
-    AclPreset::Worker
 }
 
 async fn create_ticket(
@@ -327,14 +274,7 @@ async fn create_ticket(
     let owner_key = Zeroizing::new(body.owner_key);
     let outcome = app
         .cluster
-        .create_enrollment_ticket(
-            owner_key,
-            body.target_identity,
-            body.preset,
-            body.acl,
-            body.node_expires_in_secs,
-            body.ticket_ttl_secs,
-        )
+        .create_enrollment_ticket(owner_key, body.target_identity, body.ticket_ttl_secs)
         .await?;
     Ok(no_store_json(StatusCode::CREATED, outcome))
 }
@@ -344,10 +284,6 @@ async fn create_ticket(
 struct CreateGrantBody {
     owner_key: String,
     target_identity: String,
-    #[serde(default = "default_ticket_preset")]
-    preset: AclPreset,
-    acl: Option<NodeAcl>,
-    node_expires_in_secs: Option<i64>,
 }
 
 async fn create_grant(
@@ -358,13 +294,7 @@ async fn create_grant(
     let owner_key = Zeroizing::new(body.owner_key);
     let outcome = app
         .cluster
-        .create_offline_grant(
-            owner_key,
-            body.target_identity,
-            body.preset,
-            body.acl,
-            body.node_expires_in_secs,
-        )
+        .create_offline_grant(owner_key, body.target_identity)
         .await?;
     Ok(no_store_json(StatusCode::CREATED, outcome))
 }
@@ -375,8 +305,6 @@ struct JoinBody {
     token: String,
     #[serde(default)]
     force: bool,
-    #[serde(default)]
-    import_existing: bool,
 }
 
 async fn join(
@@ -384,16 +312,10 @@ async fn join(
     State(app): State<App>,
     Json(body): Json<JoinBody>,
 ) -> ApiResult<Json<Value>> {
-    let outcome = app
-        .cluster
-        .join_with_token(body.token, body.force, body.import_existing)
-        .await?;
+    let outcome = app.cluster.join_with_token(body.token, body.force).await?;
     Ok(Json(json!({
         "joined": true,
         "cluster_id": outcome.cluster_id,
-        "preset": outcome.preset,
-        "acl": outcome.acl,
-        "expires_at": outcome.expires_at,
         "peer": {
             "node_id": outcome.peer.node_id,
             "iroh_endpoint_id": outcome.peer.node_id,
@@ -414,48 +336,19 @@ async fn leave(
     Ok(Json(load_cluster_status(&app).await?))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpdateNodeAclBody {
-    owner_key: String,
-    preset: AclPreset,
-    acl: Option<NodeAcl>,
-    expires_at: Option<i64>,
-    expires_in_secs: Option<i64>,
-}
-
-fn resolve_expires_at(
-    expires_in_secs: Option<i64>,
-    expires_at: Option<i64>,
-) -> Result<Option<i64>> {
-    match expires_in_secs {
-        Some(secs) if secs <= 0 => Err(Error::bad("expires_in_secs must be positive")),
-        Some(secs) => secs
-            .checked_mul(1000)
-            .and_then(|v| mygo_base::utc::now_ms().checked_add(v))
-            .map(Some)
-            .ok_or_else(|| Error::bad("invalid expiry")),
-        None => Ok(expires_at),
-    }
-}
-
-async fn update_node_acl(
+async fn resolve_conflict(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
-    Path(node_id): Path<String>,
-    Json(body): Json<UpdateNodeAclBody>,
-) -> ApiResult<Json<Value>> {
-    let owner_key = Zeroizing::new(body.owner_key);
-    let expires_at = resolve_expires_at(body.expires_in_secs, body.expires_at)?;
+    Json(body): Json<OwnerBody>,
+) -> ApiResult<StatusCode> {
     app.cluster
-        .update_node_acl(owner_key, node_id, body.preset, body.acl, expires_at)
+        .resolve_conflict(Zeroizing::new(body.owner_key))
         .await?;
-    Ok(Json(json!({ "ok": true })))
+    Ok(StatusCode::NO_CONTENT)
 }
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RevokeNodeBody {
+struct OwnerBody {
     owner_key: String,
 }
 
@@ -463,7 +356,7 @@ async fn revoke_node(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
     Path(node_id): Path<String>,
-    Json(body): Json<RevokeNodeBody>,
+    Json(body): Json<OwnerBody>,
 ) -> ApiResult<StatusCode> {
     let owner_key = Zeroizing::new(body.owner_key);
     app.cluster.revoke_node(owner_key, node_id).await?;

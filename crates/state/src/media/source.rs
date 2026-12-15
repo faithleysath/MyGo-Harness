@@ -1,5 +1,5 @@
 use crate::{Error, Result, cluster::gov};
-use mygo_trust::{acl::DataScopes, delegation::OriginPrincipal};
+use mygo_trust::delegation::OriginPrincipal;
 use mygo_types::{
     BlobOwnerKind, ResolvedBlobRef,
     id::{MessageId, RevisionId, UploadId},
@@ -57,17 +57,11 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResolvedBlobRef> {
 
 /// The QUIC capability guard checks the runtime ceiling before creating a peer principal.
 /// Re-read durable governance for both endpoints inside the same database job as every grant/read.
-fn peer_scopes(conn: &Connection, principal: &str, permits: fn(&DataScopes) -> bool) -> Result<()> {
+pub(crate) fn require_active_caller(conn: &Connection, principal: &str) -> Result<()> {
     if principal.is_empty() || principal.len() > 1024 || principal.chars().any(char::is_control) {
         return Err(Error::forbidden("invalid caller principal"));
     }
     let delegated = crate::delegation::current().ok();
-    if delegated
-        .as_ref()
-        .is_some_and(|ctx| !permits(&ctx.data_scopes))
-    {
-        return Err(Error::forbidden("blob outside delegated scope"));
-    }
     let origin = delegated.as_ref().and_then(|ctx| match &ctx.origin {
         OriginPrincipal::RemoteNode { node_id } => Some(node_id.as_str()),
         _ => None,
@@ -90,27 +84,9 @@ fn peer_scopes(conn: &Connection, principal: &str, permits: fn(&DataScopes) -> b
         return Err(Error::forbidden("invalid remote caller"));
     }
     for id in [peer, &local] {
-        if !gov::load_member(conn, id)?
-            .is_some_and(|node| node.is_active() && permits(&node.acl.data))
-        {
-            return Err(Error::forbidden(
-                "media operation outside peer session permissions",
-            ));
-        }
+        gov::active_peer(conn, id)?;
     }
     Ok(())
-}
-
-pub(crate) fn require_workspace_read(conn: &Connection, principal: &str) -> Result<()> {
-    peer_scopes(conn, principal, |acl| acl.sessions_read)
-}
-
-pub(crate) fn require_workspace_write(conn: &Connection, principal: &str) -> Result<()> {
-    peer_scopes(conn, principal, |acl| acl.sessions_write)
-}
-
-pub(crate) fn require_active_caller(conn: &Connection, principal: &str) -> Result<()> {
-    peer_scopes(conn, principal, |_| true)
 }
 
 /// Resolve only public owner handles. Private uploads additionally require the initiating principal.
@@ -119,12 +95,7 @@ pub(crate) fn resolve_source(
     source: &BlobSource,
     principal: &str,
 ) -> Result<ResolvedBlobRef> {
-    match source.owner_kind {
-        BlobOwnerKind::MessagePart | BlobOwnerKind::Revision => {
-            require_workspace_read(conn, principal)?
-        }
-        BlobOwnerKind::TempUpload => require_active_caller(conn, principal)?,
-    }
+    require_active_caller(conn, principal)?;
 
     let reference = match source.owner_kind {
         BlobOwnerKind::Revision if source.slot.is_empty() => {

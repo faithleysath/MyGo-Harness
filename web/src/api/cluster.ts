@@ -1,10 +1,8 @@
-import type { ClusterInitRequest, ClusterGrant, ClusterTicket } from "../types.ts";
+import type { ClusterGrant, ClusterTicket } from "../types.ts";
 import type {
-  AclPreset,
   ClusterJoinResult,
   ClusterStatus,
   ClusterSyncSummary,
-  NodeAcl,
   SelfNodeStatus,
 } from "../types.ts";
 import type { RequestOptions } from "./http.ts";
@@ -35,23 +33,19 @@ export function leaveCluster() {
   return apiFetch<ClusterStatus>("/cluster/leave", { method: "POST" });
 }
 
-export function joinCluster(body: { token: string; import_existing?: boolean; force?: boolean }) {
+export function joinCluster(body: { token: string; force?: boolean }) {
   return apiFetch<ClusterJoinResult>("/cluster/join", { method: "POST", body });
 }
 
-export function initCluster(body: ClusterInitRequest) {
+export function initCluster() {
   return apiFetch<{ cluster_id: string; owner_key: string }>("/cluster/init", {
     method: "POST",
-    body,
   });
 }
 
 export function createClusterTicket(body: {
   owner_key: string;
   target_identity: string;
-  preset?: AclPreset;
-  acl?: NodeAcl;
-  node_expires_in_secs?: number | null;
   ticket_ttl_secs?: number | null;
 }) {
   return apiFetch<ClusterTicket>("/cluster/tickets", { method: "POST", body });
@@ -60,24 +54,12 @@ export function createClusterTicket(body: {
 export function createClusterGrant(body: {
   owner_key: string;
   target_identity: string;
-  preset?: AclPreset;
-  acl?: NodeAcl;
-  node_expires_in_secs?: number | null;
 }) {
   return apiFetch<ClusterGrant>("/cluster/grants", { method: "POST", body });
 }
 
-export function updateClusterNodeAcl(
-  nodeId: string,
-  body: {
-    owner_key: string;
-    preset: AclPreset;
-    acl?: NodeAcl;
-    expires_at?: number | null;
-    expires_in_secs?: number | null;
-  },
-) {
-  return apiFetch<{ ok: boolean }>(`/cluster/nodes/${encodeURIComponent(nodeId)}/acl`, { method: "PATCH", body });
+export function resolveMembership(owner_key: string) {
+  return apiFetch<void>("/cluster/resolve", { method: "POST", body: { owner_key } });
 }
 
 export function revokeClusterNode(nodeId: string, body: { owner_key: string }) {

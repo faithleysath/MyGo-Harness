@@ -55,7 +55,7 @@ impl BaselineEntry {
 impl Db {
     pub async fn mount_baseline(&self, path: String) -> Result<MountBaseline> {
         self.call(move |s| {
-            crate::media::require_workspace_read(&s.conn, crate::principal::LOCAL_PRINCIPAL)?;
+            crate::media::require_active_caller(&s.conn, crate::principal::LOCAL_PRINCIPAL)?;
             collect_tree_for_export(&s.conn, &path)
         })
         .await
@@ -259,7 +259,7 @@ impl MountWriteback {
         } = self;
         db.write(
             move |tx| {
-                crate::media::require_workspace_write(tx, &author)?;
+                crate::media::require_active_caller(tx, &author)?;
                 let expected = changed.len();
                 let report = apply_scan(tx, path, baseline, scan, changed, &author)?;
                 if blobs::unstage(tx, "in_flight", &stage, &stage)? != expected {

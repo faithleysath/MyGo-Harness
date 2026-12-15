@@ -2,17 +2,11 @@ import type { TargetedSubmitEvent } from "preact";
 import { useState } from "preact/hooks";
 import { ApiError } from "../../api.ts";
 import { useI18n } from "../../i18n.ts";
-import type { AclPreset, NodeAcl } from "../../types.ts";
 import { CopyBtn } from "../../ui.tsx";
 import {
-  AclPermissionGroups,
-  ExpiryOptions,
   HelpTip,
   LabelWithTip,
   SegBar,
-  defaultAclForPreset,
-  parseExpirySecs,
-  presetLabelKey,
   type RunBusyFn,
 } from "./shared.tsx";
 import * as clusterApi from "../../api/cluster.ts";
@@ -63,7 +57,7 @@ export function JoinClusterForm({
         for (const m of res.renamed?.mcp_servers ?? []) {
           renamedParts.push(`${t("MCP")} ${m.from} → ${m.to}`);
         }
-        const baseNotice = `${t("Joined cluster via")} ${res.peer.name || res.peer.node_id} (${t(presetLabelKey(res.preset))})`;
+        const baseNotice = `${t("Joined cluster via")} ${res.peer.name || res.peer.node_id}`;
         onNotice(
           renamedParts.length > 0
             ? `${baseNotice}; ${t("Auto-renamed due to name conflicts:")} ${renamedParts.join(", ")}`
@@ -104,6 +98,7 @@ export function JoinClusterForm({
 
   return (
     <form class="form-box" onSubmit={submitJoin}>
+      <p class="muted">{t("Members share all repository data, including chats and API keys.")}</p>
       {showOfflineHint ? (
         <label class="field">
           <LabelWithTip
@@ -173,7 +168,7 @@ export function StandalonePanel({
   const handleInitCluster = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     await runBusy("init", async () => {
-      const res = await clusterApi.initCluster({});
+      const res = await clusterApi.initCluster();
       onCreatedOwnerKey(res.owner_key);
     });
   };
@@ -228,34 +223,18 @@ export function AddDeviceDrawer({
 }) {
   const { t } = useI18n();
   const [enrollKind, setEnrollKind] = useState<"ticket" | "grant">("ticket");
-  const [enrollPreset, setEnrollPreset] = useState<AclPreset>("worker");
-  const [lastEnrollBase, setLastEnrollBase] = useState<"worker" | "member" | "observer">("worker");
-  const [enrollAcl, setEnrollAcl] = useState<NodeAcl>(() => defaultAclForPreset("worker"));
-  const [enrollExpiry, setEnrollExpiry] = useState("never");
   const [ticketTtlSecs, setTicketTtlSecs] = useState(600);
   const [targetIdentity, setTargetIdentity] = useState("");
   const [enrollOwnerKey, setEnrollOwnerKey] = useState("");
   const busyEnroll = busyKey === "enroll";
 
-  const onSelectPreset = (p: AclPreset) => {
-    setEnrollPreset(p);
-    if (p !== "custom") {
-      if (p === "worker" || p === "member" || p === "observer") setLastEnrollBase(p);
-      setEnrollAcl(defaultAclForPreset(p));
-    }
-  };
-
   const handleEnrollSubmit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!enrollOwnerKey || !targetIdentity.trim()) return;
     await runBusy("enroll", async () => {
-      const expSecs = parseExpirySecs(enrollExpiry);
       const request = {
         owner_key: enrollOwnerKey,
         target_identity: targetIdentity.trim(),
-        preset: enrollPreset,
-        acl: enrollAcl,
-        node_expires_in_secs: expSecs,
       };
       if (enrollKind === "ticket") {
         const res = await clusterApi.createClusterTicket({ ...request, ticket_ttl_secs: ticketTtlSecs });
@@ -296,54 +275,8 @@ export function AddDeviceDrawer({
         />
       </label>
 
-      <div class="field">
-        <div class="row gap-1" style="justify-content:space-between">
-          <LabelWithTip
-            label={t("Device role")}
-            tip={t("Worker only is safest for temporary machines: runs tools without syncing chats or API keys. Full member syncs everything for your own devices.")}
-          />
-          <button
-            type="button"
-            class="link-btn"
-            onClick={() => onSelectPreset(enrollPreset === "custom" ? lastEnrollBase : "custom")}
-          >
-            {enrollPreset === "custom" ? t(presetLabelKey(lastEnrollBase)) : t("Custom permissions")}
-          </button>
-        </div>
-        <div class="role-grid">
-          {(
-            [
-              ["worker", "Worker only", "Tools only, no data synced"],
-              ["member", "Full member", "Syncs chats & API keys"],
-              ["observer", "Read-only", "Views chats, no API keys"],
-            ] as const
-          ).map(([presetKey, titleKey, subKey]) => (
-            <button
-              key={presetKey}
-              type="button"
-              class={`role-card${enrollPreset === presetKey ? " active" : ""}`}
-              onClick={() => onSelectPreset(presetKey)}
-            >
-              <span class="role-card-title">{t(titleKey)}</span>
-              <span class="role-card-sub">{t(subKey)}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <AclPermissionGroups preset={enrollPreset} acl={enrollAcl} onChange={setEnrollAcl} />
-
-      <div class="grid-2">
-        <label class="field">
-          <LabelWithTip
-            label={t("Access duration")}
-            tip={t("Optional auto-expiry for temporary devices. Access stops automatically when expired.")}
-          />
-          <select value={enrollExpiry} onChange={(e) => setEnrollExpiry(e.currentTarget.value)}>
-            <ExpiryOptions />
-          </select>
-        </label>
-        {enrollKind === "ticket" ? (
+      <p class="muted">{t("Members share all repository data, including chats and API keys.")}</p>
+      {enrollKind === "ticket" && (
           <label class="field">
             <span>{t("Invite expires")}</span>
             <select
@@ -355,10 +288,7 @@ export function AddDeviceDrawer({
               <option value="3600">{t("60 min")}</option>
             </select>
           </label>
-        ) : (
-          <div />
-        )}
-      </div>
+      )}
 
       <div class="row gap-1">
         <input

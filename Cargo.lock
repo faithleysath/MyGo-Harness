@@ -1905,10 +1905,8 @@ dependencies = [
  "iroh-base",
  "mygo-base",
  "mygo-tools",
- "mygo-types",
  "postcard",
  "serde",
- "serde_json",
  "subtle",
  "zeroize",
 ]

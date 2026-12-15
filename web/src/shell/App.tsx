@@ -36,10 +36,10 @@ export function App() {
   const hostNodeName = hostClusterStatus?.self.name || "";
   const remoteViewIssue: "offline" | "denied" | null = PROXIED_NODE_ID
     ? proxiedHostPeer
-      ? proxiedHostPeer.revoked || proxiedHostPeer.expired || !proxiedHostPeer.can_proxy_api
-        ? "denied"
-        : !proxiedHostPeer.online
-          ? "offline"
+      ? !proxiedHostPeer.online
+        ? "offline"
+        : !proxiedHostPeer.can_proxy_api
+          ? "denied"
           : null
       : hostClusterStatus
         ? "offline"

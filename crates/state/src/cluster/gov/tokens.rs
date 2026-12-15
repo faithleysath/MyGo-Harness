@@ -6,7 +6,6 @@ use crate::{
 };
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use mygo_trust::{
-    acl::{AclPreset, NodeAcl},
     crypto::{TaggedPubKey, derive_cluster_id, is_valid_node_id, is_valid_ticket_id},
     gov::Membership,
     identity::{NodeIdentityExport, PeerInfo, validate_node_domain},
@@ -43,9 +42,6 @@ pub struct TicketWire {
     pub bootstrap_peers: Vec<BootstrapPeer>,
     pub ticket_id: String,
     pub ticket_secret: [u8; 32],
-    pub preset: AclPreset,
-    pub acl: NodeAcl,
-    pub node_expires_at: Option<i64>,
     pub ticket_expires_at: i64,
 }
 
@@ -125,7 +121,6 @@ pub fn decode_ticket(s: &str) -> Result<TicketWire> {
         bp.addrs = sanitize_addrs(&bp.addrs);
         bp.addrs.truncate(MAX_TICKET_ADDRS_PER_PEER);
     }
-    t.preset.validate_acl(&t.acl)?;
     Ok(t)
 }
 

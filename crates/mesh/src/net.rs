@@ -54,7 +54,7 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 25;
+pub const CLUSTER_WIRE_VERSION: u16 = 26;
 const MAX_WITNESS_SESSIONS: usize = 4;
 const MAX_JOIN_PROXY_SESSIONS: usize = 4;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
@@ -90,6 +90,7 @@ pub struct ActiveTicket {
 
 #[derive(Clone)]
 struct PeerEntry {
+    access: mygo_trust::acl::RemoteAccess,
     conn_id: u64,
     membership_gen: i64,
     conn: Connection,
@@ -303,6 +304,11 @@ impl ClusterNet {
 
     pub(crate) fn attach_exec_plane(&self, plane: Weak<ExecPlane>) {
         *self.exec_plane.lock().unwrap() = Some(plane);
+    }
+
+    pub fn peer_access(&self, id: &str) -> mygo_trust::acl::RemoteAccess {
+        self.with_active_peer(id, |peer| peer.access.clone())
+            .unwrap_or_default()
     }
 
     pub fn endpoint_addrs(&self) -> Vec<String> {
