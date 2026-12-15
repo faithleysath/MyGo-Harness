@@ -87,6 +87,8 @@ export function useShell() {
   const [libraryVfsJumpPath, setLibraryVfsJumpPath] = useState<string | null>(null);
   const [skillsCount, setSkillsCount] = useState<number | null>(null);
   const [libraryDirty, setLibraryDirty] = useState(false);
+  const libraryEditingPath = useRef<string | null>(null);
+  const [canvasDirty, setCanvasDirty] = useState(false);
   const [usageBranchFilter, setUsageBranchFilter] = useState("");
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -101,7 +103,7 @@ export function useShell() {
   const navigation = useRef(0);
   useLayoutEffect(() => {
     return () => { navigation.current++; };
-  }, [route, libraryTab, activeDocId, activeId, activeCanvasId, libraryDirty, docDirty]);
+  }, [route, libraryTab, activeDocId, activeId, activeCanvasId, libraryDirty, canvasDirty, docDirty]);
   const [xray, setXRay] = useState<{ branchId: string } | null>(null);
   const openLiveXRay = () => { if (activeId) setXRay({ branchId: activeId }); };
   const [highlightItem, setHighlightItem] = useState<{ id: string; nonce: number } | null>(null);
@@ -139,12 +141,14 @@ export function useShell() {
 
   const guardNavigation = useCallback(
     (action: () => void | Promise<void>) => {
-      if ((route === "library" && libraryDirty) || (route === "doc" && docDirty)) {
+      if ((route === "library" && libraryDirty) || (route === "canvas" && canvasDirty) || (route === "doc" && docDirty)) {
         setConfirmState({
           title: route === "doc" ? (locale === "zh" ? "离开未保存的文档？" : "Leave unsaved document?") : t("Discard unsaved changes?"),
           description: route === "doc"
             ? (locale === "zh" ? "文档有未保存的更改或批注，未提交的批注将丢失。" : "There are unsaved changes or comments. Unsubmitted comments will be lost.")
-            : t("Your edits in Skills & Files have not been saved yet and will be lost."),
+            : route === "canvas"
+              ? t("Your current edits have not been saved yet and will be lost.")
+              : t("Your edits in Skills & Files have not been saved yet and will be lost."),
           confirmLabel: route === "doc" ? (locale === "zh" ? "离开" : "Leave") : t("Discard changes"),
           danger: true,
           onConfirm: async () => {
@@ -156,13 +160,14 @@ export function useShell() {
       }
       action();
     },
-    [route, libraryDirty, docDirty, locale, t]
+    [route, libraryDirty, canvasDirty, docDirty, locale, t]
   );
 
   const navigateRoute = useCallback(
     (next: WorkspaceRoute, onDone?: () => void) => {
+      // A new target can replace the editor without changing the top-level route.
       if (next === route) {
-        onDone?.();
+        if (onDone) guardNavigation(onDone);
         return;
       }
       guardNavigation(() => {
@@ -315,12 +320,11 @@ export function useShell() {
 
   const handleSelectCanvas = useCallback(
     (canvasId: string | null, openCanvasView = true) => {
-      storeSelectCanvas(canvasId);
-      if (openCanvasView) {
-        navigateRoute("canvas");
-      }
+      if (!openCanvasView) return storeSelectCanvas(canvasId);
+      if (route === "canvas" && canvasId === activeCanvasId) return;
+      navigateRoute("canvas", () => storeSelectCanvas(canvasId));
     },
-    [navigateRoute]
+    [route, activeCanvasId, navigateRoute]
   );
 
   const handleCreateCanvas = useCallback(
@@ -379,13 +383,17 @@ export function useShell() {
     }).catch((e) => showToast(errorMessage(e), "danger"));
   }, [route, handleSelectCanvas, navigateRoute, setLibraryTab]);
 
-  const openDoc = useCallback((id: string) => navigateRoute("doc", () => {
-    if (route !== "doc") docReturnRoute.current = route;
-    setActiveDocId(id);
-  }), [route, navigateRoute]);
+  const openDoc = useCallback((id: string) => {
+    if (route === "doc" && activeDocId === id) return;
+    navigateRoute("doc", () => {
+      if (route !== "doc") docReturnRoute.current = route;
+      setActiveDocId(id);
+    });
+  }, [route, activeDocId, navigateRoute]);
   const openVfsPath = useCallback((path: string) => {
+    if (route === "library" && libraryTab === "vfs" && libraryEditingPath.current === path) return;
     navigateRoute("library", () => { setLibraryTab("vfs"); setLibraryVfsJumpPath(path); });
-  }, [navigateRoute, setLibraryTab]);
+  }, [route, libraryTab, navigateRoute, setLibraryTab]);
 
   const markdownActions = useMemo(
     () => ({
@@ -531,7 +539,7 @@ export function useShell() {
     ...appearance,
     route, libraryTab,
     setLibraryTab, librarySkillHint, libraryVfsJumpPath, setLibraryVfsJumpPath, skillsCount, setSkillsCount,
-    setLibraryDirty, usageBranchFilter, setUsageBranchFilter,
+    setLibraryDirty, libraryEditingPath, setCanvasDirty, usageBranchFilter, setUsageBranchFilter,
     sidebarOpen, setSidebarOpen, searchOpen, setSearchOpen, paletteOpen,
     setPaletteOpen, sidebarWidth, rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId, setDocDirty,
     docReturnRoute, xray, setXRay, openLiveXRay, highlightItem, setHighlightItem, embedLightbox,

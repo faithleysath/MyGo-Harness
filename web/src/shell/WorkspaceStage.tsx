@@ -11,14 +11,15 @@ import { UsageView } from "../usage/UsageView.tsx";
 import { useShellControls } from "./context.ts";
 import { ChatStage } from "./ChatStage.tsx";
 import { TopBar } from "./TopBar.tsx";
+import { VfsEditingPath } from "../vfs/useDirectoryView.ts";
 
 export function WorkspaceStage() {
   const {
-    t, route, libraryTab, setLibraryTab, librarySkillHint, libraryVfsJumpPath,
-    setLibraryVfsJumpPath, setSkillsCount, setLibraryDirty, usageBranchFilter, setUsageBranchFilter,
+    t, route, libraryTab, librarySkillHint, libraryVfsJumpPath,
+    setLibraryVfsJumpPath, setSkillsCount, setLibraryDirty, libraryEditingPath, setCanvasDirty, usageBranchFilter, setUsageBranchFilter,
     rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId, setDocDirty,
     docReturnRoute, canvasFocusTarget, sidebarCollapsed, setDismissedErrKey, errExpanded,
-    setErrExpanded, guardNavigation, navigateRoute, handleChangeRightDrawerWidth, openSidebar,
+    setErrExpanded, navigateRoute, handleChangeRightDrawerWidth, openSidebar,
     openModelsSettings, handleOpenBranch, handleCreateBranch, handleSelectCanvas, openDoc, openVfsPath,
     handleReferenceNode, handleLocateNodeOnCanvas, handleRequestDeleteNodeFromDrawer, resolvedTheme,
     activeBranch, branchErrKey, effectiveBannerErr, parsedErr
@@ -118,7 +119,8 @@ export function WorkspaceStage() {
                     if (entry.entry_id) handleReferenceNode({ id: entry.entry_id, title: entry.name, kind: entry.entry_type });
                   } : undefined}
                   focusTarget={canvasFocusTarget}
-                  onEnterCanvas={handleSelectCanvas}
+                  onEnterCanvas={id => handleSelectCanvas(id, false)}
+                  onDirtyChange={setCanvasDirty}
                   onOpenBranchChat={handleOpenBranch}
                   onOpenDoc={openDoc}
                   onToast={showToast}
@@ -144,23 +146,20 @@ export function WorkspaceStage() {
               )}
 
               {route === "library" && (
-                <LibraryView
-                  tab={libraryTab}
-                  selectedSkillHint={librarySkillHint}
-                  onOpenDoc={openDoc}
-                  onOpenCanvas={handleSelectCanvas}
-                  vfsJumpPath={libraryVfsJumpPath}
-                  onSkillsCountChange={setSkillsCount}
-                  onOpenVfsPath={(p) => {
-                    guardNavigation(() => {
-                      setLibraryVfsJumpPath(p);
-                      setLibraryTab("vfs");
-                    });
-                  }}
-                  onVfsJumpHandled={() => setLibraryVfsJumpPath(null)}
-                  onDirtyChange={setLibraryDirty}
-                  onToast={showToast}
-                />
+                <VfsEditingPath.Provider value={libraryEditingPath}>
+                  <LibraryView
+                    tab={libraryTab}
+                    selectedSkillHint={librarySkillHint}
+                    onOpenDoc={openDoc}
+                    onOpenCanvas={handleSelectCanvas}
+                    vfsJumpPath={libraryVfsJumpPath}
+                    onSkillsCountChange={setSkillsCount}
+                    onOpenVfsPath={openVfsPath}
+                    onVfsJumpHandled={() => setLibraryVfsJumpPath(null)}
+                    onDirtyChange={setLibraryDirty}
+                    onToast={showToast}
+                  />
+                </VfsEditingPath.Provider>
               )}
 
               {route === "usage" && (

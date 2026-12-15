@@ -22,6 +22,7 @@ export interface CanvasViewProps {
   onEnterCanvas: (directoryId: string | null) => void;
   onOpenBranchChat: (branchId: string) => void;
   onOpenDoc: (entryId: string) => void;
+  onDirtyChange: (dirty: boolean) => void;
   onReferenceEntry?: (entry: VfsEntryInfo) => void;
   onCreateBranch?: (options: { directory_id: string | null }) => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
@@ -45,7 +46,7 @@ export function CanvasView(props: CanvasViewProps) {
   return <DirectoryCanvas key={props.canvasId || "/"} {...props} />;
 }
 
-function DirectoryCanvas({ canvasId, branches, focusTarget, onEnterCanvas, onOpenBranchChat, onOpenDoc, onReferenceEntry, onCreateBranch, onToast }: CanvasViewProps) {
+function DirectoryCanvas({ canvasId, branches, focusTarget, onEnterCanvas, onOpenBranchChat, onOpenDoc, onDirtyChange, onReferenceEntry, onCreateBranch, onToast }: CanvasViewProps) {
   const { t, locale } = useI18n();
   const zh = locale === "zh";
   const [view, setView] = useState<"board" | "list">("board");
@@ -235,7 +236,7 @@ function DirectoryCanvas({ canvasId, branches, focusTarget, onEnterCanvas, onOpe
     } else setPreview(null);
   }
 
-  if (view === "list") return <VfsExplorer jumpPath={listPath} initialFile={listFile} onOpenDoc={onOpenDoc} onToast={onToast}
+  if (view === "list") return <VfsExplorer jumpPath={listPath} initialFile={listFile} onDirtyChange={onDirtyChange} onOpenDoc={onOpenDoc} onToast={onToast}
     onOpenCanvas={id => { if (id !== canvasId) onEnterCanvas(id); setView("board"); }} />;
   return <div class="canvas-shell">
     <div class="canvas-submode-bar directory-toolbar" role="toolbar" aria-label={zh ? "目录画布" : "Directory canvas"}>

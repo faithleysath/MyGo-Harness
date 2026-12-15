@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { createContext } from "preact";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { useI18n } from "../shared/i18n.ts";
 import type { IconName } from "../ui/Icons.tsx";
 import type { VfsEntryInfo } from "../shared/types.ts";
@@ -12,6 +13,8 @@ import type { SortKey, SortDir, FolderNode, VfsExplorerProps } from "./explorerT
 import type { ExplorerNavigation } from "./useExplorerNavigation.ts";
 import type { InspectorSelection } from "./useInspectorSelection.ts";
 import type { TransferState } from "./useTransferState.ts";
+
+export const VfsEditingPath = createContext<{ current: string | null } | null>(null);
 
 export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: ExplorerNavigation, inspectorSelection: InspectorSelection, transferState: TransferState) {
   const {
@@ -344,6 +347,13 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
     if (selectedEntries.length === 1) return selectedEntries[0];
     return null;
   }, [entryByPath, focusedPath, selectedEntries]);
+
+  const editingPath = useContext(VfsEditingPath);
+  useLayoutEffect(() => {
+    if (!editingPath) return;
+    editingPath.current = previewDirty ? activeEntry?.path ?? null : null;
+    return () => { editingPath.current = null; };
+  }, [editingPath, previewDirty, activeEntry?.path]);
 
   // Keep Select-All header checkbox indeterminate state strictly synced (EP25)
   const visibleSelectedCount = useMemo(

@@ -1,4 +1,4 @@
-import { useCallback } from "preact/hooks";
+import { useCallback, useRef } from "preact/hooks";
 import { makeIdempotencyKey } from "../api/http.ts";
 import { errorMessage } from "../shared/errors.ts";
 import { formatBytesCompact } from "../shared/format.ts";
@@ -42,6 +42,10 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
   const {
     onOpenDoc, onToast
   } = props;
+  // An edit can start or finish while the write and directory refresh are in flight.
+  const previewDirty = useRef(inspectorSelection.previewDirty);
+  previewDirty.current = inspectorSelection.previewDirty;
+
   const startInlineRename = useCallback((entry: VfsEntryInfo) => {
     renameSession.current = entry.path;
     setRenamingPath(entry.path);
@@ -119,23 +123,27 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
         setCreateModal(null);
         setCreateDraft("");
         await loadAllEntries(true);
-        setSelectedPaths(new Set([fullPath]));
-        setFocusedPath(fullPath);
+        if (!previewDirty.current) {
+          setSelectedPaths(new Set([fullPath]));
+          setFocusedPath(fullPath);
+        }
         onToast(t("Folder created"), "ok");
       } else {
         const created = await vfsApi.writeVfsFile({ command_id: makeIdempotencyKey(), path: fullPath, content: "" });
         setCreateModal(null);
         setCreateDraft("");
         await loadAllEntries(true);
-        const createdParent = parentVfsDir(created.path);
-        if (createdParent !== currentDir) {
-          setCurrentDir(createdParent);
+        if (!previewDirty.current) {
+          const createdParent = parentVfsDir(created.path);
+          if (createdParent !== currentDir) {
+            setCurrentDir(createdParent);
+          }
+          setSelectedPaths(new Set([created.path]));
+          setFocusedPath(created.path);
+          setAnchorPath(created.path);
+          if (onOpenDoc && created.entry_id && classifyVfsEntry(created).category === "markdown") onOpenDoc(created.entry_id);
+          else { setInspectorEditInit(true); setInspectorOpen(true); }
         }
-        setSelectedPaths(new Set([created.path]));
-        setFocusedPath(created.path);
-        setAnchorPath(created.path);
-        if (onOpenDoc && created.entry_id && classifyVfsEntry(created).category === "markdown") onOpenDoc(created.entry_id);
-        else { setInspectorEditInit(true); setInspectorOpen(true); }
         onToast(t("File created"), "ok");
       }
     } catch (e) {
@@ -202,13 +210,15 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
           if (mode === "move") {
             setClipboard((prev) => (prev?.mode === "cut" ? null : prev));
           }
-          if (destDir === currentDir && newPaths.length > 0) {
-            setSelectedPaths(new Set(newPaths));
-            setFocusedPath(newPaths[0]);
-            setAnchorPath(newPaths[0]);
-          } else if (mode === "move") {
-            setSelectedPaths(new Set());
-            setFocusedPath(null);
+          if (!previewDirty.current) {
+            if (destDir === currentDir && newPaths.length > 0) {
+              setSelectedPaths(new Set(newPaths));
+              setFocusedPath(newPaths[0]);
+              setAnchorPath(newPaths[0]);
+            } else if (mode === "move") {
+              setSelectedPaths(new Set());
+              setFocusedPath(null);
+            }
           }
           const msg =
             mode === "move"
@@ -388,7 +398,7 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
       setUploadProgress(null);
       if (okCount > 0) {
         await loadAllEntries(true);
-        if (destRoot === currentDir && uploadedTopPaths.length > 0) {
+        if (!previewDirty.current && destRoot === currentDir && uploadedTopPaths.length > 0) {
           setSelectedPaths(new Set(uploadedTopPaths));
           setFocusedPath(uploadedTopPaths[0]);
           setAnchorPath(uploadedTopPaths[0]);
