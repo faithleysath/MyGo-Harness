@@ -3,6 +3,7 @@ import { useNodeNames } from "./shell/useNodeNames.ts";
 import { useShellControls } from "./shell/context.ts";
 import type { VNode } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { usePanelResize } from "./usePanelResize.ts";
 import { PROXIED_NODE_ID, formatAbsTime, nodeWebuiUrl } from "./api.ts";
 import { formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
@@ -52,12 +53,12 @@ export function Sidebar() {
   const [expandedDirectories, setExpandedDirectories] = useState<Set<string>>(() => new Set([""]));
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [query, setQuery] = useState("");
-  const [resizing, setResizing] = useState(false);
+  const { resizing, onResizeStart, onResizeMove, onResizeEnd } =
+    usePanelResize(width, onChangeWidth, clampSidebarWidth, 1, collapsed);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const asideRef = useRef<HTMLElement>(null);
   const viewSwitcherRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
-  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
   const ime = useImeGuard();
 
   const startRename = (b: BranchInfo) => {
@@ -132,24 +133,6 @@ export function Sidebar() {
       el.removeAttribute("inert");
     }
   }, [collapsed, open]);
-
-  useEffect(() => {
-    if (!resizing) return;
-    document.body.classList.add("is-col-resizing");
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && dragRef.current) {
-        const restore = dragRef.current.startWidth;
-        dragRef.current = null;
-        setResizing(false);
-        onChangeWidth(restore);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.body.classList.remove("is-col-resizing");
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [resizing, onChangeWidth]);
 
   const sorted = useMemo(() => branches.toSorted(
     (a, b) => b.updated_at - a.updated_at || b.id.localeCompare(a.id)
@@ -249,32 +232,6 @@ export function Sidebar() {
       : hostStatus?.self.name || "MyGo");
   const isReconnecting = globalSseStatus === "reconnecting";
   const hasUpdate = Boolean(updateCheck?.update_available && updateCheck.latest);
-
-  const onResizeStart = (e: PointerEvent) => {
-    if (e.button !== 0 || collapsed) return;
-    e.preventDefault();
-    const target = e.currentTarget as HTMLElement;
-    target.setPointerCapture?.(e.pointerId);
-    dragRef.current = { pointerId: e.pointerId, startX: e.clientX, startWidth: width };
-    setResizing(true);
-  };
-
-  const onResizeMove = (e: PointerEvent) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    onChangeWidth(clampSidebarWidth(drag.startWidth + (e.clientX - drag.startX)));
-  };
-
-  const onResizeEnd = (e: PointerEvent) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    dragRef.current = null;
-    setResizing(false);
-    const target = e.currentTarget as HTMLElement;
-    if (target.hasPointerCapture?.(e.pointerId)) {
-      target.releasePointerCapture(e.pointerId);
-    }
-  };
 
   const onResizeKeyDown = (e: KeyboardEvent) => {
     if (e.key === "ArrowLeft") {

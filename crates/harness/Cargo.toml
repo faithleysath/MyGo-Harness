@@ -33,7 +33,7 @@ serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "net", "time", "fs", "process", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "net", "time", "fs", "io-util"] }
 tokio-util = { workspace = true, features = ["io", "codec", "rt"] }
 tower.workspace = true
 tracing.workspace = true

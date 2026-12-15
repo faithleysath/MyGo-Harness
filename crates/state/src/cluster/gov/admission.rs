@@ -1,5 +1,5 @@
 use super::{
-    revise, stored,
+    Revision, signed_revision, stored,
     tokens::{OfflineGrantWire, encode_offline_grant},
 };
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
         EndpointAddr,
         identity::{
             self, LocalNode, OccupiedNames, collect_occupied_names, load_local_node,
-            upsert_peer_if_gen_with_live,
+            upsert_peer_with_live,
         },
     },
     store::Db,
@@ -39,8 +39,7 @@ impl Db {
     ) -> Result<(LocalNode, Signature)> {
         self.call(move |s| {
             let local = load_local_node(&s.conn)?;
-            let id = member.node_id.clone();
-            let next = super::signed_revision(&s.conn, &local, &owner, &id, Some(member), true)?;
+            let next = signed_revision(&s.conn, &local, &owner, Revision::Admit(member))?;
             Ok((local, next.list().owner_sig))
         })
         .await
@@ -56,8 +55,8 @@ impl Db {
         self.call(move |s| {
             let token = s.transaction(|tx| {
                 let local = load_local_node(tx)?;
-                let id = member.node_id.clone();
-                revise(tx, &owner, &id, Some(member), true)?;
+                let next = signed_revision(tx, &local, &owner, Revision::Admit(member))?;
+                super::install(tx, next)?;
                 encode_offline_grant(&OfflineGrantWire {
                     issuer_peer: identity::self_peer_info(&local, &addr),
                     bootstrap_peers,
@@ -115,15 +114,7 @@ impl Db {
                 // Verification also binds every unchanged member  to the issuance snapshot.
                 super::install(tx, next.verify(owner)?)?;
                 let occupied = collect_occupied_names(tx, &peer.node_id)?;
-                upsert_peer_if_gen_with_live(
-                    tx,
-                    &cur.node_id,
-                    &peer,
-                    now,
-                    true,
-                    live_direct,
-                    generation,
-                )?;
+                upsert_peer_with_live(tx, &cur.node_id, &peer, now, true, live_direct)?;
                 encode(
                     stored(tx)?.ok_or_else(|| Error::internal("missing signed list"))?,
                     occupied,

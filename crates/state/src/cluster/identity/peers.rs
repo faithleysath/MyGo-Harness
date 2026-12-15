@@ -11,37 +11,6 @@ use mygo_trust::{acl::CapPrimitives, crypto::is_valid_node_id, identity::PeerInf
 use rusqlite::{Connection, OptionalExtension, params};
 use std::net::SocketAddr;
 
-pub(crate) fn upsert_peer_if_gen(
-    tx: &mut DbTx<'_>,
-    self_node_id: &str,
-    peer: &PeerInfo,
-    now: i64,
-    direct: bool,
-    expected_gen: i64,
-) -> Result<bool> {
-    upsert_peer_if_gen_with_live(tx, self_node_id, peer, now, direct, None, expected_gen)
-}
-
-pub(crate) fn upsert_peer_if_gen_with_live(
-    tx: &mut DbTx<'_>,
-    self_node_id: &str,
-    peer: &PeerInfo,
-    now: i64,
-    direct: bool,
-    observed_direct: Option<SocketAddr>,
-    expected_gen: i64,
-) -> Result<bool> {
-    let current_gen: i64 = tx.conn.query_row(
-        "SELECT membership_gen FROM local_node WHERE id=1",
-        [],
-        |r| r.get(0),
-    )?;
-    if current_gen != expected_gen {
-        return Ok(false);
-    }
-    upsert_peer_with_live(tx, self_node_id, peer, now, direct, observed_direct)
-}
-
 pub(crate) fn upsert_peer(
     tx: &mut DbTx<'_>,
     self_node_id: &str,

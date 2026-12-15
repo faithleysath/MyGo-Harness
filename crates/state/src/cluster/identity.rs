@@ -4,7 +4,7 @@ mod peers;
 pub use peers::ResolvedNode;
 pub(crate) use peers::{
     count_peers, get_peer, list_peers, purge_peer_local_records, resolve_node_target,
-    sample_peers_for_pex, upsert_peer_if_gen, upsert_peer_if_gen_with_live,
+    sample_peers_for_pex, upsert_peer_with_live,
 };
 mod membership;
 pub use membership::JoinCluster;

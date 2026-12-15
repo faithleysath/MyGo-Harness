@@ -9,12 +9,6 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-pub fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
 /// Howard Hinnant's civil_from_days: converts Unix epoch days (1970-01-01 = 0) to (year, month 1..=12, day 1..=31).
 pub fn civil_from_days(days: i64) -> (i32, u8, u8) {
     let z = days + 719_468;

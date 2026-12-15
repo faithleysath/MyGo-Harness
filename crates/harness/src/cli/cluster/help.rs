@@ -39,7 +39,7 @@ pub(super) fn help() {
         "resolve",
         "Sign the reviewed local member list to resolve a conflict (Owner)",
     );
-    s.row("revoke <NODE>", "Permanently remove a device (Owner)");
+    s.row("revoke <NODE>", "Remove and disconnect a device (Owner)");
     s.section("Connection Options (accepted anywhere):");
     s.row("--json", "Print raw JSON response to stdout");
     s.row("--url <URL>", "Daemon base URL (or env MYGO_URL)");
@@ -143,7 +143,9 @@ pub(super) fn subcommand_help(cmd: &str) {
         "resolve" => s.usage("mygo cluster resolve [--owner-key-stdin]"),
         "revoke" => {
             s.usage("mygo cluster revoke <NODE> [--yes] [--owner-key-stdin]");
-            println!("Permanently revoke a device across the cluster.");
+            println!(
+                "Remove a device from the current list and disconnect it. Rejoining requires Owner approval."
+            );
             s.section("Options:");
             s.row("-y, --yes", "Skip interactive confirmation prompt");
             s.row(

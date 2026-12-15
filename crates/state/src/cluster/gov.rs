@@ -173,25 +173,17 @@ pub(super) fn install(tx: &mut DbTx<'_>, verified: Verified) -> Result<Change> {
     Ok(change)
 }
 
-fn revise(
-    tx: &mut DbTx<'_>,
-    key: &SecretKey,
-    id: &str,
-    member: Option<Member>,
-    admit: bool,
-) -> Result<Change> {
-    let local = load_local_node(tx)?;
-    let signed = signed_revision(tx, &local, key, id, member, admit)?;
-    install(tx, signed)
+enum Revision<'a> {
+    Admit(Member),
+    Remove(&'a str),
+    Resolve,
 }
 
 fn signed_revision(
     conn: &Connection,
     local: &LocalNode,
     key: &SecretKey,
-    id: &str,
-    member: Option<Member>,
-    admit: bool,
+    revision: Revision<'_>,
 ) -> Result<Verified> {
     if local.owner_pubkey != Some(TaggedPubKey::new(key.public())) {
         return Err(Error::forbidden("wrong Owner key"));
@@ -200,22 +192,33 @@ fn signed_revision(
     if !entries.iter().any(|m| m.node_id == local.node_id) {
         return Err(Error::forbidden("inactive management device"));
     }
-    if admit && local.conflict_digest.is_some() {
-        return Err(Error::conflict(
-            "resolve membership conflict before pairing",
-        ));
-    }
-    if id == local.node_id && member.is_none() {
-        return Err(Error::bad("cannot remove this device"));
-    }
-    let existing = entries.iter().position(|m| m.node_id == id);
-    match (existing, admit, member) {
-        (None, true, Some(m)) => entries.push(m),
-        (Some(i), false, Some(m)) => entries[i] = m,
-        (Some(i), false, None) => {
-            entries.remove(i);
+    match revision {
+        Revision::Admit(member) => {
+            if local.conflict_digest.is_some() {
+                return Err(Error::conflict(
+                    "resolve membership conflict before pairing",
+                ));
+            }
+            if entries.iter().any(|m| m.node_id == member.node_id) {
+                return Err(Error::conflict("device already paired"));
+            }
+            entries.push(member);
         }
-        _ => return Err(Error::conflict("device already paired or missing")),
+        Revision::Remove(id) => {
+            if id == local.node_id {
+                return Err(Error::bad("cannot remove this device"));
+            }
+            let index = entries
+                .iter()
+                .position(|m| m.node_id == id)
+                .ok_or_else(|| Error::conflict("device missing"))?;
+            entries.remove(index);
+        }
+        Revision::Resolve => {
+            if local.conflict_digest.is_none() {
+                return Err(Error::conflict("no membership conflict"));
+            }
+        }
     }
     let next = local
         .version
@@ -226,7 +229,11 @@ fn signed_revision(
 impl Db {
     pub async fn remove_member(&self, key: SecretKey, id: String) -> Result<Change> {
         self.call(move |s| {
-            let change = s.transaction(|tx| revise(tx, &key, &id, None, false))?;
+            let change = s.transaction(|tx| {
+                let local = load_local_node(tx)?;
+                let next = signed_revision(tx, &local, &key, Revision::Remove(&id))?;
+                install(tx, next)
+            })?;
             s.publish_global("cluster.updated", serde_json::json!({}));
             Ok(change)
         })
@@ -236,19 +243,8 @@ impl Db {
         self.call(move |s| {
             let change = s.transaction(|tx| {
                 let local = load_local_node(tx)?;
-                if local.conflict_digest.is_none() {
-                    return Err(Error::conflict("no membership conflict"));
-                }
-                let id = local.node_id.clone();
-                revise(
-                    tx,
-                    &key,
-                    &id,
-                    Some(Member {
-                        node_id: id.clone(),
-                    }),
-                    false,
-                )
+                let next = signed_revision(tx, &local, &key, Revision::Resolve)?;
+                install(tx, next)
             })?;
             s.publish_global("cluster.updated", serde_json::json!({}));
             Ok(change)

@@ -503,10 +503,6 @@ export function isTabularFile(name?: string | null, mime?: string | null): boole
   return isCsvFile(name, mime) || isTsvFile(name, mime);
 }
 
-export function detectTableDelimiter(name?: string | null, mime?: string | null): "," | "\t" {
-  return isTsvFile(name, mime) ? "\t" : ",";
-}
-
 export function tabularFormatMeta(
   name?: string | null,
   mime?: string | null

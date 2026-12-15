@@ -468,9 +468,9 @@ export function useShell() {
     (node: VfsEntryInfo) => {
       setConfirmState({
         title: `${t("Delete")} "${node.path}"?`,
-        description: t(
-          "This permanently deletes the canvas node and its linked comments from the workspace."
-        ),
+        description: node.entry_type === "dir"
+          ? t("This permanently deletes selected folders and all files inside them.")
+          : t("This permanently removes the selected files from workspace storage."),
         confirmLabel: t("Delete permanently"),
         danger: true,
         onConfirm: async () => {

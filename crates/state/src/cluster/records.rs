@@ -3,8 +3,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::sync::OnceLock;
 
-mod attachments;
-pub(super) use attachments::missing_blob_counts;
 mod index;
 pub(crate) use index::{leaves, summary};
 

@@ -36,17 +36,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
         stdin: &stdin,
         orig,
     };
-
-    let mut line = Zeroizing::new(String::new());
-    let read_res = stdin.lock().read_line(&mut line);
-    let _ = writeln!(stderr);
-    let _ = stderr.flush();
-    read_res.map_err(|e| format!("failed to read input: {e}"))?;
-
-    while line.ends_with(['\r', '\n']) {
-        line.pop();
-    }
-    Ok(line)
+    read_hidden_line(&stdin, stderr)
 }
 
 #[cfg(windows)]
@@ -92,7 +82,13 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
         return Err("failed to disable console echo".into());
     }
     let _guard = EchoGuard { handle, orig };
+    read_hidden_line(&stdin, stderr)
+}
 
+fn read_hidden_line(
+    stdin: &io::Stdin,
+    mut stderr: io::Stderr,
+) -> Result<Zeroizing<String>, String> {
     let mut line = Zeroizing::new(String::new());
     let read_res = stdin.lock().read_line(&mut line);
     let _ = writeln!(stderr);

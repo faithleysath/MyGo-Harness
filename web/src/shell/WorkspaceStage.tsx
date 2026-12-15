@@ -25,9 +25,6 @@ export function WorkspaceStage() {
   } = useShellControls();
   const nodeNameById = useNodeNames();
   const models = useAppSelector(s => s.models);
-  const canReadCatalog = useAppSelector(s =>
-    !s.clusterError && !!s.clusterStatus
-  );
   const bannerErr = useAppSelector(s => s.bannerErr);
   const activeCanvasId = useAppSelector(s => s.activeCanvasId);
   const branches = useAppSelector(s => s.branches);
@@ -167,7 +164,7 @@ export function WorkspaceStage() {
 
               {route === "usage" && (
                 <UsageView
-                  models={canReadCatalog ? models : []}
+                  models={models}
                   branches={branches}
                   nodeNameById={nodeNameById}
                   branchFilter={usageBranchFilter}

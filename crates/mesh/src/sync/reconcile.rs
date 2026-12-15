@@ -5,7 +5,7 @@ use mygo_state::cluster::sync::index::{
     verify_batch,
 };
 use mygo_state::cluster::sync::reconcile::{Change, RecordPull, Revision};
-use mygo_state::cluster::sync::{config_records, dialogue, metadata};
+use mygo_state::cluster::sync::{config_records::ConfigRecord, dialogue, metadata};
 use serde_json::Value;
 
 pub(super) const PREFIX_RESPONSE_MAX: usize = LEAF_LIMIT * 64 + 128;
@@ -543,12 +543,12 @@ impl SyncEngine {
         value: Value,
     ) -> Result<Option<Change>> {
         let change = match kind {
-            "provider.upsert" | "provider.secret" | "model.upsert" | "mcp.upsert" => {
-                let Some(config) = config_records::ConfigRecord::decode(kind, value)? else {
-                    return Ok(None);
-                };
-                Change::Config(Box::new(config))
+            "provider.upsert" => Change::Config(Box::new(ConfigRecord::Provider(decode(value)?))),
+            "provider.secret" => {
+                Change::Config(Box::new(ConfigRecord::ProviderSecret(decode(value)?)))
             }
+            "model.upsert" => Change::Config(Box::new(ConfigRecord::model(decode(value)?)?)),
+            "mcp.upsert" => Change::Config(Box::new(ConfigRecord::Mcp(decode(value)?))),
             "branch.upsert" => Change::Branch(decode(value)?),
             "branch.head_add" | "branch.head_remove" => {
                 Change::Head(decode(value)?, kind == "branch.head_remove")

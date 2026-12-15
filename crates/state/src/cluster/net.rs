@@ -2,7 +2,7 @@ use crate::{
     Error, Result,
     cluster::{
         gov,
-        identity::{self, list_peers, load_local_node, upsert_peer_if_gen_with_live},
+        identity::{self, list_peers, load_local_node, upsert_peer_with_live},
     },
     store::Db,
 };
@@ -34,14 +34,12 @@ impl Db {
 
     pub async fn peer_advertises_ip(&self, peer_id: String, target_ip: Ipv4Addr) -> Result<bool> {
         self.call(move |s| {
-            let peers = list_peers(&s.conn)?;
-            Ok(peers.into_iter().any(|p| {
-                p.node_id == peer_id
-                    && p.addrs.iter().any(|a| {
-                        a.strip_prefix("ip:")
-                            .and_then(|raw| raw.parse::<SocketAddr>().ok())
-                            .is_some_and(|sa| sa.ip() == IpAddr::V4(target_ip))
-                    })
+            Ok(identity::get_peer(&s.conn, &peer_id)?.is_some_and(|p| {
+                p.addrs.iter().any(|a| {
+                    a.strip_prefix("ip:")
+                        .and_then(|raw| raw.parse::<SocketAddr>().ok())
+                        .is_some_and(|sa| sa.ip() == IpAddr::V4(target_ip))
+                })
             }))
         })
         .await
@@ -86,15 +84,7 @@ impl Db {
                 gov::active_peer(tx, &local.node_id)?;
                 gov::active_peer(tx, &remote_peer.node_id)?;
                 let now = mygo_base::utc::now_ms();
-                upsert_peer_if_gen_with_live(
-                    tx,
-                    &local.node_id,
-                    &remote_peer,
-                    now,
-                    true,
-                    live_direct,
-                    mgen,
-                )?;
+                upsert_peer_with_live(tx, &local.node_id, &remote_peer, now, true, live_direct)?;
                 Ok(())
             })
         })

@@ -1,10 +1,7 @@
-use super::{LocalNode, list_peers, load_local_node, update_self_meta};
+use super::{LocalNode, get_peer, list_peers, load_local_node, update_self_meta};
 use crate::{
     Error, Result,
-    cluster::{
-        gov::{self, Member},
-        records,
-    },
+    cluster::gov::{self, Member},
     store::Db,
 };
 use mygo_trust::identity::{NodeIdentityExport, PeerInfo};
@@ -20,7 +17,11 @@ fn load_self_gov_summary(
     local: &LocalNode,
     self_gov: Option<&Member>,
 ) -> Result<SelfGovernanceSummary> {
-    let (missing_blobs, missing_bytes) = records::missing_blob_counts(conn)?;
+    let (missing_blobs, missing_bytes) = conn
+        .prepare_cached(
+            "SELECT count(*),coalesce(sum(byte_len),0) FROM blobs WHERE ready=0 AND ref_count>0",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(SelfGovernanceSummary {
         revoked: local.is_clustered() && self_gov.is_none(),
         missing_blobs,
@@ -120,10 +121,7 @@ impl Db {
                     "cannot proxy to the local node itself; call the local API directly",
                 ));
             }
-            let Some(peer) = list_peers(&s.conn)?
-                .into_iter()
-                .find(|p| p.node_id == target_id)
-            else {
+            let Some(peer) = get_peer(&s.conn, &target_id)? else {
                 return Err(Error::not_found("node not found"));
             };
             gov::active_peer(&s.conn, &local.node_id)?;

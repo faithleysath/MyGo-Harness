@@ -326,7 +326,6 @@ export interface SelfNodeStatus {
   eager_seed: boolean;
   missing_blobs: number;
   missing_bytes: number;
-  iroh_endpoint_id: string;
   name: string;
   description: string;
   domain: string;
@@ -348,7 +347,6 @@ export interface SelfNodeStatus {
 
 export interface ClusterPeerView {
   node_id: string;
-  iroh_endpoint_id: string;
   name: string;
   description: string;
   domain: string;
@@ -673,17 +671,6 @@ export interface HistoryItem {
   consumed_inbox_id?: string | null;
   run_id: string | null;
   turn_id: string | null;
-  created_at: number;
-}
-
-export interface ContextItem {
-  position: number;
-  message_id: string;
-  parent_id: string | null;
-  kind: string;
-  run_id: string | null;
-  turn_id: string | null;
-  payload: HistoryPayload;
   created_at: number;
 }
 
@@ -1137,7 +1124,7 @@ export interface VfsListing { entries: VfsEntryInfo[]; directory_id: string | nu
 export interface ClusterJoinResult {
   joined: boolean;
   cluster_id: string;
-  peer: Pick<ClusterPeerView, "node_id" | "iroh_endpoint_id" | "name" | "description" | "os" | "arch">;
+  peer: Pick<ClusterPeerView, "node_id" | "name" | "description" | "os" | "arch">;
   renamed: {
     node: { from: string; to: string } | null;
     providers: Array<{ id: string; from: string; to: string }>;

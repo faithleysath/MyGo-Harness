@@ -342,7 +342,10 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             let peer = resolve_peer(&st, &target)?;
             let (nid, name) = (v_str(peer, "node_id"), v_str(peer, "name"));
             confirm_action(
-                &format!("Permanently revoke device '{name}' ({})?", short_id(nid)),
+                &format!(
+                    "Remove and disconnect device '{name}' ({})? Rejoining requires Owner approval.",
+                    short_id(nid)
+                ),
                 yes,
             )?;
             let pass = obtain_owner_key(owner_key_stdin)?;

@@ -5550,7 +5550,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5597,7 +5597,7 @@
         ],
         "operationId": "previewVfsFile",
         "summary": "Read a bounded file preview",
-        "description": "Reads the selected live file revision after checking workspace read permission. Missing local bytes can be hydrated from an authorized peer.",
+        "description": "Reads the selected live file revision. Missing bytes can be fetched from an online member holding the complete content.",
         "parameters": [
           {
             "name": "path",
@@ -5662,7 +5662,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5766,7 +5766,7 @@
             }
           },
           "403": {
-            "description": "Workspace write permission is required. A hash alone cannot be attached.",
+            "description": "A valid source handle is required. A hash alone cannot be attached.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5926,7 +5926,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6017,7 +6017,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6102,7 +6102,7 @@
         ],
         "operationId": "copyVfsTree",
         "summary": "Copy a VFS entry and its descendants",
-        "description": "Requires read and write permission. The destination must be free. Copies receive fresh entry and revision identities while sharing the stored bytes.",
+        "description": "Peer callers must be active members. The destination must be free. Copies receive fresh entry and revision identities while sharing the stored bytes.",
         "responses": {
           "200": {
             "description": "Number of entries copied, including the source root.",
@@ -6160,7 +6160,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6313,7 +6313,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6450,7 +6450,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6539,7 +6539,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6692,7 +6692,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6795,7 +6795,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6829,7 +6829,7 @@
         ],
         "operationId": "updateVfsSkillFiles",
         "summary": "Update files in a skill directory",
-        "description": "Requires workspace read and write permission. Existing files require their current base revisions. With delete_missing enabled, omitted files also require their base revisions. The entire update is atomic and must leave a skill manifest.",
+        "description": "Peer callers must be active members. Existing files require their current base revisions. With delete_missing enabled, omitted files also require their base revisions. The entire update is atomic and must leave a skill manifest.",
         "parameters": [
           {
             "name": "name",
@@ -6887,7 +6887,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7055,7 +7055,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -7954,7 +7954,7 @@
         ],
         "operationId": "save_upload_to_workspace",
         "summary": "Save a temporary upload to the workspace",
-        "description": "Creates a file revision from the caller’s unexpired upload without copying its bytes. The upload remains available until expiration or message promotion. Peer callers require workspace write permission.",
+        "description": "Creates a file revision from the caller’s unexpired upload without copying its bytes. The upload remains available until expiration or message promotion. Peer callers must be active members.",
         "parameters": [
           {
             "name": "id",
@@ -8225,7 +8225,7 @@
             }
           },
           "403": {
-            "description": "The request supplied a bare digest in place of a message source or governance denies workspace reads.",
+            "description": "The request supplied a bare digest in place of a message source or the calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8284,7 +8284,7 @@
         ],
         "operationId": "save_message_part_to_workspace",
         "summary": "Save a message part to the workspace",
-        "description": "Creates a workspace file revision referencing the same content. Peer callers require workspace read permission on the source and write permission at the destination.",
+        "description": "Creates a workspace file revision referencing the same content. The message part must be a valid source and peer callers must be active members.",
         "parameters": [
           {
             "name": "id",
@@ -8568,7 +8568,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有读取工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -8689,7 +8689,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -8833,7 +8833,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -8951,7 +8951,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -9064,7 +9064,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -9181,7 +9181,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -9321,7 +9321,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有读取工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -9442,7 +9442,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有写入工作区或读取锚定版本所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -9595,7 +9595,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -9712,7 +9712,7 @@
             }
           },
           "403": {
-            "description": "调用主体没有写入工作区所需的权限。",
+            "description": "调用方不是有效成员。",
             "content": {
               "application/json": {
                 "schema": {
@@ -9813,7 +9813,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9876,7 +9876,7 @@
           "503": {"$ref": "#/components/responses/Error503"},
           "200": {"description": "Entry view after the merge. new_revision identifies the revision created from this pair.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MergeResult"}}}},
           "400": {"description": "Invalid UTF-8, non-text file, invalid request, or merge budget exceeded"},
-          "403": {"description": "Workspace read and write permission required"},
+          "403": {"description": "Peer callers must be active members"},
           "404": {"description": "File or revision unavailable"},
           "409": {"description": "A selected head was consumed, ancestry or bytes are incomplete, or edits overlap. An overlap returns base_revision, heads, left and right alongside error."},
           "429": {"description": "VFS writer capacity exhausted"}
@@ -9997,7 +9997,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10125,7 +10125,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10157,7 +10157,7 @@
         ],
         "operationId": "createVfsSnapshot",
         "summary": "Freeze a file or directory snapshot",
-        "description": "Requires workspace read and write permission. The snapshot pins source revisions and their bytes, and records the source root kind. A manifest is limited to 4096 entries and 8 MiB. Metadata and referenced bytes together are limited to 128 MiB.",
+        "description": "Peer callers must be active members. The snapshot pins source revisions and their bytes, and records the source root kind. A manifest is limited to 4096 entries and 8 MiB. Metadata and referenced bytes together are limited to 128 MiB.",
         "responses": {
           "201": {
             "description": "The frozen snapshot including its manifest metadata.",
@@ -10204,7 +10204,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10367,7 +10367,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10431,7 +10431,7 @@
         ],
         "operationId": "previewVfsSnapshotFile",
         "summary": "Read a bounded preview of one snapshot file",
-        "description": "Reads the bytes retained by the snapshot for this path, even if the live file changed or was deleted. Workspace read permission and the snapshot source are rechecked before reading.",
+        "description": "Reads the bytes retained by the snapshot for this path, even if the live file changed or was deleted. The snapshot source and peer membership are rechecked before reading.",
         "parameters": [
           {
             "name": "id",
@@ -10518,7 +10518,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10582,7 +10582,7 @@
         ],
         "operationId": "restoreVfsSnapshot",
         "summary": "Restore files and directories from a snapshot",
-        "description": "Requires workspace read and write permission. The default destination follows the original entry if it is still live, otherwise its saved path hint is used. The restore retires extra entries and replaces conflicting file or directory types. The response describes the source snapshot.",
+        "description": "Peer callers must be active members. The default destination follows the original entry if it is still live, otherwise its saved path hint is used. The restore retires extra entries and replaces conflicting file or directory types. The response describes the source snapshot.",
         "parameters": [
           {
             "name": "id",
@@ -10640,7 +10640,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10725,7 +10725,7 @@
         ],
         "operationId": "forkVfsSnapshot",
         "summary": "Materialize a snapshot at a fresh destination",
-        "description": "Requires workspace read and write permission. The destination must be free. Creates fresh entry and revision identities and reuses the snapshot’s immutable file bytes.",
+        "description": "Peer callers must be active members. The destination must be free. Creates fresh entry and revision identities and reuses the snapshot’s immutable file bytes.",
         "parameters": [
           {
             "name": "id",
@@ -10783,7 +10783,7 @@
             }
           },
           "403": {
-            "description": "The caller lacks the required workspace permission.",
+            "description": "The calling peer is not an active member.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11027,7 +11027,7 @@
             }
           }
         },
-        "description": "Checks the specified parent, the selected local prefix and tool interaction order. Resource references require workspace read access. The merge operation produces merge imports.",
+        "description": "Checks the specified parent, the selected local prefix and tool interaction order. Resource references must identify valid sources. The merge operation produces merge imports.",
         "requestBody": {
           "required": true,
           "content": {
@@ -12795,15 +12795,11 @@
         "type": "object",
         "required": [
           "node_id",
-          "iroh_endpoint_id",
           "name",
           "identity"
         ],
         "properties": {
           "node_id": {
-            "type": "string"
-          },
-          "iroh_endpoint_id": {
             "type": "string"
           },
           "name": {
@@ -12869,7 +12865,6 @@
         "type": "object",
         "required": [
           "node_id",
-          "iroh_endpoint_id",
           "name",
           "description",
           "os",
@@ -12889,9 +12884,6 @@
             "type": "string"
           },
           "arch": {
-            "type": "string"
-          },
-          "iroh_endpoint_id": {
             "type": "string"
           }
         }
@@ -12982,7 +12974,6 @@
         "type": "object",
         "required": [
           "node_id",
-          "iroh_endpoint_id",
           "name",
           "description",
           "domain",
@@ -13062,9 +13053,6 @@
             "type": "string",
             "description": "同伴配置的可选动态公网域名（DDNS）。"
           },
-          "iroh_endpoint_id": {
-            "type": "string"
-          },
           "can_proxy_api": {
             "type": "boolean",
             "description": "当前连接是否允许单跳访问对端 API。"
@@ -13089,7 +13077,7 @@
           },
           "eager_seed": {
             "type": "boolean",
-            "description": "开启后自动从有写权限的在线节点补齐本机可读的字节。该设置持久保存在本机，仅本机直接管理员可更改。"
+            "description": "开启后自动从持有完整内容的在线成员补齐本机缺失的字节。该设置持久保存在本机，仅本机直接管理员可更改。"
           }
         },
         "additionalProperties": false,
@@ -14593,17 +14581,6 @@
           "pending",
           "authorized"
         ]
-      },
-      "OkResponse": {
-        "type": "object",
-        "required": [
-          "ok"
-        ],
-        "properties": {
-          "ok": {
-            "type": "boolean"
-          }
-        }
       },
       "OpenSettingsInput": {
         "type": "object",
@@ -16445,7 +16422,6 @@
           "missing_blobs",
           "missing_bytes",
           "node_id",
-          "iroh_endpoint_id",
           "name",
           "description",
           "domain",
@@ -16500,7 +16476,7 @@
           "missing_blobs": {
             "type": "integer",
             "minimum": 0,
-            "description": "当前可见域里尚待获取或验证的不同内容哈希数。"
+            "description": "仓库中尚待获取或验证的不同内容哈希数。"
           },
           "missing_bytes": {
             "type": "integer",
@@ -16569,9 +16545,6 @@
               "type": "string"
             },
             "description": "当前节点已知/持久化的公网直连地址列表。"
-          },
-          "iroh_endpoint_id": {
-            "type": "string"
           },
           "revoked": {
             "type": "boolean"

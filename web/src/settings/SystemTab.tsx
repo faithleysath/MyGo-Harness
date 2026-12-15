@@ -1,5 +1,6 @@
 import type { ComponentChildren, TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
+import { SettingRow } from "./SettingRow.tsx";
 import {
   PROXIED_NODE_ID,
   errorMessage,
@@ -354,26 +355,6 @@ function Kv({ label, value }: { label: string; value: ComponentChildren }) {
     <div class="obs-kv">
       <span class="muted">{label}</span>
       <span>{value}</span>
-    </div>
-  );
-}
-
-function SettingRow({
-  title,
-  desc,
-  children,
-}: {
-  title: string;
-  desc: string;
-  children: ComponentChildren;
-}) {
-  return (
-    <div class="setting-row">
-      <div class="setting-row-info">
-        <strong>{title}</strong>
-        <div class="muted small">{desc}</div>
-      </div>
-      {children}
     </div>
   );
 }

@@ -202,7 +202,7 @@ pub(crate) fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<()> {
             )
         })
         .optional()?;
-    // Signed receipts can arrive before the catalog, including an offline first run.
+    // Run receipts can arrive before the catalog, including an offline first run.
     // The identity lock applies to local edits only.
     if let Some(m) = old
         && !wins(w, &m, &w.hlc_ts, &m.hlc_ts)?

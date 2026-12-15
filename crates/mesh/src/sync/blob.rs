@@ -143,7 +143,7 @@ impl SyncEngine {
             }
         }
         Err(Error::conflict(
-            "no online writer supplied the authorized blob",
+            "no online member supplied the complete blob",
         ))
     }
 

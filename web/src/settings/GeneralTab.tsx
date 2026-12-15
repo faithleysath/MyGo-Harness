@@ -1,30 +1,10 @@
-import type { ComponentChildren } from "preact";
+import { SettingRow } from "./SettingRow.tsx";
 import { useState } from "preact/hooks";
 import { useI18n } from "../i18n.ts";
 import type { LocalePref } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
 import type { ThemePref } from "../types.ts";
 import { ConfirmDialog } from "../ui.tsx";
-
-function SettingRow({
-  title,
-  desc,
-  children,
-}: {
-  title: string;
-  desc: string;
-  children: ComponentChildren;
-}) {
-  return (
-    <div class="setting-row">
-      <div class="setting-row-info">
-        <strong>{title}</strong>
-        <div class="muted small">{desc}</div>
-      </div>
-      {children}
-    </div>
-  );
-}
 
 export function GeneralTab({
   themePref,

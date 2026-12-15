@@ -163,23 +163,7 @@ pub fn copy_binary(scope: Scope, flags: RenameFlags) -> io::Result<()> {
                 crate::cli::style::Style::stderr().warning("warning:")
             );
         }
-        let bin_dir = outcome.symlink.parent().unwrap();
-        if scope == Scope::User
-            && !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == bin_dir)
-        {
-            println!(
-                "{} add {} to PATH",
-                crate::cli::style::Style::stdout().dim("note:"),
-                bin_dir.display()
-            );
-        }
-        if service::is_installed(scope)? {
-            println!(
-                "run `{}` to use the new executable",
-                scope.command("service restart")
-            );
-        }
-        Ok(())
+        installation_notes(scope, outcome.symlink.parent().unwrap())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -198,23 +182,27 @@ pub fn copy_binary(scope: Scope, flags: RenameFlags) -> io::Result<()> {
             Ok(())
         })?;
         println!("installed mygo {VERSION} to {}", dest.display());
-        if scope == Scope::User
-            && !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == bin_dir)
-        {
-            println!(
-                "{} add {} to PATH",
-                crate::cli::style::Style::stdout().dim("note:"),
-                bin_dir.display()
-            );
-        }
-        if service::is_installed(scope)? {
-            println!(
-                "run `{}` to use the new executable",
-                scope.command("service restart")
-            );
-        }
-        Ok(())
+        installation_notes(scope, bin_dir)
     }
+}
+
+fn installation_notes(scope: Scope, bin_dir: &Path) -> io::Result<()> {
+    if scope == Scope::User
+        && !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == bin_dir)
+    {
+        println!(
+            "{} add {} to PATH",
+            crate::cli::style::Style::stdout().dim("note:"),
+            bin_dir.display()
+        );
+    }
+    if service::is_installed(scope)? {
+        println!(
+            "run `{}` to use the new executable",
+            scope.command("service restart")
+        );
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

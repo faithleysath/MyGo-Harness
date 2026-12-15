@@ -677,18 +677,12 @@ const ZH = {
   "Physical footprint (matches macOS Activity Monitor; excludes shared system libraries)": "独占物理内存（与 macOS 活动监视器一致，不含系统共享库只读页）",
   "Mem": "内存",
   "Standalone": "单机",
-  "Revoked": "已移出",
-  "Expired": "已过期",
-  "Admin": "管理员",
   "Member": "成员设备",
-  "Custom": "自定义",
   "Create cluster": "新建集群",
   "Join cluster": "加入集群",
   "Creating…": "创建中…",
   "Owner key": "Owner 密钥",
-  "At least 8 characters": "至少 8 位",
   "Optional, e.g. My Mac": "选填，如 主力 Mac",
-  "Device label": "设备备注",
   "Saved, hide this": "我已存好，收起",
   "Copy all": "复制全部",
   "Add device": "添加设备",
@@ -698,15 +692,6 @@ const ZH = {
   "Generate code": "生成邀请码",
   "Generating…": "生成中…",
   "Files": "文件",
-  "HTTP": "网络",
-  "Shell / Exec": "命令行",
-  "API": "控制接口",
-  "Access duration": "有效时长",
-  "Forever": "永久",
-  "1 hour": "1 小时",
-  "24 hours": "24 小时",
-  "7 days": "7 天",
-  "30 days": "30 天",
   "Invite expires": "邀请码时效",
   "10 min": "10 分钟",
   "30 min": "30 分钟",
@@ -756,7 +741,6 @@ const ZH = {
   "API permission disabled": "未开放控制接口权限",
   "This remote node is currently offline or unreachable from the host node.": "该远端节点当前离线，或本机暂时无法连接。",
   "The host node no longer has API permission for this node.": "本机已失去对该节点的控制接口访问权限。",
-  "In remote view, this password is encrypted and forwarded through the host node.": "提示：远程视角下，该密码会经由本机节点内存加密转发至目标节点。",
   "Remote node did not reconnect in time. Check the node or switch back to your local node.": "远端节点重启后暂未重连，请检查该节点状态或切回本机视角。",
   "Retry": "重试",
   "Online": "在线",
@@ -795,34 +779,9 @@ const ZH = {
   "Turn detail": "回合详情",
   "Turn": "回合",
   "Title": "标题",
-  "Block content…": "输入内容…",
-  "Event source": "外部事件源",
   "(empty)": "（空）",
-  "QA card": "AI 提问",
-  "Sys block": "系统块",
-  "Content": "内容块",
-  "Event": "事件源",
-  "Drag nodes": "创建",
-  "Drag onto canvas to create a blank QA draft card": "拖拽或点击创建 AI 提问卡片",
-  "Drag onto canvas to create a reusable system prompt block": "创建系统块",
-  "Drag onto canvas to create a standalone content block": "创建内容块",
-  "Drag onto canvas to create an external event source": "创建事件源",
-  "Reset zoom (100%)": "重置缩放",
-  "Focus": "定位当前",
-  "Focus active branch head": "定位到当前对话",
   "Fit": "适应画布",
-  "Fit all nodes (F)": "适应全部内容 (F)",
   "Layout": "整理排版",
-  "Auto topological layout": "自动整理排版",
-  "Garbage collect unreachable orphan commits": "清理未被引用的历史冗余记录",
-  "Virtualized visible nodes / total nodes": "可见卡片数",
-  "Cleaned orphan commits": "已清理冗余记录",
-  "No unreachable orphan commits to clean": "无需清理，存储已处于整洁状态",
-  "Draft QA": "AI 提问",
-  "New system block": "新系统块",
-  "New content block": "新内容块",
-  "New event source": "新事件源",
-  "Untitled block": "未命名卡片",
   "Block content cannot be empty": "内容不能为空",
   "Block updated": "已更新",
   "Select an active branch first": "请先选择一个对话",
@@ -1118,11 +1077,8 @@ const ZH = {
   "Start a chat to collaborate alongside your workspace.": "新建对话，即可在工作区旁实时协作。",
   "Branch actions": "分支操作",
   "This removes the conversation from your workspace. This action cannot be undone.": "将永久删除该会话分支，操作不可撤销。",
-  "This permanently deletes the canvas node and its linked comments from the workspace.": "将永久删除该画布节点及其关联批注，操作不可撤销。",
   "Switch appearance theme": "切换外观主题",
   "Double-click to open chat": "双击进入对话",
-  "Delete history card?": "删除历史卡片？",
-  "This permanently removes this unattached turn card from history.": "将永久删除该游离回合卡片，操作不可撤销。",
   "Try clearing the search query or switching the type filter.": "尝试清空搜索词或切换类型筛选条件。",
   "Actions": "操作",
   "Actions for": "操作：",
@@ -1290,15 +1246,6 @@ export function formatShortTimeLoc(ms: number | null | undefined, locale: Locale
   } catch {
     return "";
   }
-}
-
-export function dateGroupLabelLoc(ms: number | null | undefined, locale: Locale): string {
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  if (!ms || ms < startOfToday - 7 * 86400_000) return locale === "zh" ? "更早" : "Older";
-  if (ms >= startOfToday) return locale === "zh" ? "今天" : "Today";
-  if (ms >= startOfToday - 86400_000) return locale === "zh" ? "昨天" : "Yesterday";
-  return locale === "zh" ? "近 7 天" : "Previous 7 days";
 }
 
 export { formatBytes } from "./format.ts";

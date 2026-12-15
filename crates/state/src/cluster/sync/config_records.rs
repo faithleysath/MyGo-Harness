@@ -1,11 +1,10 @@
 use crate::{
-    Error, Result,
+    Result,
     cluster::ledger::{
         self, McpChange, McpServerWire, ModelWire, ProviderSecretWire, ProviderWire,
     },
     store::DbTx,
 };
-use serde_json::Value;
 
 pub enum ConfigRecord {
     Provider(ProviderWire),
@@ -38,20 +37,8 @@ impl ConfigRecord {
         }
         Ok(true)
     }
-    pub fn decode(kind: &str, value: Value) -> Result<Option<Self>> {
-        let invalid = |_| Error::bad("invalid configuration operation");
-        Ok(Some(match kind {
-            "provider.secret" => {
-                Self::ProviderSecret(serde_json::from_value(value).map_err(invalid)?)
-            }
-            "provider.upsert" => Self::Provider(serde_json::from_value(value).map_err(invalid)?),
-            "model.upsert" => {
-                let mut model: ModelWire = serde_json::from_value(value).map_err(invalid)?;
-                crate::catalog::validate_synced_model(&mut model)?;
-                Self::Model(model)
-            }
-            "mcp.upsert" => Self::Mcp(serde_json::from_value(value).map_err(invalid)?),
-            _ => return Ok(None),
-        }))
+    pub fn model(mut model: ModelWire) -> Result<Self> {
+        crate::catalog::validate_synced_model(&mut model)?;
+        Ok(Self::Model(model))
     }
 }

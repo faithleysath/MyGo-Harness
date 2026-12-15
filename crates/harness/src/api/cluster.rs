@@ -57,7 +57,6 @@ fn build_self_node_status(
     }
     json!({
         "node_id": local.node_id,
-        "iroh_endpoint_id": local.node_id,
         "name": local.name,
         "description": local.description,
         "domain": local.domain,
@@ -134,7 +133,6 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                 sort_key,
                 json!({
                     "node_id": p.node_id,
-                    "iroh_endpoint_id": p.node_id,
                     "name": p.name,
                     "description": p.description,
                     "domain": p.domain,
@@ -172,7 +170,6 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
                 sort_key,
                 json!({
                     "node_id": nid,
-                    "iroh_endpoint_id": nid,
                     "name": name,
                     "description": "",
                     "domain": "",
@@ -244,7 +241,6 @@ async fn get_identity(State(app): State<App>) -> ApiResult<Json<Value>> {
     let identity = encode_identity_export(&local)?;
     Ok(Json(json!({
         "node_id": local.node_id,
-        "iroh_endpoint_id": local.node_id,
         "name": local.name,
         "identity": identity,
     })))
@@ -318,7 +314,6 @@ async fn join(
         "cluster_id": outcome.cluster_id,
         "peer": {
             "node_id": outcome.peer.node_id,
-            "iroh_endpoint_id": outcome.peer.node_id,
             "name": outcome.peer.name,
             "description": outcome.peer.description,
             "os": outcome.peer.os,

@@ -1,5 +1,6 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
+import { usePanelResize } from "./usePanelResize.ts";
 import { downloadAuthPath, entryRawPath, errorMessage, formatBytesCompact } from "./api.ts";
 import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { formatRelTimeLoc, useI18n } from "./i18n.ts";
@@ -177,49 +178,8 @@ function WorkspaceCompanion({ directoryPath, theme, activeBranch, onOpenDoc, onO
 export function RightDrawer(props: RightDrawerProps) {
   const { mode, activeBranch, width, chatContent, onChangeWidth, onClose, onOpenChat, onCreateBranch } = props;
   const { t } = useI18n();
-  const [resizing, setResizing] = useState(false);
-  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
-
-  useEffect(() => {
-    if (!resizing) return;
-    document.body.classList.add("is-col-resizing");
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && dragRef.current) {
-        const restore = dragRef.current.startWidth;
-        dragRef.current = null;
-        setResizing(false);
-        onChangeWidth(restore);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.body.classList.remove("is-col-resizing");
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [resizing, onChangeWidth]);
-
-  const onResizeStart = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    dragRef.current = { pointerId: e.pointerId, startX: e.clientX, startWidth: width };
-    setResizing(true);
-  };
-
-  const onResizeMove = (e: PointerEvent) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    onChangeWidth(clampRightDrawerWidth(drag.startWidth - (e.clientX - drag.startX)));
-  };
-
-  const onResizeEnd = (e: PointerEvent) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    dragRef.current = null;
-    setResizing(false);
-    const el = e.currentTarget as HTMLElement;
-    if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
-  };
+  const { resizing, onResizeStart, onResizeMove, onResizeEnd } =
+    usePanelResize(width, onChangeWidth, clampRightDrawerWidth, -1);
 
   const onResizeKeyDown = (e: KeyboardEvent) => {
     if (e.key === "ArrowLeft") {

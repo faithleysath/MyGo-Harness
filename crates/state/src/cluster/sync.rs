@@ -16,7 +16,7 @@ use crate::{
         EndpointAddr, gov,
         identity::{
             MAX_PEX_PEERS, list_peers, load_local_node, sample_peers_for_pex, self_peer_info,
-            upsert_peer_if_gen, upsert_peer_if_gen_with_live,
+            upsert_peer_with_live,
         },
     },
     store::Db,
@@ -43,15 +43,9 @@ impl Db {
                 if local.membership_gen != conn_gen {
                     return Err(Error::conflict("membership changed during PEX"));
                 }
-                gov::authorize(tx, &self_info.node_id, conn_gen)?;
-                let changed = apply_pex_peers(
-                    tx,
-                    &local.node_id,
-                    &self_info,
-                    &peers,
-                    live_direct,
-                    conn_gen,
-                )?;
+                gov::active_peer(tx, &local.node_id)?;
+                gov::active_peer(tx, &self_info.node_id)?;
+                let changed = apply_pex_peers(tx, &local.node_id, &self_info, &peers, live_direct)?;
                 Ok((local, changed))
             })?;
             let my_peers = sample_peers_for_pex(list_peers(&s.conn)?, MAX_PEX_PEERS);
@@ -72,7 +66,8 @@ impl Db {
             if local.membership_gen != mgen {
                 return Err(Error::conflict("membership changed"));
             }
-            gov::authorize(&s.conn, &peer, mgen)?;
+            gov::active_peer(&s.conn, &local.node_id)?;
+            gov::active_peer(&s.conn, &peer)?;
             let my_peers = sample_peers_for_pex(list_peers(&s.conn)?, MAX_PEX_PEERS);
             Ok((
                 self_peer_info(&local, &addr),
@@ -96,8 +91,9 @@ impl Db {
                 if local.membership_gen != mgen {
                     return Ok(false);
                 }
-                gov::authorize(tx, &self_info.node_id, mgen)?;
-                apply_pex_peers(tx, &local.node_id, &self_info, &peers, live_direct, mgen)
+                gov::active_peer(tx, &local.node_id)?;
+                gov::active_peer(tx, &self_info.node_id)?;
+                apply_pex_peers(tx, &local.node_id, &self_info, &peers, live_direct)
             })
         })
         .await
@@ -120,13 +116,11 @@ fn apply_pex_peers(
     self_info: &PeerInfo,
     peers: &[PeerInfo],
     live_direct: Option<SocketAddr>,
-    mgen: i64,
 ) -> Result<bool> {
     let now = mygo_base::utc::now_ms();
-    let mut changed =
-        upsert_peer_if_gen_with_live(tx, local_node_id, self_info, now, true, live_direct, mgen)?;
+    let mut changed = upsert_peer_with_live(tx, local_node_id, self_info, now, true, live_direct)?;
     for p in peers {
-        changed |= upsert_peer_if_gen(tx, local_node_id, p, now, false, mgen)?;
+        changed |= upsert_peer_with_live(tx, local_node_id, p, now, false, None)?;
     }
     Ok(changed)
 }

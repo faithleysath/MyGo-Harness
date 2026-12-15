@@ -22,7 +22,7 @@ export function patchClusterSelf(body: {
 }
 
 export function clusterIdentity() {
-  return apiFetch<{ node_id: string; iroh_endpoint_id: string; name: string; identity: string }>("/cluster/identity");
+  return apiFetch<{ node_id: string; name: string; identity: string }>("/cluster/identity");
 }
 
 export function clusterSync(body: { branch_id?: string | null }) {

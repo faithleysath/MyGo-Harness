@@ -214,95 +214,9 @@ pub(crate) async fn probe_batch_v4(
     budget: Duration,
     follow_other_port: bool,
 ) -> Vec<StunSample> {
-    if targets.is_empty() {
-        return Vec::new();
-    }
-    let mut pending: HashMap<[u8; 12], (usize, SocketAddrV4)> =
-        HashMap::with_capacity(targets.len());
-    let mut results: Vec<Option<StunSample>> = vec![None; targets.len()];
-    let mut seen_target: HashSet<SocketAddrV4> = HashSet::with_capacity(targets.len());
-
-    for (idx, &target) in targets.iter().enumerate() {
-        seen_target.insert(target);
-        let mut txid = [0u8; 12];
-        if getrandom::fill(&mut txid).is_err() {
-            continue;
-        }
-        let req = build_binding_request(&txid);
-        if sock.send_to(&req, SocketAddr::V4(target)).await.is_ok() {
-            pending.insert(txid, (idx, target));
-        }
-    }
-    if pending.is_empty() {
-        return Vec::new();
-    }
-
-    let deadline = tokio::time::Instant::now() + budget;
-    let mut buf = [0u8; 512];
-    let mut followed_alt = false;
-    while !pending.is_empty() {
-        let recv = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await;
-        let Ok(Ok((n, _from))) = recv else {
-            break;
-        };
-        let now = Instant::now();
-        if n < 20 {
-            continue;
-        }
-        let Ok(txid): Result<[u8; 12], _> = buf[8..20].try_into() else {
-            continue;
-        };
-        let Some((idx, target)) = pending.remove(&txid) else {
-            continue;
-        };
-        let Some(reply) = parse_stun_reply(&buf[..n], &txid) else {
-            continue;
-        };
-        let SocketAddr::V4(mapped) = reply.mapped else {
-            continue;
-        };
-        if mapped.port() == 0 || !is_global_ip(IpAddr::V4(*mapped.ip())) {
-            continue;
-        }
-        let other = match reply.other {
-            Some(SocketAddr::V4(o)) if o.port() != 0 && is_global_ip(IpAddr::V4(*o.ip())) => {
-                Some(o)
-            }
-            _ => None,
-        };
-        if idx < results.len() {
-            results[idx] = Some(StunSample {
-                target,
-                mapped,
-                at: now,
-            });
-        }
-        if follow_other_port
-            && !followed_alt
-            && let Some(o) = other
-            && o.port() != target.port()
-        {
-            let same_ip_alt = SocketAddrV4::new(*target.ip(), o.port());
-            if seen_target.insert(same_ip_alt) {
-                let mut tx2 = [0u8; 12];
-                if getrandom::fill(&mut tx2).is_ok() {
-                    let req2 = build_binding_request(&tx2);
-                    if sock
-                        .send_to(&req2, SocketAddr::V4(same_ip_alt))
-                        .await
-                        .is_ok()
-                    {
-                        let next_idx = results.len();
-                        results.push(None);
-                        pending.insert(tx2, (next_idx, same_ip_alt));
-                        followed_alt = true;
-                    }
-                }
-            }
-        }
-    }
-
-    results.into_iter().flatten().collect()
+    probe_batch_v4_with_private(sock, &[], targets, budget, follow_other_port)
+        .await
+        .samples
 }
 
 /// Probe the same `target` sequentially from `count` fresh ephemeral UDPv4 sockets to measure

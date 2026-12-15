@@ -185,7 +185,6 @@ CREATE TABLE entry_revisions (
     author_principal TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
-CREATE INDEX entry_revisions_by_entry ON entry_revisions(entry_id,created_at DESC,id DESC);
 CREATE INDEX revisions_by_blob ON entry_revisions(blob_hash,entry_id,id);
 CREATE INDEX revisions_by_file_seq ON entry_revisions(entry_id,local_seq,blob_hash,byte_len);
 CREATE TABLE entry_heads (
@@ -222,7 +221,6 @@ CREATE TABLE placements (
     hlc_ts TEXT NOT NULL
 );
 CREATE INDEX placements_by_dir ON placements(directory_id,id) WHERE deleted=0;
-CREATE INDEX placements_by_target ON placements(target_kind,target_id) WHERE deleted=0;
 CREATE TABLE canvas_links (
     id TEXT PRIMARY KEY NOT NULL,
     directory_id TEXT NOT NULL,
@@ -319,10 +317,7 @@ CREATE TABLE messages (
 CREATE INDEX messages_by_parent ON messages(parent_id);
 CREATE INDEX messages_imports ON messages(id,json_extract(payload_json,'$.source_branch_id'),json_extract(payload_json,'$.source_head'),json_extract(payload_json,'$.source_message_id'))
     WHERE kind='merge_import';
-CREATE INDEX messages_by_branch ON messages(branch_origin_id,created_at DESC,id DESC);
 CREATE INDEX messages_by_run ON messages(run_id,id) WHERE run_id IS NOT NULL;
-CREATE INDEX messages_by_inbox ON messages(inbox_id,id) WHERE inbox_id IS NOT NULL;
-CREATE INDEX messages_by_turn ON messages(turn_id,id) WHERE turn_id IS NOT NULL;
 CREATE INDEX messages_by_tool_call ON messages(branch_origin_id,json_extract(payload_json,'$.call_message_id')) WHERE kind='tool_result';
 CREATE INDEX messages_by_completed_task ON messages(branch_origin_id,json_extract(payload_json,'$.task_id'))
     WHERE kind='external_event' AND json_extract(payload_json,'$.event')='completed';

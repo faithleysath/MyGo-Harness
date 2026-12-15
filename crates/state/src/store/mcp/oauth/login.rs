@@ -117,9 +117,9 @@ impl Db {
 
     pub async fn mcp_callback_peer(&self, target: String) -> Result<bool> {
         self.call(move |s| {
-            Ok(crate::cluster::identity::list_peers(&s.conn)?
-                .into_iter()
-                .any(|p| p.node_id == target))
+            Ok(s.conn
+                .prepare_cached("SELECT 1 FROM cluster_peers WHERE node_id=?")?
+                .exists([target])?)
         })
         .await
     }
