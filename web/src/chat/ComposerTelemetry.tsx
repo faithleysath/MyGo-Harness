@@ -17,12 +17,12 @@ import type { ComposerProps } from "./Composer.tsx";
 
 const RING_CIRCUMFERENCE = 2 * Math.PI * 5.5;
 
-type TelemetryProps = Pick<ComposerProps, "branch" | "summary" | "items" | "callsById" | "onOpenUsage" | "onOpenContextXRay"> & {
+type TelemetryProps = Pick<ComposerProps, "branch" | "summary" | "items" | "callsById" | "onOpenUsage"> & {
   currentModel?: ModelInfo;
 };
 
 export function ComposerTelemetry({
-  branch, summary, items = [], callsById, currentModel, onOpenUsage, onOpenContextXRay,
+  branch, summary, items = [], callsById, currentModel, onOpenUsage,
 }: TelemetryProps) {
   const { locale, t } = useI18n();
   const [diagOpen, setDiagOpen] = useState(false);
@@ -271,18 +271,6 @@ export function ComposerTelemetry({
             )}
           </span>
         </button>
-
-        {onOpenContextXRay && (
-          <button
-            type="button"
-            class="telemetry-bar telemetry-diag-btn"
-            title={locale === "zh" ? "上下文透视" : "Context X-Ray"}
-            onClick={onOpenContextXRay}
-          >
-            <Icon n="eye" s={12} />
-            <span>{locale === "zh" ? "透视" : "X-Ray"}</span>
-          </button>
-        )}
 
         <button
           type="button"

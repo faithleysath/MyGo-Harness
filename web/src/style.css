@@ -5387,7 +5387,7 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
 }
 
 /* ============================================================================
-   v8 Unified Block Workspace, Nested Canvas Tree, Embeds & Context X-Ray
+   v8 Unified Block Workspace, Nested Canvas Tree, Embeds
    ============================================================================ */
 
 /* Shared micro utilities */
@@ -5680,12 +5680,6 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   justify-content: flex-end;
   padding: 4px 0 0;
 }
-.is-jump-highlight {
-  outline: 2px solid var(--accent);
-  outline-offset: 4px;
-  border-radius: var(--r-md);
-  transition: outline-color 0.4s ease;
-}
 
 /* Doc Anchored Comments & Inline Reply */
 .doc-comment-anchor,
@@ -5738,38 +5732,12 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   overflow: auto;
 }
 
-/* Read-only context preview */
-.xray-modal {
+.call-details-modal {
   width: min(920px, 94vw);
   max-width: 94vw;
   height: min(84vh, 820px);
   display: flex;
   flex-direction: column;
-}
-.xray-wrap {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 14px 18px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.xray-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.xray-budget-card {
-  padding: 12px 14px;
-  border-radius: var(--r-md);
-  border: var(--hairline) solid var(--border);
-  background: var(--surface-2);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
 }
 
 /* VFS Snapshots Drawer */

@@ -133,43 +133,6 @@ export interface SkillDetailResp {
   files: Record<string, SkillFileDetail>;
 }
 
-export interface ContextPreviewSegment {
-  source: string;
-  kind: string;
-  origin: string | null;
-  role: string;
-  status: string;
-  reason?: string;
-  cache_breakpoint: boolean;
-  media_sources: number[];
-  insertions: { offset: number; media: number }[];
-  wire: string;
-}
-
-export interface ContextDependency {
-  target_kind: string;
-  target_id: string;
-  seen_revision_id: string;
-  deps_json: unknown;
-  comments_hash: string;
-}
-
-export interface ContextPreviewResp {
-  branch_id: string;
-  head_message_id: string | null;
-  inbox_ids: string[];
-  model_id: string;
-  protocol: string;
-  est_input_cost_nano_usd: number | null;
-  est_input_tokens: number;
-  wire_bytes: number;
-  segments: ContextPreviewSegment[];
-  media: { blob_hash: string; filename: string; mime_type: string; byte_len: number }[];
-  dependencies: ContextDependency[];
-  system_sources: unknown[];
-  protocol_breakpoints: number[];
-}
-
 export interface BranchInfo {
   id: string;
   directory_id: string;

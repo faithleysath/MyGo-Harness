@@ -256,7 +256,7 @@ export function RunDialog({ id, onClose, nodeNameById }: {
     }).catch((e) => { if (!ctrl.signal.aborted) setError(errorMessage(e)); });
     return () => ctrl.abort();
   }, [id]);
-  return <ModalDialog open className="modal xray-modal" ariaLabel={t("Call details")} onClose={onClose}>
+  return <ModalDialog open className="modal call-details-modal" ariaLabel={t("Call details")} onClose={onClose}>
     <div class="modal-head"><h3>{t("Call details")}</h3>
       <button class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}><Icon n="x" s={15} /></button></div>
     <div class="modal-body">

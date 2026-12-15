@@ -13,7 +13,6 @@ mod internal;
 mod mcp;
 mod media;
 pub(crate) mod observability;
-mod preview;
 mod principal;
 mod resources;
 pub(crate) mod system;
@@ -80,8 +79,7 @@ pub fn routes(app: App) -> Router {
         .merge(vfs::routes())
         .merge(resources::routes())
         .merge(media::routes())
-        .merge(calls::routes())
-        .merge(preview::routes());
+        .merge(calls::routes());
     workspace
         .route(
             "/settings/release",

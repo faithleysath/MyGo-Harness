@@ -19,7 +19,6 @@ pub struct Settings {
     pub max_output_tokens: Option<i64>,
     pub modalities: Value,
     pub system_prompt: String,
-    pub system_sources: Vec<Value>,
     pub prev_cache_end: Option<i64>,
 }
 #[derive(Clone)]

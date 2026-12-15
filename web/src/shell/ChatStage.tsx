@@ -28,7 +28,7 @@ import { useShellControls } from "./context.ts";
 
 export function ChatStage({ isDrawer }: { isDrawer: boolean }) {
   const {
-    openLiveXRay, highlightItem, openModelsSettings, openUsageForBranch, handleForkFromItem,
+    openModelsSettings, openUsageForBranch, handleForkFromItem,
     handlePinToCanvas, activeBranch
   } = useShellControls();
   const nodeNameById = useNodeNames();
@@ -104,7 +104,6 @@ export function ChatStage({ isDrawer }: { isDrawer: boolean }) {
         retryNotice={retryNotice}
         callsById={callsById}
         liveDraft={hasDraft}
-        highlightItem={highlightItem}
         activeModel={activeModel}
         effortLabel={activeBranch.reasoning_effort}
         runNodeName={activeRunNodeName}
@@ -113,7 +112,6 @@ export function ChatStage({ isDrawer }: { isDrawer: boolean }) {
         onLoadMore={loadMore}
         onWithdraw={withdrawActiveMsg}
         onOpenSettings={openModelsSettings}
-        onOpenContextXRay={openLiveXRay}
         onForkFromItem={handleForkFromItem}
         onPinToCanvas={handlePinToCanvas}
         onToast={showToast}
@@ -147,7 +145,6 @@ export function ChatStage({ isDrawer }: { isDrawer: boolean }) {
         onKillTask={(tid) => killTask(activeBranch.id, tid)}
         onPatchBranch={patchBranch}
         onOpenUsage={openUsageForBranch}
-        onOpenContextXRay={openLiveXRay}
         onOpenModels={openModelsSettings}
       />
     </div>

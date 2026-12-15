@@ -420,18 +420,6 @@ fn match_tier(snapshot: &mut Value, input: i64) -> Option<Rates> {
     None
 }
 
-/// Price the estimated text input at the uncached rate, before any upstream usage exists.
-pub fn estimate_input(mut snapshot: Value, tokens: i64) -> Option<i64> {
-    let rates = match_tier(&mut snapshot, tokens)?;
-    Settlement {
-        input_uncached_tokens: Some(tokens),
-        cache_read_tokens: Some(0),
-        output_tokens: Some(0),
-        ..Default::default()
-    }
-    .cost(&rates, Some(0), Some(0))
-}
-
 pub fn settle(
     protocol: mygo_types::Protocol,
     cache_ttl: Option<&str>,

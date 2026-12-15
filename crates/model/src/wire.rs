@@ -351,13 +351,6 @@ impl Wire {
         self.media.push(reference);
         Ok(self.media.len() - 1)
     }
-    pub fn est_tokens(&self) -> usize {
-        self.segments
-            .iter()
-            .map(|s| s.wire.len())
-            .sum::<usize>()
-            .div_ceil(4)
-    }
     fn add(
         &mut self,
         row: &SourceRow,

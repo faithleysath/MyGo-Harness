@@ -4,7 +4,6 @@ import type {
   ActiveTask,
   BranchInfo,
   CallsSummary,
-  ContextPreviewResp,
   HistoryItem,
   LlmCallInfo,
   BranchDiagnostics,
@@ -122,9 +121,6 @@ export function enqueueBranchInput(bid: string, body: InboxInput, options: Reque
   });
 }
 
-export function previewBranchContext(bid: string, options: RequestOptions = {}) {
-  return apiFetch<ContextPreviewResp>(`/branches/${encodeURIComponent(bid)}/context-preview`, options);
-}
 
 export function getQueuedInbox(bid: string, after: string | null, signal: AbortSignal) {
   const q = new URLSearchParams({ status: "queued", limit: "200" });

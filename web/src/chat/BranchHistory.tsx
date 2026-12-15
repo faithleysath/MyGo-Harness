@@ -91,9 +91,9 @@ function RunAttempts({ branch, inspect }: { branch: BranchInfo; inspect: (id: st
   </div>;
 }
 
-export function BranchHistoryControls({ branch, head, selectHead, fork, inspect, preview }: {
+export function BranchHistoryControls({ branch, head, selectHead, fork, inspect }: {
   branch: BranchInfo; head: string | null; selectHead: (id: string) => void;
-  fork?: (id: string) => void; inspect: (id: string) => void; preview?: () => void;
+  fork?: (id: string) => void; inspect: (id: string) => void;
 }) {
   const { locale } = useI18n();
   const zh = locale === "zh";
@@ -129,7 +129,6 @@ export function BranchHistoryControls({ branch, head, selectHead, fork, inspect,
       </select>{fork && head && <button type="button" class="btn-ghost btn-xs" onClick={() => fork(head)}><Icon n="gitBranch" s={12} />{zh ? "从此头分叉" : "Fork this head"}</button>}</div>
     </div>}
     <div class="row gap-1" style={{ flexWrap: "wrap" }}>
-      {preview && !multi && <button type="button" class="btn-ghost btn-xs" onClick={preview}><Icon n="eye" s={12} /> {zh ? "实时预览" : "Live preview"}</button>}
       <button type="button" class="btn-ghost btn-xs" aria-expanded={showRuns} onClick={() => setShowRuns((v) => !v)}>{zh ? "运行尝试" : "Run attempts"}</button>
       {!!sources.length && <button type="button" class="btn-ghost btn-xs" aria-expanded={showMerge} disabled={busy || occupied} onClick={() => setShowMerge((v) => !v)}>{zh ? "合流" : "Merge"}</button>}
     </div>

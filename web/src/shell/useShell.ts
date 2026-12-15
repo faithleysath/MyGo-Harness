@@ -104,9 +104,6 @@ export function useShell() {
   useLayoutEffect(() => {
     return () => { navigation.current++; };
   }, [route, libraryTab, activeDocId, activeId, activeCanvasId, libraryDirty, canvasDirty, docDirty]);
-  const [xray, setXRay] = useState<{ branchId: string } | null>(null);
-  const openLiveXRay = () => { if (activeId) setXRay({ branchId: activeId }); };
-  const [highlightItem, setHighlightItem] = useState<{ id: string; nonce: number } | null>(null);
   const [embedLightbox, setEmbedLightbox] = useState<{ url: string; alt?: string } | null>(null);
   const [canvasFocusTarget, setCanvasFocusTarget] = useState<{
     id: string;
@@ -542,7 +539,7 @@ export function useShell() {
     setLibraryDirty, libraryEditingPath, setCanvasDirty, usageBranchFilter, setUsageBranchFilter,
     sidebarOpen, setSidebarOpen, searchOpen, setSearchOpen, paletteOpen,
     setPaletteOpen, sidebarWidth, rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId, setDocDirty,
-    docReturnRoute, xray, setXRay, openLiveXRay, highlightItem, setHighlightItem, embedLightbox,
+    docReturnRoute, embedLightbox,
     setEmbedLightbox, canvasFocusTarget, sidebarCollapsed, settingsState, setSettingsState, changelogOpen,
     setChangelogOpen, setDismissedErrKey, errExpanded, setErrExpanded, confirmState, setConfirmState,
     searchInputRef, guardNavigation, navigateRoute, toggleSidebarCollapse,

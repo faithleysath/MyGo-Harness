@@ -9,7 +9,7 @@ import { useShellControls } from "./context.ts";
 export function TopBar() {
   const {
     route, libraryTab, setLibraryTab, skillsCount, setPaletteOpen, rightDrawerOpen,
-    openLiveXRay: onOpenContextXRay, sidebarCollapsed, setDismissedErrKey, guardNavigation, navigateRoute, toggleRightDrawer: onToggleRightDrawer,
+    sidebarCollapsed, setDismissedErrKey, guardNavigation, navigateRoute, toggleRightDrawer: onToggleRightDrawer,
     openSidebar: onOpenSidebar, openUsageForBranch: onOpenBranchUsage, handleOpenBranch, handleCreateBranch, handleForkBranch: onForkBranch,
     handleSelectCanvas, canvasChain, handleRequestDeleteBranch: onRequestDeleteBranch, handleLocateBranchOnCanvas: onLocateBranch,
     activeBranch, runningBranchCount, branchErrKey,
@@ -295,20 +295,6 @@ export function TopBar() {
                 <span>{zh ? "画布" : "Canvas"}</span>
               </button>
             </div>
-          )}
-
-          {route === "branch" && branch && (
-            <>
-              <button
-                type="button"
-                class="btn-icon"
-                title={zh ? "预览当前上下文" : "Preview current context"}
-                aria-label={zh ? "上下文透视" : "Context X-Ray"}
-                onClick={onOpenContextXRay}
-              >
-                <Icon n="eye" s={15} />
-              </button>
-            </>
           )}
 
           {sidebarCollapsed && (

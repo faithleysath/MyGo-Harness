@@ -101,7 +101,6 @@ export interface ComposerProps {
     patch: Partial<Pick<BranchInfo, "model_id" | "reasoning_effort" | "cache_ttl">>
   ) => void;
   onOpenUsage: (bid: string) => void;
-  onOpenContextXRay?: () => void;
   onOpenModels?: () => void;
 }
 
@@ -135,7 +134,6 @@ export function Composer({
   onKillTask,
   onPatchBranch,
   onOpenUsage,
-  onOpenContextXRay,
   onOpenModels,
 }: ComposerProps) {
   const { locale, t } = useI18n();
@@ -571,18 +569,6 @@ export function Composer({
               <Icon n="atSign" s={14} />
             </button>
 
-            {onOpenContextXRay && (
-              <button
-                type="button"
-                class="composer-icon-btn"
-                title={locale === "zh" ? "预览当前上下文" : "Preview current context"}
-                aria-label={locale === "zh" ? "上下文透视" : "Context X-Ray"}
-                onClick={onOpenContextXRay}
-              >
-                <Icon n="eye" s={14} />
-              </button>
-            )}
-
             {queuedCount > 0 && (
               <span class="pill pill-queued">
                 {queuedCount} {t("queued")}
@@ -753,7 +739,7 @@ export function Composer({
 
       <ComposerTelemetry
         branch={branch} summary={summary} items={items} callsById={callsById} currentModel={currentModel}
-        onOpenUsage={onOpenUsage} onOpenContextXRay={onOpenContextXRay}
+        onOpenUsage={onOpenUsage}
       />
     </div>
   );

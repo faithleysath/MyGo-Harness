@@ -50,8 +50,6 @@ pub(super) fn target(conn: &Connection, bid: BranchId) -> Result<Target> {
         None
     };
     let system_prompt = mygo_model::INSTRUCTIONS.to_owned();
-    let system_sources =
-        vec![json!({"source":"builtin","offset":0,"byte_len":system_prompt.len()})];
     Ok(Target {
         url,
         settings: Settings {
@@ -65,7 +63,6 @@ pub(super) fn target(conn: &Connection, bid: BranchId) -> Result<Target> {
             protocol,
             prev_cache_end,
             system_prompt,
-            system_sources,
         },
     })
 }
@@ -236,7 +233,7 @@ pub(super) fn resources(
             known.entry(id.clone()).or_insert(None);
         }
     }
-    // The inbox is folded into the preview in delivery order. This prevents a pending tool
+    // The inbox is folded into the input in delivery order. This prevents a pending tool
     // observation from rewinding a newer watermark when consumption finally commits.
     let mut read=conn.prepare_cached("SELECT observations_json FROM inbox WHERE branch_id=? AND id=? AND withdrawn=0 AND consumed_by_message_id IS NULL")?;
     for id in &base.inbox {

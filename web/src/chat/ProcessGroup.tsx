@@ -440,13 +440,11 @@ export function ProcessGroup({
   isLive,
   onPreviewImage,
 
-  highlightItem,
 }: {
   entries: ProcessHistoryEntry[];
   draftSteps?: DraftItem[];
   isLive: boolean;
   onPreviewImage?: ImagePreview;
-  highlightItem?: { id: string; nonce: number } | null;
 }) {
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(isLive);
@@ -455,21 +453,6 @@ export function ProcessGroup({
   const userToggledRef = useRef(false);
   const userPinnedRef = useRef(false);
   const prevLiveRef = useRef(isLive);
-
-  // Auto-expand when X-Ray jumps to an item inside this collapsed ProcessGroup
-  useEffect(() => {
-    if (!highlightItem) return;
-    const hit = entries.some(
-      (entry) =>
-        entry.item.id === highlightItem.id ||
-        (entry.kind === "function_call" && entry.outputItem?.id === highlightItem.id)
-    );
-    if (hit) {
-      expectedOpenRef.current = true;
-      setOpen(true);
-      setEverOpened(true);
-    }
-  }, [highlightItem?.id, highlightItem?.nonce, entries]);
 
   useEffect(() => {
     const wasLive = prevLiveRef.current;

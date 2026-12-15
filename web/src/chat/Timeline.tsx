@@ -41,7 +41,6 @@ export interface TimelineProps {
   retryNotice: RetryNotice | null;
   callsById: Map<string, LlmCallInfo>;
 
-  highlightItem?: { id: string; nonce: number } | null;
   activeModel?: ModelInfo;
   effortLabel?: string | null;
   runNodeName?: string | null;
@@ -50,7 +49,6 @@ export interface TimelineProps {
   onLoadMore: () => void;
   onWithdraw: (mid: string) => void;
   onOpenSettings?: () => void;
-  onOpenContextXRay?: () => void;
   onForkFromItem?: (itemId: string) => void;
   onPinToCanvas?: (text: string) => void;
   onToast?: (text: string, tone?: "default" | "ok" | "danger") => void;
@@ -65,7 +63,6 @@ export function Timeline({
   retryNotice,
   callsById,
 
-  highlightItem,
   activeModel,
   effortLabel,
   runNodeName,
@@ -74,7 +71,6 @@ export function Timeline({
   onLoadMore: loadProjection,
   onWithdraw,
   onOpenSettings,
-  onOpenContextXRay,
   onForkFromItem,
   onPinToCanvas,
   onToast,
@@ -286,38 +282,6 @@ export function Timeline({
     return { prefixSegments: segments, trailingProcessSegment: null };
   }, [items, pairedOutputs, outputsByCall]);
 
-  useEffect(() => {
-    if (!highlightItem) return;
-    const container = scrollRef.current;
-    if (!container) return;
-    const esc = CSS.escape(highlightItem.id);
-    const selector = `[data-item-id="${esc}"], [data-output-item-id="${esc}"]`;
-    let timer = 0;
-    let raf = 0;
-    let highlightedEl: HTMLElement | null = null;
-    const apply = () => {
-      const el = container.querySelector<HTMLElement>(selector);
-      if (!el) return false;
-      highlightedEl = el;
-      stickRef.current = false;
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-      el.classList.add("is-jump-highlight");
-      timer = window.setTimeout(() => el.classList.remove("is-jump-highlight"), 2000);
-      return true;
-    };
-    if (!apply()) {
-      // Wait one frame for collapsed ProcessGroup auto-expand to mount its children
-      raf = window.requestAnimationFrame(() => {
-        apply();
-      });
-    }
-    return () => {
-      if (raf) window.cancelAnimationFrame(raf);
-      if (timer) window.clearTimeout(timer);
-      highlightedEl?.classList.remove("is-jump-highlight");
-    };
-  }, [highlightItem?.id, highlightItem?.nonce]);
-
   const prefixNodes = useMemo(
     () =>
       prefixSegments.flatMap((seg): VNode[] => {
@@ -332,7 +296,6 @@ export function Timeline({
                 entries={seg.entries}
                 isLive={false}
                 onPreviewImage={setLightbox}
-                highlightItem={highlightItem}
               />
             );
           return [node];
@@ -515,7 +478,6 @@ export function Timeline({
       onForkFromItem,
       onPinToCanvas,
       onToast,
-      highlightItem,
     ]
   );
 
@@ -553,7 +515,6 @@ export function Timeline({
         draftSteps={draftLeadingSteps.length > 0 ? draftLeadingSteps : undefined}
         isLive={isTailLive}
         onPreviewImage={setLightbox}
-        highlightItem={highlightItem}
       />
     );
   } else if (tailHistoryEntries.length === 1) {
@@ -598,7 +559,7 @@ export function Timeline({
           )}
 
           {branch && <BranchHistoryControls key={branch.id} branch={branch} head={head} selectHead={setChosenHead}
-            fork={onForkFromItem} inspect={openRun} preview={onOpenContextXRay} />}
+            fork={onForkFromItem} inspect={openRun} />}
           {head && prefix.error && <p class="err-inline" role="alert">{prefix.error}</p>}
           {items.length === 0 && !head && !draft && !showWorking && (
             <div class="empty-chat">

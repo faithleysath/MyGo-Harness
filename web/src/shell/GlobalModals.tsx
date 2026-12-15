@@ -2,7 +2,6 @@ import {
   selectHostCluster,
   dismissRestartOverlay,
   loadCatalog,
-  selectBranch,
   showToast,
   useAppSelector,
 } from "../app/appStore.ts";
@@ -11,7 +10,6 @@ import { PROXIED_NODE_ID, nodeWebuiUrl } from "../api/http.ts";
 import { ChangelogModal } from "../settings/ChangelogModal.tsx";
 import { CommandPalette } from "./CommandPalette.tsx";
 import type { CommandPaletteAction } from "./CommandPalette.tsx";
-import { ContextXRayModal } from "../chat/ContextXRay.tsx";
 import { Settings } from "../settings/Settings.tsx";
 import { ConfirmDialog, Lightbox, ModalDialog } from "../ui/ui.tsx";
 import { useShellControls } from "./context.ts";
@@ -19,10 +17,10 @@ import { useShellControls } from "./context.ts";
 export function GlobalModals() {
   const {
     themePref, setThemePrefState, localePref, setLocalePrefState, t,
-    paletteOpen, setPaletteOpen, xray, setXRay, setHighlightItem, embedLightbox,
+    paletteOpen, setPaletteOpen, embedLightbox,
     setEmbedLightbox, settingsState, changelogOpen, setChangelogOpen, confirmState, setConfirmState,
     navigateRoute, cycleTheme, toggleRightDrawer, openSettings, closeSettings, openLibrary,
-    handleOpenBranch, handleCreateBranch, handleOpenEntry, openDoc, openVfsPath, handleClusterChanged,
+    handleOpenBranch, handleCreateBranch, openDoc, openVfsPath, handleClusterChanged,
     handleSignOut
   } = useShellControls();
   const branches = useAppSelector(s => s.branches);
@@ -230,20 +228,6 @@ export function GlobalModals() {
       onConfirm={() => confirmState?.onConfirm()}
       onCancel={() => setConfirmState(null)}
     />
-    {xray && (
-      <ContextXRayModal
-        {...xray}
-        onOpenBlock={(id) => { setXRay(null); handleOpenEntry(id); }}
-        onJumpToItem={(itemId) => {
-          setXRay(null);
-          navigateRoute("branch", () => {
-            selectBranch(xray.branchId);
-            setHighlightItem({ id: itemId, nonce: Date.now() });
-          });
-        }}
-        onClose={() => setXRay(null)}
-      />
-    )}
     <Lightbox directSrc={embedLightbox} onClose={() => setEmbedLightbox(null)} />
   </>);
 }
