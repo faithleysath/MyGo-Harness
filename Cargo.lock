@@ -1978,7 +1978,6 @@ dependencies = [
  "blake3",
  "getrandom 0.4.3",
  "iroh-base",
- "mygo-base",
  "postcard",
  "serde",
  "zeroize",

@@ -25,17 +25,14 @@ impl Engine {
             )
         };
         let host = self.capabilities();
-        let ctx = host.checked_current().await?;
+        host.checked_current().await?;
         let _slot = SLOTS.try_acquire().map_err(busy)?;
         let target = target.trim();
         let path = path.trim();
         if target.is_empty() || path.is_empty() || path.contains('\0') {
             return Err(Error::bad("target and path are required"));
         }
-        let resolved_peer = self
-            .db()
-            .resolve_host_file_peer(target.to_owned(), ctx)
-            .await?;
+        let resolved_peer = self.db().resolve_host_file_peer(target.to_owned()).await?;
 
         let capacity;
         let bytes = match resolved_peer {

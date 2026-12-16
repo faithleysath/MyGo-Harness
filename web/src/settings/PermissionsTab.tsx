@@ -1,6 +1,5 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { PROXIED_NODE_ID } from "../api/http.ts";
 import { errorMessage } from "../shared/errors.ts";
 import { notifyServiceRestarting, triggerSystemRestart } from "../app/appStore.ts";
 import { useI18n } from "../shared/i18n.ts";
@@ -209,7 +208,6 @@ export function PermissionsTab({
     setCustomBundleId("");
   };
 
-  const localAdmin = !PROXIED_NODE_ID && /^(localhost|127(?:\.\d+){3}|\[::1\])$/.test(location.hostname);
   const needsSigning = Boolean(snap && !snap.signing.persists_across_updates);
   const signingModeLabel =
     snap?.signing.mode === "developer_id"
@@ -225,7 +223,7 @@ export function PermissionsTab({
   const corePerms = snap?.permissions.filter((p) => p.group === "core") || [];
   const optPerms = snap?.permissions.filter((p) => p.group === "optional") || [];
 
-  const canManagePermissions = localAdmin && snap?.can_prompt_gui;
+  const canManagePermissions = snap?.can_prompt_gui;
   const renderPermissionRow = (p: MacPermissionEntry) => {
     const copy = PERM_COPY[p.id];
     const pill = permStatusPill(p.status, t);
@@ -418,12 +416,6 @@ export function PermissionsTab({
         {snap && !snap.can_prompt_gui && (
           <div class="err-inline" role="alert">
             {t("System-scope LaunchDaemon cannot display macOS permission dialogs. Use the user-scope service instead.")}
-          </div>
-        )}
-
-        {!localAdmin && snap?.can_prompt_gui && (
-          <div class="probe-box small muted">
-            {t("Permission dialogs and System Settings open on the Mac desktop.")}
           </div>
         )}
 

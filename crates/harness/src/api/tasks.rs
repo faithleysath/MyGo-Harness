@@ -44,6 +44,5 @@ async fn kill_task(
     State(app): State<App>,
     Path((bid, tid)): Path<(BranchId, String)>,
 ) -> ApiResult<Json<Value>> {
-    mygo_state::store::delegation::current()?.check()?;
     Ok(Json(app.cluster.exec.kill_task(bid, tid).await?))
 }

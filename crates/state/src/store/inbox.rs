@@ -337,7 +337,6 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     } else {
         let ctx = crate::delegation::current()?;
         crate::delegation::refresh(&ctx, tx)?;
-        let fixed = ctx.is_remote();
         if let Some(target) = turn
             .as_ref()
             .and_then(|t| t.target)
@@ -349,12 +348,9 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
                 .map_err(|_| Error::bad("unknown or ambiguous execution target"))?
             {
                 ResolvedNode::Local { .. } => tx.node_id.to_owned(),
-                ResolvedNode::Remote(peer) if !fixed => peer.node_id,
-                _ => return Err(Error::forbidden("multi-hop execution denied")),
+                ResolvedNode::Remote(peer) => peer.node_id,
             };
             metadata["target_node_id"] = id.into();
-        } else if fixed {
-            metadata["target_node_id"] = json!(tx.node_id);
         }
     }
     if let Some(turn) = turn {

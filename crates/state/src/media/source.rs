@@ -59,16 +59,13 @@ pub(crate) fn require_active_caller(conn: &Connection, principal: &str) -> Resul
     if principal.is_empty() || principal.len() > 1024 || principal.chars().any(char::is_control) {
         return Err(Error::forbidden("invalid caller principal"));
     }
-    let delegated = crate::delegation::current().ok();
-    let origin = delegated
-        .as_ref()
-        .filter(|ctx| ctx.is_remote())
-        .map(|ctx| ctx.origin_node_id.as_str());
-    let Some(peer) = origin.or_else(|| {
-        principal
-            .strip_prefix("peer:")
-            .map(|p| p.split('/').next().unwrap_or_default())
-    }) else {
+    if let Ok(ctx) = crate::delegation::current() {
+        crate::delegation::refresh(&ctx, conn)?;
+    }
+    let Some(peer) = principal
+        .strip_prefix("peer:")
+        .or_else(|| principal.strip_prefix("peer-codemode:"))
+    else {
         return Ok(());
     };
     let local = conn

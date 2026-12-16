@@ -208,6 +208,7 @@ impl ExecServer {
                 } => {
                     let res = async {
                         let ctx = self.checked_delegation(&from_peer, *delegation).await?;
+                        let principal = MediaActor::peer(&from_peer, ctx.from_agent).principal();
                         self.prepare_local_write(branch_id)?;
                         mygo_state::store::delegation::scope(
                             ctx,
@@ -216,7 +217,7 @@ impl ExecServer {
                                 content,
                                 entry_ids,
                                 idempotency_key,
-                                MediaActor::Peer(&from_peer).principal(),
+                                principal,
                             ),
                         )
                         .await
@@ -312,8 +313,11 @@ impl ExecServer {
         from_peer: &str,
         delegation: AccessScope,
     ) -> Result<Arc<AccessScope>> {
-        let delegation = delegation.forwarded(from_peer)?;
-        let ctx = self.engine.capabilities().checked(&delegation).await?;
+        let ctx = self
+            .engine
+            .capabilities()
+            .checked(&delegation.forwarded(from_peer))
+            .await?;
         Ok(Arc::new(ctx))
     }
 

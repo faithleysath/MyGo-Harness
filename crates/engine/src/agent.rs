@@ -1,5 +1,5 @@
 mod execution;
-use crate::{Engine, Error, Result, delegation};
+use crate::{Engine, Result, delegation};
 use mygo_state::store::{RunAnchor, StartRun, WakeDispatch};
 use mygo_trust::delegation::AccessScope;
 use mygo_types::{
@@ -89,11 +89,7 @@ impl Start<'_> {
         self.ticket.is_some()
     }
     pub async fn outbound(&self) -> Result<AccessScope> {
-        let ctx = self.engine.capabilities().checked_current().await?;
-        if ctx.is_remote() {
-            return Err(Error::forbidden("multi-hop execution is forbidden"));
-        }
-        Ok(ctx)
+        self.engine.capabilities().checked_current().await
     }
     pub async fn local(&self, verify_standalone: bool) -> Result<Branch> {
         let engine = self.engine;

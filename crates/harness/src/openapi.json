@@ -3444,7 +3444,7 @@
           "系统"
         ],
         "summary": "打开指定 macOS 隐私设置页或在 Finder 定位 MyGo Harness.app",
-        "description": "仅限直接连接本机的管理员。跳转到系统设置对应隐私子页，传入 id=reveal_app 时仅在 Finder 中高亮定位 MyGo Harness.app；非 macOS 平台返回 501。",
+        "description": "支持直接调用、节点代理和 Agent 调用，操作在目标 Mac 上执行。跳转到系统设置对应隐私子页，传入 id=reveal_app 时仅在 Finder 中高亮定位 MyGo Harness.app；非 macOS 平台返回 501。",
         "operationId": "open_system_permission_settings",
         "requestBody": {
           "required": true,
@@ -3466,13 +3466,12 @@
           "401": {
             "$ref": "#/components/responses/Error401"
           },
+          "413": { "$ref": "#/components/responses/Error413" },
+          "415": { "$ref": "#/components/responses/Error415" },
           "500": {
             "$ref": "#/components/responses/Error500"
           },
-          "501": { "$ref": "#/components/responses/PlatformUnsupported" },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          }
+          "501": { "$ref": "#/components/responses/PlatformUnsupported" }
         }
       }
     },
@@ -3482,7 +3481,7 @@
           "系统"
         ],
         "summary": "申请 macOS 权限并引导打开系统设置",
-        "description": "仅限直接连接本机的管理员。在用户级 macOS 守护进程内触发指定项（省略 ids 时默认全部 7 项核心权限）的系统授权弹窗，并可按需打开首个待手拨的系统设置子页与 Finder 定位；非 macOS 平台返回 501。",
+        "description": "支持直接调用、节点代理和 Agent 调用，操作在目标 Mac 上执行。在用户级 macOS 守护进程内触发指定项（省略 ids 时默认全部 7 项核心权限）的系统授权弹窗，并可按需打开首个待手拨的系统设置子页与 Finder 定位；非 macOS 平台返回 501。",
         "operationId": "request_system_permissions",
         "requestBody": {
           "required": false,
@@ -3511,13 +3510,11 @@
           "401": {
             "$ref": "#/components/responses/Error401"
           },
+          "415": { "$ref": "#/components/responses/Error415" },
           "500": {
             "$ref": "#/components/responses/Error500"
           },
-          "501": { "$ref": "#/components/responses/PlatformUnsupported" },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          }
+          "501": { "$ref": "#/components/responses/PlatformUnsupported" }
         }
       }
     },
@@ -3527,7 +3524,7 @@
           "系统"
         ],
         "summary": "一键初始化本机自签证书并重签 MyGo Harness.app",
-        "description": "仅限直接连接本机的管理员。在当前 macOS 用户登录钥匙串创建/复用 MyGo Local Signing 代码签名证书、引导信任、重签 ~/Applications/MyGo Harness.app 并在托管服务模式下自动重启生效，使已授权限跨升级持久化；非 macOS 平台返回 501。",
+        "description": "支持直接调用、节点代理和 Agent 调用，操作在目标 Mac 上执行。在当前 macOS 用户登录钥匙串创建/复用 MyGo Local Signing 代码签名证书、引导信任、重签 ~/Applications/MyGo Harness.app 并在托管服务模式下自动重启生效，使已授权限跨升级持久化；非 macOS 平台返回 501。",
         "operationId": "setup_system_permission_signing",
         "responses": {
           "200": {
@@ -3552,10 +3549,7 @@
           "500": {
             "$ref": "#/components/responses/Error500"
           },
-          "501": { "$ref": "#/components/responses/PlatformUnsupported" },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          }
+          "501": { "$ref": "#/components/responses/PlatformUnsupported" }
         }
       }
     },

@@ -1,6 +1,5 @@
 use super::*;
 use crate::{cluster::gov, store::Db};
-use mygo_trust::delegation::AccessScope;
 use mygo_types::id::SnapshotId;
 
 #[derive(Deserialize)]
@@ -28,7 +27,6 @@ impl Db {
     pub async fn resolve_host_file_peer(
         &self,
         target: String,
-        ctx: AccessScope,
     ) -> Result<Option<mygo_trust::identity::PeerInfo>> {
         self.call(move |s| {
             let local = crate::cluster::identity::load_local_node(&s.conn)?;
@@ -39,18 +37,8 @@ impl Db {
                 return Ok(None);
             }
             use crate::cluster::identity::{ResolvedNode, resolve_node_target};
-            if ctx.is_remote() && !target.eq_ignore_ascii_case(&local.name) {
-                return Err(Error::forbidden(
-                    "multi-hop node filesystem access is not allowed",
-                ));
-            }
             let peer = match resolve_node_target(&s.conn, &target) {
                 Ok(ResolvedNode::Local { .. }) => return Ok(None),
-                Ok(ResolvedNode::Remote(_)) if ctx.is_remote() => {
-                    return Err(Error::forbidden(
-                        "multi-hop node filesystem access is not allowed",
-                    ));
-                }
                 Ok(ResolvedNode::Remote(p)) => p,
                 Err(("ENODEAMBIGUOUS", msg)) => return Err(Error::conflict(msg)),
                 Err(("ENODENOTFOUND", msg)) => return Err(Error::not_found(msg)),

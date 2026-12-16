@@ -469,9 +469,6 @@ async fn proxy_node_api(
                 | "cluster/owner/export"
                 | "cluster/owner/import"
                 | "cluster/owner/password"
-                | "system/permissions/request"
-                | "system/permissions/open-settings"
-                | "system/permissions/setup-signing"
         ),
         "DELETE" => path
             .strip_prefix("cluster/nodes/")

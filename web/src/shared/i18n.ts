@@ -560,7 +560,6 @@ const ZH = {
   "Passively monitor global keyboard/mouse events (only needed for global hotkey listeners).": "被动监听全局键鼠输入（普通自动化只需辅助功能，按需开启）。",
   "Add target Bundle ID (e.g. com.apple.mail)": "输入其他应用 Bundle ID（如 com.apple.mail）",
   "System-scope LaunchDaemon cannot display macOS permission dialogs. Use the user-scope service instead.": "系统级服务（--system）无法弹出 macOS 权限窗口，请改用用户级服务。",
-  "Permission dialogs and System Settings open on the Mac desktop.": "授权弹窗与系统设置会在该 Mac 桌面上打开。",
   "Local signing enabled. Confirm Touch ID / password on Mac if prompted.": "已触发本机自签配置，如桌面弹出指纹/密码确认请点允许。",
   "Permission prompts triggered. Toggle remaining items in System Settings.": "已触发权限申请，请在系统设置中勾选剩余项目。",
   "Opened System Settings": "已打开系统设置",

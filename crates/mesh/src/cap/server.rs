@@ -168,7 +168,7 @@ impl CapServer {
         let ctx = match self
             .cluster
             .db
-            .authorize_capability(from_peer.clone(), authority.target, authority.delegation)
+            .authorize_capability(authority.target, authority.delegation.forwarded(&from_peer))
             .await
         {
             Ok(ctx) => ctx,
@@ -181,7 +181,7 @@ impl CapServer {
                 return;
             }
         };
-        let delegated = ctx.is_delegated();
+        let actor = MediaActor::peer(&from_peer, ctx.from_agent);
         let dispatch = async {
             match req {
                 CapReq::Call {
@@ -197,7 +197,7 @@ impl CapServer {
                         has_data.then_some(req_body),
                         bid,
                         origin,
-                        from_peer,
+                        actor,
                         send,
                         recv,
                         call_cancel,
@@ -224,11 +224,7 @@ impl CapServer {
                     stream_response,
                 } => {
                     self.handle_http_stream(
-                        if delegated {
-                            MediaActor::PeerCodemode(&from_peer)
-                        } else {
-                            MediaActor::Peer(&from_peer)
-                        },
+                        actor,
                         method,
                         args,
                         (has_data && !has_upload).then_some(req_body),
@@ -278,7 +274,7 @@ impl CapServer {
         data: Option<PermittedBytes>,
         bid: Option<String>,
         origin: Option<String>,
-        from_peer: String,
+        actor: MediaActor<'_>,
         mut send: SendStream,
         recv: RecvStream,
         call_cancel: CancellationToken,
@@ -288,15 +284,8 @@ impl CapServer {
             return;
         }
         if method == "proc.exec" {
-            self.handle_proc_call(
-                args,
-                data,
-                MediaActor::Peer(&from_peer).principal(),
-                send,
-                recv,
-                call_cancel,
-            )
-            .await;
+            self.handle_proc_call(args, data, actor, send, recv, call_cancel)
+                .await;
             return;
         }
         let (data_vec, _data_permit) = unzip_permitted(data);
@@ -331,7 +320,7 @@ impl CapServer {
         &self,
         args: Value,
         stdin: Option<PermittedBytes>,
-        principal: String,
+        actor: MediaActor<'_>,
         mut send: SendStream,
         mut recv: RecvStream,
         call_cancel: CancellationToken,
@@ -339,13 +328,9 @@ impl CapServer {
         let (stdin_vec, _stdin_permit) = unzip_permitted(stdin);
         let mount = args.get("vfsMount").is_some_and(|v| !v.is_null());
         if mount {
-            let Ok(ctx) = mygo_state::store::delegation::current() else {
+            let (MediaActor::Peer(node_id) | MediaActor::PeerCodemode(node_id)) = actor else {
                 return;
             };
-            if !ctx.is_remote() {
-                return;
-            }
-            let node_id = &ctx.origin_node_id;
             if let Err(e) = self.cluster.sync.catch_up(node_id).await {
                 Self::send_err(&mut send, e.to_string()).await;
                 return;
@@ -390,6 +375,7 @@ impl CapServer {
 
         let progress = Arc::new(RemoteCommandProgress::default());
         let cmd_progress = progress.clone();
+        let principal = actor.principal();
         let cmd_cancel = call_cancel.clone();
         let mut cmd_handle =
             self.workers

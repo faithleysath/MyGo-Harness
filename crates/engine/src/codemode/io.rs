@@ -87,17 +87,10 @@ pub async fn execute(
         }
         ResolvedNode::Remote(p) => p,
     };
-    let ctx = host
-        .services
+    host.services
         .checked_current()
         .await
         .map_err(|e| HostError::coded("EACCES", e.1))?;
-    if ctx.is_remote() {
-        return Err(HostError::coded(
-            "EACCES",
-            "multi-hop capability access denied",
-        ));
-    }
     host.services
         .nodes
         .execute_remote(&host.cap, &peer, op, args, data)

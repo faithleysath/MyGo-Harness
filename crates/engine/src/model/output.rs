@@ -100,7 +100,7 @@ impl Turn<'_> {
                 return Ok(());
             }
             let parent = crate::delegation::current()?;
-            let delegated = parent.delegated()?;
+            let delegated = parent.delegated();
             let call_ctx = mygo_state::store::tasks::Call {
                 bid,
                 id,

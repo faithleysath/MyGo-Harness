@@ -70,12 +70,20 @@ pub enum MediaActor<'a> {
     PeerCodemode(&'a str),
 }
 
-impl MediaActor<'_> {
+impl<'a> MediaActor<'a> {
+    pub fn peer(node: &'a str, from_agent: bool) -> Self {
+        if from_agent {
+            Self::PeerCodemode(node)
+        } else {
+            Self::Peer(node)
+        }
+    }
+
     pub fn principal(self) -> String {
         match self {
             Self::Task(origin) => mygo_state::store::principal::task_media(origin),
             Self::Peer(node_id) => format!("peer:{node_id}"),
-            Self::PeerCodemode(node_id) => format!("peer:{node_id}/codemode"),
+            Self::PeerCodemode(node_id) => format!("peer-codemode:{node_id}"),
         }
     }
 }

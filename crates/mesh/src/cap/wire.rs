@@ -107,9 +107,6 @@ pub(super) async fn write_request(
     body: Option<Bytes>,
 ) -> std::result::Result<(), String> {
     let ctx = mygo_state::store::delegation::current().map_err(|e| e.to_string())?;
-    if ctx.is_remote() {
-        return Err("multi-hop capabilities are forbidden".into());
-    }
     let authority = Authority {
         target: peer.node_id.clone(),
         delegation: (*ctx).clone(),

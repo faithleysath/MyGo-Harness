@@ -183,9 +183,6 @@ async fn create_turn(
     headers: HeaderMap,
     Json(req): Json<TurnRequest>,
 ) -> ApiResult<(StatusCode, Json<TurnReceipt>)> {
-    if req.auto_run {
-        store::delegation::current()?.check()?;
-    }
     let key = idempotency_key(&headers)?;
     require_local_writer(&app, bid).await?;
     let input = TurnInput {

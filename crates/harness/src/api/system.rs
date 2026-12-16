@@ -620,7 +620,6 @@ async fn get_permissions(State(app): State<App>) -> ApiResult<Json<serde_json::V
 }
 
 async fn request_permissions(
-    _: crate::api::access::DirectAdmin,
     State(app): State<App>,
     body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -655,7 +654,6 @@ async fn request_permissions(
 }
 
 async fn open_permission_settings(
-    _: crate::api::access::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<StatusCode> {
@@ -686,10 +684,7 @@ async fn open_permission_settings(
     }
 }
 
-async fn setup_permission_signing(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-) -> ApiResult<Json<serde_json::Value>> {
+async fn setup_permission_signing(State(app): State<App>) -> ApiResult<Json<serde_json::Value>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
