@@ -2,23 +2,14 @@ use std::sync::Mutex;
 use tokio::sync::Notify;
 
 #[derive(Default)]
-struct SignalState {
-    gov: bool,
-    catalog: bool,
-    graph: bool,
-    self_meta: bool,
-}
-
-#[derive(Default)]
 pub struct DirtyBatch {
     pub gov: bool,
-    pub catalog: bool,
-    pub graph: bool,
+    pub records: bool,
     pub self_meta: bool,
 }
 
 pub struct ClusterSignal {
-    state: Mutex<SignalState>,
+    state: Mutex<DirtyBatch>,
     notify: Notify,
 }
 
@@ -45,15 +36,7 @@ impl ClusterSignal {
         if !catalog && !graph {
             return;
         }
-        {
-            let mut st = self.state.lock().unwrap();
-            if catalog {
-                st.catalog = true;
-            }
-            if graph {
-                st.graph = true;
-            }
-        }
+        self.state.lock().unwrap().records = true;
         self.notify.notify_one();
     }
 
@@ -63,13 +46,7 @@ impl ClusterSignal {
     }
 
     pub fn take(&self) -> DirtyBatch {
-        let mut st = self.state.lock().unwrap();
-        DirtyBatch {
-            gov: std::mem::take(&mut st.gov),
-            catalog: std::mem::take(&mut st.catalog),
-            graph: std::mem::take(&mut st.graph),
-            self_meta: std::mem::take(&mut st.self_meta),
-        }
+        std::mem::take(&mut *self.state.lock().unwrap())
     }
 
     pub async fn notified(&self) {

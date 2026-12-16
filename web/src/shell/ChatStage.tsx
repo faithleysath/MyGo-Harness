@@ -132,7 +132,6 @@ export function ChatStage({ isDrawer }: { isDrawer: boolean }) {
         callsById={callsById}
         clusterNodes={clusterNodes}
         hostNodeId={PROXIED_NODE_ID ? hostClusterStatus?.self.node_id : undefined}
-        nodeNameById={nodeNameById}
         runNode={runNodeByBid[activeBranch.id] || ""}
         onChangeRunNode={onChangeRunNode}
         onChangeText={onChangeText}

@@ -250,7 +250,7 @@ pub(crate) async fn open(
     let dial = async {
         let local = net.db.local_node().await.ok()?;
         let list = if local.is_clustered() {
-            let list = net.db.membership(local.membership_gen, None).await.ok()?;
+            let list = net.db.membership(local.membership_gen).await.ok()?;
             if !list.workers().contains(worker) {
                 return None;
             }

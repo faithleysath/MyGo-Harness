@@ -85,7 +85,6 @@ export function ClusterPeerRow({
   const conn = peer.connection;
   const pathKey = pathKindLabelKey(conn?.path_type);
   const pathLabel = pathKey ? t(pathKey) : conn?.path_type || "";
-  const hasDetail = Boolean(conn || peer.net || peer.sync);
   const isHostPeer = Boolean(PROXIED_NODE_ID && hostClusterStatus?.self.node_id === peer.node_id);
   const canOpenWebui = !PROXIED_NODE_ID
     ? peer.online && Boolean(peer.can_proxy_api)
@@ -163,64 +162,62 @@ export function ClusterPeerRow({
         />
       )}
 
-      {hasDetail && (
-        <details class="peer-details">
-          <summary class="obs-l3-summary xs">
-            <Icon n="chevron" s={11} cls="chev" />
-            <span>{t("Connection & Paths")}</span>
-            {peer.sync?.last_sync_error && (
-              <span class="err-text truncate">{peer.sync.last_sync_error}</span>
+      <details class="peer-details">
+        <summary class="obs-l3-summary xs">
+          <Icon n="chevron" s={11} cls="chev" />
+          <span>{t("Connection & Paths")}</span>
+          {peer.sync?.last_sync_error && (
+            <span class="err-text truncate">{peer.sync.last_sync_error}</span>
+          )}
+        </summary>
+        <div class="call-detail small" style="margin:6px 0 8px">
+          <div class="obs-kv-grid mono xs">
+            <Kv label={t("Node ID")}>
+              <span class="row gap-1" style="min-width:0">
+                <span class="truncate">{peer.node_id}</span>
+                <CopyBtn text={peer.node_id} />
+              </span>
+            </Kv>
+            {conn && (
+              <>
+                <Kv label="Path"><span>{conn.selected_addr || "—"}</span></Kv>
+                {conn.selected_local_addr && (
+                  <Kv label={t("Local addr")}><span>{conn.selected_local_addr}</span></Kv>
+                )}
+                <Kv label="RTT / MTU"><span>{formatMs(conn.rtt_ms)} / {conn.mtu ?? "—"}</span></Kv>
+                <Kv label="TX / RX">
+                  <span>{formatBytesCompact(conn.tx_bytes)} / {formatBytesCompact(conn.rx_bytes)}</span>
+                </Kv>
+                <Kv label="BW"><span>{formatRate(conn.bandwidth_bps)}</span></Kv>
+                {conn.sent_packets > 0 && (
+                  <Kv label={t("Loss / Pkts")}>
+                    <span>
+                      {formatLossPct(conn.loss_rate)} ({conn.lost_packets}/{conn.sent_packets})
+                    </span>
+                  </Kv>
+                )}
+              </>
             )}
-          </summary>
-          <div class="call-detail small" style="margin:6px 0 8px">
-            <div class="obs-kv-grid mono xs">
-              <Kv label={t("Node ID")}>
-                <span class="row gap-1" style="min-width:0">
-                  <span class="truncate">{peer.node_id}</span>
-                  <CopyBtn text={peer.node_id} />
+            {peer.net && (
+              <Kv label={t("Peer NAT")}>
+                <span>
+                  {t(natLabelKey(peer.net.nat_v4))} / {t(natLabelKey(peer.net.nat_v6))}
                 </span>
               </Kv>
-              {conn && (
-                <>
-                  <Kv label="Path"><span>{conn.selected_addr || "—"}</span></Kv>
-                  {conn.selected_local_addr && (
-                    <Kv label={t("Local addr")}><span>{conn.selected_local_addr}</span></Kv>
-                  )}
-                  <Kv label="RTT / MTU"><span>{formatMs(conn.rtt_ms)} / {conn.mtu ?? "—"}</span></Kv>
-                  <Kv label="TX / RX">
-                    <span>{formatBytesCompact(conn.tx_bytes)} / {formatBytesCompact(conn.rx_bytes)}</span>
-                  </Kv>
-                  <Kv label="BW"><span>{formatRate(conn.bandwidth_bps)}</span></Kv>
-                  {conn.sent_packets > 0 && (
-                    <Kv label={t("Loss / Pkts")}>
-                      <span>
-                        {formatLossPct(conn.loss_rate)} ({conn.lost_packets}/{conn.sent_packets})
-                      </span>
-                    </Kv>
-                  )}
-                </>
-              )}
-              {peer.net && (
-                <Kv label={t("Peer NAT")}>
-                  <span>
-                    {t(natLabelKey(peer.net.nat_v4))} / {t(natLabelKey(peer.net.nat_v6))}
-                  </span>
-                </Kv>
-              )}
-              {peer.sync && (
-                <Kv label={t("Last reconciliation")}>
-                  <span>
-                    {peer.sync.last_sync_at == null
-                      ? t("Awaiting reconciliation")
-                      : formatRelTimeLoc(peer.sync.last_sync_at, locale)}
-                    {peer.sync.last_sync_duration_ms != null && ` (${formatDuration(peer.sync.last_sync_duration_ms)})`}
-                  </span>
-                </Kv>
-              )}
-            </div>
+            )}
+            {peer.sync && (
+              <Kv label={t("Last reconciliation")}>
+                <span>
+                  {peer.sync.last_sync_at == null
+                    ? t("Awaiting reconciliation")
+                    : formatRelTimeLoc(peer.sync.last_sync_at, locale)}
+                  {peer.sync.last_sync_duration_ms != null && ` (${formatDuration(peer.sync.last_sync_duration_ms)})`}
+                </span>
+              </Kv>
+            )}
           </div>
-        </details>
-      )}
+        </div>
+      </details>
     </div>
   );
 }

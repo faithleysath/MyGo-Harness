@@ -53,8 +53,7 @@ enum RpcReq {
 
     NotifyDirty {
         gov: bool,
-        catalog: bool,
-        graph: bool,
+        records: bool,
     },
     Reconcile,
     RecordRoot,
@@ -161,8 +160,7 @@ struct InboundState {
 #[derive(Default)]
 struct RetryState {
     gov_dirty: bool,
-    catalog_dirty: bool,
-    graph_dirty: bool,
+    records_dirty: bool,
     attempts: u32,
     due: Option<Instant>,
 }
@@ -403,10 +401,7 @@ impl SyncEngine {
                     self.broadcast_self_meta().await;
                 }
             };
-            tokio::join!(
-                meta,
-                self.broadcast_dirty(batch.gov, batch.catalog, batch.graph, None)
-            );
+            tokio::join!(meta, self.broadcast_dirty(batch.gov, batch.records));
         }
     }
 
@@ -466,8 +461,7 @@ impl SyncEngine {
                         mgen,
                         vec![peer],
                         state.gov_dirty,
-                        state.catalog_dirty,
-                        state.graph_dirty,
+                        state.records_dirty,
                         state.attempts,
                     )
                 })
@@ -497,8 +491,7 @@ impl SyncEngine {
         mgen: i64,
         peer: String,
         gov: bool,
-        catalog: bool,
-        graph: bool,
+        records: bool,
         attempts: u32,
     ) {
         let mut retries = self.outbound_retries.lock().unwrap();
@@ -511,8 +504,7 @@ impl SyncEngine {
         }
         let st = retries.entry((mgen, peer)).or_default();
         st.gov_dirty |= gov;
-        st.catalog_dirty |= catalog;
-        st.graph_dirty |= graph;
+        st.records_dirty |= records;
         st.attempts = st.attempts.max(attempts + 1).min(5);
         let delay = match st.attempts {
             1 => 1,
@@ -526,14 +518,7 @@ impl SyncEngine {
         self.retry_changed.notify_one();
     }
 
-    fn enqueue_inbound_dirty(
-        &self,
-        mgen: i64,
-        from_peer: String,
-        gov: bool,
-        catalog: bool,
-        graph: bool,
-    ) {
+    fn enqueue_inbound_dirty(&self, mgen: i64, from_peer: String, gov: bool, records: bool) {
         if self.net.membership_gen() != mgen {
             return;
         }
@@ -544,7 +529,7 @@ impl SyncEngine {
         if gov && st.gov_peers.insert((mgen, from_peer.clone())) {
             st.gov_fifo.push_back((mgen, from_peer.clone()));
         }
-        if (catalog || graph) && st.record_peers.insert((mgen, from_peer.clone())) {
+        if records && st.record_peers.insert((mgen, from_peer.clone())) {
             st.record_fifo.push_back((mgen, from_peer));
         }
         drop(st);
@@ -658,7 +643,7 @@ impl SyncEngine {
         }
     }
 
-    async fn handle_rpc(self: Arc<Self>, stream: crate::net::PeerStream) {
+    pub(crate) async fn handle_rpc(self: Arc<Self>, stream: crate::net::PeerStream) {
         let crate::net::PeerStream {
             from_peer,
             mut send,
@@ -722,7 +707,12 @@ impl SyncEngine {
             Ok(Some((resp, bin, record_reply, _page_slot))) => {
                 if let Ok(hdr) = self.encode_resp_owned(resp).await {
                     // A large page may have waited for a codec worker since its SQL read.
-                    if record_reply && self.db.check_sync_peer(&from_peer, conn_gen).await.is_err()
+                    if record_reply
+                        && self
+                            .db
+                            .check_control_peer(conn_gen, &from_peer)
+                            .await
+                            .is_err()
                     {
                         return;
                     }
@@ -765,7 +755,7 @@ impl SyncEngine {
         if self.net.membership_gen() != conn_gen {
             return Err(Error::conflict("membership generation changed"));
         }
-        self.db.check_sync_peer(from_peer, conn_gen).await?;
+        self.db.check_control_peer(conn_gen, from_peer).await?;
         match req {
             RpcReq::MembershipSync => Ok((
                 RpcResp::Membership(self.db.member_sync(conn_gen, from_peer.to_owned()).await?),
@@ -779,12 +769,8 @@ impl SyncEngine {
                 self.db.register_connected_peer(conn_gen, peer).await?;
                 Ok((RpcResp::Ack, None))
             }
-            RpcReq::NotifyDirty {
-                gov,
-                catalog,
-                graph,
-            } => {
-                self.enqueue_inbound_dirty(conn_gen, from_peer.to_owned(), gov, catalog, graph);
+            RpcReq::NotifyDirty { gov, records } => {
+                self.enqueue_inbound_dirty(conn_gen, from_peer.to_owned(), gov, records);
                 Ok((RpcResp::Ack, None))
             }
             RpcReq::MessageChunk { id, offset, len } => Ok((
@@ -809,7 +795,7 @@ impl SyncEngine {
                     ));
                 };
                 let round = self.run_record_round(from_peer, conn_gen).await?;
-                self.db.check_sync_peer(from_peer, conn_gen).await?;
+                self.db.check_control_peer(conn_gen, from_peer).await?;
                 Ok((
                     RpcResp::Reconciled {
                         complete: round.complete,
@@ -915,21 +901,10 @@ impl SyncEngine {
             .await;
     }
 
-    pub(crate) async fn broadcast_dirty(
-        &self,
-        gov: bool,
-        catalog: bool,
-        graph: bool,
-        exclude_peer: Option<&str>,
-    ) {
+    async fn broadcast_dirty(&self, gov: bool, records: bool) {
         let mgen = self.net.membership_gen();
-        let targets = self
-            .net
-            .online_peer_ids()
-            .into_iter()
-            .filter(|id| exclude_peer != Some(id.as_str()))
-            .collect();
-        self.send_dirty(mgen, targets, gov, catalog, graph, 0).await;
+        let targets = self.net.online_peer_ids();
+        self.send_dirty(mgen, targets, gov, records, 0).await;
     }
 
     async fn send_dirty(
@@ -937,33 +912,28 @@ impl SyncEngine {
         mgen: i64,
         targets: Vec<String>,
         gov: bool,
-        catalog: bool,
-        graph: bool,
+        records: bool,
         attempts: u32,
     ) {
-        if targets.is_empty() || (!gov && !catalog && !graph) {
+        if targets.is_empty() || (!gov && !records) {
             return;
         }
 
         stream::iter(targets)
             .for_each_concurrent(8, |peer| async move {
-                if self.db.check_sync_peer(&peer, mgen).await.is_err() {
+                if self.db.check_control_peer(mgen, &peer).await.is_err() {
                     return;
                 }
                 if self.net.membership_gen() != mgen || !self.net.is_peer_online(&peer) {
                     return;
                 }
-                let req = RpcReq::NotifyDirty {
-                    gov,
-                    catalog,
-                    graph,
-                };
+                let req = RpcReq::NotifyDirty { gov, records };
                 if matches!(self.rpc(&peer, mgen, &req, RPC_TIMEOUT_SHORT).await,
                     Ok((RpcResp::Ack, body)) if body.is_empty())
                 {
                     return;
                 }
-                self.schedule_retry_dirty(mgen, peer, gov, catalog, graph, attempts);
+                self.schedule_retry_dirty(mgen, peer, gov, records, attempts);
             })
             .await;
     }
@@ -1021,7 +991,7 @@ impl SyncEngine {
             .receive_list(generation, verified, peer_id, vault)
             .await?;
         if changed {
-            self.enqueue_inbound_dirty(generation, peer_id.to_owned(), false, true, true);
+            self.enqueue_inbound_dirty(generation, peer_id.to_owned(), false, true);
         }
         Ok(())
     }
@@ -1098,7 +1068,7 @@ impl SyncEngine {
                 if !body.is_empty() {
                     return Err(Error::bad("unexpected reconciliation body"));
                 }
-                self.db.check_sync_peer(peer, mgen).await?;
+                self.db.check_control_peer(mgen, peer).await?;
                 (complete, more, changed)
             };
             if ours.complete && complete && !changed {
@@ -1159,7 +1129,7 @@ impl SyncEngine {
                 {
                     Ok((RpcResp::Ack, body)) if body.is_empty() => Ok(()),
                     _ => {
-                        self.enqueue_inbound_dirty(mgen, peer, false, true, false);
+                        self.enqueue_inbound_dirty(mgen, peer, false, true);
                         Err(conflict())
                     }
                 }
@@ -1255,14 +1225,5 @@ impl SyncEngine {
                 let _ = self.pull_records_from_peer(&peer, mgen).await;
             })
             .await;
-    }
-}
-
-impl crate::net::SyncHandler for SyncEngine {
-    fn handle(
-        self: Arc<Self>,
-        stream: crate::net::PeerStream,
-    ) -> futures_util::future::BoxFuture<'static, ()> {
-        Box::pin(self.handle_rpc(stream))
     }
 }

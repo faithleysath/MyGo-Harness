@@ -36,7 +36,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "join [TOKEN|-] [--force]",
-        "Redeem mygo-ticket-v6 or mygo-grant-v6. This shares existing data. --force switches clusters.",
+        "Redeem mygo-ticket-v7 or mygo-grant-v6. This shares existing data. --force switches clusters.",
     ),
     (
         "leave [-y|--yes]",

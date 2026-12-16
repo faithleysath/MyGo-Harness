@@ -16,6 +16,23 @@ use mygo_trust::gov::Membership;
 use mygo_trust::identity::PeerInfo;
 use std::{sync::Arc, time::Duration};
 
+async fn reject(s: &mut SendStream, reason: &str) -> bool {
+    let _ = write_auth(
+        s,
+        &AuthMsg::JoinAdmission {
+            ok: false,
+            reason: Some(reason.to_owned()),
+            membership: None,
+            vault: None,
+            occupied: None,
+        },
+    )
+    .await;
+    let _ = s.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(1), s.stopped()).await;
+    false
+}
+
 // The target signs this domain-separated challenge, including both endpoints and fresh nonces.
 fn pairing_challenge(
     cluster: &str,
@@ -240,19 +257,7 @@ impl ClusterNet {
                 }
             }
             _ => {
-                let _ = write_auth(
-                    &mut send,
-                    &AuthMsg::JoinAdmission {
-                        ok: false,
-                        reason: Some("invalid join request".into()),
-                        membership: None,
-                        vault: None,
-                        occupied: None,
-                    },
-                )
-                .await;
-                let _ = send.finish();
-                let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+                reject(&mut send, "invalid join request").await;
                 conn.close(1u32.into(), b"join rejected");
             }
         }
@@ -269,23 +274,6 @@ impl ClusterNet {
         let Some(_) = owner_pubkey else {
             return false;
         };
-
-        async fn reject(s: &mut SendStream, reason: &str) -> bool {
-            let _ = write_auth(
-                s,
-                &AuthMsg::JoinAdmission {
-                    ok: false,
-                    reason: Some(reason.to_owned()),
-                    membership: None,
-                    vault: None,
-                    occupied: None,
-                },
-            )
-            .await;
-            let _ = s.finish();
-            let _ = tokio::time::timeout(Duration::from_secs(1), s.stopped()).await;
-            false
-        }
 
         let AuthMsg::JoinInit {
             cluster_id: peer_cid,

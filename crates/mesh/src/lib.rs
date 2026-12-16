@@ -281,8 +281,7 @@ impl Cluster {
         );
         let fetch: Arc<dyn mygo_state::store::BlobFetch> = sync.clone();
         start.db.attach_blob_fetch(Arc::downgrade(&fetch));
-        let handler: Arc<dyn net::SyncHandler> = sync.clone();
-        net.attach_handler(Arc::downgrade(&handler));
+        net.attach_handler(Arc::downgrade(&sync));
         if bind_on_start {
             net.ensure_endpoint().await?;
         }
@@ -410,10 +409,8 @@ impl Cluster {
         let ticket = encode_ticket(&TicketWire {
             owner_pubkey,
             issuer_node_id: local.node_id,
-            issuer_name: local.name,
             ticket_id: ticket_id.clone(),
             ticket_secret: *ticket_secret,
-            ticket_expires_at,
         })?;
         self.net.register_active_ticket(ActiveTicket {
             ticket_id: ticket_id.clone(),
@@ -520,7 +517,7 @@ impl Cluster {
                         )
                     } else {
                         return Err(Error::bad(
-                            "invalid cluster join token (expected mygo-ticket-v6:... or mygo-grant-v6:...)",
+                            "invalid cluster join token (expected mygo-ticket-v7:... or mygo-grant-v6:...)",
                         ));
                     };
 

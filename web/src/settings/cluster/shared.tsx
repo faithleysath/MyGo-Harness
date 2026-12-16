@@ -112,23 +112,21 @@ export function SegBar<T extends string>({
   onChange,
 }: {
   value: T;
-  options: Array<{ value: T; label: string; show?: boolean }>;
+  options: Array<{ value: T; label: string }>;
   onChange: (v: T) => void;
 }) {
   return (
     <div class="seg-bar">
-      {options
-        .filter((o) => o.show !== false)
-        .map((o) => (
-          <button
-            key={o.value}
-            type="button"
-            class={`seg-btn${value === o.value ? " active" : ""}`}
-            onClick={() => onChange(o.value)}
-          >
-            {o.label}
-          </button>
-        ))}
+      {options.map((o) => (
+        <button
+          key={o.value}
+          type="button"
+          class={`seg-btn${value === o.value ? " active" : ""}`}
+          onClick={() => onChange(o.value)}
+        >
+          {o.label}
+        </button>
+      ))}
     </div>
   );
 }

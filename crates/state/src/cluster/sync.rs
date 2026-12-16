@@ -12,9 +12,6 @@ use mygo_types::id::BranchId;
 pub const MAX_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 impl Db {
-    pub async fn check_sync_peer(&self, peer: &str, mgen: i64) -> Result<()> {
-        self.check_control_peer(mgen, peer.to_owned()).await
-    }
     pub async fn require_sync_branch(&self, bid: BranchId) -> Result<()> {
         self.call(move |s| {
             s.conn

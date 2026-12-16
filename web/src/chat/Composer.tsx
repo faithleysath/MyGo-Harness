@@ -82,7 +82,6 @@ export interface ComposerProps {
 
   clusterNodes?: ClusterNodeOption[];
   hostNodeId?: string;
-  nodeNameById?: Map<string, string>;
   runNode?: string;
   onChangeRunNode?: (bid: string, node: string) => void;
   onChangeText: (bid: string, text: string) => void;

@@ -1144,7 +1144,7 @@
           "集群"
         ],
         "summary": "凭入群券或离线工牌加入集群",
-        "description": "仅限直连本机。验证 mygo-ticket-v6 入群券或 mygo-grant-v6 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
+        "description": "仅限直连本机。验证 mygo-ticket-v7 入群券或 mygo-grant-v6 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
         "operationId": "join_cluster",
         "requestBody": {
           "required": true,
@@ -1742,7 +1742,7 @@
           "集群"
         ],
         "summary": "签发一次性入群券（在线登记）",
-        "description": "仅限直连本机。预签目标成员条目，签发一次性 mygo-ticket-v6 入群券。目标资格变化、超时或重启后失效。",
+        "description": "仅限直连本机。预签目标成员条目，签发一次性 mygo-ticket-v7 入群券。目标资格变化、超时或重启后失效。",
         "operationId": "create_cluster_ticket",
         "requestBody": {
           "required": true,
@@ -7824,6 +7824,13 @@
           }
         }
       },
+      "ClusterOwnerPassword": {
+        "type": "string",
+        "writeOnly": true,
+        "minLength": 12,
+        "maxLength": 128,
+        "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
+      },
       "ClusterGrantRequest": {
         "type": "object",
         "required": [
@@ -7834,13 +7841,7 @@
           "target_identity": {
             "type": "string"
           },
-          "password": {
-            "type": "string",
-            "writeOnly": true,
-            "minLength": 12,
-            "maxLength": 128,
-            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
-          }
+          "password": { "$ref": "#/components/schemas/ClusterOwnerPassword" }
         }
       },
       "ClusterGrantResponse": {
@@ -7896,7 +7897,7 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "一次性入群券（mygo-ticket-v6:...）或离线授权码（mygo-grant-v6:...）"
+            "description": "一次性入群券（mygo-ticket-v7:...）或离线授权码（mygo-grant-v6:...）"
           },
           "force": {
             "type": "boolean",
@@ -8027,13 +8028,7 @@
           "password"
         ],
         "properties": {
-          "password": {
-            "type": "string",
-            "writeOnly": true,
-            "minLength": 12,
-            "maxLength": 128,
-            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
-          }
+          "password": { "$ref": "#/components/schemas/ClusterOwnerPassword" }
         }
       },
       "OwnerPasswordChange": {
@@ -8044,20 +8039,8 @@
           "new_password"
         ],
         "properties": {
-          "password": {
-            "type": "string",
-            "writeOnly": true,
-            "minLength": 12,
-            "maxLength": 128,
-            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
-          },
-          "new_password": {
-            "type": "string",
-            "writeOnly": true,
-            "minLength": 12,
-            "maxLength": 128,
-            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
-          }
+          "password": { "$ref": "#/components/schemas/ClusterOwnerPassword" },
+          "new_password": { "$ref": "#/components/schemas/ClusterOwnerPassword" }
         }
       },
       "OwnerVaultImport": {
@@ -8125,13 +8108,7 @@
           "worker"
         ],
         "properties": {
-          "password": {
-            "type": "string",
-            "writeOnly": true,
-            "minLength": 12,
-            "maxLength": 128,
-            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
-          },
+          "password": { "$ref": "#/components/schemas/ClusterOwnerPassword" },
           "worker": {
             "$ref": "#/components/schemas/ClusterWorker"
           }
@@ -8341,13 +8318,7 @@
             ],
             "format": "int64"
           },
-          "password": {
-            "type": "string",
-            "writeOnly": true,
-            "minLength": 12,
-            "maxLength": 128,
-            "description": "至少包含 ASCII 大写字母、小写字母、数字、标点中的三类。"
-          }
+          "password": { "$ref": "#/components/schemas/ClusterOwnerPassword" }
         }
       },
       "ClusterTicketResponse": {

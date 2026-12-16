@@ -242,7 +242,7 @@ impl SyncEngine {
         }
         let mut raw = vec![0; len];
         for chunk in raw.chunks_mut(RPC_BODY_MAX) {
-            self.db.check_sync_peer(peer, mgen).await?;
+            self.db.check_control_peer(mgen, peer).await?;
             tokio::time::timeout(RPC_TIMEOUT_DATA, recv.read_exact(chunk))
                 .await
                 .map_err(|_| Error::conflict("record read timed out"))?
@@ -264,7 +264,7 @@ impl SyncEngine {
     }
 
     async fn record_rpc(&self, peer: &str, mgen: i64, req: RpcReq) -> Result<RpcResp> {
-        self.db.check_sync_peer(peer, mgen).await?;
+        self.db.check_control_peer(mgen, peer).await?;
         let (reply, body) = self
             .rpc(peer, mgen, &req, RPC_TIMEOUT_DATA)
             .await
@@ -386,7 +386,7 @@ impl SyncEngine {
             }
         }
         if result.more {
-            self.enqueue_inbound_dirty(mgen, peer.to_owned(), false, true, false);
+            self.enqueue_inbound_dirty(mgen, peer.to_owned(), false, true);
         }
         Ok(result)
     }
@@ -428,7 +428,7 @@ impl SyncEngine {
         budget.bytes += bytes;
         // An unserved suffix is independent of all previously attempted records.
         walk.leaves.extend(leaves.drain(rows.len()..));
-        self.db.check_sync_peer(peer, mgen).await?;
+        self.db.check_control_peer(mgen, peer).await?;
         let verify = move || verify_batch(leaves, rows);
         let (candidates, pending, rejected) = if bytes > OFFLOAD_BYTES_THRESHOLD {
             self.run_blocking(verify).await?
@@ -510,7 +510,7 @@ impl SyncEngine {
         let _permit = self.acquire_staging_budget(units, "message").await?;
         let mut bytes = Vec::with_capacity(m.payload_bytes);
         while bytes.len() < m.payload_bytes {
-            self.db.check_sync_peer(peer, mgen).await?;
+            self.db.check_control_peer(mgen, peer).await?;
             let len = (m.payload_bytes - bytes.len()).min(RPC_BODY_MAX);
             let (RpcResp::MessageChunk, body) = self
                 .rpc(

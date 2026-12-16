@@ -87,13 +87,13 @@ impl SyncEngine {
             .ok()
             .filter(|n| *n <= mygo_types::MAX_BLOB_BYTES)
             .ok_or_else(|| Error::bad("invalid blob length"))?;
-        self.db.check_sync_peer(peer, mgen).await?;
+        self.db.check_control_peer(mgen, peer).await?;
         let units = (total + total.min(RPC_BODY_MAX * MAX_CHUNK_CONCURRENCY))
             .div_ceil(RPC_BYTE_UNIT)
             .max(1);
         let _budget = self.acquire_staging_budget(units as u32, "blob").await?;
         let chunks = ordered_chunks(total, |offset, len| async move {
-            self.db.check_sync_peer(peer, mgen).await?;
+            self.db.check_control_peer(mgen, peer).await?;
             let req = RpcReq::GetBlobChunk {
                 request: *request,
                 offset: offset as u64,
@@ -106,7 +106,7 @@ impl SyncEngine {
             Ok(bytes)
         });
         let bytes = blobs::prepare_transfer(chunks, request.hash, request.byte_len).await?;
-        self.db.check_sync_peer(peer, mgen).await?;
+        self.db.check_control_peer(mgen, peer).await?;
         Ok(bytes)
     }
 
@@ -114,7 +114,7 @@ impl SyncEngine {
         let Ok(_permit) = self.attachment_probes.acquire().await else {
             return false;
         };
-        if self.db.check_sync_peer(peer, mgen).await.is_err() {
+        if self.db.check_control_peer(mgen, peer).await.is_err() {
             return false;
         }
         let req = RpcReq::HasBlob { request: *request };

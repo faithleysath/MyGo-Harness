@@ -1049,16 +1049,6 @@ export function initAuth(): void {
   clusterApi.clusterStatus({ token })
     .then((status) => {
       persistHashToken();
-      if (!PROXIED_NODE_ID) {
-        try {
-          const ret = sessionStorage.getItem("mygo_return_to");
-          if (ret && ret.startsWith("/nodes/")) {
-            sessionStorage.removeItem("mygo_return_to");
-            location.replace(ret);
-            return;
-          }
-        } catch {}
-      }
       patchState({ clusterStatus: status });
       setAuthed(true);
     })

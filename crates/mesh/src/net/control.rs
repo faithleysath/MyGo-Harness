@@ -17,10 +17,6 @@ pub(crate) struct PeerStream {
     pub gen_cancel: CancellationToken,
 }
 
-pub(crate) trait SyncHandler: Send + Sync {
-    fn handle(self: Arc<Self>, stream: PeerStream) -> futures_util::future::BoxFuture<'static, ()>;
-}
-
 pub(crate) async fn write_sync_request(send: &mut SendStream, header: Bytes) -> Result<()> {
     tokio::time::timeout(
         RPC_WRITE_DEADLINE,
@@ -62,7 +58,7 @@ impl ClusterNet {
             .as_ref()
             .and_then(Weak::upgrade);
         if let Some(handler) = handler {
-            handler.handle(stream).await;
+            handler.handle_rpc(stream).await;
         }
     }
 }

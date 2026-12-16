@@ -1,6 +1,6 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useState } from "preact/hooks";
-import { PROXIED_NODE_ID, setToken } from "../api/http.ts";
+import { setToken } from "../api/http.ts";
 import { errorMessage } from "../shared/errors.ts";
 import { useI18n } from "../shared/i18n.ts";
 import type { LocalePref } from "../shared/i18n.ts";
@@ -42,16 +42,6 @@ export function TokenGate({
     try {
       await clusterApi.clusterStatus({ token, scope: "host" });
       setToken(token);
-      if (!PROXIED_NODE_ID) {
-        try {
-          const ret = sessionStorage.getItem("mygo_return_to");
-          if (ret && ret.startsWith("/nodes/")) {
-            sessionStorage.removeItem("mygo_return_to");
-            location.replace(ret);
-            return;
-          }
-        } catch {}
-      }
       onSuccess();
     } catch (ex) {
       setErr(errorMessage(ex) || t("Invalid Bearer token"));

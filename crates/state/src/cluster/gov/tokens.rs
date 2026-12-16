@@ -13,10 +13,8 @@ use serde::{Deserialize, Serialize};
 pub struct TicketWire {
     pub owner_pubkey: TaggedPubKey,
     pub issuer_node_id: String,
-    pub issuer_name: String,
     pub ticket_id: String,
     pub ticket_secret: [u8; 32],
-    pub ticket_expires_at: i64,
 }
 
 impl TicketWire {
@@ -97,7 +95,6 @@ pub fn encode_offline_grant(grant: &OfflineGrantWire) -> Result<String> {
 
 pub fn decode_offline_grant(s: &str) -> Result<OfflineGrantWire> {
     let g: OfflineGrantWire = decode_prefixed(GRANT_PREFIX, s)?;
-    g.membership.owner_pubkey.key()?;
     validate_peer_fields(&g.issuer_peer)?;
     g.membership
         .owner_pubkey

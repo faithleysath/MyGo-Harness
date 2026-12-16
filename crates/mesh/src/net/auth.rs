@@ -176,7 +176,7 @@ impl ClusterNet {
         self.receive_list(generation, verified, &peer.node_id, vault)
             .await?;
         self.db
-            .check_control_peer(generation, peer.node_id.clone())
+            .check_control_peer(generation, &peer.node_id)
             .await?;
         Ok(peer)
     }

@@ -1,11 +1,10 @@
-use super::client_http::execute_remote_http_stream;
+use super::client_http::execute_remote_http;
 use super::connection::{open_and_send_cap, open_cap_bi};
 use super::streams::{
     CapStreamGuard, RemoteByteReader, RemoteByteWriter, RemoteDirReader, finish_opt_send,
     next_stream_frame, reply_from_wire, reset_opt_send,
 };
 use super::wire::CAP_REQ_BODY_MAX;
-use super::wire::sleep_deadline;
 use super::wire::{
     CAP_CHUNK_MAX, CAP_PROC_REAP_TIMEOUT, CAP_RESP_BODY_MAX, CAP_RESP_HEADER_MAX, CapClientMsg,
     CapReq, CapServerMsg, client_byte_budget, read_cap_frame, read_next_server_msg,
@@ -21,10 +20,8 @@ use iroh::endpoint::{RecvStream, SendStream};
 use mygo_engine::{CapabilityContext, Nodes};
 use mygo_host::{
     command_output, files,
-    http::{http_timeout_message, http_validate_error},
     live::{CommandGuard, McpGuard, Stream},
     streams::Resource as StreamResource,
-    timeout,
 };
 use mygo_tools::{HostError, Reply};
 use mygo_trust::identity::{PeerInfo, RemoteTarget};
@@ -68,7 +65,7 @@ async fn execute_remote(
     host: &CapabilityContext,
     peer: RemoteTarget<'_>,
     op: &str,
-    mut args: Value,
+    args: Value,
     data: Option<Vec<u8>>,
 ) -> std::result::Result<Reply, HostError> {
     if host.cancel.is_cancelled() {
@@ -110,11 +107,8 @@ async fn execute_remote(
             ))));
             Ok(Reply::value(json!(id)))
         }
-        "http.request" | "mygo.request"
-            if args.get("stream").and_then(Value::as_bool) == Some(true)
-                || args.get("upload").is_some_and(|v| !v.is_null()) =>
-        {
-            execute_remote_http_stream(net, host, peer, op, &mut args, data).await
+        "http.request" | "mygo.request" => {
+            execute_remote_http(net, host, peer, op, args, data).await
         }
         "proc.exec" => execute_remote_proc(net, host, peer, args, data).await,
         op_name if op_name.starts_with("mcp.") => {
@@ -181,17 +175,6 @@ async fn execute_remote_simple_call(
     if data.as_ref().is_some_and(|b| b.len() > CAP_REQ_BODY_MAX) {
         return Err("host data exceeds 8 MiB".into());
     }
-    let http_deadline = match op {
-        "http.request" | "mygo.request" => timeout(&args)
-            .map_err(|e| http_validate_error(op, &e))?
-            .map(|d| {
-                (
-                    tokio::time::Instant::now() + d,
-                    http_timeout_message(op, "send", &args),
-                )
-            }),
-        _ => None,
-    };
     let req = CapReq::Call {
         method: op.to_owned(),
         args,
@@ -209,10 +192,6 @@ async fn execute_remote_simple_call(
         _ = peer_cancel.cancelled() => Err(HostError::coded(
             "ENODEUNREACH",
             format!("node {} disconnected during {op}", peer.name()),
-        )),
-        _ = sleep_deadline(&http_deadline) => Err(HostError::coded(
-            "ETIMEDOUT",
-            http_deadline.map_or_else(|| "timeout".to_owned(), |(_, m)| m),
         )),
         frame = read_cap_frame::<CapServerMsg>(
             guard.recv.as_mut().unwrap(),

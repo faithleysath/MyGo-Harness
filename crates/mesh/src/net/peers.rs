@@ -31,7 +31,7 @@ impl ClusterNet {
 
 impl ClusterNet {
     pub(crate) fn take_connected_peers(&self) -> Vec<String> {
-        self.connected_peers.lock().unwrap().peers.drain().collect()
+        self.connected_peers.lock().unwrap().drain().collect()
     }
 
     pub(crate) async fn wait_peer_connected(&self) {
@@ -70,7 +70,7 @@ impl ClusterNet {
     fn notify_peer_offline(&self, node_id: &str) {
         self.clear_aux_for_peer(AuxKind::Cap, node_id, 3, b"peer offline");
         self.clear_aux_for_peer(AuxKind::Exec, node_id, 3, b"peer offline");
-        self.connected_peers.lock().unwrap().peers.remove(node_id);
+        self.connected_peers.lock().unwrap().remove(node_id);
         self.peer_rpc_sems.remove(node_id);
         let plane = self
             .exec_plane
@@ -113,7 +113,7 @@ impl ClusterNet {
         self.drain_aux_all(AuxKind::Exec, 2, b"cluster changed");
         self.dialing.lock().unwrap().clear();
         self.peer_rpc_sems.clear();
-        self.connected_peers.lock().unwrap().peers.clear();
+        self.connected_peers.lock().unwrap().clear();
         let plane = self
             .exec_plane
             .lock()
@@ -188,7 +188,7 @@ impl ClusterNet {
             }
             let peers = self
                 .db
-                .membership(mgen, None)
+                .membership(mgen)
                 .await
                 .map(|list| list.members())
                 .unwrap_or_default();
@@ -202,10 +202,7 @@ impl ClusterNet {
                 if gen_cancel.is_cancelled() || self.membership_gen() != mgen {
                     break;
                 }
-                if peer.node_id == self.local.node_id
-                    || peer.node_id.is_empty()
-                    || self.is_peer_online(&peer.node_id)
-                {
+                if peer.node_id == self.local.node_id || self.is_peer_online(&peer.node_id) {
                     continue;
                 }
                 {
@@ -241,10 +238,7 @@ impl ClusterNet {
         endpoint: &Endpoint,
         peer: &mygo_trust::gov::Member,
     ) -> Result<(), &'static str> {
-        if peer.node_id == self.local.node_id
-            || peer.node_id.is_empty()
-            || self.is_peer_online(&peer.node_id)
-        {
+        if peer.node_id == self.local.node_id || self.is_peer_online(&peer.node_id) {
             return Ok(());
         }
         let (mgen, cluster_id, owner_pubkey, gen_cancel) = self.auth_context();
@@ -613,8 +607,8 @@ impl ClusterNet {
         let remote_id = remote_peer.node_id.clone();
         let registered = self.db.register_connected_peer(mgen, remote_peer).await;
         if let Err(err) = registered {
-            if err.1 == "peer revoked" {
-                conn.close(3u32.into(), b"peer revoked");
+            if err.1 == "inactive device" {
+                conn.close(3u32.into(), b"inactive device");
             } else {
                 conn.close(2u32.into(), b"cluster changed");
             }
@@ -663,7 +657,6 @@ impl ClusterNet {
         self.connected_peers
             .lock()
             .unwrap()
-            .peers
             .insert(remote_id.clone());
         self.connect_notify.notify_one();
 

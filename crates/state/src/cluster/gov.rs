@@ -20,7 +20,7 @@ use mygo_trust::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub const TICKET_PREFIX: &str = "mygo-ticket-v6:";
+pub const TICKET_PREFIX: &str = "mygo-ticket-v7:";
 pub const GRANT_PREFIX: &str = "mygo-grant-v6:";
 const IDENTITY_PREFIX: &str = "mygo-identity-v2:";
 const MAX_WIRE_STR_BYTES: usize = 512 * 1024;
@@ -253,14 +253,12 @@ impl Db {
         })
         .await
     }
-    pub async fn membership(&self, generation: i64, peer: Option<String>) -> Result<Membership> {
+    pub async fn membership(&self, generation: i64) -> Result<Membership> {
         self.call(move |s| {
             assert_membership_gen(&s.conn, generation)?;
             let list = stored(&s.conn)?.ok_or_else(|| Error::forbidden("not clustered"))?;
-            for id in std::iter::once(&s.local_node_id).chain(peer.iter()) {
-                if list.member(id).is_none() {
-                    return Err(Error::forbidden("inactive device"));
-                }
+            if list.member(&s.local_node_id).is_none() {
+                return Err(Error::forbidden("inactive device"));
             }
             Ok(list)
         })

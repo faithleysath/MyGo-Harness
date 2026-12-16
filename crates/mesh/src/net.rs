@@ -1,5 +1,5 @@
 mod control;
-pub(super) use control::{PeerStream, SyncHandler, write_sync_request};
+pub(super) use control::{PeerStream, write_sync_request};
 mod transport;
 pub(crate) use transport::write_framed_chunks;
 pub(crate) use transport::{
@@ -44,7 +44,7 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 30;
+pub const CLUSTER_WIRE_VERSION: u16 = 31;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
 const MAX_CAP_CONNS_PER_PEER: usize = 4;
 const MAX_EXEC_CONNS_PER_PEER: usize = 2;
@@ -102,11 +102,6 @@ struct NetAuthState {
     gen_cancel: CancellationToken,
 }
 
-#[derive(Default)]
-struct PeerConnectState {
-    peers: HashSet<String>,
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum AuxKind {
     Cap,
@@ -154,11 +149,11 @@ pub struct ClusterNet {
     exec_dial_locks: AuxLockMap,
     dialing: Mutex<HashSet<String>>,
     next_conn_id: AtomicU64,
-    handler: Mutex<Option<Weak<dyn SyncHandler>>>,
+    handler: Mutex<Option<Weak<crate::SyncEngine>>>,
     cap_handler: Mutex<Option<Weak<CapServer>>>,
     exec_handler: Mutex<Option<Weak<ExecServer>>>,
     exec_plane: Mutex<Option<Weak<ExecPlane>>>,
-    connected_peers: Mutex<PeerConnectState>,
+    connected_peers: Mutex<HashSet<String>>,
     connect_notify: Notify,
     dial_wake: Notify,
     presence: Arc<PresenceState>,
@@ -235,7 +230,7 @@ impl ClusterNet {
         self.endpoint.get().and_then(Option::as_ref)
     }
 
-    pub(super) fn attach_handler(&self, handler: Weak<dyn SyncHandler>) {
+    pub(super) fn attach_handler(&self, handler: Weak<crate::SyncEngine>) {
         *self.handler.lock().unwrap() = Some(handler);
     }
 

@@ -122,14 +122,7 @@ impl ClusterNet {
     }
 
     pub fn peer_connection_info(&self, node_id: &str) -> Option<PeerConnectionInfo> {
-        let current_gen = self.membership_gen();
-        let entry = {
-            let peers = self.peers.lock().unwrap();
-            peers
-                .get(node_id)
-                .filter(|e| e.membership_gen == current_gen && e.conn.close_reason().is_none())
-                .cloned()
-        }?;
+        let entry = self.with_active_peer(node_id, Clone::clone)?;
         let path_list = entry.conn.paths();
         let mut selected_kind: Option<&'static str> = None;
         let mut selected_addr: Option<String> = None;

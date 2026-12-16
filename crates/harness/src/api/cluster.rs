@@ -1,5 +1,5 @@
 use mygo_types::id::BranchId;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 
 use axum::{
     Router,
@@ -17,7 +17,7 @@ use crate::{Error, Result, daemon::App};
 use futures_util::{StreamExt, TryStreamExt};
 use mygo_mesh::SyncSummary;
 use mygo_state::{
-    cluster::gov::{Member, encode_identity_export},
+    cluster::gov::encode_identity_export,
     cluster::identity::{ClusterSnapshot, LocalNode, SelfGovernanceSummary},
     cluster::presence::PeerWorkload,
 };
@@ -88,18 +88,13 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
     };
     let cluster_id = local.cluster_id.clone();
     let self_id = local.node_id.clone();
-    let mut members_by_id: HashMap<String, Member> = members
-        .into_iter()
-        .map(|n| (n.node_id.clone(), n))
-        .collect();
-    type PeerSortKey = (bool, String, String);
-    let mut peer_map: BTreeMap<String, (PeerSortKey, Value)> = BTreeMap::new();
+    let mut member_ids: HashSet<_> = members.into_iter().map(|n| n.node_id).collect();
+    let mut peers_sorted = Vec::with_capacity(member_ids.len());
 
     for p in peers {
-        if p.node_id == self_id {
+        if p.node_id == self_id || !member_ids.remove(&p.node_id) {
             continue;
         }
-        let member = members_by_id.remove(&p.node_id);
         let online = online_set.contains(&p.node_id);
         let connection = online
             .then(|| app.cluster.net.peer_connection_info(&p.node_id))
@@ -109,38 +104,32 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             .sync
             .peer_sync_stats(&p.node_id)
             .unwrap_or_default();
-        if member.is_none() {
-            continue;
-        }
         let can_proxy_api = !self_gov_summary.revoked;
         let net = app.cluster.exec.presence().peer_net(&p.node_id);
         let workload = app.cluster.exec.presence().peer_workload(&p.node_id);
         let sort_key = (!online, p.name.clone(), p.node_id.clone());
-        peer_map.insert(
-            p.node_id.clone(),
-            (
-                sort_key,
-                json!({
-                    "node_id": p.node_id,
-                    "name": p.name,
-                    "description": p.description,
-                    "os": p.os,
-                    "arch": p.arch,
-                    "meta_seq": p.meta_seq,
-                    "last_seen_at": p.last_seen_at,
-                    "online": online,
-                    "can_proxy_api": can_proxy_api,
-                    "net": net,
-                    "connection": connection,
-                    "workload": workload,
-                    "sync": sync,
-                }),
-            ),
-        );
+        peers_sorted.push((
+            sort_key,
+            json!({
+                "node_id": p.node_id,
+                "name": p.name,
+                "description": p.description,
+                "os": p.os,
+                "arch": p.arch,
+                "meta_seq": p.meta_seq,
+                "last_seen_at": p.last_seen_at,
+                "online": online,
+                "can_proxy_api": can_proxy_api,
+                "net": net,
+                "connection": connection,
+                "workload": workload,
+                "sync": sync,
+            }),
+        ));
     }
 
     // Show paired devices that have not connected yet.
-    for nid in members_by_id.into_keys() {
+    for nid in member_ids {
         if nid == self_id {
             continue;
         }
@@ -150,30 +139,26 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             nid.clone()
         };
         let sort_key = (true, name.clone(), nid.clone());
-        peer_map.insert(
-            nid.clone(),
-            (
-                sort_key,
-                json!({
-                    "node_id": nid,
-                    "name": name,
-                    "description": "",
-                    "os": "",
-                    "arch": "",
-                    "meta_seq": 0,
-                    "last_seen_at": 0,
-                    "online": false,
-                    "can_proxy_api":false,
-                    "net": null,
-                    "connection": null,
-                    "workload": PeerWorkload::default(),
-                    "sync": app.cluster.sync.peer_sync_stats(&nid).unwrap_or_default(),
-                }),
-            ),
-        );
+        peers_sorted.push((
+            sort_key,
+            json!({
+                "node_id": nid,
+                "name": name,
+                "description": "",
+                "os": "",
+                "arch": "",
+                "meta_seq": 0,
+                "last_seen_at": 0,
+                "online": false,
+                "can_proxy_api":false,
+                "net": null,
+                "connection": null,
+                "workload": PeerWorkload::default(),
+                "sync": app.cluster.sync.peer_sync_stats(&nid).unwrap_or_default(),
+            }),
+        ));
     }
 
-    let mut peers_sorted: Vec<_> = peer_map.into_values().collect();
     peers_sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let peer_list: Vec<Value> = peers_sorted.into_iter().map(|(_, v)| v).collect();
 

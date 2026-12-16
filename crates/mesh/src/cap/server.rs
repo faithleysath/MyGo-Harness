@@ -366,17 +366,6 @@ impl CapServer {
         ) {
             self.handle_mcp_call(&method, args, bid, origin, &mut send, &call_cancel)
                 .await
-        } else if matches!(method.as_str(), "http.request" | "mygo.request") {
-            tokio::select! {
-                biased;
-                _ = call_cancel.cancelled() => Err("cancelled".into()),
-                res = async {
-                    let prep = self.http(
-                        &method, MediaActor::Peer(&from_peer), &args, None, data_vec, false,
-                    ).await?;
-                    collect_http_body(&method, prep).await
-                } => res,
-            }
         } else {
             Err(format!("unsupported remote capability operation {method}").into())
         };

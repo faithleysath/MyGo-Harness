@@ -28,12 +28,12 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-pub(super) async fn execute_remote_http_stream(
+pub(super) async fn execute_remote_http(
     net: &Arc<ClusterNet>,
     host: &CapabilityContext,
     peer: RemoteTarget<'_>,
     op: &str,
-    args: &mut Value,
+    mut args: Value,
     data: Option<Vec<u8>>,
 ) -> std::result::Result<Reply, HostError> {
     let stream_response = match args.get("stream") {
@@ -42,10 +42,12 @@ pub(super) async fn execute_remote_http_stream(
             .as_bool()
             .ok_or_else(|| http_validate_error(op, "stream must be a boolean"))?,
     };
-    let duration = timeout(args).map_err(|e| http_validate_error(op, &e))?;
+    let duration = timeout(&args).map_err(|e| http_validate_error(op, &e))?;
     let deadline_at = duration.map(|d| tokio::time::Instant::now() + d);
-    let wait_deadline = deadline_at.map(|at| (at, http_timeout_message(op, "send", args)));
-    let body_deadline = deadline_at.map(|at| (at, http_timeout_message(op, "body", args)));
+    let wait_deadline = deadline_at.map(|at| (at, http_timeout_message(op, "send", &args)));
+    let body_deadline = deadline_at
+        .filter(|_| stream_response)
+        .map(|at| (at, http_timeout_message(op, "body", &args)));
 
     let upload_id = args
         .as_object_mut()
@@ -69,16 +71,15 @@ pub(super) async fn execute_remote_http_stream(
         None
     };
 
-    let inline = (!has_upload).then_some(data).flatten();
     let req = CapReq::HttpStream {
         method: op.to_owned(),
-        args: args.clone(),
-        has_data: inline.is_some(),
+        args,
+        has_data: data.is_some(),
         has_upload,
         stream_response,
     };
     let (_conn, peer_cancel, send, mut recv) =
-        open_and_send_cap(net, peer, &host.cancel, &req, inline.map(Bytes::from)).await?;
+        open_and_send_cap(net, peer, &host.cancel, &req, data.map(Bytes::from)).await?;
 
     let budget = client_byte_budget();
     let max_body = if stream_response {
@@ -238,9 +239,8 @@ fn decode_remote_http_reply(
     op: &str,
     peer_name: &str,
 ) -> std::result::Result<Reply, HostError> {
-    match frame {
-        Ok((CapServerMsg::HttpHead { status, headers }, _)) => {
-            let slot = slot.expect("stream slot reserved");
+    match (frame, slot) {
+        (Ok((CapServerMsg::HttpHead { status, headers }, _)), Some(slot)) => {
             let id = slot.insert_with_deadline(
                 StreamResource::Reader(Box::new(RemoteByteReader::new(
                     maybe_send,
@@ -255,25 +255,25 @@ fn decode_remote_http_reply(
                 "body": id,
             })))
         }
-        Ok((CapServerMsg::Reply { value, has_data }, body)) => {
+        (Ok((CapServerMsg::Reply { value, has_data }, body)), _) => {
             finish_opt_send(maybe_send);
             Ok(reply_from_wire(value, has_data, body))
         }
-        Ok((CapServerMsg::Err(e), _)) => {
+        (Ok((CapServerMsg::Err(e), _)), _) => {
             finish_opt_send(maybe_send);
             Err(e.into())
         }
-        Ok(_) => {
+        (Ok(_), _) => {
             reset_opt_send(maybe_send);
             let _ = recv.stop(1u32.into());
             Err(format!("unexpected remote reply for {op}").into())
         }
-        Err(ReadFrameErr::Protocol(e)) => {
+        (Err(ReadFrameErr::Protocol(e)), _) => {
             reset_opt_send(maybe_send);
             let _ = recv.stop(1u32.into());
             Err(e.into())
         }
-        Err(ReadFrameErr::Transport(e)) => {
+        (Err(ReadFrameErr::Transport(e)), _) => {
             reset_opt_send(maybe_send);
             Err(HostError::coded(
                 "ENODEUNREACH",
