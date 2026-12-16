@@ -6,7 +6,6 @@ import { ClusterTab } from "./ClusterTab.tsx";
 import { GeneralTab } from "./GeneralTab.tsx";
 import { McpTab } from "./McpTab.tsx";
 import { ModelsTab } from "./models/ModelsTab.tsx";
-import { PROXIED_NODE_ID } from "../api/http.ts";
 import { PermissionsTab } from "./PermissionsTab.tsx";
 import { SystemTab } from "./SystemTab.tsx";
 import type {
@@ -89,7 +88,7 @@ export function Settings({
     setEditingForm(editing);
   }, []);
 
-  const isMac = !PROXIED_NODE_ID && systemInfo?.os === "macos";
+  const isMac = systemInfo?.os === "macos";
   const hasUpdate = Boolean(updateCheck?.update_available);
 
   useEffect(() => {

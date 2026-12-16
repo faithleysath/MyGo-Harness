@@ -189,12 +189,6 @@ async fn dispatch_local(
         .checked_current()
         .await
         .map_err(|e| HostError::coded("EACCES", e.1))?;
-    if cap == CapPrimitive::Proc {
-        services
-            .require_proc_spawn()
-            .await
-            .map_err(|e| HostError::coded("EACCES", e.1))?;
-    }
     match cap {
         CapPrimitive::Proc => {
             native_ops::execute_local_proc(services, host, node_name, args, data).await

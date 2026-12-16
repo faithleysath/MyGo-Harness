@@ -1054,7 +1054,7 @@
           "集群"
         ],
         "summary": "导出本节点公开身份凭证",
-        "description": "仅限直连本机。返回 Ed25519 EndpointId 与 mygo-identity-v2 公开身份串，供离线授权使用。",
+        "description": "返回 Ed25519 EndpointId 与 mygo-identity-v2 公开身份串，供离线授权使用。",
         "operationId": "cluster_identity",
         "responses": {
           "200": {
@@ -1504,7 +1504,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "仅限直连本机。更新本节点名称、描述或自动预取设置"
+        "description": "更新本节点名称、描述或自动预取设置"
       }
     },
     "/cluster/sync": {
@@ -1614,7 +1614,7 @@
             }
           }
         },
-        "description": "仅限直连本机。与在线对端同步签名设备名单，并按键对账仓库内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
+        "description": "与在线对端同步签名设备名单，并按键对账仓库内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
       }
     },
     "/events": {
@@ -3256,7 +3256,7 @@
           "设置"
         ],
         "summary": "读取本机更新设置",
-        "description": "仅限直接连接本机的管理员。仅返回本节点数据库中的设置；命令行参数和环境变量可覆盖这些设置。",
+        "description": "仅返回本节点数据库中的设置；命令行参数和环境变量可覆盖这些设置。",
         "operationId": "get_release_settings",
         "responses": {
           "200": {
@@ -3288,7 +3288,7 @@
           "设置"
         ],
         "summary": "修改本机更新设置",
-        "description": "仅限直接连接本机的管理员。同时替换更新通道和更新源；这些设置不参与集群同步。",
+        "description": "同时替换更新通道和更新源；这些设置不参与集群同步。",
         "operationId": "put_release_settings",
         "requestBody": {
           "required": true,
@@ -3409,7 +3409,7 @@
           "系统"
         ],
         "summary": "读取本机 macOS 权限与签名状态",
-        "description": "仅限直连本机。在 macOS 守护进程内静默探测 MyGo Harness.app 形态、代码签名持久化状态及各项 TCC 权限状态；非 macOS 平台返回 501。",
+        "description": "在 macOS 守护进程内静默探测 MyGo Harness.app 形态、代码签名持久化状态及各项 TCC 权限状态；非 macOS 平台返回 501。",
         "operationId": "get_system_permissions",
         "responses": {
           "200": {
@@ -3565,7 +3565,7 @@
           "系统"
         ],
         "summary": "重启托管后台服务",
-        "description": "仅限直接连接本机的管理员。仅在以原生后台服务（launchd / systemd / Windows 用户服务）运行时可用；返回 202 后异步触发服务重启。",
+        "description": "仅在以原生后台服务（launchd / systemd / Windows 用户服务）运行时可用；返回 202 后异步触发服务重启。",
         "operationId": "restart_system_service",
         "responses": {
           "202": {
@@ -3612,7 +3612,7 @@
           "系统"
         ],
         "summary": "触发在线自更新",
-        "description": "仅限直接连接本机的管理员。异步下载最新版本、校验 BLAKE3SUMS 并原子替换可执行文件；托管服务模式下自动重启服务，进度通过全局 SSE 的 system.update 事件推送。",
+        "description": "异步下载最新版本、校验 BLAKE3SUMS 并原子替换可执行文件；托管服务模式下自动重启服务，进度通过全局 SSE 的 system.update 事件推送。",
         "operationId": "start_system_update",
         "responses": {
           "202": {

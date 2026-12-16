@@ -209,7 +209,7 @@ export function PermissionsTab({
     setCustomBundleId("");
   };
 
-  const isRemoteHost = !["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
+  const localAdmin = !PROXIED_NODE_ID && /^(localhost|127(?:\.\d+){3}|\[::1\])$/.test(location.hostname);
   const needsSigning = Boolean(snap && !snap.signing.persists_across_updates);
   const signingModeLabel =
     snap?.signing.mode === "developer_id"
@@ -225,7 +225,7 @@ export function PermissionsTab({
   const corePerms = snap?.permissions.filter((p) => p.group === "core") || [];
   const optPerms = snap?.permissions.filter((p) => p.group === "optional") || [];
 
-  const canManagePermissions = !PROXIED_NODE_ID && snap?.can_prompt_gui;
+  const canManagePermissions = localAdmin && snap?.can_prompt_gui;
   const renderPermissionRow = (p: MacPermissionEntry) => {
     const copy = PERM_COPY[p.id];
     const pill = permStatusPill(p.status, t);
@@ -238,7 +238,7 @@ export function PermissionsTab({
               <strong>{copy ? t(copy.name) : p.id}</strong>
               <span class={pill.cls}>{pill.label}</span>
               {p.group === "optional" && <span class="pill">{t("Optional")}</span>}
-              {p.trigger_mode === "settings_only" && p.status !== "granted" && (
+              {canManagePermissions && p.trigger_mode === "settings_only" && p.status !== "granted" && (
                 <span class="muted xs">{t("Drag MyGo Harness.app or click +")}</span>
               )}
               {p.needs_restart && p.status !== "granted" && (
@@ -293,7 +293,7 @@ export function PermissionsTab({
                 );
               })}
             </div>
-            <form class="perm-custom-row" onSubmit={submitCustomTarget}>
+            {canManagePermissions && <form class="perm-custom-row" onSubmit={submitCustomTarget}>
               <input
                 type="text"
                 class="input-sm mono"
@@ -309,7 +309,7 @@ export function PermissionsTab({
                 <Icon n="plus" s={12} />
                 <span>{t("Request")}</span>
               </button>
-            </form>
+            </form>}
           </>
         )}
       </div>
@@ -364,7 +364,7 @@ export function PermissionsTab({
           {t("Grant once for unattended runs; permissions apply to MyGo Harness.app and its child commands.")}
         </div>
 
-        {snap?.can_prompt_gui && (
+        {canManagePermissions && (
           <details class="release-settings-details">
             <summary class="release-settings-summary">
               <Icon n="chevron" s={12} cls="chev" />
@@ -400,7 +400,7 @@ export function PermissionsTab({
                   <span>{signingBusy ? t("Setting up signing…") : t("Enable local signing")}</span>
                 </button>
               )}
-              {!PROXIED_NODE_ID && anyNeedsRestart && systemInfo?.can_restart && (
+              {anyNeedsRestart && systemInfo?.can_restart && (
                 <button
                   type="button"
                   class="btn-ghost btn-xs"
@@ -421,7 +421,7 @@ export function PermissionsTab({
           </div>
         )}
 
-        {isRemoteHost && snap?.can_prompt_gui && (
+        {!localAdmin && snap?.can_prompt_gui && (
           <div class="probe-box small muted">
             {t("Permission dialogs and System Settings open on the Mac desktop.")}
           </div>

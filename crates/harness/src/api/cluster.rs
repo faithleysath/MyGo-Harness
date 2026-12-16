@@ -180,11 +180,7 @@ struct PatchSelf {
     eager_seed: Option<bool>,
 }
 
-async fn patch_self(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    Json(body): Json<PatchSelf>,
-) -> ApiResult<Json<Value>> {
+async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> ApiResult<Json<Value>> {
     let eager_seed = body.eager_seed;
     let (local, hlc_drift_ms, gov_summary) = app
         .db
@@ -201,10 +197,7 @@ async fn patch_self(
     )))
 }
 
-async fn get_identity(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-) -> ApiResult<Json<Value>> {
+async fn get_identity(State(app): State<App>) -> ApiResult<Json<Value>> {
     let local = app.db.public_node_identity().await?;
     let identity = encode_identity_export(&local)?;
     Ok(Json(json!({
@@ -381,7 +374,6 @@ struct SyncBody {
 }
 
 async fn sync_now(
-    _: crate::api::access::DirectAdmin,
     State(app): State<App>,
     body: Option<Json<SyncBody>>,
 ) -> ApiResult<Json<SyncSummary>> {
@@ -445,31 +437,53 @@ async fn proxy_node_api(
     if !mygo_trust::crypto::is_valid_node_id(&node_id) {
         return Err(Error::bad("invalid node_id").into());
     }
-    let clean_rest = rest.trim_start_matches('/');
-    if clean_rest.is_empty()
-        || clean_rest
-            .bytes()
-            .any(|b| b.is_ascii_control() || b == b' ')
-        || clean_rest.split('/').any(|seg| seg == "..")
+    // Axum decodes Path once. Validate that view, but forward the original URI bytes.
+    let raw = request
+        .uri()
+        .path()
+        .splitn(5, '/')
+        .nth(4)
+        .unwrap_or_default();
+    if raw
+        .as_bytes()
+        .windows(3)
+        .any(|s| s.eq_ignore_ascii_case(b"%2f") || s.eq_ignore_ascii_case(b"%5c"))
+        || rest.contains(['?', '#', '%', '\\'])
+    {
+        return Err(Error::forbidden("invalid proxied API path").into());
+    }
+    if rest.chars().any(char::is_control)
+        || rest.split('/').any(|seg| matches!(seg, "" | "." | ".."))
     {
         return Err(Error::bad("invalid proxied API path").into());
     }
 
-    let root = clean_rest.split('/').next().unwrap_or_default();
-    if clean_rest.contains(['?', '#', '%', '\\'])
-        || (root == "cluster" && clean_rest != "cluster")
-        || matches!(root, "settings" | "system")
-            && !matches!(
-                clean_rest,
-                "system/info" | "system/changelog" | "system/updates"
-            )
-    {
+    let path = rest.to_ascii_lowercase();
+    let admin = match request.method().as_str() {
+        "POST" => matches!(
+            path.as_str(),
+            "cluster/init"
+                | "cluster/grants"
+                | "cluster/join"
+                | "cluster/leave"
+                | "cluster/owner/export"
+                | "cluster/owner/import"
+                | "cluster/owner/password"
+                | "system/permissions/request"
+                | "system/permissions/open-settings"
+                | "system/permissions/setup-signing"
+        ),
+        "DELETE" => path
+            .strip_prefix("cluster/nodes/")
+            .is_some_and(|id| !id.contains('/')),
+        _ => false,
+    };
+    if admin {
         return Err(Error::forbidden("local administration only").into());
     }
-    let query = request.uri().query();
-    let target_path = match query {
-        Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
-        _ => format!("/{clean_rest}"),
+    let target_path = match request.uri().query() {
+        Some(q) if !q.is_empty() => format!("/{raw}?{q}"),
+        _ => format!("/{raw}"),
     };
 
     let peer = app.db.authorized_api_peer(node_id).await?;

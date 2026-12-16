@@ -181,6 +181,7 @@ impl CapServer {
                 return;
             }
         };
+        let delegated = ctx.is_delegated();
         let dispatch = async {
             match req {
                 CapReq::Call {
@@ -223,7 +224,11 @@ impl CapServer {
                     stream_response,
                 } => {
                     self.handle_http_stream(
-                        &from_peer,
+                        if delegated {
+                            MediaActor::PeerCodemode(&from_peer)
+                        } else {
+                            MediaActor::Peer(&from_peer)
+                        },
                         method,
                         args,
                         (has_data && !has_upload).then_some(req_body),
@@ -680,7 +685,7 @@ impl CapServer {
     )]
     async fn handle_http_stream(
         &self,
-        from_peer: &str,
+        caller: MediaActor<'_>,
         method: String,
         args: Value,
         data: Option<PermittedBytes>,
@@ -783,7 +788,7 @@ impl CapServer {
             biased;
             _ = call_cancel.cancelled() => Err(HostError::from("cancelled")),
             res = self.http(
-                &method, MediaActor::Peer(from_peer), &args, upload, data_vec, stream_response,
+                &method, caller, &args, upload, data_vec, stream_response,
             ) => res,
         };
         let mut prep = match prep {

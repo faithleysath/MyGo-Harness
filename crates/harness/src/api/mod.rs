@@ -122,16 +122,12 @@ pub fn bind_routes(app: &App, internal: &InternalRouter) -> Router {
         .layer(axum::Extension(access::direct(app)))
 }
 
-async fn get_release_settings(
-    _: access::DirectAdmin,
-    State(app): State<App>,
-) -> ApiResult<Json<ReleaseSettings>> {
+async fn get_release_settings(State(app): State<App>) -> ApiResult<Json<ReleaseSettings>> {
     let settings = app.db.release_settings().await?;
     Ok(Json(settings))
 }
 
 async fn put_release_settings(
-    _: access::DirectAdmin,
     State(app): State<App>,
     Json(settings): Json<ReleaseSettings>,
 ) -> ApiResult<Json<ReleaseSettings>> {

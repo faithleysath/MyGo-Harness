@@ -11,8 +11,8 @@ fn check_transfer(
         if token.is_cancelled() {
             return Err(Error::conflict("task cancelled"));
         }
-        let mut ctx = (*crate::delegation::current()?).clone();
-        crate::delegation::refresh(&mut ctx, conn)?;
+        let ctx = crate::delegation::current()?;
+        crate::delegation::refresh(&ctx, conn)?;
     }
     crate::media::require_active_caller(conn, actor)
 }

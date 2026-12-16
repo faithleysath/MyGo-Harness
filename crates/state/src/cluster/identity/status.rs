@@ -80,9 +80,6 @@ impl Db {
         if !public_meta && eager_seed.is_none() {
             return Err(Error::bad("expected name, description, or eager_seed"));
         }
-        if eager_seed.is_some() {
-            crate::delegation::current()?.require_local_admin()?;
-        }
         self.write(
             move |tx| {
                 if let Some(enabled) = eager_seed {

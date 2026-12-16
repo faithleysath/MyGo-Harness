@@ -540,6 +540,7 @@ async fn start_daemon_components(
                 routes
                     .layer(axum::Extension(api::access::LocalTransport(true)))
                     .merge(web)
+                    .merge(docs::openapi_route())
                     .merge(socket::runtime_route(listen, token, unix_net)),
             )
             .with_graceful_shutdown(unix_stopping.cancelled_owned());

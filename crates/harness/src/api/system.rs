@@ -382,10 +382,7 @@ fn map_input_io_err(e: std::io::Error) -> Error {
     }
 }
 
-async fn start_update(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-) -> ApiResult<(StatusCode, Json<UpdateJobStatus>)> {
+async fn start_update(State(app): State<App>) -> ApiResult<(StatusCode, Json<UpdateJobStatus>)> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let asset = update::platform_asset()
@@ -562,10 +559,7 @@ async fn start_update(
     }
 }
 
-async fn trigger_restart(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-) -> ApiResult<(StatusCode, Json<UpdateJobStatus>)> {
+async fn trigger_restart(State(app): State<App>) -> ApiResult<(StatusCode, Json<UpdateJobStatus>)> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let Some(scope) = app.system.running_scope().await else {
@@ -600,10 +594,7 @@ async fn trigger_restart(
     }
 }
 
-async fn get_permissions(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-) -> ApiResult<Json<serde_json::Value>> {
+async fn get_permissions(State(app): State<App>) -> ApiResult<Json<serde_json::Value>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;

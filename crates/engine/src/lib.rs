@@ -67,6 +67,7 @@ pub enum InternalBody {
 pub enum MediaActor<'a> {
     Task(mygo_types::id::MessageId),
     Peer(&'a str),
+    PeerCodemode(&'a str),
 }
 
 impl MediaActor<'_> {
@@ -74,6 +75,7 @@ impl MediaActor<'_> {
         match self {
             Self::Task(origin) => mygo_state::store::principal::task_media(origin),
             Self::Peer(node_id) => format!("peer:{node_id}"),
+            Self::PeerCodemode(node_id) => format!("peer:{node_id}/codemode"),
         }
     }
 }

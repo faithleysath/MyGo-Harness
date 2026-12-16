@@ -16,6 +16,9 @@ pub fn media_principal(actor: Option<&str>) -> Result<String> {
     if ctx.is_remote() {
         let node_id = &ctx.origin_node_id;
         let peer = format!("peer:{node_id}");
+        if actor.strip_prefix(&peer) == Some("/codemode") {
+            return Ok(actor.to_owned());
+        }
         if actor != peer && actor != LOCAL_PRINCIPAL {
             return Ok(format!("{peer}/{actor}"));
         }

@@ -47,7 +47,7 @@ function SelfEditForm({
   const patch = {
     ...(name !== original.name && { name }),
     ...(desc !== original.description && { description: desc }),
-    ...(localAdmin && eagerSeed !== original.eager_seed && { eager_seed: eagerSeed }),
+    ...(eagerSeed !== original.eager_seed && { eager_seed: eagerSeed }),
   };
   const dirty = Object.keys(patch).length > 0;
 
@@ -80,13 +80,11 @@ function SelfEditForm({
           />
         </label>
       </div>
-      {localAdmin && (
-        <label class="row gap-1">
+      <label class="row gap-1">
           <input type="checkbox" checked={eagerSeed} disabled={busy}
             onChange={(e) => setEagerSeed(e.currentTarget.checked)} />
           <span>{t("Automatically download missing content from cluster peers")}</span>
-        </label>
-      )}
+      </label>
       <div class="row gap-1">
         <button type="submit" class="btn-primary btn-xs" disabled={!dirty || busy}>
           {busy ? t("Saving…") : t("Save")}
@@ -129,7 +127,7 @@ function SelfDevicePanel({
             <span class="pill">{t("Standalone")}</span>
           )}
         </div>
-        {localAdmin && <div class="row gap-1">
+        <div class="row gap-1">
           {isClustered && (
             <button type="button" class="btn-ghost btn-xs" disabled={busySync} onClick={onSync}>
               <Icon n="refresh" s={12} />
@@ -143,7 +141,7 @@ function SelfDevicePanel({
           >
             {editingSelf ? t("Cancel") : t("Edit")}
           </button>
-        </div>}
+        </div>
       </div>
 
       <div class="meta-inline xs muted">
@@ -191,9 +189,9 @@ function SelfDevicePanel({
           <Icon n="chevron" s={12} cls="chev" />
           <span>{t("Network & IDs")}</span>
           <span style="margin-left:auto" class="row gap-1" onClick={(e) => e.stopPropagation()}>
-            {localAdmin && <button type="button" class="btn-ghost btn-xs" onClick={onCopyMyIdentity}>
+            <button type="button" class="btn-ghost btn-xs" onClick={onCopyMyIdentity}>
               {t("Copy this device's ID code")}
-            </button>}
+            </button>
           </span>
         </summary>
         <div class="obs-detail-stack small" style="padding-top:8px">
@@ -277,6 +275,7 @@ export function ClusterTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [notice, setNotice] = useState("");
+  const [manualIdentity, setManualIdentity] = useState("");
   const [err, setErr] = useState("");
 
   const operation = useRef<string | null>(null);
@@ -304,7 +303,13 @@ export function ClusterTab({
     setErr("");
     try {
       const res = await clusterApi.clusterIdentity();
-      await navigator.clipboard.writeText(res.identity);
+      try {
+        await navigator.clipboard.writeText(res.identity);
+      } catch {
+        setManualIdentity(res.identity);
+        return;
+      }
+      setManualIdentity("");
       onToast?.(t("Copied device ID code"), "ok");
     } catch (ex) {
       setErr(errorMessage(ex));
@@ -363,6 +368,13 @@ export function ClusterTab({
           onSync={() => void triggerSync()}
           onCopyMyIdentity={() => void copyMyIdentity()}
         />
+      )}
+
+      {manualIdentity && (
+        <label class="field">
+          {locale === "zh" ? "请手动复制本机识别码" : "Copy this device's ID code manually"}
+          <textarea class="mono" readOnly value={manualIdentity} onFocus={(e) => e.currentTarget.select()} />
+        </label>
       )}
 
       {status && !isClustered && localAdmin && (

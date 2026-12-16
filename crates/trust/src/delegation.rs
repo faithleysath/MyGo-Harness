@@ -47,6 +47,9 @@ impl AccessScope {
         self.check()?;
         Ok(self)
     }
+    pub fn is_delegated(&self) -> bool {
+        self.depth > 0
+    }
     pub fn is_remote(&self) -> bool {
         self.hop != 0
     }
