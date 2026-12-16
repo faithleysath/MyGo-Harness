@@ -1,33 +1,11 @@
-use super::{GRANT_PREFIX, IDENTITY_PREFIX, MAX_WIRE_STR_BYTES, TICKET_PREFIX};
-use crate::cluster::EndpointId;
+use super::{GRANT_PREFIX, IDENTITY_PREFIX, MAX_WIRE_STR_BYTES};
 use crate::{Error, Result, cluster::identity::validate_peer_fields};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use mygo_trust::{
-    crypto::{TaggedPubKey, derive_cluster_id, is_valid_node_id, is_valid_ticket_id},
     gov::Membership,
     identity::{NodeIdentityExport, PeerInfo},
 };
 use serde::{Deserialize, Serialize};
-
-#[derive(Serialize, Deserialize)]
-pub struct TicketWire {
-    pub owner_pubkey: TaggedPubKey,
-    pub issuer_node_id: String,
-    pub ticket_id: String,
-    pub ticket_secret: [u8; 32],
-}
-
-impl TicketWire {
-    pub fn cluster_id(&self) -> Result<String> {
-        Ok(derive_cluster_id(&self.owner_pubkey)?)
-    }
-
-    pub fn issuer_endpoint_id(&self) -> Result<EndpointId> {
-        self.issuer_node_id
-            .parse()
-            .map_err(|_| Error::bad("invalid issuer iroh_endpoint_id in ticket"))
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OfflineGrantWire {
@@ -73,20 +51,6 @@ fn decode_prefixed<T: for<'de> Deserialize<'de>>(prefix: &str, input: &str) -> R
         return Err(Error::bad("trailing bytes in cluster payload"));
     }
     Ok(val)
-}
-
-pub fn encode_ticket(ticket: &TicketWire) -> Result<String> {
-    encode_prefixed(TICKET_PREFIX, ticket)
-}
-
-pub fn decode_ticket(s: &str) -> Result<TicketWire> {
-    let t: TicketWire = decode_prefixed(TICKET_PREFIX, s)?;
-    let _ = derive_cluster_id(&t.owner_pubkey)?;
-    if !is_valid_node_id(&t.issuer_node_id) || !is_valid_ticket_id(&t.ticket_id) {
-        return Err(Error::bad("invalid ticket issuer or ticket_id"));
-    }
-    t.issuer_endpoint_id()?;
-    Ok(t)
 }
 
 pub fn encode_offline_grant(grant: &OfflineGrantWire) -> Result<String> {

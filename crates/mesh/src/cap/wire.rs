@@ -2,7 +2,7 @@ use crate::net::{FrameReadErr as ReadFrameErr, PermittedBytes, read_json_frame, 
 use bytes::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
 use mygo_tools::{HostError, limits::BODY_LIMIT};
-use mygo_trust::identity::RemoteTarget;
+use mygo_trust::identity::PeerInfo;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::{sync::Arc, time::Duration};
@@ -89,14 +89,9 @@ impl From<HostErrorWire> for HostError {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) enum Authority {
-    Repository {
-        target: String,
-        delegation: mygo_trust::delegation::AccessScope,
-    },
-    Worker {
-        deadline_ms: Option<i64>,
-    },
+pub(super) struct Authority {
+    pub(super) target: String,
+    pub(super) delegation: mygo_trust::delegation::AccessScope,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,7 +102,7 @@ pub(super) struct DelegatedRequest<T> {
 
 pub(super) async fn write_request(
     send: &mut SendStream,
-    peer: RemoteTarget<'_>,
+    peer: &PeerInfo,
     req: &CapReq,
     body: Option<Bytes>,
 ) -> std::result::Result<(), String> {
@@ -115,14 +110,9 @@ pub(super) async fn write_request(
     if ctx.is_remote() {
         return Err("multi-hop capabilities are forbidden".into());
     }
-    let authority = match peer {
-        RemoteTarget::Worker(_) => Authority::Worker {
-            deadline_ms: ctx.deadline_ms,
-        },
-        RemoteTarget::Repository(peer) => Authority::Repository {
-            target: peer.node_id.clone(),
-            delegation: (*ctx).clone(),
-        },
+    let authority = Authority {
+        target: peer.node_id.clone(),
+        delegation: (*ctx).clone(),
     };
     write_cap_frame(
         send,

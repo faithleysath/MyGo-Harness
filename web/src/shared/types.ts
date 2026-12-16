@@ -210,12 +210,6 @@ export interface PeerSyncView {
   last_sync_error: string | null;
 }
 
-export interface ClusterWorker {
-  node_id: string;
-  name: string;
-  addrs: string[];
-}
-
 export interface SelfNodeStatus {
   node_id: string;
   eager_seed: boolean;
@@ -255,8 +249,6 @@ export interface ClusterStatus {
   cluster_id: string;
   has_vault: boolean;
   owner_pubkey: string | null;
-  workers: ClusterWorker[];
-  active_ticket_count: number;
   self: SelfNodeStatus;
   peers: ClusterPeerView[];
 }
@@ -1000,11 +992,6 @@ export interface ClusterJoinResult {
   joined: boolean;
   cluster_id: string;
   peer: Pick<ClusterPeerView, "node_id" | "name" | "description" | "os" | "arch">;
-  renamed: {
-    node: { from: string; to: string } | null;
-    providers: Array<{ id: string; from: string; to: string }>;
-    mcp_servers: Array<{ id: string; from: string; to: string }>;
-  };
 }
 
 
@@ -1053,7 +1040,6 @@ export interface SavedMediaFile extends VfsEntryInfo {
   heads_truncated: false;
 }
 
-export interface ClusterTicket { target_node_id: string; ticket_id: string; ticket: string; ticket_expires_at: number }
 export interface ClusterGrant { target_node_id: string; grant: string }
 export interface HeadChange { head_message_id: string; appended: number }
 

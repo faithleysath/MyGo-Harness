@@ -18,17 +18,11 @@ export function OwnerPanel({ status, busy, runBusy }: {
 
   const options = [
     ...(status.has_vault ? [["export", zh ? "导出加密锁盒" : "Export encrypted vault"],
-      ["password", zh ? "修改群主密码" : "Change Owner password"],
-      ["add", zh ? "登记或更新 Worker" : "Register or update Worker"],
-      ...(status.workers.length ? [["remove", zh ? "移除 Worker" : "Remove Worker"]] : [])] : []),
+      ["password", zh ? "修改群主密码" : "Change Owner password"]] : []),
     ["import", zh ? "导入加密锁盒" : "Import encrypted vault"],
   ];
   return <section class="panel">
-    <div class="panel-head"><h4>{zh ? "群主与外部 Worker" : "Owner and external Workers"}</h4></div>
-    {status.workers.map(w => <div class="list-row" key={w.node_id}>
-      <strong>{w.name}</strong><span class="mono truncate" title={w.node_id}>{w.node_id}</span>
-      <CopyBtn text={w.node_id} /><span class="muted small">{w.addrs.join(", ")}</span>
-    </div>)}
+    <div class="panel-head"><h4>{zh ? "群主锁盒" : "Owner vault"}</h4></div>
     <form class="form-box" onSubmit={e => {
       e.preventDefault();
       if (busy) return;
@@ -53,9 +47,6 @@ export function OwnerPanel({ status, busy, runBusy }: {
             break;
           }
           case "password": await api.manageOwner({ password, new_password: get("new_password") }); break;
-          case "add": await api.setWorker(password, { node_id: get("target").trim(), name: get("name").trim(),
-            addrs: get("addrs").split(",").map(s => s.trim()).filter(Boolean) }); break;
-          case "remove": await api.removeWorker(password, get("target")); setAction("export"); break;
         }
         setDone(true);
       });
@@ -74,17 +65,10 @@ export function OwnerPanel({ status, busy, runBusy }: {
         </>}
         {action === "password" && <label class="field">{zh ? "新密码将同步到全群。旧锁盒副本仍可用旧密码解密。" : "The new password applies across the cluster. Old copies still open with the old password."}
           <NewPassword name="new_password" /></label>}
-        {action === "add" && <>
-          <label class="field">{t("Node ID")}<input name="target" required pattern="[0-9a-f]{64}" /></label>
-          <label class="field">{zh ? "名称" : "Name"}<input name="name" required /></label>
-          <label class="field">{zh ? "地址，用逗号分隔" : "Comma-separated addresses"}<input name="addrs" required placeholder="IP:PORT" /></label>
-        </>}
-        {action === "remove" && <label class="field">Worker<select name="target" required>
-          {status.workers.map(w => <option key={w.node_id} value={w.node_id}>{w.name} · {w.node_id.slice(0, 12)}</option>)}</select></label>}
-        {action !== "export" && action !== "import" && <label class="field">{t("Owner password")}
+        {action === "password" && <label class="field">{t("Owner password")}
           <input name="password" type="password" required autocomplete="off" /></label>}
       </div>
-      <button type="submit" class="btn-primary btn-xs" disabled={busy || (action === "remove" && !status.workers.length)}>
+      <button type="submit" class="btn-primary btn-xs" disabled={busy}>
         {options.find(([id]) => id === action)?.[1]}</button>
       {done && <span role="status">{zh ? "操作完成" : "Done"}</span>}
     </form>

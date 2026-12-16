@@ -1,10 +1,7 @@
 use super::{CLUSTER_WIRE_VERSION, ClusterNet, HANDSHAKE_MAX_BYTES, INCOMPATIBLE_WIRE};
 use crate::{Error, Result};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use mygo_state::cluster::{
-    gov::Change,
-    identity::{OccupiedNames, self_peer_info},
-};
+use mygo_state::cluster::{gov::Change, identity::self_peer_info};
 use mygo_trust::{
     crypto::{ED25519, TaggedPubKey},
     gov::{Membership, Verified},
@@ -13,34 +10,10 @@ use mygo_trust::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
-pub(super) enum AuthMsg {
-    Hello {
-        peer: PeerInfo,
-        membership: Membership,
-        vault: Option<String>,
-    },
-    JoinInit {
-        cluster_id: String,
-        ticket_id: String,
-        nonce: [u8; 32],
-        peer: PeerInfo,
-    },
-    JoinChallenge {
-        nonce: [u8; 32],
-        ticket_mac: [u8; 32],
-        peer: PeerInfo,
-    },
-    JoinProve {
-        ticket_mac: [u8; 32],
-        device_sig: iroh::Signature,
-    },
-    JoinAdmission {
-        ok: bool,
-        reason: Option<String>,
-        membership: Option<Membership>,
-        vault: Option<String>,
-        occupied: Option<OccupiedNames>,
-    },
+pub(super) struct AuthMsg {
+    peer: PeerInfo,
+    membership: Membership,
+    vault: Option<String>,
 }
 
 pub(super) fn encode_auth(msg: &AuthMsg) -> Result<Vec<u8>> {
@@ -65,16 +38,12 @@ pub(super) async fn write_auth(send: &mut SendStream, msg: &AuthMsg) -> Result<(
 }
 
 pub(super) async fn read_auth(recv: &mut RecvStream) -> Result<AuthMsg> {
-    read_auth_limit(recv, HANDSHAKE_MAX_BYTES).await
-}
-
-pub(super) async fn read_auth_limit(recv: &mut RecvStream, max_bytes: usize) -> Result<AuthMsg> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf)
         .await
         .map_err(|e| Error::internal(format!("auth read failed: {e}")))?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len < 3 || len > max_bytes {
+    if !(3..=HANDSHAKE_MAX_BYTES).contains(&len) {
         return Err(Error::bad("auth frame exceeds limit"));
     }
     let mut buf = vec![0u8; len];
@@ -140,7 +109,7 @@ impl ClusterNet {
             .db
             .member_sync(generation, conn.remote_id().to_string())
             .await?;
-        Ok(AuthMsg::Hello {
+        Ok(AuthMsg {
             peer: self_peer_info(&local),
             membership,
             vault,
@@ -155,14 +124,11 @@ impl ClusterNet {
         owner: TaggedPubKey,
         generation: i64,
     ) -> Result<PeerInfo> {
-        let AuthMsg::Hello {
+        let AuthMsg {
             peer,
             membership,
             vault,
-        } = read_auth(recv).await?
-        else {
-            return Err(Error::bad("expected membership hello"));
-        };
+        } = read_auth(recv).await?;
         if peer.node_id != conn.remote_id().to_string() || peer.node_id == self.local.node_id {
             return Err(Error::forbidden("endpoint identity mismatch"));
         }

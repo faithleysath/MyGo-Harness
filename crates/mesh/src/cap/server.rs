@@ -1,10 +1,10 @@
+use super::CapServer;
 use super::wire::{
     CAP_CHUNK_MAX, CAP_REQ_READ_TIMEOUT, CapClientMsg, CapReq, CapServerMsg, DelegatedRequest,
     HostErrorWire, MAX_CAP_BYTE_PERMITS, MAX_GLOBAL_INBOUND_CAP, read_cap_frame, write_cap_frame,
 };
 use super::wire::{CAP_REQ_BODY_MAX, CAP_REQ_HEADER_MAX};
 use super::wire::{sleep_deadline, write_chunked_frames};
-use super::{Backend, CapServer};
 use crate::{
     Cluster,
     net::{FrameReadErr as ReadFrameErr, PermittedBytes},
@@ -52,29 +52,15 @@ impl CapServer {
     pub fn new(cluster: Arc<Cluster>, services: Arc<mygo_engine::Capabilities>) -> Self {
         Self {
             workers: cluster.workers.clone(),
-            backend: Backend::Repository(cluster, services),
-            inbound: Default::default(),
-            byte_budget: Arc::new(Semaphore::new(MAX_CAP_BYTE_PERMITS)),
-        }
-    }
-
-    pub(crate) fn worker(
-        runtime: crate::worker::Runtime,
-        workers: tokio_util::task::TaskTracker,
-    ) -> Self {
-        Self {
-            workers,
-            backend: Backend::Worker(Box::new(runtime)),
+            cluster,
+            services,
             inbound: Default::default(),
             byte_budget: Arc::new(Semaphore::new(MAX_CAP_BYTE_PERMITS)),
         }
     }
 
     fn home(&self) -> Option<&std::path::Path> {
-        match &self.backend {
-            Backend::Repository(_, s) => s.home_dir(),
-            Backend::Worker(w) => w.native.home_dir(),
-        }
+        self.services.home_dir()
     }
 
     async fn http(
@@ -86,17 +72,9 @@ impl CapServer {
         data: Option<Vec<u8>>,
         stream: bool,
     ) -> Result<mygo_host::http::PreparedHttpResponse, HostError> {
-        match &self.backend {
-            Backend::Repository(_, s) => {
-                s.prepare_http(method, caller, args, upload, data, stream)
-                    .await
-            }
-            Backend::Worker(w) if method == "http.request" => {
-                mygo_host::http::execute_http_prepared(&w.native.client, args, upload, data, stream)
-                    .await
-            }
-            _ => Err("Worker has no repository API".into()),
-        }
+        self.services
+            .prepare_http(method, caller, args, upload, data, stream)
+            .await
     }
 
     pub fn inbound_used(&self) -> usize {
@@ -179,7 +157,7 @@ impl CapServer {
             | CapReq::FsReadDir { .. } => Some(mygo_tools::CapPrimitive::Fs),
             CapReq::HttpStream { method, .. } => mygo_tools::CapPrimitive::from_method(method),
         };
-        let Some(prim) = prim else {
+        if prim.is_none() {
             Self::send_err(
                 &mut send,
                 HostError::coded("EINVAL", "unsupported remote capability"),
@@ -187,38 +165,13 @@ impl CapServer {
             .await;
             return;
         };
-        use super::wire::Authority;
-        let context = match (&self.backend, authority) {
-            (
-                Backend::Repository(cluster, _),
-                Authority::Repository {
-                    target,
-                    delegation: ctx,
-                },
-            ) => {
-                match cluster
-                    .db
-                    .authorize_capability(from_peer.clone(), target, ctx)
-                    .await
-                {
-                    Ok(ctx) => Some(ctx),
-                    _ => {
-                        Self::send_err(
-                            &mut send,
-                            HostError::coded("EACCES", "remote capability denied"),
-                        )
-                        .await;
-                        return;
-                    }
-                }
-            }
-            (Backend::Worker(w), Authority::Worker { deadline_ms })
-                if deadline_ms.is_none_or(|d| d > mygo_base::utc::now_ms())
-                    && w.caps.allows(prim)
-                    && (prim != mygo_tools::CapPrimitive::Mcp || w.caps.proc) =>
-            {
-                None
-            }
+        let ctx = match self
+            .cluster
+            .db
+            .authorize_capability(from_peer.clone(), authority.target, authority.delegation)
+            .await
+        {
+            Ok(ctx) => ctx,
             _ => {
                 Self::send_err(
                     &mut send,
@@ -284,11 +237,7 @@ impl CapServer {
                 }
             }
         };
-        if let Some(ctx) = context {
-            mygo_state::store::delegation::scope(Arc::new(ctx), dispatch).await
-        } else {
-            dispatch.await
-        }
+        mygo_state::store::delegation::scope(Arc::new(ctx), dispatch).await
     }
 
     fn spawn_passive_cancel_watcher(
@@ -383,35 +332,22 @@ impl CapServer {
         call_cancel: CancellationToken,
     ) {
         let (stdin_vec, _stdin_permit) = unzip_permitted(stdin);
-        enum Command {
-            Host(mygo_host::Command),
-            Repo(mygo_engine::PreparedCommand, Arc<mygo_engine::Capabilities>),
-        }
         let mount = args.get("vfsMount").is_some_and(|v| !v.is_null());
-        let prepared = match &self.backend {
-            Backend::Worker(_) if mount => Err("Workers cannot mount a repository".to_owned()),
-            Backend::Worker(w) => {
-                mygo_host::Command::validate(w.native.home_dir(), args).map(Command::Host)
+        if mount {
+            let Ok(ctx) = mygo_state::store::delegation::current() else {
+                return;
+            };
+            if !ctx.is_remote() {
+                return;
             }
-            Backend::Repository(cluster, s) => {
-                if mount {
-                    let Ok(ctx) = mygo_state::store::delegation::current() else {
-                        return;
-                    };
-                    if !ctx.is_remote() {
-                        return;
-                    }
-                    let node_id = &ctx.origin_node_id;
-                    if let Err(e) = cluster.sync.catch_up(node_id).await {
-                        Self::send_err(&mut send, e.to_string()).await;
-                        return;
-                    }
-                }
-                mygo_engine::PreparedCommand::prepare(s, args, &call_cancel)
-                    .await
-                    .map(|cmd| Command::Repo(cmd, s.clone()))
+            let node_id = &ctx.origin_node_id;
+            if let Err(e) = self.cluster.sync.catch_up(node_id).await {
+                Self::send_err(&mut send, e.to_string()).await;
+                return;
             }
-        };
+        }
+        let s = self.services.clone();
+        let prepared = mygo_engine::PreparedCommand::prepare(&s, args, &call_cancel).await;
         let command = match prepared {
             Ok(cmd) => cmd,
             Err(e) => {
@@ -419,12 +355,7 @@ impl CapServer {
                 return;
             }
         };
-        let cwd_str = match &command {
-            Command::Host(c) => c.cwd(),
-            Command::Repo(c, _) => c.cwd(),
-        }
-        .to_string_lossy()
-        .into_owned();
+        let cwd_str = command.cwd().to_string_lossy().into_owned();
         if write_cap_frame(
             &mut send,
             &CapServerMsg::CommandStarted { cwd: cwd_str },
@@ -459,13 +390,9 @@ impl CapServer {
             self.workers
                 .spawn(mygo_state::store::delegation::inherit(async move {
                     let preview = CommandPreview::Remote(&cmd_progress);
-                    match command {
-                        Command::Host(c) => c.execute(stdin_vec, cmd_cancel, &preview).await,
-                        Command::Repo(c, s) => {
-                            c.execute(&s, principal, stdin_vec, cmd_cancel, &preview)
-                                .await
-                        }
-                    }
+                    command
+                        .execute(&s, principal, stdin_vec, cmd_cancel, &preview)
+                        .await
                 }));
 
         let cmd_res = loop {
@@ -568,15 +495,6 @@ impl CapServer {
         send: &mut SendStream,
         call_cancel: &CancellationToken,
     ) -> std::result::Result<Reply, HostError> {
-        let services = match &self.backend {
-            Backend::Repository(_, s) => s,
-            Backend::Worker(w) => {
-                return tokio::select! {
-                    _=call_cancel.cancelled()=>Err("cancelled".into()),
-                    result=w.mcp(method,args)=>result
-                };
-            }
-        };
         let bid: BranchId = bid
             .as_deref()
             .ok_or_else(|| HostError::from("missing branch id for mcp operation"))?
@@ -592,7 +510,9 @@ impl CapServer {
         let report = |phase| {
             let _ = phase_tx.send(phase);
         };
-        let fut = services.execute_mcp(bid, origin, method, args, call_cancel, &report);
+        let fut = self
+            .services
+            .execute_mcp(bid, origin, method, args, call_cancel, &report);
         tokio::pin!(fut);
 
         loop {

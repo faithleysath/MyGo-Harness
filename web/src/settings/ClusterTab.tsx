@@ -12,7 +12,6 @@ import {
   IssuedTokenBox,
   JoinClusterForm,
   StandalonePanel,
-  type IssuedTokenInfo,
 } from "./cluster/EnrollAndJoin.tsx";
 import { OwnerPanel } from "./cluster/OwnerPanel.tsx";
 import { ClusterPeerRow } from "./cluster/PeerRow.tsx";
@@ -272,7 +271,7 @@ export function ClusterTab({
   const clusterError = useAppSelector(s => s.clusterError);
   const status = useAppSelector(s => s.clusterStatus);
   const [showAddDevice, setShowAddDevice] = useState(false);
-  const [issued, setIssued] = useState<IssuedTokenInfo | null>(null);
+  const [issued, setIssued] = useState<string | null>(null);
   const [showSwitchBox, setShowSwitchBox] = useState(false);
   const [revokeNodeId, setRevokeNodeId] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -449,7 +448,7 @@ export function ClusterTab({
             <div class="item-list">
               {activePeers.length === 0 && (
                 <div class="empty-hint small">
-                  {t("No other devices yet. Click \"Add device\" to invite one.")}
+                  {t("No other devices yet. Click \"Add device\" to add one.")}
                 </div>
               )}
               {activePeers.map((p) => (

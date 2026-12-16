@@ -36,9 +36,6 @@ fn main() -> ExitCode {
     }
     let options = match command {
         Ok(Cli::Run(options)) => options,
-        Ok(Cli::Worker(options)) => {
-            return cli::worker::run(options).map_or_else(cli_error, |_| ExitCode::SUCCESS);
-        }
         Ok(Cli::Exec(options)) => return options.run(),
         Ok(Cli::Cluster(options)) => return options.run(),
         Ok(Cli::Exit(code)) => return code,

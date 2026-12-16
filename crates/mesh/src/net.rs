@@ -9,7 +9,6 @@ pub(crate) use transport::{
 mod accept;
 mod addrs;
 mod auth;
-mod join;
 mod peers;
 mod report;
 use report::endpoint_udp_ports;
@@ -26,10 +25,9 @@ use std::{
 use iroh::{Endpoint, SecretKey, endpoint::Connection};
 use tokio::sync::{Notify, OnceCell, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use zeroize::Zeroizing;
 
 use crate::{
-    DEFAULT_P2P_PORT, Error, Result, WeakMap,
+    DEFAULT_P2P_PORT, WeakMap,
     cap::CapServer,
     exec::{ExecPlane, ExecServer},
 };
@@ -38,19 +36,15 @@ use mygo_state::{
     store::{Db, NetworkIdentity},
 };
 use mygo_trust::crypto::TaggedPubKey;
-use mygo_trust::gov::Entry;
 
 pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
-const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 31;
+pub const CLUSTER_WIRE_VERSION: u16 = 32;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
 const MAX_CAP_CONNS_PER_PEER: usize = 4;
 const MAX_EXEC_CONNS_PER_PEER: usize = 2;
 const HANDSHAKE_MAX_BYTES: usize = mygo_trust::gov::MAX_ROSTER_BYTES + 4096;
-const ADMISSION_MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ACTIVE_TICKETS: usize = 64;
 pub const RPC_REQ_HEADER_MAX: usize = 2 * 1024 * 1024;
 pub const RPC_RESP_HEADER_MAX: usize = 12 * 1024 * 1024;
 pub const RPC_BODY_MAX: usize = 2 * 1024 * 1024;
@@ -64,16 +58,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(15);
 pub const RPC_READ_DEADLINE: Duration = Duration::from_secs(15);
 pub const RPC_WRITE_DEADLINE: Duration = Duration::from_secs(20);
-
-pub struct ActiveTicket {
-    pub ticket_id: String,
-    pub cluster_id: String,
-    pub membership_gen: i64,
-    pub ticket_secret: Zeroizing<[u8; 32]>,
-    pub baseline: u64,
-    pub member: Entry,
-    pub ticket_expires_at: i64,
-}
 
 #[derive(Clone)]
 struct PeerEntry {
@@ -138,8 +122,6 @@ pub struct ClusterNet {
     secret_key: SecretKey,
     config: crate::ClusterConfig,
     auth: Mutex<NetAuthState>,
-    active_tickets: Mutex<HashMap<String, ActiveTicket>>,
-    ticket_changed: Notify,
     membership_gen_fast: AtomicI64,
     pub(super) local: Arc<crate::LocalNodePolicy>,
     peers: Mutex<HashMap<String, PeerEntry>>,
@@ -200,8 +182,6 @@ impl ClusterNet {
                 membership_gen: local.membership_gen,
                 gen_cancel,
             }),
-            active_tickets: Mutex::default(),
-            ticket_changed: Notify::new(),
             local: policy,
             peers: Mutex::default(),
             cap_peers: Mutex::default(),
@@ -273,45 +253,6 @@ impl ClusterNet {
         out
     }
 
-    pub(crate) fn register_active_ticket(&self, ticket: ActiveTicket) -> Result<()> {
-        let now = mygo_base::utc::now_ms();
-        let mut map = self.active_tickets.lock().unwrap();
-        map.retain(|_, t| t.ticket_expires_at > now);
-        if map.len() >= MAX_ACTIVE_TICKETS {
-            return Err(Error::conflict("too many active enrollment tickets"));
-        }
-        map.insert(ticket.ticket_id.clone(), ticket);
-        self.ticket_changed.notify_one();
-        Ok(())
-    }
-
-    // Discard unredeemed invitations even on an idle daemon.
-    async fn expire_tickets(self: Arc<Self>) {
-        loop {
-            let next = {
-                let mut tickets = self.active_tickets.lock().unwrap();
-                let now = mygo_base::utc::now_ms();
-                tickets.retain(|_, t| t.ticket_expires_at > now);
-                tickets
-                    .values()
-                    .map(|t| (t.ticket_expires_at - now) as u64)
-                    .min()
-            };
-            tokio::select! {
-                _ = self.stopping.cancelled() => return,
-                _ = self.ticket_changed.notified() => (),
-                _ = tokio::time::sleep(Duration::from_millis(next.unwrap_or_default())), if next.is_some() => (),
-            }
-        }
-    }
-
-    pub fn active_ticket_count(&self) -> usize {
-        let now = mygo_base::utc::now_ms();
-        let mut map = self.active_tickets.lock().unwrap();
-        map.retain(|_, t| t.ticket_expires_at > now);
-        map.len()
-    }
-
     pub(crate) fn membership_gen(&self) -> i64 {
         self.membership_gen_fast.load(Ordering::Acquire)
     }
@@ -338,7 +279,6 @@ impl ClusterNet {
     pub(crate) async fn shutdown(&self) {
         self.stopping.cancel();
         self.auth.lock().unwrap().gen_cancel.cancel();
-        self.active_tickets.lock().unwrap().clear();
         *self.handler.lock().unwrap() = None;
         *self.cap_handler.lock().unwrap() = None;
         *self.exec_handler.lock().unwrap() = None;

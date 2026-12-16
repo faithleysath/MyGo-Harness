@@ -4,33 +4,6 @@ use crate::cli::{Cli, CliArgs, daemon_client::ConnectArgs};
 use std::{ffi::OsString, process::ExitCode};
 
 type ClusterArgs = CliArgs<std::vec::IntoIter<OsString>>;
-fn parse_duration_secs(raw: &str, flag: &str) -> Result<i64, String> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return Err(format!(
-            "{flag} requires a positive duration (e.g. 10m, 1h, 24h, 7d)"
-        ));
-    }
-    let (num_part, mult): (&str, i64) = if let Some(n) = s.strip_suffix('s') {
-        (n, 1)
-    } else if let Some(n) = s.strip_suffix('m') {
-        (n, 60)
-    } else if let Some(n) = s.strip_suffix('h') {
-        (n, 3600)
-    } else if let Some(n) = s.strip_suffix('d') {
-        (n, 86_400)
-    } else {
-        (s.as_str(), 1)
-    };
-    let val: i64 = num_part
-        .parse()
-        .map_err(|_| format!("invalid duration {raw:?} for {flag} (examples: 10m, 1h, 24h, 7d)"))?;
-    if val <= 0 {
-        return Err(format!("{flag} must be positive"));
-    }
-    val.checked_mul(mult)
-        .ok_or_else(|| format!("duration {raw:?} for {flag} is too large"))
-}
 
 fn try_parse_common_flag(
     flag: &str,
@@ -160,17 +133,15 @@ fn parse_command(
     json_out: &mut bool,
 ) -> Result<Command, CommandParseError> {
     let command = match cmd_name {
-        "init" | "owner-export" | "owner-import" | "owner-password" | "worker-add"
-        | "worker-remove" => {
+        "init" | "owner-export" | "owner-import" | "owner-password" => {
             let mut argument = None;
             let mut password_stdin = false;
-            let needs_arg = matches!(cmd_name, "worker-add" | "worker-remove");
             scan_args(
                 iter,
                 connect,
                 json_out,
-                if needs_arg || matches!(cmd_name, "owner-export" | "owner-import") {
-                    PosMode::Arg(&mut argument, !needs_arg)
+                if matches!(cmd_name, "owner-export" | "owner-import") {
+                    PosMode::Arg(&mut argument, true)
                 } else {
                     PosMode::None
                 },
@@ -187,9 +158,6 @@ fn parse_command(
                 },
                 cmd_name,
             )?;
-            if needs_arg && argument.is_none() {
-                return Err("missing target device".into());
-            }
             Command::Manage {
                 operation: cmd_name.to_owned(),
                 argument,
@@ -303,21 +271,16 @@ fn parse_command(
             )?;
             Command::Sync { branch_id }
         }
-        "ticket" | "grant" => {
+        "grant" => {
             let mut target_identity = None;
             let mut password_stdin = false;
-            let mut ticket_ttl_secs = None;
             scan_args(
                 iter,
                 connect,
                 json_out,
                 PosMode::Arg(&mut target_identity, true),
-                |flag, inline, it| {
+                |flag, inline, _| {
                     match flag {
-                        "--ttl" if cmd_name == "ticket" => {
-                            ticket_ttl_secs =
-                                Some(parse_duration_secs(&it.take_str(inline, flag)?, flag)?)
-                        }
                         "--password-stdin" if inline.is_none() => password_stdin = true,
                         _ => return Ok(false),
                     }
@@ -331,14 +294,9 @@ fn parse_command(
                         .into(),
                 );
             }
-            if cmd_name == "ticket" && target_identity.is_none() {
-                return Err("cluster ticket requires <IDENTITY>".into());
-            }
             Command::Issue {
                 target_identity,
                 password_stdin,
-                offline: cmd_name == "grant",
-                ticket_ttl_secs,
             }
         }
         other => {

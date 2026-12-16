@@ -7,7 +7,6 @@ pub(crate) use peers::{
 };
 mod membership;
 pub use membership::JoinCluster;
-pub(crate) use membership::collect_occupied_names;
 
 use super::SecretKey;
 use mygo_trust::{
@@ -15,54 +14,13 @@ use mygo_trust::{
     identity::{PeerInfo, validate_node_description, validate_node_name},
 };
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
 pub const MAX_CLUSTER_PEERS: usize = mygo_trust::gov::MAX_MERGED_ENTRIES - 1;
-const MAX_ENTITY_NAME_BYTES: usize = 128;
-const MAX_NODE_TAG_BYTES: usize = 48;
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct NamedEntry {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct OccupiedNames {
-    #[serde(default)]
-    pub nodes: Vec<String>,
-    #[serde(default)]
-    pub providers: Vec<NamedEntry>,
-    #[serde(default)]
-    pub mcp_servers: Vec<NamedEntry>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct NameRename {
-    pub from: String,
-    pub to: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct EntryRename {
-    pub id: String,
-    pub from: String,
-    pub to: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct JoinRenames {
-    pub node: Option<NameRename>,
-    pub providers: Vec<EntryRename>,
-    pub mcp_servers: Vec<EntryRename>,
-}
-
 pub struct JoinOutcome {
     pub cluster_id: String,
     pub peer: PeerInfo,
-    pub renamed: JoinRenames,
 }
 
 #[derive(Clone)]

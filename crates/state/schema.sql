@@ -436,7 +436,7 @@ CREATE TABLE cluster_membership (
     alg INTEGER NOT NULL,
     owner_pubkey BLOB NOT NULL CHECK(length(owner_pubkey)=32),
     member_ids TEXT NOT NULL CHECK(json_type(member_ids)='array'),
-    roster BLOB NOT NULL CHECK(length(roster)<=1441792)
+    roster BLOB NOT NULL CHECK(length(roster)<=327680)
 );
 
 CREATE TABLE cluster_peers (
@@ -449,4 +449,4 @@ CREATE TABLE cluster_peers (
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
-PRAGMA user_version = 25;
+PRAGMA user_version = 26;

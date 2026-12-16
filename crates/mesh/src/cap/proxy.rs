@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
 use iroh::endpoint::SendStream;
 use mygo_tools::HostError;
-use mygo_trust::identity::{PeerInfo, RemoteTarget};
+use mygo_trust::identity::PeerInfo;
 use serde_json::{Map, Value, json};
 use std::{io, sync::Arc, time::Duration};
 
@@ -75,7 +75,7 @@ impl ClusterNet {
         };
         let inline = has_data.then(|| Bytes::from(std::mem::take(&mut prefix)));
         let (_conn, peer_cancel, send, recv) =
-            open_and_send_cap(self, RemoteTarget::Repository(peer), stopping, &req, inline).await?;
+            open_and_send_cap(self, peer, stopping, &req, inline).await?;
         let budget = client_byte_budget();
         let mut guard = CapStreamGuard::new(Some(send), recv);
         let phase = if overflow.is_some() {

@@ -4,7 +4,6 @@ mod exec;
 pub(crate) mod style;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) mod webui;
-pub(crate) mod worker;
 
 #[cfg(target_os = "macos")]
 use crate::platform::macos;
@@ -44,10 +43,6 @@ fn help() {
         "Run a prompt against the daemon or attach to an existing session",
     );
     s.row("cluster", "Pair and remove repository devices");
-    s.row(
-        "worker",
-        "Run a standalone capability endpoint without a repository",
-    );
     s.row(
         "daemon",
         "Start the agent daemon with WebUI, HTTP/SSE API and P2P clustering",
@@ -105,10 +100,6 @@ fn daemon_help() {
         ),
     );
     s.row(
-        "--worker <ID@IP:PORT>",
-        "Configure an independent Worker by public key and address (repeatable)",
-    );
-    s.row(
         "--allow-db-rollback",
         "Accept a SQLite database whose WAL mark is behind the local sentinel file",
     );
@@ -132,7 +123,6 @@ pub(crate) struct DaemonOptions {
     pub(crate) listen: Option<SocketAddr>,
     pub(crate) token: Option<String>,
     pub(crate) cluster_bind: Option<SocketAddr>,
-    pub(crate) workers: Vec<mygo_trust::identity::WorkerTarget>,
     pub(crate) allow_db_rollback: bool,
     #[cfg(unix)]
     pub(crate) unix_socket: Option<PathBuf>,
@@ -142,7 +132,6 @@ pub(crate) struct DaemonOptions {
 
 pub(crate) enum Cli {
     Run(DaemonOptions),
-    Worker(worker::Options),
     Exec(exec::Options),
     Cluster(cluster::Options),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -227,9 +216,7 @@ impl<I: Iterator<Item = OsString>> CliArgs<I> {
             "--socket" => "--unix-socket",
             other => other,
         };
-        if !matches!(canonical, "--worker" | "--caller" | "--stdio")
-            && !self.seen.insert(canonical.to_owned())
-        {
+        if !self.seen.insert(canonical.to_owned()) {
             return Err(format!("duplicate option '{canonical}'"));
         }
         Ok((key, inline))
@@ -306,7 +293,6 @@ pub(crate) fn parse() -> std::result::Result<Cli, String> {
         Some("webui") => return webui::parse(args),
         Some("exec") => return exec::parse(args),
         Some("cluster") => return cluster::parse(args),
-        Some("worker") => return worker::parse(args),
         Some("daemon") => return DaemonOptions::parse(args),
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Some("update") => return update::parse(args),
@@ -334,7 +320,6 @@ impl DaemonOptions {
         let mut listen: Option<SocketAddr> = None;
         let mut token: Option<String> = None;
         let mut cluster_bind: Option<SocketAddr> = None;
-        let mut workers = Vec::new();
         let mut allow_db_rollback = false;
         #[cfg(unix)]
         let mut unix_socket: Option<PathBuf> = None;
@@ -374,17 +359,6 @@ impl DaemonOptions {
                             format!("invalid value '{val}' for '--cluster-bind': {e}")
                         })?);
                 }
-                "--worker" => {
-                    let w = worker::target(&args.take_str(inline, &flag)?)?;
-                    if workers.len() >= 64
-                        || workers
-                            .iter()
-                            .any(|p: &mygo_trust::identity::WorkerTarget| p.node_id == w.node_id)
-                    {
-                        return Err("duplicate Worker or more than 64 Workers".into());
-                    }
-                    workers.push(w);
-                }
                 "--allow-db-rollback" if inline.is_none() => {
                     allow_db_rollback = true;
                 }
@@ -414,7 +388,6 @@ impl DaemonOptions {
             }
         }
         Ok(Cli::Run(Self {
-            workers,
             foreground,
             js_threads,
             listen,

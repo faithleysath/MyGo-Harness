@@ -1979,10 +1979,8 @@ dependencies = [
  "getrandom 0.4.3",
  "iroh-base",
  "mygo-base",
- "mygo-tools",
  "postcard",
  "serde",
- "subtle",
  "zeroize",
 ]
 

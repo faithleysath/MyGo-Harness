@@ -1,15 +1,11 @@
 use super::auth::close_auth_failure;
-use super::{AuxKind, CAP_ALPN, CLUSTER_ALPN, ClusterNet, EXEC_ALPN, HANDSHAKE_TIMEOUT, JOIN_ALPN};
+use super::{AuxKind, CAP_ALPN, CLUSTER_ALPN, ClusterNet, EXEC_ALPN, HANDSHAKE_TIMEOUT};
 use iroh::endpoint::Connection;
 use std::sync::Arc;
 
 impl ClusterNet {
     pub(super) async fn handle_incoming_conn(self: Arc<Self>, conn: Connection) {
         let alpn = conn.alpn().to_vec();
-        if alpn == JOIN_ALPN {
-            self.admit_joining_peer(conn).await;
-            return;
-        }
         let aux = if alpn == CLUSTER_ALPN {
             None
         } else if alpn == CAP_ALPN {

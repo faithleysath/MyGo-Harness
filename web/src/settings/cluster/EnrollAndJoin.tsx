@@ -5,18 +5,11 @@ import { ApiError } from "../../api/http.ts";
 import { useI18n } from "../../shared/i18n.ts";
 import { CopyBtn } from "../../ui/ui.tsx";
 import {
-  HelpTip,
   LabelWithTip,
   SegBar,
   type RunBusyFn,
 } from "./shared.tsx";
 import * as clusterApi from "../../api/cluster.ts";
-
-export interface IssuedTokenInfo {
-  token: string;
-  kind: "ticket" | "grant";
-  ttlMin: number;
-}
 
 export function JoinClusterForm({
   busyKey,
@@ -48,22 +41,7 @@ export function JoinClusterForm({
         setJoinToken("");
         setPendingForceToken("");
         onSuccess?.();
-        const renamedParts: string[] = [];
-        if (res.renamed?.node) {
-          renamedParts.push(`${t("Node")} ${res.renamed.node.from} → ${res.renamed.node.to}`);
-        }
-        for (const p of res.renamed?.providers ?? []) {
-          renamedParts.push(`${t("Provider")} ${p.from} → ${p.to}`);
-        }
-        for (const m of res.renamed?.mcp_servers ?? []) {
-          renamedParts.push(`${t("MCP")} ${m.from} → ${m.to}`);
-        }
-        const baseNotice = `${t("Joined cluster via")} ${res.peer.name || res.peer.node_id}`;
-        onNotice(
-          renamedParts.length > 0
-            ? `${baseNotice}; ${t("Auto-renamed due to name conflicts:")} ${renamedParts.join(", ")}`
-            : baseNotice
-        );
+        onNotice(`${t("Joined cluster via")} ${res.peer.name || res.peer.node_id}`);
       },
       {
         onError: (ex) => {
@@ -84,7 +62,7 @@ export function JoinClusterForm({
     <div class="row gap-1">
       <input
         style="flex:1"
-        placeholder={t("Paste invite or offline code")}
+        placeholder={t("Paste authorization code")}
         value={joinToken}
         onInput={(e) => {
           setJoinToken(e.currentTarget.value);
@@ -104,7 +82,7 @@ export function JoinClusterForm({
         <label class="field">
           <LabelWithTip
             label={t("Join code")}
-            tip={t("Paste a one-time invite code or an offline authorization code from the Owner.")}
+            tip={t("Paste the authorization code issued for this device.")}
           />
           {inputRow}
         </label>
@@ -222,11 +200,9 @@ export function AddDeviceDrawer({
 }: {
   busyKey: string | null;
   runBusy: RunBusyFn;
-  onIssued: (info: IssuedTokenInfo) => void;
+  onIssued: (info: string) => void;
 }) {
   const { t } = useI18n();
-  const [enrollKind, setEnrollKind] = useState<"ticket" | "grant">("ticket");
-  const [ticketTtlSecs, setTicketTtlSecs] = useState(600);
   const [targetIdentity, setTargetIdentity] = useState("");
   const busyEnroll = busyKey === "enroll";
 
@@ -242,30 +218,15 @@ export function AddDeviceDrawer({
         password,
         target_identity: targetIdentity.trim(),
       };
-      if (enrollKind === "ticket") {
-        const res = await clusterApi.createClusterTicket({ ...request, ticket_ttl_secs: ticketTtlSecs });
-        onIssued({ token: res.ticket, kind: "ticket", ttlMin: Math.round(ticketTtlSecs / 60) });
-      } else {
-        const res = await clusterApi.createClusterGrant(request);
-        onIssued({ token: res.grant, kind: "grant", ttlMin: 0 });
-      }
+      const res = await clusterApi.createClusterGrant(request);
+      onIssued(res.grant);
       setTargetIdentity("");
     });
   };
 
   return (
     <form class="form-box" onSubmit={handleEnrollSubmit}>
-      <div class="row gap-1">
-        <SegBar
-          value={enrollKind}
-          onChange={setEnrollKind}
-          options={[
-            { value: "ticket", label: t("Online invite") },
-            { value: "grant", label: t("Offline grant") },
-          ]}
-        />
-        <HelpTip text={t("Online invites take effect when the named device redeems the code. Offline grants add the device immediately.")} />
-      </div>
+      <p class="muted">{t("Generating a code adds the device immediately.")}</p>
 
       <label class="field">
         <LabelWithTip
@@ -281,20 +242,6 @@ export function AddDeviceDrawer({
       </label>
 
       <p class="muted">{t("Members share chats and API keys and can run commands on each other’s devices.")}</p>
-      {enrollKind === "ticket" && (
-          <label class="field">
-            <span>{t("Invite expires")}</span>
-            <select
-              value={String(ticketTtlSecs)}
-              onChange={(e) => setTicketTtlSecs(Number(e.currentTarget.value))}
-            >
-              <option value="600">{t("10 min")}</option>
-              <option value="1800">{t("30 min")}</option>
-              <option value="3600">{t("60 min")}</option>
-            </select>
-          </label>
-      )}
-
       <div class="row gap-1">
         <input
           type="password"
@@ -322,7 +269,7 @@ export function IssuedTokenBox({
   issued,
   onDismiss,
 }: {
-  issued: IssuedTokenInfo;
+  issued: string;
   onDismiss: () => void;
 }) {
   const { t } = useI18n();
@@ -331,22 +278,17 @@ export function IssuedTokenBox({
       <div class="row gap-1" style="justify-content:space-between">
         <span class="small">
           <strong>
-            {issued.kind === "grant" ? t("Offline authorization code") : t("One-time invite code")}
+            {t("Offline authorization code")}
           </strong>
-          {issued.kind === "ticket" && (
-            <span class="muted xs" style="margin-left:8px">
-              {t("Single-use, expires in")} {issued.ttlMin}m
-            </span>
-          )}
         </span>
         <div class="row gap-1">
-          <CopyBtn text={issued.token} label={t("Copy")} />
+          <CopyBtn text={issued} label={t("Copy")} />
           <button type="button" class="btn-ghost btn-xs" onClick={onDismiss}>
             ×
           </button>
         </div>
       </div>
-      <textarea rows={2} readOnly class="mono xs" value={issued.token} />
+      <textarea rows={2} readOnly class="mono xs" value={issued} />
     </div>
   );
 }

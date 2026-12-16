@@ -13,12 +13,9 @@ use tokio::sync::Semaphore;
 
 use crate::{Cluster, InboundLimit};
 
-pub(crate) enum Backend {
-    Repository(Arc<Cluster>, Arc<mygo_engine::Capabilities>),
-    Worker(Box<crate::worker::Runtime>),
-}
 pub struct CapServer {
-    backend: Backend,
+    cluster: Arc<Cluster>,
+    services: Arc<mygo_engine::Capabilities>,
     workers: tokio_util::task::TaskTracker,
     inbound: InboundLimit<{ wire::MAX_GLOBAL_INBOUND_CAP }, { wire::MAX_PEER_INBOUND_CAP }>,
     byte_budget: Arc<Semaphore>,

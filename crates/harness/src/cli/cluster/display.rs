@@ -38,14 +38,6 @@ pub(super) fn print_status(st: &Value) {
         v_str(st, "owner_pubkey"),
         v_bool(st, "has_vault")
     );
-    for w in v_arr(st, "workers") {
-        println!(
-            "Worker {}  {}  {}",
-            v_str(w, "name"),
-            v_str(w, "node_id"),
-            w["addrs"]
-        );
-    }
     let peers = v_arr(st, "peers");
     let online = peers.iter().filter(|p| v_bool(p, "online")).count();
     println!(

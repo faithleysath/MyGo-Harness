@@ -104,7 +104,6 @@ impl ClusterNet {
             std::mem::replace(&mut st.gen_cancel, self.stopping.child_token())
         };
         old_cancel.cancel();
-        self.active_tickets.lock().unwrap().clear();
         let entries: Vec<PeerEntry> = self.peers.lock().unwrap().drain().map(|(_, v)| v).collect();
         for entry in entries {
             entry.conn.close(2u32.into(), b"cluster changed");

@@ -21,14 +21,6 @@ const COMMANDS: &[(&str, &str)] = &[
         "owner-password",
         "Change the cluster password. Old copies remain readable with the old password. Supply current and new passwords on separate lines.",
     ),
-    (
-        "worker-add <ID@IP:PORT>",
-        "Register a Worker or update its address.",
-    ),
-    (
-        "worker-remove <ID>",
-        "Remove a Worker from the signed roster.",
-    ),
     ("identity", "Print the public device identity."),
     (
         "init",
@@ -36,7 +28,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "join [TOKEN|-] [--force]",
-        "Redeem mygo-ticket-v7 or mygo-grant-v6. This shares existing data. --force switches clusters.",
+        "Redeem mygo-grant-v7. This shares existing data. --force switches clusters.",
     ),
     (
         "leave [-y|--yes]",
@@ -45,10 +37,6 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "sync [-b|--branch BID]",
         "Sync with online peers and optionally fetch branch attachments.",
-    ),
-    (
-        "ticket <IDENTITY|-> [--ttl DUR]",
-        "Issue a single-use ticket (30s to 1h, default 10m).",
     ),
     (
         "grant [IDENTITY|-]",

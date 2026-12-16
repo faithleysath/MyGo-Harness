@@ -1,4 +1,4 @@
-use super::{CAP_ALPN, CLUSTER_ALPN, ClusterNet, EXEC_ALPN, JOIN_ALPN, RPC_BYTE_UNIT};
+use super::{CAP_ALPN, CLUSTER_ALPN, ClusterNet, EXEC_ALPN, RPC_BYTE_UNIT};
 use crate::{DEFAULT_P2P_PORT, DEFAULT_P2P_PORT_ATTEMPTS, Error, Result};
 use bytes::Bytes;
 use iroh::{
@@ -230,7 +230,6 @@ impl ClusterNet {
                 CLUSTER_ALPN.to_vec(),
                 CAP_ALPN.to_vec(),
                 EXEC_ALPN.to_vec(),
-                JOIN_ALPN.to_vec(),
             ])
     }
 
@@ -313,7 +312,6 @@ impl ClusterNet {
         // Only the initializer starts the loops, after publication. Hold its tracker
         // token until all loops are registered so shutdown can await them.
         if starting_loops.is_some() {
-            self.tasks.spawn(self.clone().expire_tickets());
             self.tasks.spawn(self.clone().accept_loop(endpoint.clone()));
             self.tasks.spawn(self.clone().dial_loop(endpoint.clone()));
             self.tasks

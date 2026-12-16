@@ -1,8 +1,7 @@
-import type { ClusterGrant, ClusterTicket } from "../shared/types.ts";
+import type { ClusterGrant } from "../shared/types.ts";
 import type {
   ClusterJoinResult,
   ClusterStatus,
-  ClusterWorker,
   ClusterSyncSummary,
   SelfNodeStatus,
 } from "../shared/types.ts";
@@ -43,14 +42,6 @@ export function initCluster(password: string) {
   });
 }
 
-export function createClusterTicket(body: {
-  password: string;
-  target_identity: string;
-  ticket_ttl_secs?: number | null;
-}) {
-  return apiFetch<ClusterTicket>("/cluster/tickets", { method: "POST", body });
-}
-
 export function createClusterGrant(body: {
   password: string;
   target_identity: string;
@@ -65,14 +56,6 @@ export function exportVault() {
 export function manageOwner(body: { vault: string } | { password: string; new_password: string }) {
   const action = "vault" in body ? "import" : "password";
   return apiFetch<void>(`/cluster/owner/${action}`, { method: "POST", body });
-}
-
-export function setWorker(password: string, worker: ClusterWorker) {
-  return apiFetch<void>("/cluster/workers", { method: "POST", body: { password, worker } });
-}
-
-export function removeWorker(password: string, id: string) {
-  return apiFetch<void>(`/cluster/workers/${encodeURIComponent(id)}`, { method: "DELETE", body: { password } });
 }
 
 export function revokeClusterNode(nodeId: string, body: { password: string }) {

@@ -1,7 +1,6 @@
 use crate::{Error, Result};
 use iroh_base::EndpointId;
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub const ED25519: u8 = 3;
@@ -55,17 +54,6 @@ fn encode_base32_bits(bytes: &[u8]) -> String {
     out
 }
 
-fn is_valid_prefixed_hash_id(id: &str, prefix: &str, suffix_len: usize) -> bool {
-    let Some(rest) = id.strip_prefix(prefix) else {
-        return false;
-    };
-    rest.len() == suffix_len && rest.bytes().all(|b| CROCKFORD.contains(&b))
-}
-
-pub fn is_valid_ticket_id(id: &str) -> bool {
-    is_valid_prefixed_hash_id(id, "tkt_", 26)
-}
-
 fn derive_prefixed_key_id(context: &str, prefix: &str, pk: &TaggedPubKey) -> Result<String> {
     pk.key()?;
     let mut hasher = blake3::Hasher::new_derive_key(context);
@@ -79,36 +67,8 @@ pub fn derive_cluster_id(owner: &TaggedPubKey) -> Result<String> {
     derive_prefixed_key_id("mygo/id/cluster/v1", "clu", owner)
 }
 
-pub fn generate_ticket_id() -> Result<String> {
-    let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw).map_err(|_| Error::internal("entropy unavailable"))?;
-    Ok(format!("tkt_{}", encode_base32_bits(&raw)))
-}
-
 pub fn generate_random_32() -> Result<Zeroizing<[u8; 32]>> {
     let mut buf = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *buf).map_err(|_| Error::internal("entropy unavailable"))?;
     Ok(buf)
-}
-
-pub fn pairing_digest(raw: &[u8]) -> [u8; 32] {
-    blake3::derive_key("mygo/pairing/v2", raw)
-}
-pub fn ticket_mac(ticket_secret: &[u8; 32], ticket_id: &str, transcript: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_keyed(ticket_secret);
-    hasher.update(b"mygo/join-ticket/v1\0");
-    hasher.update(ticket_id.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(transcript);
-    *hasher.finalize().as_bytes()
-}
-
-pub fn verify_ticket_mac(
-    ticket_secret: &[u8; 32],
-    ticket_id: &str,
-    transcript: &[u8; 32],
-    mac: &[u8; 32],
-) -> bool {
-    let expected = ticket_mac(ticket_secret, ticket_id, transcript);
-    bool::from(expected.ct_eq(mac))
 }

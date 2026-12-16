@@ -24,7 +24,7 @@ use mygo_host::{
     streams::Resource as StreamResource,
 };
 use mygo_tools::{HostError, Reply};
-use mygo_trust::identity::{PeerInfo, RemoteTarget};
+use mygo_trust::identity::PeerInfo;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -37,7 +37,7 @@ impl Nodes for Cluster {
     fn execute_remote<'a>(
         &'a self,
         call: &'a CapabilityContext,
-        peer: RemoteTarget<'a>,
+        peer: &'a PeerInfo,
         op: &'a str,
         args: Value,
         data: Option<Vec<u8>>,
@@ -52,18 +52,14 @@ impl Nodes for Cluster {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<u8>, HostError>> {
         Box::pin(read_remote_fs_bytes(
-            &self.net,
-            cancel,
-            RemoteTarget::Repository(peer),
-            path,
-            max_bytes,
+            &self.net, cancel, peer, path, max_bytes,
         ))
     }
 }
 async fn execute_remote(
     net: &Arc<ClusterNet>,
     host: &CapabilityContext,
-    peer: RemoteTarget<'_>,
+    peer: &PeerInfo,
     op: &str,
     args: Value,
     data: Option<Vec<u8>>,
@@ -121,7 +117,7 @@ async fn execute_remote(
 async fn open_remote_fs_stream(
     net: &Arc<ClusterNet>,
     host: &CapabilityContext,
-    peer: RemoteTarget<'_>,
+    peer: &PeerInfo,
     req: &CapReq,
 ) -> std::result::Result<(Option<SendStream>, RecvStream, Arc<Semaphore>), HostError> {
     let (_conn, peer_cancel, send, recv) =
@@ -132,7 +128,7 @@ async fn open_remote_fs_stream(
         guard.recv.as_mut().unwrap(),
         &host.cancel,
         &peer_cancel,
-        peer.name(),
+        &peer.name,
         &budget,
     )
     .await?;
@@ -167,7 +163,7 @@ async fn read_opened(
 async fn execute_remote_simple_call(
     net: &Arc<ClusterNet>,
     host: &CapabilityContext,
-    peer: RemoteTarget<'_>,
+    peer: &PeerInfo,
     op: &str,
     args: Value,
     data: Option<Vec<u8>>,
@@ -191,7 +187,7 @@ async fn execute_remote_simple_call(
         _ = host.cancel.cancelled() => Err("cancelled".into()),
         _ = peer_cancel.cancelled() => Err(HostError::coded(
             "ENODEUNREACH",
-            format!("node {} disconnected during {op}", peer.name()),
+            format!("node {} disconnected during {op}", &peer.name),
         )),
         frame = read_cap_frame::<CapServerMsg>(
             guard.recv.as_mut().unwrap(),
@@ -211,7 +207,7 @@ async fn execute_remote_simple_call(
             Err(ReadFrameErr::Protocol(e)) => Err(e.into()),
             Err(ReadFrameErr::Transport(e)) => Err(HostError::coded(
                 "ENODEUNREACH",
-                format!("node {} disconnected during {op}: {e}", peer.name()),
+                format!("node {} disconnected during {op}: {e}", &peer.name),
             )),
         }
     }
@@ -220,24 +216,23 @@ async fn execute_remote_simple_call(
 async fn execute_remote_mcp(
     net: &Arc<ClusterNet>,
     host: &CapabilityContext,
-    peer: RemoteTarget<'_>,
+    peer: &PeerInfo,
     op: &str,
     args: Value,
 ) -> std::result::Result<Reply, HostError> {
-    let mcp_guard = McpGuard::start(&host.live, peer.name(), op, &args);
+    let mcp_guard = McpGuard::start(&host.live, &peer.name, op, &args);
     let (_conn, peer_cancel, mut send, mut recv) = open_cap_bi(net, peer, &host.cancel).await?;
     let req = CapReq::Call {
         method: op.to_owned(),
         args,
         has_data: false,
-        bid: matches!(peer, RemoteTarget::Repository(_)).then(|| host.bid.as_str().to_owned()),
-        origin: matches!(peer, RemoteTarget::Repository(_))
-            .then(|| host.origin.as_str().to_owned()),
+        bid: Some(host.bid.as_str().to_owned()),
+        origin: Some(host.origin.as_str().to_owned()),
     };
     if let Err(e) = write_request(&mut send, peer, &req, None).await {
         let _ = send.reset(1u32.into());
         let _ = recv.stop(1u32.into());
-        return Err(disconnect_mcp_error(op, peer.name(), &e));
+        return Err(disconnect_mcp_error(op, &peer.name, &e));
     }
     let mut guard = CapStreamGuard::new(Some(send), recv);
     let budget = client_byte_budget();
@@ -246,7 +241,7 @@ async fn execute_remote_mcp(
             biased;
             _ = host.cancel.cancelled() => return Err("cancelled".into()),
             _ = peer_cancel.cancelled() => {
-                return Err(disconnect_mcp_error(op, peer.name(), "connection closed"));
+                return Err(disconnect_mcp_error(op, &peer.name, "connection closed"));
             }
             frame = read_cap_frame::<CapServerMsg>(
                 guard.recv.as_mut().unwrap(),
@@ -270,7 +265,7 @@ async fn execute_remote_mcp(
             Ok(_) => return Err(format!("unexpected remote reply for {op}").into()),
             Err(ReadFrameErr::Protocol(e)) => return Err(e.into()),
             Err(ReadFrameErr::Transport(e)) => {
-                return Err(disconnect_mcp_error(op, peer.name(), &e));
+                return Err(disconnect_mcp_error(op, &peer.name, &e));
             }
         }
     }
@@ -295,7 +290,7 @@ fn disconnect_mcp_error(op: &str, peer_name: &str, detail: &str) -> HostError {
 async fn execute_remote_proc(
     net: &Arc<ClusterNet>,
     host: &CapabilityContext,
-    peer: RemoteTarget<'_>,
+    peer: &PeerInfo,
     args: Value,
     stdin: Option<Vec<u8>>,
 ) -> std::result::Result<Reply, HostError> {
@@ -305,7 +300,7 @@ async fn execute_remote_proc(
     let preview = args.get("program").and_then(Value::as_str).map(|program| {
         CommandGuard::start(
             &host.live,
-            peer.name(),
+            &peer.name,
             program,
             args.get("cwd").and_then(Value::as_str),
         )
@@ -348,7 +343,7 @@ async fn execute_remote_proc(
                 return Err(if cancel_armed {
                     HostError::coded(
                         "ENODEUNREACH",
-                        format!("node {} disconnected during proc.exec", peer.name()),
+                        format!("node {} disconnected during proc.exec", &peer.name),
                     )
                 } else {
                     HostError::from("cancelled")
@@ -451,7 +446,7 @@ async fn execute_remote_proc(
                         return Err(if cancel_armed {
                             HostError::coded(
                                 "ENODEUNREACH",
-                                format!("node {} disconnected during proc.exec: {e}", peer.name()),
+                                format!("node {} disconnected during proc.exec: {e}", &peer.name),
                             )
                         } else {
                             HostError::from("cancelled")
@@ -469,7 +464,7 @@ async fn execute_remote_proc(
 async fn read_remote_fs_bytes(
     net: &Arc<ClusterNet>,
     stopping: &CancellationToken,
-    peer: RemoteTarget<'_>,
+    peer: &PeerInfo,
     path: &str,
     max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, HostError> {
@@ -484,7 +479,7 @@ async fn read_remote_fs_bytes(
         guard.recv.as_mut().unwrap(),
         stopping,
         &peer_cancel,
-        peer.name(),
+        &peer.name,
         &budget,
     )
     .await?;
@@ -497,7 +492,7 @@ async fn read_remote_fs_bytes(
             _ = peer_cancel.cancelled() => {
                 return Err(HostError::coded(
                     "ENODEUNREACH",
-                    format!("node {} disconnected during file read", peer.name()),
+                    format!("node {} disconnected during file read", &peer.name),
                 ));
             }
             res = next_stream_frame(&mut guard, &budget) => res?,

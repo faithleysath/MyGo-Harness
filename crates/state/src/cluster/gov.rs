@@ -1,9 +1,4 @@
 mod tokens;
-pub use tokens::{
-    OfflineGrantWire, TicketWire, decode_identity_export, decode_offline_grant, decode_ticket,
-    encode_identity_export, encode_offline_grant, encode_ticket,
-};
-mod admission;
 use crate::{
     Error, Result,
     cluster::identity::{
@@ -11,7 +6,6 @@ use crate::{
     },
     store::{Db, DbTx},
 };
-pub use admission::TicketAdmission;
 pub use mygo_trust::gov::Member;
 use mygo_trust::vault::SignedVault;
 use mygo_trust::{
@@ -19,9 +13,12 @@ use mygo_trust::{
     gov::{Membership, Verified},
 };
 use rusqlite::{Connection, OptionalExtension, params};
+pub use tokens::{
+    OfflineGrantWire, decode_identity_export, decode_offline_grant, encode_identity_export,
+    encode_offline_grant,
+};
 
-pub const TICKET_PREFIX: &str = "mygo-ticket-v7:";
-pub const GRANT_PREFIX: &str = "mygo-grant-v6:";
+pub const GRANT_PREFIX: &str = "mygo-grant-v7:";
 const IDENTITY_PREFIX: &str = "mygo-identity-v2:";
 const MAX_WIRE_STR_BYTES: usize = 512 * 1024;
 
@@ -224,18 +221,6 @@ fn commit_owner_tx(
 }
 
 impl Db {
-    pub async fn cluster_workers(&self) -> Result<Option<Vec<mygo_trust::gov::Worker>>> {
-        self.call(|s| {
-            let Some(list) = stored(&s.conn)? else {
-                return Ok(None);
-            };
-            if !is_active(&s.conn, &s.local_node_id)? {
-                return Ok(Some(vec![]));
-            }
-            Ok(Some(list.workers()))
-        })
-        .await
-    }
     pub async fn owner_snapshot(&self) -> Result<OwnerSnapshot> {
         self.call(|s| owner_snapshot(&s.conn)).await
     }

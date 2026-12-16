@@ -349,36 +349,6 @@ async fn discover(
     Ok(Reply::value(json!({"tools":[],"nextCursor":cursor})))
 }
 
-/// A Worker can run only its locally configured stdio servers, without a repository or OAuth.
-pub async fn execute_stdio(
-    config: mygo_tools::StdioConfig,
-    op: &str,
-    args: Value,
-) -> std::result::Result<Reply, String> {
-    let child = tokio::task::spawn_blocking(move || stdio::spawn(config, std::env::home_dir()))
-        .await
-        .map_err(|_| "MCP launch cancelled")?
-        .map_err(|_| "MCP launch failed")?;
-    let client = Client::connect_stdio(env!("CARGO_PKG_VERSION"), child)
-        .await
-        .map_err(errors::handshake)?;
-    let result = if op == "mcp.tools" {
-        let query = serde_json::from_value(args).map_err(|_| "invalid tools query")?;
-        discover(None, &client, None, query, None).await
-    } else {
-        capabilities::attempt(&client, op, &args, || Ok(())).await
-    };
-    client.close(Duration::from_secs(1)).await;
-    let reply = result.map_err(|e| match e {
-        AttemptError::Local(msg) => msg,
-        AttemptError::Service(_) => "Worker MCP request failed".to_owned(),
-    })?;
-    if json_size(&reply.value, BYTE_LIMIT).is_none() {
-        return Err("MCP result too large".into());
-    }
-    Ok(reply)
-}
-
 pub async fn execute(
     mcp: &Mcp,
     bid: BranchId,

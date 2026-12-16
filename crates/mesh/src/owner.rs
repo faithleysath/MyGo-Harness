@@ -1,7 +1,7 @@
 use super::{Cluster, Error, Result, run_crypto};
 use mygo_state::cluster::gov::OwnerSnapshot;
 use mygo_trust::{
-    gov::{Verified, Worker},
+    gov::Verified,
     vault::{SignedVault, validate_password},
 };
 use zeroize::Zeroizing;
@@ -9,8 +9,6 @@ use zeroize::Zeroizing;
 pub(super) enum Revision {
     Admit(String),
     Remove(String),
-    Worker(Worker),
-    RemoveWorker(String),
 }
 
 fn local_vault(base: &OwnerSnapshot) -> Result<&str> {
@@ -19,7 +17,6 @@ fn local_vault(base: &OwnerSnapshot) -> Result<&str> {
         .ok_or_else(|| Error::conflict("missing Owner vault"))
 }
 
-// Pending tickets also need distinct stamps even before their entries are installed.
 pub(super) fn tick(observed: u64) -> Result<u64> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -48,30 +45,21 @@ impl Cluster {
         let base = self.db.owner_snapshot().await?;
         run_crypto(move || {
             let vault = SignedVault::parse(local_vault(&base)?, base.list.owner_pubkey)?;
-            let (id, worker, active) = match revision {
-                Revision::Admit(id) => (id, None, true),
+            let (id, active) = match revision {
+                Revision::Admit(id) => (id, true),
                 Revision::Remove(id) => {
                     if id == base.local.node_id {
                         return Err(Error::bad("cannot remove self"));
                     }
-                    (id, None, false)
-                }
-                Revision::Worker(w) => (w.node_id.clone(), Some(w), true),
-                Revision::RemoveWorker(id) => {
-                    let worker = base
-                        .list
-                        .entry(&id)
-                        .and_then(|e| e.worker.clone())
-                        .ok_or_else(|| Error::bad("unknown Worker"))?;
-                    (id, Some(worker), false)
+                    (id, false)
                 }
             };
             let key = vault.unlock(&password)?;
             drop(password);
-            let next =
-                base.list
-                    .clone()
-                    .revise(&key, id, worker, active, tick(base.list.clock())?)?;
+            let next = base
+                .list
+                .clone()
+                .revise(&key, id, active, tick(base.list.clock())?)?;
             let result = finish(&key, &base, &next)?;
             drop(key);
             Ok((base, next, result))
@@ -90,18 +78,8 @@ impl Cluster {
         self.finish_revision(base, next).await
     }
     pub(super) async fn finish_revision(&self, base: OwnerSnapshot, next: Verified) -> Result<()> {
-        let workers = base.list.workers();
-        let revoked = next.list().members().len() < base.list.members().len()
-            || next.list().workers().len() < workers.len();
-        let notification = revoked.then(|| next.list().clone());
         let change = self.db.commit_owner(base, Some(next), None).await?;
         self.net.apply_change(change)?;
-        if let Some(list) = notification {
-            let net = self.net.clone();
-            self.workers.spawn(async move {
-                super::worker::push(&net, &list, &workers).await;
-            });
-        }
         Ok(())
     }
     pub async fn import_vault(&self, vault: String) -> Result<()> {
@@ -132,11 +110,5 @@ impl Cluster {
         .await?;
         self.db.commit_owner(base, None, Some(text)).await?;
         Ok(())
-    }
-    pub async fn set_worker(&self, password: Zeroizing<String>, worker: Worker) -> Result<()> {
-        self.revise(password, Revision::Worker(worker)).await
-    }
-    pub async fn remove_worker(&self, password: Zeroizing<String>, id: String) -> Result<()> {
-        self.revise(password, Revision::RemoveWorker(id)).await
     }
 }

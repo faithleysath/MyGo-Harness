@@ -40,8 +40,6 @@ enum Command {
     Issue {
         target_identity: Option<String>,
         password_stdin: bool,
-        offline: bool,
-        ticket_ttl_secs: Option<i64>,
     },
     Revoke {
         target: String,

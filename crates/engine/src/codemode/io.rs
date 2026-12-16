@@ -3,7 +3,6 @@ use crate::native_ops::{self, CapabilityContext};
 use mygo_host::{http::is_read_method, live::McpGuard, string};
 use mygo_state::cluster::identity::ResolvedNode;
 use mygo_tools::{CapPrimitive, HostError, Reply};
-use mygo_trust::identity::RemoteTarget;
 use serde_json::Value;
 use std::time::Duration;
 pub async fn execute(
@@ -75,37 +74,18 @@ pub async fn execute(
         }
     };
 
-    let repository;
-    let listed =
-        if target != host.services.local.node_id && mygo_trust::crypto::is_valid_node_id(&target) {
-            host.services
-                .db
-                .cluster_workers()
-                .await
-                .map_err(|e| HostError::from(e.to_string()))?
-        } else {
-            Some(Vec::new())
-        };
-    let workers = listed.as_ref().unwrap_or(&host.services.local.workers);
-    let peer = if let Some(worker) = workers.iter().find(|w| w.node_id == target) {
-        RemoteTarget::Worker(worker)
-    } else {
-        match host
-            .services
-            .db
-            .resolve_node(target)
-            .await
-            .map_err(|e| HostError::from(e.to_string()))?
-            .map_err(|(code, msg)| HostError::coded(code, msg))?
-        {
-            ResolvedNode::Local { name, .. } => {
-                return dispatch_local(&host.services, &host.cap, &name, cap, op, args, data).await;
-            }
-            ResolvedNode::Remote(p) => {
-                repository = p;
-                RemoteTarget::Repository(&repository)
-            }
+    let peer = match host
+        .services
+        .db
+        .resolve_node(target)
+        .await
+        .map_err(|e| HostError::from(e.to_string()))?
+        .map_err(|(code, msg)| HostError::coded(code, msg))?
+    {
+        ResolvedNode::Local { name, .. } => {
+            return dispatch_local(&host.services, &host.cap, &name, cap, op, args, data).await;
         }
+        ResolvedNode::Remote(p) => p,
     };
     let ctx = host
         .services
@@ -120,7 +100,7 @@ pub async fn execute(
     }
     host.services
         .nodes
-        .execute_remote(&host.cap, peer, op, args, data)
+        .execute_remote(&host.cap, &peer, op, args, data)
         .await
 }
 

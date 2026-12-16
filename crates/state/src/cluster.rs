@@ -8,5 +8,5 @@ pub mod presence;
 pub(crate) mod records;
 pub mod sync;
 
-use iroh_base::{EndpointId, SecretKey};
+use iroh_base::SecretKey;
 pub use ledger::ClusterSignal;

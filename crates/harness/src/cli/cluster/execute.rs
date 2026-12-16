@@ -288,34 +288,23 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             }
             let pass = obtain_password(password_stdin, "Owner password: ")?;
             let mut new_password = None;
-            let mut method = reqwest::Method::POST;
-            let arg = argument.unwrap_or_default();
-            let (path, fields) = match operation.as_str() {
-                "init" => ("/cluster/init".to_owned(), json!({})),
+            let path = match operation.as_str() {
+                "init" => "/cluster/init",
 
                 "owner-password" => {
                     eprintln!("Old encrypted copies remain readable with the old password.");
                     new_password = Some(obtain_password(password_stdin, "New password: ")?);
-                    ("/cluster/owner/password".into(), json!({}))
+                    "/cluster/owner/password"
                 }
-                "worker-add" => (
-                    "/cluster/workers".into(),
-                    json!({"worker":crate::cli::worker::target(&arg)?}),
-                ),
-                "worker-remove" if mygo_trust::crypto::is_valid_node_id(&arg) => {
-                    method = reqwest::Method::DELETE;
-                    (format!("/cluster/workers/{arg}"), json!({}))
-                }
-
-                _ => return Err("invalid device ID".into()),
+                _ => return Err("invalid owner operation".into()),
             };
             let resp = owner_request(
                 &client,
-                method,
-                &path,
+                reqwest::Method::POST,
+                path,
                 &pass,
                 new_password.as_ref().map(|s| s.as_str()),
-                fields,
+                json!({}),
             )
             .await?;
             if !output(&resp) {
@@ -328,7 +317,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             Ok(())
         }
         Command::Join { token, force } => {
-            let tok = obtain_public_token(token, "Paste invite ticket or offline grant: ")?;
+            let tok = obtain_public_token(token, "Paste offline grant: ")?;
             let body = json!({"token":tok,"force":force});
             let resp =
                 send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
@@ -344,14 +333,6 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "Joined cluster {} via {peer_name}.",
                 v_str(&resp, "cluster_id")
             );
-            if let Some(node_ren) = resp["renamed"]["node"].as_object()
-                && let (Some(from), Some(to)) = (
-                    node_ren.get("from").and_then(Value::as_str),
-                    node_ren.get("to").and_then(Value::as_str),
-                )
-            {
-                println!("  Auto-renamed node: {from} -> {to}");
-            }
             Ok(())
         }
         Command::Leave { yes } => {
@@ -385,39 +366,31 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
         Command::Issue {
             target_identity,
             password_stdin,
-            offline,
-            ticket_ttl_secs,
         } => {
-            let (key, path) = if offline {
-                ("grant", "/cluster/grants")
-            } else {
-                ("ticket", "/cluster/tickets")
-            };
             let target = obtain_public_token(
                 target_identity,
                 "Paste target device identity (mygo-identity-v2:...): ",
             )?;
             let pass = obtain_password(password_stdin, "Owner password: ")?;
-            let mut body = json!({"target_identity":target});
-            if let Some(ttl) = ticket_ttl_secs {
-                body["ticket_ttl_secs"] = json!(ttl);
-            }
-            let resp =
-                owner_request(&client, reqwest::Method::POST, path, &pass, None, body).await?;
+            let body = json!({"target_identity":target});
+            let resp = owner_request(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/grants",
+                &pass,
+                None,
+                body,
+            )
+            .await?;
             if output(&resp) {
                 return Ok(());
             }
-            let token = resp[key]
+            let token = resp["grant"]
                 .as_str()
-                .ok_or_else(|| format!("missing {key} in response"))?;
-            let hint = if !offline {
-                "Single-use ticket issued."
-            } else {
-                "Offline grant issued."
-            };
+                .ok_or_else(|| "missing grant in response".to_owned())?;
             eprintln!(
                 "{}",
-                se.dim(&format!("{hint} Paste with 'mygo cluster join':"))
+                se.dim("Offline grant issued. Paste with 'mygo cluster join':")
             );
             println!("{token}");
             Ok(())

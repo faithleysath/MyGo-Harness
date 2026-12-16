@@ -989,7 +989,7 @@
             "$ref": "#/components/responses/Error500"
           }
         },
-        "description": "返回本机身份、群主公钥、锁盒可用性、成员、外部 Worker 与同步状态。"
+        "description": "返回本机身份、群主公钥、锁盒可用性、成员与同步状态。"
       }
     },
     "/cluster/grants": {
@@ -997,8 +997,8 @@
         "tags": [
           "集群"
         ],
-        "summary": "签发离线入群工牌",
-        "description": "仅限直连本机。使用 群主密码和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v6 离线授权码。",
+        "summary": "签发离线授权码",
+        "description": "仅限直连本机。使用群主密码和目标的 mygo-identity-v2 公开身份，将设备加入签名名单并返回 mygo-grant-v7 离线授权码。",
         "operationId": "create_cluster_grant",
         "requestBody": {
           "required": true,
@@ -1012,7 +1012,7 @@
         },
         "responses": {
           "201": {
-            "description": "离线入群工牌",
+            "description": "离线授权码",
             "content": {
               "application/json": {
                 "schema": {
@@ -1143,8 +1143,8 @@
         "tags": [
           "集群"
         ],
-        "summary": "凭入群券或离线工牌加入集群",
-        "description": "仅限直连本机。验证 mygo-ticket-v7 入群券或 mygo-grant-v6 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
+        "summary": "凭离线授权码加入集群",
+        "description": "仅限直连本机。验证 mygo-grant-v7 离线授权码。加入后与所有成员共享整个仓库，包括已有对话和密钥。",
         "operationId": "join_cluster",
         "requestBody": {
           "required": true,
@@ -1177,7 +1177,7 @@
             "$ref": "#/components/responses/Error403"
           },
           "409": {
-            "description": "已在其他集群、未确认销毁本机群主锁盒，或入群券已失效/已消费",
+            "description": "本机已加入其他集群，换群需要明确确认，或入群期间集群状态已变化。",
             "content": {
               "application/json": {
                 "schema": {
@@ -1197,16 +1197,6 @@
           },
           "500": {
             "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "description": "无法连接到签发方完成在线登记",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
           }
         }
       }
@@ -1464,115 +1454,6 @@
         }
       }
     },
-    "/cluster/workers": {
-      "post": {
-        "tags": [
-          "集群"
-        ],
-        "summary": "登记或更新外部 Worker",
-        "description": "仅限直连本机。登记或更新外部 Worker。",
-        "operationId": "cluster_workers",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ClusterWorkerRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "204": {
-            "description": "已签发新名单"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      }
-    },
-    "/cluster/workers/{node_id}": {
-      "delete": {
-        "tags": [
-          "集群"
-        ],
-        "summary": "移除外部 Worker",
-        "description": "仅限直连本机。移除外部 Worker。",
-        "operationId": "remove_cluster_worker",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/OwnerPassword"
-              }
-            }
-          }
-        },
-        "responses": {
-          "204": {
-            "description": "已签发新名单"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        },
-        "parameters": [
-          {
-            "name": "node_id",
-            "in": "path",
-            "required": true,
-            "description": "目标节点 node_id（64 位小写十六进制 Ed25519 EndpointId）",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ]
-      }
-    },
     "/cluster/self": {
       "patch": {
         "tags": [
@@ -1734,62 +1615,6 @@
           }
         },
         "description": "仅限直连本机。与在线对端同步签名设备名单，并按键对账仓库内的业务记录。请求带 branch_id 时会补齐分支当前上下文所需的媒体字节。"
-      }
-    },
-    "/cluster/tickets": {
-      "post": {
-        "tags": [
-          "集群"
-        ],
-        "summary": "签发一次性入群券（在线登记）",
-        "description": "仅限直连本机。预签目标成员条目，签发一次性 mygo-ticket-v7 入群券。目标资格变化、超时或重启后失效。",
-        "operationId": "create_cluster_ticket",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ClusterTicketRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "一次性入群券",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterTicketResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "413": {
-            "$ref": "#/components/responses/Error413"
-          },
-          "415": {
-            "$ref": "#/components/responses/Error415"
-          },
-          "422": {
-            "$ref": "#/components/responses/Error422"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
       }
     },
     "/events": {
@@ -7897,30 +7722,11 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "一次性入群券（mygo-ticket-v7:...）或离线授权码（mygo-grant-v6:...）"
+            "description": "离线授权码（mygo-grant-v7:...）"
           },
           "force": {
             "type": "boolean",
             "default": false
-          }
-        }
-      },
-      "ClusterJoinEntryRename": {
-        "type": "object",
-        "required": [
-          "id",
-          "from",
-          "to"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "from": {
-            "type": "string"
-          },
-          "to": {
-            "type": "string"
           }
         }
       },
@@ -7951,60 +7757,12 @@
           }
         }
       },
-      "ClusterJoinRename": {
-        "type": "object",
-        "required": [
-          "from",
-          "to"
-        ],
-        "properties": {
-          "from": {
-            "type": "string"
-          },
-          "to": {
-            "type": "string"
-          }
-        }
-      },
-      "ClusterJoinRenamed": {
-        "type": "object",
-        "required": [
-          "node",
-          "providers",
-          "mcp_servers"
-        ],
-        "properties": {
-          "node": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/ClusterJoinRename"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "providers": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ClusterJoinEntryRename"
-            }
-          },
-          "mcp_servers": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ClusterJoinEntryRename"
-            }
-          }
-        }
-      },
       "ClusterJoinResult": {
         "type": "object",
         "required": [
           "joined",
           "cluster_id",
-          "peer",
-          "renamed"
+          "peer"
         ],
         "properties": {
           "joined": {
@@ -8015,9 +7773,6 @@
           },
           "peer": {
             "$ref": "#/components/schemas/ClusterJoinPeer"
-          },
-          "renamed": {
-            "$ref": "#/components/schemas/ClusterJoinRenamed"
           }
         }
       },
@@ -8068,49 +7823,6 @@
             "type": "string",
             "pattern": "^mygo-owner-vault-v2:[A-Za-z0-9_-]+$",
             "maxLength": 512
-          }
-        }
-      },
-      "ClusterWorker": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "node_id",
-          "name",
-          "addrs"
-        ],
-        "properties": {
-          "node_id": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
-          },
-          "name": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "addrs": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "description": "IP:PORT"
-            },
-            "minItems": 1,
-            "maxItems": 16
-          }
-        }
-      },
-      "ClusterWorkerRequest": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "password",
-          "worker"
-        ],
-        "properties": {
-          "password": { "$ref": "#/components/schemas/ClusterOwnerPassword" },
-          "worker": {
-            "$ref": "#/components/schemas/ClusterWorker"
           }
         }
       },
@@ -8212,11 +7924,9 @@
         "required": [
           "mode",
           "cluster_id",
-          "active_ticket_count",
           "self",
           "peers",
           "owner_pubkey",
-          "workers",
           "has_vault"
         ],
         "properties": {
@@ -8229,10 +7939,6 @@
           },
           "cluster_id": {
             "type": "string"
-          },
-          "active_ticket_count": {
-            "type": "integer",
-            "format": "int64"
           },
           "self": {
             "$ref": "#/components/schemas/SelfNodeStatus"
@@ -8248,12 +7954,6 @@
               "string",
               "null"
             ]
-          },
-          "workers": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ClusterWorker"
-            }
           },
           "has_vault": {
             "type": "boolean"
@@ -8297,51 +7997,6 @@
           "graph_updated": {
             "type": "boolean",
             "description": "At least one workspace record was applied during reconciliation."
-          }
-        }
-      },
-      "ClusterTicketRequest": {
-        "type": "object",
-        "required": [
-          "target_identity",
-          "password"
-        ],
-        "properties": {
-          "target_identity": {
-            "type": "string",
-            "description": "目标设备从 /cluster/identity 导出的 mygo-identity-v2 公开身份串。"
-          },
-          "ticket_ttl_secs": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "password": { "$ref": "#/components/schemas/ClusterOwnerPassword" }
-        }
-      },
-      "ClusterTicketResponse": {
-        "type": "object",
-        "required": [
-          "target_node_id",
-          "ticket_id",
-          "ticket",
-          "ticket_expires_at"
-        ],
-        "properties": {
-          "target_node_id": {
-            "type": "string"
-          },
-          "ticket_id": {
-            "type": "string"
-          },
-          "ticket": {
-            "type": "string"
-          },
-          "ticket_expires_at": {
-            "type": "integer",
-            "format": "int64"
           }
         }
       },

@@ -4,23 +4,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use crate::gov::Worker as WorkerTarget;
-
-#[derive(Clone, Copy)]
-pub enum RemoteTarget<'a> {
-    Repository(&'a PeerInfo),
-    Worker(&'a WorkerTarget),
-}
-
-impl<'a> RemoteTarget<'a> {
-    pub fn name(self) -> &'a str {
-        match self {
-            Self::Repository(p) => &p.name,
-            Self::Worker(w) => &w.name,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub node_id: String,

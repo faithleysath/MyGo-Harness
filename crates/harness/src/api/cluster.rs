@@ -31,9 +31,6 @@ pub fn routes() -> Router<App> {
         .route("/cluster/owner/export", post(export_owner))
         .route("/cluster/owner/import", post(import_owner))
         .route("/cluster/owner/password", post(change_password))
-        .route("/cluster/workers", post(set_worker))
-        .route("/cluster/workers/{node_id}", delete(remove_worker))
-        .route("/cluster/tickets", post(create_ticket))
         .route("/cluster/grants", post(create_grant))
         .route("/cluster/join", post(join))
         .route("/cluster/leave", post(leave))
@@ -76,7 +73,6 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         local,
         peers,
         members,
-        workers,
         self_gov_summary,
         hlc_drift_ms,
     } = app.db.cluster_snapshot().await?;
@@ -166,9 +162,7 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         "mode": mode,
         "cluster_id": cluster_id,
         "has_vault": local.has_vault,
-        "workers": workers,
         "owner_pubkey": local.owner_pubkey.map(|k|k.key()).transpose()?.map(|key|key.to_string()),
-        "active_ticket_count": app.cluster.net.active_ticket_count(),
         "self": build_self_node_status(app, local, hlc_drift_ms, self_gov_summary),
         "peers": peer_list,
     }))
@@ -261,28 +255,6 @@ async fn init_cluster(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateTicketBody {
-    #[serde(deserialize_with = "secret")]
-    password: Zeroizing<String>,
-    target_identity: String,
-    ticket_ttl_secs: Option<i64>,
-}
-
-async fn create_ticket(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    OwnerJson(body): OwnerJson<CreateTicketBody>,
-) -> ApiResult<Response> {
-    let password = body.password;
-    let outcome = app
-        .cluster
-        .create_enrollment_ticket(password, body.target_identity, body.ticket_ttl_secs)
-        .await?;
-    Ok(no_store_json(StatusCode::CREATED, outcome))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CreateGrantBody {
     #[serde(deserialize_with = "secret")]
     password: Zeroizing<String>,
@@ -326,7 +298,6 @@ async fn join(
             "os": outcome.peer.os,
             "arch": outcome.peer.arch,
         },
-        "renamed": outcome.renamed,
     })))
 }
 
@@ -364,13 +335,6 @@ struct PasswordBody {
     new_password: Zeroizing<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkerBody {
-    #[serde(deserialize_with = "secret")]
-    password: Zeroizing<String>,
-    worker: mygo_trust::gov::Worker,
-}
 async fn export_owner(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
@@ -399,23 +363,6 @@ async fn change_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn set_worker(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    OwnerJson(body): OwnerJson<WorkerBody>,
-) -> ApiResult<StatusCode> {
-    app.cluster.set_worker(body.password, body.worker).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-async fn remove_worker(
-    _: crate::api::access::DirectAdmin,
-    State(app): State<App>,
-    Path(id): Path<String>,
-    OwnerJson(body): OwnerJson<OwnerBody>,
-) -> ApiResult<StatusCode> {
-    app.cluster.remove_worker(body.password, id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
 async fn revoke_node(
     _: crate::api::access::DirectAdmin,
     State(app): State<App>,
