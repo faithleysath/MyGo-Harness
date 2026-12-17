@@ -13,7 +13,6 @@ import { isTabularFile, parseCsv, tabularFormatMeta } from "../vfs/vfsUtils.ts";
 
 export interface MarkdownActions {
   onOpenEntry?: (entryId: string) => void;
-  onOpenCanvas?: (canvasId: string) => void;
   onLightbox?: (src: string, alt?: string) => void;
 }
 

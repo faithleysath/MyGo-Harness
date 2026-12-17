@@ -12,7 +12,7 @@ export type ViewMode = "list" | "grid";
 
 export interface VfsClipboard {
   mode: "copy" | "cut";
-  paths: string[];
+  entries: VfsEntryInfo[];
 }
 
 export interface UploadProgress {

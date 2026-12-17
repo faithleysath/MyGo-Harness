@@ -104,7 +104,7 @@ export function CanvasActionDialog({ dialog, cards, data, persist, onClose, onCh
         if (validateSingleSegmentName(file)) throw new Error(t("Invalid file or folder name"));
         const path = joinVfsPath(dirPath, file);
         if (dialog.type === "rename" && card?.entry) {
-          await vfsApi.moveVfsTree({ from: card.entry.path, to: joinVfsPath(card.entry.parent_dir, file) });
+          await vfsApi.moveVfsTree(card.entry, joinVfsPath(card.entry.parent_dir, file));
         } else if (createKind === "dir") {
           if (data.entries.some(e => e.name === file)) throw new Error(t("An item with this name already exists"));
           await vfsApi.makeVfsDirectory({ path });
@@ -127,8 +127,7 @@ export function CanvasActionDialog({ dialog, cards, data, persist, onClose, onCh
       } else if (dialog.type === "remove" && dialog.card.placement) {
         await resourcesApi.deleteResourcePlacement(dialog.card.placement.id);
       } else if (dialog.type === "delete" && dialog.card.entry?.entry_id) {
-        const entry = dialog.card.entry;
-        await vfsApi.deleteVfsEntry(entry.path, entry.entry_type === "dir");
+        await vfsApi.deleteVfsEntry(dialog.card.entry);
       } else if (dialog.type === "merge") {
         if (dialog.card.kind === "branch") {
           await branchesApi.mergeBranch(dialog.card.target, { target_head: targetHead, source_head: sourceHead, source_branch_id: dialog.card.target });
@@ -179,5 +178,5 @@ export async function duplicateEntry(entry: VfsEntryInfo) {
   const parent = parentVfsDir(entry.path);
   const { entries } = await vfsApi.listVfsEntries({ path: parent });
   const name = uniqueVfsName(entry.name, new Set(entries.map(e => e.name)), entry.entry_type === "dir");
-  return vfsApi.copyVfsTree({ from: entry.path, to: joinVfsPath(parent, name) });
+  return vfsApi.copyVfsTree(entry, joinVfsPath(parent, name));
 }

@@ -1,4 +1,5 @@
 import { createContext } from "preact";
+import { getVfsEntry } from "../api/vfs.ts";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { useI18n } from "../shared/i18n.ts";
 import type { IconName } from "../ui/Icons.tsx";
@@ -25,7 +26,7 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
   const {
     selectedPaths, setSelectedPaths, anchorPath, setAnchorPath, focusedPath, setFocusedPath,
     setRenamingPath, resizeCleanup, inspectorOpen, setInspectorOpen, setInspectorEditInit, previewDirty,
-    setPreviewDirty
+    dirtyEntry, setDirtyEntry
   } = inspectorSelection;
   const {
     clipboard, uploadAbortRef, transferModal, setConfirmState, setLiveStatus
@@ -184,7 +185,7 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
         danger: true,
         onConfirm: () => {
           setConfirmState(null);
-          setPreviewDirty(false);
+          setDirtyEntry(null);
           action();
         },
       });
@@ -342,11 +343,29 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
     return out;
   }, [entryByPath, selectedPaths]);
 
+  // Directory invalidations may remove the old path or give it to another ID.
+  const listed = useMemo(() => dirtyEntry && allEntries.find(e => e.entry_id === dirtyEntry.entry_id), [allEntries, dirtyEntry]);
+  const [moved, setMoved] = useState<VfsEntryInfo | null>(null);
+  useEffect(() => {
+    if (!dirtyEntry?.entry_id || listed) return;
+    const ac = new AbortController();
+    void getVfsEntry(dirtyEntry.entry_id, { signal: ac.signal })
+      .then(entry => { if (!ac.signal.aborted) setMoved(entry); })
+      .catch(() => {}); // Keep the editable draft even if the entry was retired.
+    return () => ac.abort();
+  }, [dirtyEntry, listed, allEntries]);
   const activeEntry = useMemo(() => {
+    if (dirtyEntry) return listed || (moved?.entry_id === dirtyEntry.entry_id ? moved : null) || dirtyEntry;
     if (focusedPath && entryByPath.has(focusedPath)) return entryByPath.get(focusedPath) || null;
     if (selectedEntries.length === 1) return selectedEntries[0];
     return null;
-  }, [entryByPath, focusedPath, selectedEntries]);
+  }, [entryByPath, focusedPath, selectedEntries, dirtyEntry, listed, moved]);
+  useLayoutEffect(() => {
+    if (!dirtyEntry || !activeEntry || activeEntry.path === focusedPath) return;
+    setSelectedPaths(new Set([activeEntry.path]));
+    setFocusedPath(activeEntry.path);
+    setAnchorPath(activeEntry.path);
+  }, [dirtyEntry, activeEntry, focusedPath]);
 
   const editingPath = useContext(VfsEditingPath);
   useLayoutEffect(() => {
@@ -395,7 +414,7 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
     if (inspectorOpen && previewDirty) {
       const selected = [...next].filter(path => entryByPath.has(path));
       const single = focus && entryByPath.has(focus) ? focus : selected[0];
-      if (selected.length > 1 || single !== activeEntry?.path) {
+      if (selected.length > 1 || !single || entryByPath.get(single)?.entry_id !== dirtyEntry?.entry_id) {
         guardUnsaved(apply);
         return false;
       }
@@ -458,7 +477,7 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
         guardUnsaved(() => onOpenDoc(entry.entry_id!));
         return;
       }
-      const switching = previewDirty && activeEntry?.path !== entry.path;
+      const switching = previewDirty && dirtyEntry?.entry_id !== entry.entry_id;
       const run = () => {
         setSelectedPaths(new Set([entry.path]));
         setFocusedPath(entry.path);
@@ -469,7 +488,7 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
       if (switching) guardUnsaved(run);
       else run();
     },
-    [activeEntry?.path, guardUnsaved, navigateToDir, onOpenDoc, previewDirty]
+    [dirtyEntry, guardUnsaved, navigateToDir, onOpenDoc, previewDirty]
   );
 
   // Breadcrumbs
@@ -493,7 +512,7 @@ export function useDirectoryView(props: VfsExplorerProps, explorerNavigation: Ex
   ];
 
   const cutSet = useMemo(
-    () => (clipboard?.mode === "cut" ? new Set(clipboard.paths) : null),
+    () => (clipboard?.mode === "cut" ? new Set(clipboard.entries.map(e => e.path)) : null),
     [clipboard]
   );
   const selectedTotalBytes = useMemo(() => {

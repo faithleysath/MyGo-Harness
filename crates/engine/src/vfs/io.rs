@@ -50,20 +50,14 @@ pub async fn create_snapshot(
     .await
 }
 
-pub(super) async fn ensure_manifest(
-    services: &Capabilities,
-    id: SnapshotId,
-    principal: &str,
-) -> Result<snapshot::SnapshotManifest> {
-    services.db.snapshot_manifest(id, principal).await
-}
-
 pub async fn get_snapshot(
     services: &Capabilities,
     id: SnapshotId,
     principal: &str,
 ) -> Result<VfsSnapshotView> {
-    ensure_manifest(services, id, principal)
+    services
+        .db
+        .snapshot_manifest(id, principal)
         .await?
         .load(&services.db, principal)
         .await
@@ -75,7 +69,7 @@ pub async fn restore_snapshot(
     id: SnapshotId,
     principal: &str,
 ) -> Result<VfsSnapshotView> {
-    let manifest = ensure_manifest(services, id, principal).await?;
+    let manifest = services.db.snapshot_manifest(id, principal).await?;
     Ok(snapshot::materialize(
         &services.db,
         manifest,
@@ -92,7 +86,7 @@ pub async fn fork_snapshot(
     dest: &str,
     principal: &str,
 ) -> Result<usize> {
-    let manifest = ensure_manifest(services, id, principal).await?;
+    let manifest = services.db.snapshot_manifest(id, principal).await?;
     Ok(snapshot::materialize(
         &services.db,
         manifest,

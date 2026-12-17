@@ -71,15 +71,23 @@ pub(super) fn subscriptions(
     conn: &Connection,
     bid: BranchId,
 ) -> Result<Vec<(String, String, bool)>> {
-    let mut stmt=conn.prepare_cached("SELECT target_kind,target_id,muted FROM branch_subscriptions WHERE branch_id=? ORDER BY target_kind,target_id LIMIT ?")?;
+    // Muted entries are checked at their observation sites. Keep the catalog switch
+    // even when all entry slots are occupied.
+    let mut stmt = conn.prepare_cached(
+        "SELECT target_kind,target_id,muted FROM branch_subscriptions
+         WHERE branch_id=? AND (muted=0 OR target_kind='skills_catalog')
+         ORDER BY muted,target_kind,target_id LIMIT ?",
+    )?;
     let subs = stmt
         .query_map(
             params![bid, crate::graph::MAX_BRANCH_SUBSCRIPTIONS as i64 + 1],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if subs.len() > crate::graph::MAX_BRANCH_SUBSCRIPTIONS {
-        return Err(Error::bad("too many subscriptions"));
+    if let Some((kind, id, false)) = subs.get(crate::graph::MAX_BRANCH_SUBSCRIPTIONS) {
+        return Err(Error::bad(format!(
+            "more than 256 active subscriptions; mute excess targets such as {kind}:{id}"
+        )));
     }
     Ok(subs)
 }
@@ -156,20 +164,25 @@ impl DeltaContent {
         }
     }
 
+    // Charge JSON escaping, metadata and delimiters before committing a part.
+    fn try_push(&mut self, part: Value) -> Result<bool> {
+        let len = serde_json::to_vec(&part).map_err(invalid_json)?.len()
+            + usize::from(!self.parts.is_empty());
+        if self.parts.len() == 1024 || self.bytes + len > MAX_PENDING_MATERIAL {
+            return Ok(false);
+        }
+        self.bytes += len;
+        self.parts.push(part);
+        Ok(true)
+    }
+
     fn extend(&mut self, parts: impl IntoIterator<Item = Value>) -> Result<()> {
         for part in parts {
-            // Charge the actual JSON metadata, escaping and delimiters, including repeated media slots.
-            if self.parts.len() == 1024 {
+            if !self.try_push(part)? {
                 return Err(Error::bad(
-                    "resource material exceeds the message part limit",
+                    "resource material exceeds input byte or part limit",
                 ));
             }
-            let len = serde_json::to_vec(&part).map_err(invalid_json)?.len();
-            self.bytes += len + usize::from(!self.parts.is_empty());
-            if self.bytes > MAX_PENDING_MATERIAL {
-                return Err(Error::bad("resource material exceeds input byte budget"));
-            }
-            self.parts.push(part);
         }
         Ok(())
     }
@@ -199,7 +212,7 @@ pub(super) fn resources(
     conn: &Connection,
     bid: BranchId,
     base: &Base,
-    skills: &crate::vfs::SkillCatalog,
+    skills: Option<&crate::vfs::SkillCatalog>,
 ) -> Result<Materials> {
     let mut known = BTreeMap::new();
     let mut observation_budget = MAX_INPUT_BYTES;
@@ -236,6 +249,7 @@ pub(super) fn resources(
     // The inbox is folded into the input in delivery order. This prevents a pending tool
     // observation from rewinding a newer watermark when consumption finally commits.
     let mut read=conn.prepare_cached("SELECT observations_json FROM inbox WHERE branch_id=? AND id=? AND withdrawn=0 AND consumed_by_message_id IS NULL")?;
+    let mut muted = conn.prepare_cached("SELECT 1 FROM branch_subscriptions WHERE branch_id=? AND target_kind='entry' AND target_id=? AND muted=1")?;
     for id in &base.inbox {
         let data: String = read.query_row((bid, id), |r| r.get(0))?;
         observation_budget = observation_budget
@@ -243,18 +257,15 @@ pub(super) fn resources(
             .ok_or_else(|| Error::bad("observations exceed input budget"))?;
         let observed: Vec<Observation> = serde_json::from_str(&data).map_err(invalid_json)?;
         for obs in observed {
-            if obs.target_kind == "entry"
-                && !base
-                    .subscriptions
-                    .iter()
-                    .any(|(kind, id, muted)| *muted && kind == "entry" && *id == obs.target_id)
-            {
+            if obs.target_kind == "entry" && !muted.exists((bid, &obs.target_id))? {
                 known.insert(obs.target_id.clone(), Some(obs));
             }
         }
     }
-    if known.len() > MAX_OBS {
-        return Err(Error::bad("too many observed resources for one input"));
+    if let Some(id) = known.keys().nth(MAX_OBS) {
+        return Err(Error::bad(format!(
+            "too many observed resources for one input; mute excess entries such as {id}"
+        )));
     }
     let mut observations = Vec::new();
     let mut witnesses = Vec::new();
@@ -290,11 +301,10 @@ pub(super) fn resources(
         observations.push(obs);
     }
     let mut skill_epoch = None;
-    if !base.skills_muted()
+    if let Some(skills) = skills
         && skills_seen.as_deref() != Some(&skills.fingerprint)
         && (skills_seen.is_some() || !skills.skills.is_empty() || !skills.conflicts.is_empty())
     {
-        skill_epoch = Some(skills.epoch);
         let mut text = String::from("<skills_catalog>\n");
         use std::fmt::Write;
         for issue in &skills.conflicts {
@@ -312,19 +322,19 @@ pub(super) fn resources(
                 skill.name, skill.path, skill.description
             )
             .unwrap();
-            if content.bytes + text.len() > MAX_PENDING_MATERIAL {
-                return Err(Error::bad("skill catalog exceeds input byte budget"));
-            }
         }
         text.push_str("</skills_catalog>");
-        content.extend([json!({"type":"text","text":text})])?;
-        observations.push(Observation {
-            target_kind: "skills_catalog".into(),
-            target_id: "/skills".into(),
-            seen_revision_id: skills.fingerprint.clone(),
-            deps_json: json!([]),
-            comments_hash: String::new(),
-        });
+        // The catalog is optional. Only advance its watermark if it fits.
+        if content.try_push(json!({"type":"text","text":text}))? {
+            skill_epoch = Some(skills.epoch);
+            observations.push(Observation {
+                target_kind: "skills_catalog".into(),
+                target_id: "/skills".into(),
+                seen_revision_id: skills.fingerprint.clone(),
+                deps_json: json!([]),
+                comments_hash: String::new(),
+            });
+        }
     }
     Ok(Materials {
         witnesses,

@@ -68,6 +68,7 @@ export interface VfsReadResp {
 }
 
 export interface SkillSummary {
+  entry_id: string;
   display_name?: string;
   skill_md_hash: string;
   name: string;

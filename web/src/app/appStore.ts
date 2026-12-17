@@ -414,7 +414,7 @@ export async function renameCanvas(canvasId: string, title: string): Promise<voi
   setBannerErr("");
   try {
     const current = await vfsApi.getVfsEntry(canvasId);
-    await vfsApi.moveVfsTree({ from: current.path, to: childPath(current.parent_dir, clean) });
+    await vfsApi.moveVfsTree(current, childPath(current.parent_dir, clean));
     await refreshCanvases();
   } catch (e) {
     setBannerErr(errorMessage(e));
@@ -425,7 +425,7 @@ export async function deleteCanvas(canvasId: string): Promise<void> {
   setBannerErr("");
   try {
     const current = await vfsApi.getVfsEntry(canvasId);
-    await vfsApi.deleteVfsEntry(current.path, true);
+    await vfsApi.deleteVfsEntry(current);
     await refreshCanvases();
   } catch (e) {
     setBannerErr(errorMessage(e));

@@ -244,11 +244,7 @@ export function FileDialogs({ explorer }: { explorer: Explorer }) {
               onClick={async () => {
                 const snap = transferModal;
                 setTransferModal(null);
-                await executeTransfer(
-                  snap.mode,
-                  snap.entries.map((x) => x.path),
-                  snap.targetDir
-                );
+                await executeTransfer(snap.mode, snap.entries, snap.targetDir);
               }}
             >
               <span>{transferModal.mode === "copy" ? t("Copy here") : t("Move here")}</span>

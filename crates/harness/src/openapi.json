@@ -3863,9 +3863,15 @@
         ],
         "operationId": "deleteVfsEntry",
         "summary": "Delete a file or directory",
-        "description": "Deletion permanently retires the affected entry identities. A missing path returns a removed count of zero.",
+        "description": "Deletion permanently retires the affected entry identities. Without expected_id, a missing path returns a removed count of zero.",
         "parameters": [
           { "$ref": "#/components/parameters/VfsPath" },
+          {
+            "name": "expected_id",
+            "in": "query",
+            "description": "Only delete if the path still identifies this entry.",
+            "schema": { "$ref": "#/components/schemas/VfsEntryId" }
+          },
           {
             "name": "recursive",
             "in": "query",
@@ -3912,7 +3918,7 @@
           "401": { "$ref": "#/components/responses/VfsUnauthorized" },
           "403": { "$ref": "#/components/responses/VfsForbidden" },
           "409": {
-            "description": "The directory is nonempty and recursive was false.",
+            "description": "The entry no longer matches expected_id, or the directory is nonempty and recursive was false.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4047,7 +4053,7 @@
             }
           },
           "409": {
-            "description": "The destination exists, a source file has multiple heads, or the bytes of an existing revision cannot be obtained.",
+            "description": "The source no longer matches expected_id, the destination exists, a source file has multiple heads, or the bytes of an existing revision cannot be obtained.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4132,7 +4138,7 @@
             }
           },
           "409": {
-            "description": "The destination already exists or its parent is not a directory.",
+            "description": "The source no longer matches expected_id, the destination already exists, or its parent is not a directory.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4335,9 +4341,15 @@
         ],
         "operationId": "deleteVfsSkill",
         "summary": "Delete a skill and its descendants",
-        "description": "Recursively retires the physical entries. An already missing skill returns the same success status.",
+        "description": "Recursively retires the physical entries. Without expected_id, an already missing skill returns the same success status.",
         "parameters": [
-          { "$ref": "#/components/parameters/SkillName" }
+          { "$ref": "#/components/parameters/SkillName" },
+          {
+            "name": "expected_id",
+            "in": "query",
+            "description": "Only delete if the skill directory still has this identity.",
+            "schema": { "$ref": "#/components/schemas/VfsEntryId" }
+          }
         ],
         "responses": {
           "204": {
@@ -4360,6 +4372,10 @@
           },
           "401": { "$ref": "#/components/responses/VfsUnauthorized" },
           "403": { "$ref": "#/components/responses/VfsForbidden" },
+          "409": {
+            "description": "The skill directory no longer matches expected_id.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VfsError" } } }
+          },
           "500": { "$ref": "#/components/responses/VfsInternalError" }
         }
       }
@@ -6814,7 +6830,7 @@
             "$ref": "#/components/responses/Error403"
           }
         },
-        "description": "Mute or re-enable updates for an existing or previously observed entry, or the /skills catalog. A branch may have up to 256 subscriptions, including muted targets. Existing targets may be updated at the limit. Historical observations stay intact.",
+        "description": "Mute or re-enable updates for an existing or previously observed entry, or the /skills catalog. Muting also accepts a retired entry observed in a pending, non-withdrawn inbox item. A branch may have up to 256 active subscriptions. After an offline merge exceeds this limit, mute excess targets before compiling input. Existing targets can be muted even after retirement. Historical observations stay intact.",
         "requestBody": {
           "required": true,
           "content": {
@@ -13195,6 +13211,10 @@
       "VfsTransferRequest": {
         "type": "object",
         "properties": {
+          "expected_id": {
+            "$ref": "#/components/schemas/VfsEntryId",
+            "description": "Require the source path to identify this entry."
+          },
           "from": {
             "$ref": "#/components/schemas/VfsInputPath"
           },
@@ -13754,6 +13774,10 @@
       "VfsSkillSummary": {
         "type": "object",
         "properties": {
+          "entry_id": {
+            "$ref": "#/components/schemas/VfsEntryId",
+            "description": "Stable identity of the skill root directory."
+          },
           "name": {
             "$ref": "#/components/schemas/VfsSkillName"
           },
@@ -13789,6 +13813,7 @@
           }
         },
         "required": [
+          "entry_id",
           "name",
           "description",
           "path",

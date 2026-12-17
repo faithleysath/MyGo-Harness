@@ -27,7 +27,6 @@ export function clampRightDrawerWidth(w: number): number {
 export interface RightDrawerProps {
   mode: "canvas_companion" | "chat_companion";
   width: number;
-  theme: "light" | "dark";
   activeBranch: BranchInfo | null;
   directoryPath: string;
   onChangeWidth: (w: number) => void;
@@ -43,9 +42,8 @@ export interface RightDrawerProps {
   chatContent?: ComponentChildren;
 }
 
-function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
+function DrawerEntryPreview({ entry, onOpenVfsPath }: {
   entry: VfsEntryInfo;
-  theme: "light" | "dark";
   onOpenVfsPath: (path: string) => void;
 }) {
   const { locale, t } = useI18n();
@@ -84,7 +82,7 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
       children.find((child) => child.entry_type === "file" && child.revision_id && child.name === "deck.json")?.name;
     const kind = entryFile === "deck.json" ? "slides" : "html";
     return <>
-      {entryFile && <div class="drawer-artifact-frame"><ArtifactPreview vfsDir={entry.path} artifactType={kind} entryFile={entryFile} revKey={listing.cursor} theme={theme} /></div>}
+      {entryFile && <div class="drawer-artifact-frame"><ArtifactPreview vfsDir={entry.path} artifactType={kind} entryFile={entryFile} revKey={listing.cursor} /></div>}
       <div class="drawer-note-body">
         {!children.length && <p class="muted small">{locale === "zh" ? "空目录" : "Empty folder"}</p>}
         {children.slice(0, 50).map((child) => (
@@ -111,7 +109,7 @@ function DrawerEntryPreview({ entry, theme, onOpenVfsPath }: {
   </div>;
 }
 
-function WorkspaceCompanion({ directoryPath, theme, activeBranch, onOpenDoc, onOpenVfsPath,
+function WorkspaceCompanion({ directoryPath, activeBranch, onOpenDoc, onOpenVfsPath,
   onReferenceNode, onLocateNode, onDeleteNode, onOpenCanvas, onClose }: RightDrawerProps) {
   const { locale, t } = useI18n();
   const { entries, loading, error } = useDirectoryEntries(directoryPath);
@@ -152,7 +150,7 @@ function WorkspaceCompanion({ directoryPath, theme, activeBranch, onOpenDoc, onO
       <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}><Icon n="x" s={14} /></button>
     </div>
     {selected ? <div class="right-drawer-preview no-scrollbar">
-      <DrawerEntryPreview key={JSON.stringify([selected.entry_id, selected.path, selected.heads])} entry={selected} theme={theme} onOpenVfsPath={onOpenVfsPath} />
+      <DrawerEntryPreview key={JSON.stringify([selected.entry_id, selected.path, selected.heads])} entry={selected} onOpenVfsPath={onOpenVfsPath} />
     </div> : <div class="right-drawer-list no-scrollbar">
       {error && <div class="err-inline small" role="status">{error}</div>}
       {loading && !entries.length && <SkeletonLines rows={4} compact />}

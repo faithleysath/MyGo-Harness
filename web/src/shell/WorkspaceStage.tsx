@@ -21,7 +21,7 @@ export function WorkspaceStage() {
     docReturnRoute, canvasFocusTarget, sidebarCollapsed, setDismissedErrKey, errExpanded,
     setErrExpanded, navigateRoute, handleChangeRightDrawerWidth, openSidebar,
     openModelsSettings, handleOpenBranch, handleCreateBranch, handleSelectCanvas, openDoc, openVfsPath,
-    handleReferenceNode, handleLocateNodeOnCanvas, handleRequestDeleteNodeFromDrawer, resolvedTheme,
+    handleReferenceNode, handleLocateNodeOnCanvas, handleRequestDeleteNodeFromDrawer,
     activeBranch, branchErrKey, effectiveBannerErr, parsedErr
   } = useShellControls();
   const nodeNameById = useNodeNames();
@@ -180,7 +180,6 @@ export function WorkspaceStage() {
               <RightDrawer
                 mode={drawerMode}
                 width={rightDrawerWidth}
-                theme={resolvedTheme}
                 activeBranch={activeBranch}
                 directoryPath={canvases.find((c) => c.id === activeCanvasId)?.path || "/"}
                 onChangeWidth={handleChangeRightDrawerWidth}

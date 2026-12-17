@@ -59,7 +59,7 @@ export function FilePreview({ props, inspector }: { props: VfsPreviewPaneProps; 
   }
 
   // Single file preview & editor
-  const meta = fileMeta || singleEntry;
+  const meta = isDirty ? singleEntry : fileMeta || singleEntry;
   const showModeTabs =
     !tooLarge &&
     !loadError && !loading &&
@@ -99,17 +99,20 @@ export function FilePreview({ props, inspector }: { props: VfsPreviewPaneProps; 
       label: t("Rename"),
       icon: "pencil",
       shortcut: "F2",
+      disabled: isDirty,
       onClick: () => onRename(singleEntry),
     },
     {
       label: t("Duplicate"),
       icon: "copy",
       shortcut: "⌘D",
+      disabled: isDirty,
       onClick: () => onDuplicate(singleEntry),
     },
     {
       label: t("Move to…"),
       icon: "folderInput",
+      disabled: isDirty,
       onClick: () => onMoveEntries([singleEntry]),
     },
     { type: "separator" },
@@ -117,6 +120,7 @@ export function FilePreview({ props, inspector }: { props: VfsPreviewPaneProps; 
       label: t("Delete"),
       icon: "trash",
       danger: true,
+      disabled: isDirty,
       onClick: () => onDeleteEntries([singleEntry]),
     },
   ];

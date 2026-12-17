@@ -1,5 +1,5 @@
 import type { TargetedKeyboardEvent } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { downloadAuthPath } from "../api/media.ts";
 import { entryRawPath } from "../api/vfs.ts";
 import { makeIdempotencyKey } from "../api/http.ts";
@@ -67,26 +67,31 @@ export function useEntryInspector({
   const isSingleFile = Boolean(singleEntry && singleEntry.entry_type === "file");
   const isSingleDir = Boolean(singleEntry && singleEntry.entry_type === "dir");
 
+  const isDirty = content !== origContent;
+  // Save receipts advance the revision, not the kind of an ongoing edit.
+  const editing = isDirty || saving;
+  const editKind = useRef(singleEntry);
+  if (!editing) editKind.current = singleEntry;
+  const kindEntry = editing ? editKind.current : singleEntry;
   const info = useMemo(
-    () => (singleEntry ? classifyVfsEntry(singleEntry) : null),
-    [singleEntry?.name, singleEntry?.entry_type, singleEntry?.mime_type]
+    () => (kindEntry ? classifyVfsEntry(kindEntry) : null),
+    [kindEntry?.name, kindEntry?.entry_type, kindEntry?.mime_type]
   );
 
   const isDoc = info?.category === "markdown" && !!onOpenDoc;
   const blobUrl = media && media.revision === singleEntry?.revision_id ? media.url : null;
   const canTextEdit = isSingleFile && !isDoc && !truncated && !tooLarge && !isBinary && !!fileMeta?.revision_id && !loadError && !loading;
-  const isDirty = content !== origContent;
   const dirty = useRef(isDirty);
-  dirty.current = isDirty;
+  dirty.current = editing;
   const life = useRef(new AbortController());
   const readSeq = useRef(0);
   const mutation = useRef(false);
   const retry = useRef<{ id: string; base: string; content: string } | null>(null);
   useEffect(() => () => { life.current.abort(); }, []);
-  useEffect(() => {
-    onDirtyChange(isDirty);
-    return () => onDirtyChange(false);
-  }, [isDirty, onDirtyChange]);
+  useLayoutEffect(() => {
+    onDirtyChange(editing ? fileMeta : null);
+    return () => onDirtyChange(null);
+  }, [editing, fileMeta, onDirtyChange]);
   useEffect(() => {
     if (!singleEntry) return;
     setMode(!isDoc && (initialEditMode || !singleEntry.byte_len) && info?.isTextPreferred ? "edit" : "preview");
@@ -143,13 +148,13 @@ export function useEntryInspector({
     useSnapshots(singleEntry, zh, life, mutation, onSaved, onToast);
 
   const handleSave = async () => {
-    if (!singleEntry?.entry_id || !fileMeta?.revision_id || !isDirty || !canTextEdit || mutation.current) return;
+    if (!fileMeta?.entry_id || !fileMeta.revision_id || !isDirty || !canTextEdit || mutation.current) return;
     mutation.current = true;
     const base = fileMeta.revision_id;
     if (retry.current?.base !== base || retry.current?.content !== content) retry.current = { id: makeIdempotencyKey(), base, content };
     setSaving(true);
     try {
-      const updated = await vfsApi.writeVfsFile({ command_id: retry.current.id, entry_id: singleEntry.entry_id, base_revision: base, mime_type: fileMeta.mime_type, content });
+      const updated = await vfsApi.writeVfsFile({ command_id: retry.current.id, entry_id: fileMeta.entry_id, base_revision: base, mime_type: fileMeta.mime_type, content });
       if (life.current.signal.aborted) return;
       retry.current = null;
       setFileMeta(updated);

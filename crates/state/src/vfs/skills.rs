@@ -46,6 +46,22 @@ impl SkillCache {
             .query_row([], |r| r.get(0))?)
     }
 
+    pub(crate) fn for_input(&self, conn: &Connection) -> Result<Option<Arc<SkillCatalog>>> {
+        match self.get(conn) {
+            Ok(catalog) => Ok(Some(catalog)),
+            Err(e)
+                if matches!(
+                    e.0,
+                    StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND
+                ) =>
+            {
+                tracing::warn!(%e, "skipping unavailable skills catalog");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) fn get(&self, conn: &Connection) -> Result<Arc<SkillCatalog>> {
         crate::media::require_active_caller(conn, crate::principal::LOCAL_PRINCIPAL)?;
         let epoch = Self::epoch(conn)?;
@@ -64,6 +80,7 @@ impl SkillCache {
 const PREFIX: usize = 64 * 1024;
 #[derive(Serialize)]
 pub struct SkillSummary {
+    pub entry_id: EntryId,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -167,11 +184,25 @@ fn summarize(
         &crate::media::BlobSource::revision(revision),
         crate::principal::LOCAL_PRINCIPAL,
     )?;
-    let (bytes, _) = blobs::read_prefix(conn, &source.hash, PREFIX)?
+    let (bytes, truncated) = blobs::read_prefix(conn, &source.hash, PREFIX)?
         .ok_or_else(|| Error::conflict("skill manifest unavailable locally"))?;
     *remaining = remaining.saturating_sub(bytes.len());
-    let (display_name, description) = meta(&String::from_utf8_lossy(&bytes), &name);
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        // A prefix may end in the middle of a valid multi-byte character.
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("valid UTF-8 prefix")
+        }
+        Err(_) => return Err(Error::bad("invalid UTF-8 skill manifest")),
+    };
+    if text.contains('\0') {
+        return Err(Error::bad("binary skill manifest"));
+    }
+    let (display_name, description) = meta(text, &name);
     Ok(Some(SkillSummary {
+        entry_id: md
+            .parent_id
+            .ok_or_else(|| Error::conflict("missing skill directory"))?,
         name,
         display_name,
         description,
@@ -245,7 +276,7 @@ fn list_skills(conn: &Connection, epoch: i64) -> Result<SkillCatalog> {
                 conflicts.push(SkillIssue {
                     path: manifest,
                     entry_id: md.entry_id.expect("physical manifest"),
-                    reason: "manifest cannot be read within catalog limits",
+                    reason: "invalid manifest or catalog limit exceeded",
                 });
             }
             Err(e) => return Err(e),
@@ -485,12 +516,18 @@ impl Db {
         .await
     }
 
-    pub async fn delete_skill(&self, name: String, actor: String) -> Result<()> {
+    pub async fn delete_skill(
+        &self,
+        name: String,
+        expected_id: Option<EntryId>,
+        actor: String,
+    ) -> Result<()> {
         validate_skill_name(&name)?;
         let root = format!("/skills/{name}");
         self.write(
             move |tx| {
                 crate::media::require_active_caller(tx, &actor)?;
+                changes::check_expected_id(tx, &root, expected_id)?;
                 remove(tx, &root, true)
             },
             move |s, n| {

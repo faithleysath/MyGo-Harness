@@ -77,8 +77,13 @@ export function previewVfsFile(path: string, maxBytes: number, options: RequestO
   return apiFetch<VfsReadResp>(`/vfs/file?${query}`, options);
 }
 
-export function moveVfsTree(body: { from: string; to: string }) {
-  return apiFetch<{ moved: number }>("/vfs/move", { method: "POST", body });
+function transferBody(entry: VfsEntryInfo, to: string) {
+  if (!entry.entry_id) throw new Error("Cannot transfer a virtual directory");
+  return { from: entry.path, to, expected_id: entry.entry_id };
+}
+
+export function moveVfsTree(entry: VfsEntryInfo, to: string) {
+  return apiFetch<{ moved: number }>("/vfs/move", { method: "POST", body: transferBody(entry, to) });
 }
 
 export function makeVfsDirectory(body: { path: string }) {
@@ -101,8 +106,9 @@ export function writeVfsFile(body: WriteVfsFileInput) {
   return apiFetch<FileWriteReceipt>("/vfs/file", { method: "PUT", body });
 }
 
-export function deleteVfsEntry(path: string, recursive: boolean) {
-  const query = new URLSearchParams({ path, recursive: String(recursive) });
+export function deleteVfsEntry({ path, entry_id, entry_type }: VfsEntryInfo) {
+  if (!entry_id) throw new Error("Cannot delete a virtual directory");
+  const query = new URLSearchParams({ path, recursive: String(entry_type === "dir"), expected_id: entry_id });
   return apiFetch<{ removed: number }>(`/vfs/file?${query}`, { method: "DELETE" });
 }
 
@@ -110,8 +116,8 @@ export function mergeEntryText(id: string, body: { allow_conflicts?: boolean; pa
   return apiFetch<MergeResult>(`/entries/${encodeURIComponent(id)}/merge`, { method: "POST", body });
 }
 
-export function copyVfsTree(body: { from: string; to: string }) {
-  return apiFetch<{ copied: number }>("/vfs/copy", { method: "POST", body });
+export function copyVfsTree(entry: VfsEntryInfo, to: string) {
+  return apiFetch<{ copied: number }>("/vfs/copy", { method: "POST", body: transferBody(entry, to) });
 }
 
 export function getVfsEntry(id: string, options: RequestOptions = {}) {

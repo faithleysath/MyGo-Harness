@@ -261,9 +261,9 @@ export function classifyVfsEntry(entry: Pick<VfsEntryInfo, "name" | "entry_type"
 }
 
 export function normalizeVfsPath(raw: string): string {
-  const trimmed = raw.trim().replace(/\\/g, "/");
-  if (!trimmed || trimmed === "/") return "/";
-  const parts = trimmed.split("/").filter((s) => s && s !== ".");
+  const path = raw.replace(/\\/g, "/");
+  if (!path || path === "/") return "/";
+  const parts = path.split("/").filter((s) => s && s !== ".");
   return parts.length ? `/${parts.join("/")}` : "/";
 }
 
@@ -283,7 +283,7 @@ export function baseVfsName(path: string): string {
 
 export function joinVfsPath(dir: string, name: string): string {
   const cleanDir = normalizeVfsPath(dir);
-  const cleanName = name.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+  const cleanName = name.replace(/^\/+/, "").replace(/\/+$/, "");
   if (!cleanName) return cleanDir;
   return cleanDir === "/" ? `/${cleanName}` : `${cleanDir}/${cleanName}`;
 }

@@ -204,9 +204,13 @@ async fn compile(db: &Db, bid: BranchId, retry: Option<Retry>) -> Result<Compile
                 let mut missing = BTreeSet::new();
                 let mut manifests = Vec::new();
                 let materials = if retry.is_none() {
-                    let skills = s.skill_cache.get(conn)?;
-                    let materials = source::resources(conn, bid, &base, &skills)?;
-                    if !tried_skills && !base.skills_muted() {
+                    let skills = if base.skills_muted() {
+                        None
+                    } else {
+                        s.skill_cache.for_input(conn)?
+                    };
+                    let materials = source::resources(conn, bid, &base, skills.as_deref())?;
+                    if !tried_skills && let Some(skills) = skills {
                         manifests.clone_from(&skills.missing);
                     }
                     missing.extend(crate::media::missing_resources(conn, &materials.witnesses)?);

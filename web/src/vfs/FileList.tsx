@@ -479,9 +479,8 @@ export function FileList({ explorer }: { explorer: Explorer }) {
             type="button"
             class="btn-ghost btn-xs"
             onClick={() => {
-              const paths = selectedEntries.map((x) => x.path);
-              setClipboard({ mode: "copy", paths });
-              onToast(zh ? `已复制 ${paths.length} 项` : `Copied ${paths.length} item(s)`, "ok");
+              setClipboard({ mode: "copy", entries: selectedEntries });
+              onToast(zh ? `已复制 ${selectedEntries.length} 项` : `Copied ${selectedEntries.length} item(s)`, "ok");
             }}
           >
             <Icon n="copy" s={12} />

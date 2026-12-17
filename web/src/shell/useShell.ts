@@ -394,10 +394,9 @@ export function useShell() {
   const markdownActions = useMemo(
     () => ({
       onOpenEntry: handleOpenEntry,
-      onOpenCanvas: (cid: string) => handleSelectCanvas(cid, true),
       onLightbox: (url: string, alt?: string) => setEmbedLightbox({ url, alt }),
     }),
-    [handleOpenEntry, handleSelectCanvas]
+    [handleOpenEntry]
   );
 
   const canvasChain = useMemo<CanvasTreeItem[]>(() => {
@@ -480,7 +479,7 @@ export function useShell() {
         danger: true,
         onConfirm: async () => {
           try {
-            await vfsApi.deleteVfsEntry(node.path, node.entry_type === "dir");
+            await vfsApi.deleteVfsEntry(node);
             showToast(t("Node deleted"), "ok");
           } catch (e) {
             showToast(errorMessage(e), "danger");

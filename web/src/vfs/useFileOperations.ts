@@ -30,7 +30,7 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
   const {
     setSelectedPaths, anchorPath, setAnchorPath, focusedPath, setFocusedPath, renamingPath, setRenamingPath,
     renameDraft, setRenameDraft, renameInputRef, renameSession, setInspectorOpen, setInspectorEditInit,
-    setInspectorExpanded, setPreviewDirty
+    setInspectorExpanded
   } = inspectorSelection;
   const {
     setClipboard, setUploadProgress, uploadAbortRef, createModal, setCreateModal, createDraft,
@@ -47,7 +47,7 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
   previewDirty.current = inspectorSelection.previewDirty;
 
   const startInlineRename = useCallback((entry: VfsEntryInfo) => {
-    renameSession.current = entry.path;
+    renameSession.current = entry;
     setRenamingPath(entry.path);
     setRenameDraft(entry.name);
     requestAnimationFrame(() => {
@@ -60,11 +60,10 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
   }, []);
 
   const commitInlineRename = async () => {
-    if (!renamingPath || renameSession.current !== renamingPath) return;
+    const entry = renameSession.current;
+    if (!renamingPath || entry?.path !== renamingPath) return;
     renameSession.current = null;
-    const entry = entryByPath.get(renamingPath);
     setRenamingPath(null);
-    if (!entry) return;
 
     const trimmed = renameDraft.trim();
     if (!trimmed || trimmed === entry.name) return;
@@ -82,7 +81,7 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
     }
 
     try {
-      await vfsApi.moveVfsTree({ from: entry.path, to: dest });
+      await vfsApi.moveVfsTree(entry, dest);
       await loadAllEntries(true);
       setSelectedPaths((prev) => {
         if (!prev.has(entry.path)) return prev;
@@ -156,18 +155,16 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
   const executeTransfer = useCallback(
     async (
       mode: "move" | "copy",
-      sourcePaths: string[],
+      sources: VfsEntryInfo[],
       targetDir: string,
       opts?: { allowRenameConflict?: boolean }
     ) => {
       const destDir = normalizeVfsPath(targetDir);
       const existingNames = new Set((childrenByDir.get(destDir) || []).map((e) => e.name));
-      const planned: Array<{ from: string; to: string; conflicts: boolean }> = [];
+      const planned: Array<{ entry: VfsEntryInfo; to: string }> = [];
 
-      for (const rawFrom of sourcePaths) {
-        const from = normalizeVfsPath(rawFrom);
-        const ent = entryByPath.get(from);
-        if (!ent) continue;
+      for (const ent of sources) {
+        const from = ent.path;
         if (ent.entry_type === "dir" && isDescendantOrSame(from, destDir)) {
           onToast(t("Cannot move or copy a folder into itself"), "danger");
           continue;
@@ -176,7 +173,7 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
         if (mode === "move" && fromParent === destDir) continue;
 
         let targetName = ent.name;
-        let conflicts = existingNames.has(targetName);
+        const conflicts = existingNames.has(targetName);
         if (conflicts && (opts?.allowRenameConflict || (mode === "copy" && fromParent === destDir))) {
           targetName = uniqueVfsName(
             ent.name,
@@ -184,88 +181,61 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
             ent.entry_type === "dir",
             zh ? "副本" : "copy"
           );
-          conflicts = false;
+        } else if (conflicts) {
+          onToast(zh ? `已跳过同名项目：${targetName}` : `Skipped existing item: ${targetName}`, "danger");
+          continue;
         }
         existingNames.add(targetName);
-        planned.push({ from, to: joinVfsPath(destDir, targetName), conflicts });
+        planned.push({ entry: ent, to: joinVfsPath(destDir, targetName) });
       }
 
-      if (planned.length === 0) return;
-
-      const runAll = async () => {
-        let okCount = 0;
-        const newPaths: string[] = [];
-        for (const item of planned) {
-          try {
-            const transfer = mode === "move" ? vfsApi.moveVfsTree : vfsApi.copyVfsTree;
-            await transfer({ from: item.from, to: item.to });
-            okCount += 1;
-            newPaths.push(item.to);
-          } catch (e) {
-            onToast(`${baseVfsName(item.from)}: ${errorMessage(e)}`, "danger");
+      let okCount = 0;
+      const newPaths: string[] = [];
+      for (const item of planned) {
+        try {
+          const transfer = mode === "move" ? vfsApi.moveVfsTree : vfsApi.copyVfsTree;
+          await transfer(item.entry, item.to);
+          okCount += 1;
+          newPaths.push(item.to);
+        } catch (e) {
+          onToast(`${baseVfsName(item.entry.path)}: ${errorMessage(e)}`, "danger");
+        }
+      }
+      if (okCount > 0) {
+        await loadAllEntries(true);
+        if (mode === "move") {
+          setClipboard((prev) => (prev?.mode === "cut" ? null : prev));
+        }
+        if (!previewDirty.current) {
+          if (destDir === currentDir && newPaths.length > 0) {
+            setSelectedPaths(new Set(newPaths));
+            setFocusedPath(newPaths[0]);
+            setAnchorPath(newPaths[0]);
+          } else if (mode === "move") {
+            setSelectedPaths(new Set());
+            setFocusedPath(null);
           }
         }
-        if (okCount > 0) {
-          await loadAllEntries(true);
-          if (mode === "move") {
-            setClipboard((prev) => (prev?.mode === "cut" ? null : prev));
-          }
-          if (!previewDirty.current) {
-            if (destDir === currentDir && newPaths.length > 0) {
-              setSelectedPaths(new Set(newPaths));
-              setFocusedPath(newPaths[0]);
-              setAnchorPath(newPaths[0]);
-            } else if (mode === "move") {
-              setSelectedPaths(new Set());
-              setFocusedPath(null);
-            }
-          }
-          const msg =
-            mode === "move"
-              ? zh
-                ? `已移动 ${okCount} 项到 ${destDir}`
-                : `Moved ${okCount} item(s) to ${destDir}`
-              : zh
-                ? `已复制 ${okCount} 项到 ${destDir}`
-                : `Copied ${okCount} item(s) to ${destDir}`;
-          onToast(msg, "ok");
-          setLiveStatus(msg);
-        }
-      };
-
-      const conflictCount = planned.filter((p) => p.conflicts).length;
-      if (conflictCount > 0) {
-        setConfirmState({
-          title: zh
-            ? `目标位置已有 ${conflictCount} 个同名项目`
-            : `${conflictCount} item(s) already exist at destination`,
-          description: zh
-            ? `继续${mode === "move" ? "移动" : "复制"}将覆盖目标目录中的同名文件。`
-            : `Continuing will overwrite existing item(s) in ${destDir}.`,
-          confirmLabel: t("Overwrite"),
-          danger: true,
-          onConfirm: async () => {
-            setConfirmState(null);
-            await runAll();
-          },
-        });
-      } else {
-        await runAll();
+        const msg =
+          mode === "move"
+            ? zh
+              ? `已移动 ${okCount} 项到 ${destDir}`
+              : `Moved ${okCount} item(s) to ${destDir}`
+            : zh
+              ? `已复制 ${okCount} 项到 ${destDir}`
+              : `Copied ${okCount} item(s) to ${destDir}`;
+        onToast(msg, "ok");
+        setLiveStatus(msg);
       }
     },
-    [childrenByDir, currentDir, entryByPath, loadAllEntries, onToast, t, zh]
+    [childrenByDir, currentDir, loadAllEntries, onToast, t, zh]
   );
 
   const handleDuplicate = useCallback(
     async (entries: VfsEntryInfo[]) => {
       if (!entries.length) return;
       const destDir = parentVfsDir(entries[0].path);
-      await executeTransfer(
-        "copy",
-        entries.map((e) => e.path),
-        destDir,
-        { allowRenameConflict: true }
-      );
+      await executeTransfer("copy", entries, destDir, { allowRenameConflict: true });
     },
     [executeTransfer]
   );
@@ -296,7 +266,7 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
           for (const ent of entries) {
             if (inside(parentVfsDir(ent.path), targets)) continue;
             try {
-              await vfsApi.deleteVfsEntry(ent.path, ent.entry_type === "dir");
+              await vfsApi.deleteVfsEntry(ent);
               deleted.add(ent.path);
             } catch (e) { onToast(errorMessage(e), "danger"); }
           }
@@ -307,8 +277,7 @@ export function useFileOperations(props: VfsExplorerProps, explorerNavigation: E
             setAnchorPath(prev => prev && !inside(prev, deleted) ? prev : null);
             setFocusedPath(prev => prev && !inside(prev, deleted) ? prev : null);
             setExpandedDirs(prev => new Set(Array.from(prev).filter(p => !inside(p, deleted))));
-            if (focusedPath && inside(focusedPath, deleted)) {
-              setPreviewDirty(false);
+            if (!previewDirty.current && focusedPath && inside(focusedPath, deleted)) {
               setInspectorOpen(false);
               setInspectorExpanded(false);
             }

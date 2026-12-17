@@ -33,7 +33,7 @@ interface CommentsProps {
 }
 
 function Comments({ onDirtyChange, doc, selection, clearSelection, jump, close }: CommentsProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const zh = locale === "zh";
   const ime = useImeGuard();
   const [comments, setComments] = useState<EntryComment[]>([]);
@@ -41,7 +41,15 @@ function Comments({ onDirtyChange, doc, selection, clearSelection, jump, close }
   const [draft, setDraft] = useState("");
   const [reply, setReply] = useState("");
   const [replyTo, setReplyTo] = useState("");
-  const dirty = !!draft || (!!replyTo && reply !== comments.find(c => c.id === replyTo)?.reply);
+  const latest = useRef({ draft, selection, reply, replyTo });
+  latest.current = { draft, selection, reply, replyTo };
+  const replyDirty = !!replyTo && reply !== comments.find(c => c.id === replyTo)?.reply;
+  const dirty = !!draft || replyDirty;
+  const switchReply = (next?: EntryComment) => {
+    if (lock.current || next?.id === replyTo || (replyDirty && !window.confirm(t("Discard unsaved changes?")))) return;
+    setReply(next?.reply ?? "");
+    setReplyTo(next?.id ?? "");
+  };
   useLayoutEffect(() => {
     onDirtyChange(dirty);
     return () => onDirtyChange(false);
@@ -92,11 +100,17 @@ function Comments({ onDirtyChange, doc, selection, clearSelection, jump, close }
   const post = () => {
     if (!canPost) return;
     void mutate(`${doc.entryPath}/comments`, "POST", { revision_id: selection?.revision_id ?? doc.baseRevision,
-      anchor: selection?.anchor, author: "user", body: draft.trim() }, () => { setDraft(""); clearSelection(); });
+      anchor: selection?.anchor, author: "user", body: draft.trim() }, () => {
+        if (latest.current.draft !== draft || latest.current.selection !== selection) return;
+        setDraft("");
+        clearSelection();
+      });
   };
   const saveReply = () => {
     if (!reply.trim() || !replyTo) return;
-    void mutate(`/comments/${encodeURIComponent(replyTo)}`, "PATCH", { reply: reply.trim() }, () => setReplyTo(""));
+    void mutate(`/comments/${encodeURIComponent(replyTo)}`, "PATCH", { reply: reply.trim() }, () => {
+      if (latest.current.replyTo === replyTo && latest.current.reply === reply) setReplyTo("");
+    });
   };
   const anchorRanges = useMemo(() => {
     const offsets = comments.some(c => typeof c.anchor.quote === "string") ? indexUtf8(doc.text) : null;
@@ -127,18 +141,18 @@ function Comments({ onDirtyChange, doc, selection, clearSelection, jump, close }
           <div class="wb-comment-body">{c.body}</div>
           {c.reply && <div class="wb-comment-reply">{c.reply}</div>}
           {c.resolved_by_message_id && <small class="muted">{zh ? "解决消息" : "Resolved by"} <code>{c.resolved_by_message_id}</code></small>}
-          {replyTo === c.id && <div class="doc-comment-reply-box"><input class="canvas-inline-input" autoFocus value={reply}
+          {replyTo === c.id && <div class="doc-comment-reply-box"><input class="canvas-inline-input" autoFocus disabled={busy} value={reply}
             aria-label={zh ? "回复内容" : "Reply text"} onInput={e => setReply(e.currentTarget.value)}
             onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd} onKeyDown={e => {
               if (ime.isImeEnter(e)) return;
               if (e.key === "Enter") { e.preventDefault(); saveReply(); }
-              if (e.key === "Escape") setReplyTo("");
+              if (e.key === "Escape") switchReply();
             }} />
-            <div class="row gap-1"><button type="button" class="doc-bar-btn" onClick={() => setReplyTo("")}>{zh ? "取消" : "Cancel"}</button>
+            <div class="row gap-1"><button type="button" class="doc-bar-btn" disabled={busy} onClick={() => switchReply()}>{zh ? "取消" : "Cancel"}</button>
               <button type="button" class="btn-primary btn-xs" disabled={busy || !reply.trim()} onClick={saveReply}>{zh ? "保存回复" : "Save reply"}</button></div>
           </div>}
           <div class="row gap-1" style="flex-wrap:wrap">
-            <button type="button" class="doc-bar-btn is-compact" onClick={() => { setReply(c.reply); setReplyTo(c.id); }}>{zh ? "回复" : "Reply"}</button>
+            <button type="button" class="doc-bar-btn is-compact" disabled={busy} onClick={() => switchReply(c)}>{zh ? "回复" : "Reply"}</button>
             <button type="button" class="doc-bar-btn is-compact" disabled={busy} onClick={() => void mutate(url, "PATCH", { status: c.status === "open" ? "resolved" : "open" })}>
               {c.status === "open" ? (zh ? "标为已解决" : "Resolve") : (zh ? "重新打开" : "Reopen")}</button>
             <button type="button" class="doc-bar-btn is-icon is-compact" disabled={busy} aria-label={zh ? "删除批注" : "Delete comment"}
@@ -152,7 +166,7 @@ function Comments({ onDirtyChange, doc, selection, clearSelection, jump, close }
       {error && <div class="err-box xs" role="alert">{error} <button type="button" class="doc-bar-btn" onClick={() => void load()}>{zh ? "重新读取" : "Reload"}</button></div>}
       {selection && <div class="doc-comment-anchor-draft xs"><span class="truncate">{selection.anchor.quote}</span>
         <button type="button" class="doc-bar-btn is-icon" aria-label={zh ? "移除选区" : "Remove selection"} onClick={clearSelection}><Icon n="x" s={12} /></button></div>}
-      <textarea ref={input} rows={3} value={draft} aria-label={zh ? "批注正文" : "Comment text"} placeholder={zh ? "写批注…" : "Write a comment…"}
+      <textarea ref={input} disabled={busy} rows={3} value={draft} aria-label={zh ? "批注正文" : "Comment text"} placeholder={zh ? "写批注…" : "Write a comment…"}
         onInput={e => setDraft(e.currentTarget.value)} onCompositionStart={ime.onCompositionStart} onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !ime.isImeEnter(e)) { e.preventDefault(); post(); } }} />
       {!selection && !doc.savedSource && <small class="muted">{zh ? "保存草稿后可锚定批注。" : "Save your draft to anchor a comment."}</small>}
@@ -167,7 +181,7 @@ export function DocPageView(props: DocPageViewProps) {
 }
 
 function DocumentPage({ onDirtyChange, doc, onBackToCanvas, onReferenceBlock, onToast }: DocPageViewProps & { doc: DocumentSaver }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const zh = locale === "zh";
   const ime = useImeGuard();
   const [, render] = useState(0);
@@ -178,6 +192,9 @@ function DocumentPage({ onDirtyChange, doc, onBackToCanvas, onReferenceBlock, on
   }, [doc.dirty, commentDirty, onDirtyChange]);
   const [mode, setMode] = useState<Mode>("source");
   const [comments, setComments] = useState(false);
+  const toggleComments = () => {
+    if (!comments || !commentDirty || window.confirm(t("Discard unsaved changes?"))) setComments(!comments);
+  };
   const [selected, setSelected] = useState(false);
   const [selection, setSelection] = useState<SelectionAnchor | null>(null);
   const source = useRef<HTMLTextAreaElement>(null);
@@ -237,7 +254,7 @@ function DocumentPage({ onDirtyChange, doc, onBackToCanvas, onReferenceBlock, on
         {entry && <button type="button" class="doc-bar-btn" disabled={doc.dirty || doc.conflict} title={zh ? "在对话中引用已保存的文档" : "Reference saved document in chat"}
           onClick={() => onReferenceBlock({ id: doc.id, title: entry.name, kind: "file" })}><Icon n="chat" s={14} /><span class="hide-mobile">{zh ? "引用到对话" : "Ask AI"}</span></button>}
         <button type="button" class={`doc-bar-btn ${comments ? "is-active" : ""}`} aria-expanded={comments} aria-label={zh ? "文档批注" : "Document comments"}
-          onClick={() => setComments(!comments)}><Icon n="message" s={14} /><span class="hide-mobile">{zh ? "批注" : "Comments"}</span></button>
+          onClick={toggleComments}><Icon n="message" s={14} /><span class="hide-mobile">{zh ? "批注" : "Comments"}</span></button>
       </div>
     </div>
     <div class="doc-wb-layout">
@@ -263,7 +280,7 @@ function DocumentPage({ onDirtyChange, doc, onBackToCanvas, onReferenceBlock, on
           </div>}
         </div>
       </main>
-      {comments && <Comments onDirtyChange={setCommentDirty} doc={doc} selection={selection} clearSelection={() => setSelection(null)} jump={jump} close={() => setComments(false)} />}
+      {comments && <Comments onDirtyChange={setCommentDirty} doc={doc} selection={selection} clearSelection={() => setSelection(null)} jump={jump} close={toggleComments} />}
     </div>
   </div>;
 }

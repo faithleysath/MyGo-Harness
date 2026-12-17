@@ -5,7 +5,7 @@ use mygo_types::{
 };
 use std::collections::HashSet;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -373,13 +373,22 @@ impl Db {
         self.write(
             move |tx| {
                 branch(tx, bid)?;
+                let existing = tx.prepare_cached(
+                    "SELECT muted FROM branch_subscriptions WHERE branch_id=? AND target_kind=? AND target_id=?",
+                )?.query_row((bid, &target_kind, &target_id), |r| r.get::<_, bool>(0)).optional()?;
                 match target_kind.as_str() {
                     "entry" => {
                         let id: mygo_types::id::EntryId = target_id.parse().map_err(Error::bad)?;
-                        if !tx.prepare_cached("SELECT 1 FROM entries WHERE id=? AND deleted=0")?.exists([id])?
+                        if (!muted || existing.is_none()) && !tx.prepare_cached("SELECT 1 FROM entries WHERE id=? AND deleted=0")?.exists([id])?
                             && !tx.prepare_cached(
                                 "SELECT 1 FROM branch_observations WHERE branch_id=?1 AND target_kind='entry' AND target_id=?2",
                             )?.exists((bid, id))?
+                            && (!muted || !tx.prepare_cached(
+                                "SELECT 1 FROM inbox i, json_each(i.observations_json) o
+                                 WHERE i.branch_id=?1 AND i.withdrawn=0 AND i.consumed_by_message_id IS NULL
+                                   AND json_extract(o.value,'$.target_kind')='entry'
+                                   AND json_extract(o.value,'$.target_id')=?2",
+                            )?.exists((bid, id))?)
                         {
                             return Err(Error::not_found("entry not found"));
                         }
@@ -388,11 +397,9 @@ impl Db {
                     _ => return Err(Error::bad("invalid subscription target")),
                 }
                 let ts = tx.tick_hlc()?;
-                if !tx.prepare_cached(
-                    "SELECT 1 FROM branch_subscriptions WHERE branch_id=? AND target_kind=? AND target_id=?",
-                )?.exists((bid, &target_kind, &target_id))?
+                if !muted && existing != Some(false)
                     && tx.prepare_cached(
-                        "SELECT 1 FROM branch_subscriptions WHERE branch_id=? LIMIT 1 OFFSET ?",
+                        "SELECT 1 FROM branch_subscriptions WHERE branch_id=? AND muted=0 LIMIT 1 OFFSET ?",
                     )?.exists((bid, super::MAX_BRANCH_SUBSCRIPTIONS as i64 - 1))?
                 {
                     return Err(Error::bad("branch subscription limit reached"));

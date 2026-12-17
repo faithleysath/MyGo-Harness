@@ -228,7 +228,8 @@ export function LibraryView({
 
   const createSkill = () => guardUnsaved(isSkillDirty, () => void handleCreateSkill());
 
-  const requestDeleteSkill = (name: string) => {
+  const requestDeleteSkill = (skill: SkillSummary) => {
+    const { name } = skill;
     setConfirmState({
       title: `${t("Delete skill")} "${name}"?`,
       description: t("This permanently removes the skill and all companion files from workspace storage."),
@@ -236,7 +237,7 @@ export function LibraryView({
       danger: true,
       onConfirm: async () => {
         try {
-          await skillsApi.deleteVfsSkill(name);
+          await skillsApi.deleteVfsSkill(skill);
           if (selectedSkill === name) { setSkillDirty(false); setSelectedSkill(null); }
           setConfirmState(null);
           await loadSkills();
@@ -419,7 +420,7 @@ export function LibraryView({
                             label: t("Delete skill"),
                             icon: "trash",
                             danger: true,
-                            onSelect: () => requestDeleteSkill(sk.name),
+                            onSelect: () => requestDeleteSkill(sk),
                           },
                         ],
                       });
@@ -441,7 +442,7 @@ export function LibraryView({
               <SkillEditor key={selectedSkill} name={selectedSkill}
                 catalogHash={skills.find((skill) => skill.name === selectedSkill)?.content_hash}
                 onDirtyChange={setSkillDirty} onOpenVfsPath={onOpenVfsPath}
-                onDelete={() => requestDeleteSkill(selectedSkill)} onSaved={loadSkills} onToast={onToast} />
+                onDelete={requestDeleteSkill} onSaved={loadSkills} onToast={onToast} />
             ) : (
               <EmptyState
                 icon="bookOpen"

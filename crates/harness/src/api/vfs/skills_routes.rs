@@ -1,4 +1,4 @@
-use crate::api::http::{ApiResult, Json};
+use crate::api::http::{ApiResult, Json, Query};
 use crate::api::principal::MediaPrincipal;
 use crate::daemon::App;
 use axum::{
@@ -18,7 +18,7 @@ pub(super) fn routes() -> Router<App> {
 }
 
 async fn index(State(app): State<App>, actor: MediaPrincipal) -> ApiResult<Json<Value>> {
-    mygo_engine::vfs::ensure_skills(app.engine.capabilities(), &actor.0).await?;
+    app.db.ensure_skills(&actor.0).await?;
     let data = app.db.skill_catalog(actor.0).await?;
     Ok(Json(
         json!({"skills":data.skills,"conflicts":data.conflicts,"fingerprint":data.fingerprint}),
@@ -53,11 +53,20 @@ async fn put_files(
     Ok(Json(skill))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteQuery {
+    expected_id: Option<mygo_types::id::EntryId>,
+}
+
 async fn delete(
+    Query(query): Query<DeleteQuery>,
     State(app): State<App>,
     actor: MediaPrincipal,
     Path(name): Path<String>,
 ) -> ApiResult<StatusCode> {
-    app.db.delete_skill(name, actor.0).await?;
+    app.db
+        .delete_skill(name, query.expected_id, actor.0)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

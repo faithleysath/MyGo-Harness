@@ -59,7 +59,8 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
     }
     draggingPathsRef.current = paths;
     e.dataTransfer.effectAllowed = "copyMove";
-    e.dataTransfer.setData(INTERNAL_DND_MIME, JSON.stringify(paths));
+    const sources = selectedPaths.has(entry.path) ? selectedEntries : [entry];
+    e.dataTransfer.setData(INTERNAL_DND_MIME, JSON.stringify(sources.map(({ path, entry_id }) => ({ path, entry_id }))));
     e.dataTransfer.setData("text/plain", paths.join("\n"));
   };
 
@@ -110,10 +111,14 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
     const rawInternal = dt.getData(INTERNAL_DND_MIME);
     if (rawInternal) {
       try {
-        const paths = JSON.parse(rawInternal) as string[];
-        if (Array.isArray(paths) && paths.length > 0) {
-          await executeTransfer(e.altKey ? "copy" : "move", paths, targetDir);
-        }
+        const sources: { path: string; entry_id: string }[] = JSON.parse(rawInternal);
+        if (!Array.isArray(sources)) return;
+        const entries = sources.map(({ path, entry_id }) => {
+          const entry = entryByPath.get(path);
+          return entry_id && entry?.entry_id === entry_id ? entry : null;
+        });
+        if (entries.every(e => e !== null)) await executeTransfer(e.altKey ? "copy" : "move", entries, targetDir);
+        else onToast(zh ? "源项目已变化，请重新拖动" : "Source changed. Drag again.", "danger");
       } catch {}
       return;
     }
@@ -144,11 +149,11 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
           [],
           currentDir
         );
-      } else if (clipboard && clipboard.paths.length > 0) {
+      } else if (clipboard && clipboard.entries.length > 0) {
         e.preventDefault();
         void executeTransfer(
           clipboard.mode === "cut" ? "move" : "copy",
-          clipboard.paths,
+          clipboard.entries,
           currentDir,
           { allowRenameConflict: clipboard.mode === "copy" }
         );
@@ -175,16 +180,14 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
     }
     if (mod && e.key.toLowerCase() === "c" && selectedEntries.length > 0) {
       e.preventDefault();
-      const paths = selectedEntries.map((x) => x.path);
-      setClipboard({ mode: "copy", paths });
-      onToast(zh ? `已复制 ${paths.length} 项` : `Copied ${paths.length} item(s)`, "ok");
+      setClipboard({ mode: "copy", entries: selectedEntries });
+      onToast(zh ? `已复制 ${selectedEntries.length} 项` : `Copied ${selectedEntries.length} item(s)`, "ok");
       return;
     }
     if (mod && e.key.toLowerCase() === "x" && selectedEntries.length > 0) {
       e.preventDefault();
-      const paths = selectedEntries.map((x) => x.path);
-      setClipboard({ mode: "cut", paths });
-      onToast(zh ? `已剪切 ${paths.length} 项` : `Cut ${paths.length} item(s)`);
+      setClipboard({ mode: "cut", entries: selectedEntries });
+      onToast(zh ? `已剪切 ${selectedEntries.length} 项` : `Cut ${selectedEntries.length} item(s)`);
       return;
     }
     if (mod && e.key.toLowerCase() === "d" && selectedEntries.length > 0) {
@@ -371,9 +374,8 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
       icon: "copy",
       shortcut: "⌘C",
       onClick: () => {
-        const paths = batch.map((x) => x.path);
-        setClipboard({ mode: "copy", paths });
-        onToast(zh ? `已复制 ${paths.length} 项` : `Copied ${paths.length} item(s)`, "ok");
+        setClipboard({ mode: "copy", entries: batch });
+        onToast(zh ? `已复制 ${batch.length} 项` : `Copied ${batch.length} item(s)`, "ok");
       },
     });
     items.push({
@@ -381,9 +383,8 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
       icon: "scissors",
       shortcut: "⌘X",
       onClick: () => {
-        const paths = batch.map((x) => x.path);
-        setClipboard({ mode: "cut", paths });
-        onToast(zh ? `已剪切 ${paths.length} 项` : `Cut ${paths.length} item(s)`);
+        setClipboard({ mode: "cut", entries: batch });
+        onToast(zh ? `已剪切 ${batch.length} 项` : `Cut ${batch.length} item(s)`);
       },
     });
     items.push({
@@ -515,19 +516,19 @@ export function useExplorerInteractions(props: VfsExplorerProps, explorerNavigat
         onSelect: () => uploadFolderInputRef.current?.click(),
       },
     ];
-    if (clipboard && clipboard.paths.length > 0) {
+    if (clipboard && clipboard.entries.length > 0) {
       items.push({ type: "separator", key: "sep-paste" });
       items.push({
         key: "paste",
         label: zh
-          ? `粘贴 ${clipboard.paths.length} 项到此处`
-          : `Paste ${clipboard.paths.length} item(s) here`,
+          ? `粘贴 ${clipboard.entries.length} 项到此处`
+          : `Paste ${clipboard.entries.length} item(s) here`,
         icon: "copy",
         shortcut: "⌘V",
         onSelect: () =>
           void executeTransfer(
             clipboard.mode === "cut" ? "move" : "copy",
-            clipboard.paths,
+            clipboard.entries,
             currentDir,
             { allowRenameConflict: clipboard.mode === "copy" }
           ),

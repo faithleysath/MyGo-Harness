@@ -26,12 +26,34 @@ pub(super) fn changed(s: &crate::store::Store, path: &str, op: &str, mut event: 
     }
 }
 
+pub(super) fn check_expected_id(
+    conn: &Connection,
+    path: &str,
+    expected_id: Option<EntryId>,
+) -> Result<()> {
+    if let Some(expected) = expected_id
+        && locate(conn, path)?.and_then(|loc| loc.id()) != Some(expected)
+    {
+        return Err(Error::conflict(
+            "VFS entry changed; refresh before retrying",
+        ));
+    }
+    Ok(())
+}
+
 impl Db {
-    pub async fn remove_vfs(&self, path: String, recursive: bool, actor: String) -> Result<usize> {
+    pub async fn remove_vfs(
+        &self,
+        path: String,
+        recursive: bool,
+        expected_id: Option<EntryId>,
+        actor: String,
+    ) -> Result<usize> {
         let path = normalize_path(&path)?;
         self.write(
             move |tx| {
                 crate::media::require_active_caller(tx, &actor)?;
+                check_expected_id(tx, &path, expected_id)?;
                 let n = remove(tx, &path, recursive)?;
                 Ok((n, path))
             },
@@ -64,9 +86,11 @@ impl Db {
         from: String,
         to: String,
         moving: bool,
+        expected_id: Option<EntryId>,
         actor: String,
     ) -> Result<usize> {
-        self.transfer_checked(from, to, moving, actor, None).await
+        self.transfer_checked(from, to, moving, expected_id, actor, None)
+            .await
     }
 
     pub(crate) async fn transfer_checked(
@@ -74,6 +98,7 @@ impl Db {
         from: String,
         to: String,
         moving: bool,
+        expected_id: Option<EntryId>,
         actor: String,
         cancel: Option<CancellationToken>,
     ) -> Result<usize> {
@@ -85,6 +110,7 @@ impl Db {
             let (entries, parts) = self
                 .call(move |s| {
                     check_transfer(&s.conn, &reader, token.as_ref())?;
+                    check_expected_id(&s.conn, &source, expected_id)?;
                     if locate(&s.conn, &dest)?.is_some() {
                         return Err(Error::conflict("destination already exists"));
                     }
@@ -101,6 +127,7 @@ impl Db {
         self.write(
             move |tx| {
                 check_transfer(tx, &actor, cancel.as_ref())?;
+                check_expected_id(tx, &from, expected_id)?;
                 let n = if moving {
                     move_tree(tx, &from, &to)?
                 } else {

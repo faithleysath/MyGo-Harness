@@ -25,6 +25,6 @@ export interface VfsPreviewPaneProps {
   onMoveEntries: (entries: VfsEntryInfo[]) => void;
   onDeleteEntries: (entries: VfsEntryInfo[]) => void;
   onSaved: (entry: VfsEntryInfo) => void;
-  onDirtyChange: (dirty: boolean) => void;
+  onDirtyChange: (entry: VfsEntryInfo | null) => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
 }

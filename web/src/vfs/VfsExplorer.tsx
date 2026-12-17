@@ -18,7 +18,7 @@ export function VfsExplorer(props: VfsExplorerProps) {
   } = explorer.explorerNavigation;
   const {
     inspectorOpen, setInspectorOpen, inspectorEditInit, inspectorExpanded, setInspectorExpanded,
-    inspectorWidth, setPreviewDirty
+    inspectorWidth, dirtyEntry, setDirtyEntry
   } = explorer.inspectorSelection;
   const {
     clipboard, setClipboard, setExternalDragOver, externalDragDepthRef, uploadFileInputRef,
@@ -137,18 +137,18 @@ export function VfsExplorer(props: VfsExplorerProps) {
                   </span>
                 </>
               )}
-              {clipboard && clipboard.paths.length > 0 && (
+              {clipboard && clipboard.entries.length > 0 && (
                 <>
                   <span class="meta-div" aria-hidden="true" />
                   <span class="vfs-clip-pill">
                     <span>
                       {clipboard.mode === "cut"
                         ? zh
-                          ? `待移动 ${clipboard.paths.length} 项`
-                          : `${clipboard.paths.length} cut`
+                          ? `待移动 ${clipboard.entries.length} 项`
+                          : `${clipboard.entries.length} cut`
                         : zh
-                          ? `待粘贴 ${clipboard.paths.length} 项`
-                          : `${clipboard.paths.length} copied`}
+                          ? `待粘贴 ${clipboard.entries.length} 项`
+                          : `${clipboard.entries.length} copied`}
                     </span>
                     <button
                       type="button"
@@ -156,7 +156,7 @@ export function VfsExplorer(props: VfsExplorerProps) {
                       onClick={() =>
                         void executeTransfer(
                           clipboard.mode === "cut" ? "move" : "copy",
-                          clipboard.paths,
+                          clipboard.entries,
                           currentDir,
                           { allowRenameConflict: clipboard.mode === "copy" }
                         )
@@ -195,9 +195,9 @@ export function VfsExplorer(props: VfsExplorerProps) {
       {/* Right Preview / Editor / Inspector Pane */}
       {inspectorOpen && (
         <VfsPreviewPane
-          key={selectedEntries.length > 1 ? "multi" : activeEntry?.entry_id || activeEntry?.path || "none"}
+          key={dirtyEntry?.entry_id || (selectedEntries.length > 1 ? "multi" : activeEntry?.entry_id || activeEntry?.path || "none")}
           onOpenDoc={onOpenDoc}
-          selectedEntries={selectedEntries}
+          selectedEntries={dirtyEntry ? [dirtyEntry] : selectedEntries}
           activeEntry={activeEntry}
           folderStatsByPath={folderStatsByPath}
           initialEditMode={inspectorEditInit}
@@ -236,7 +236,7 @@ export function VfsExplorer(props: VfsExplorerProps) {
           }
           onDeleteEntries={requestDeleteEntries}
           onSaved={() => void loadAllEntries(true)}
-          onDirtyChange={setPreviewDirty}
+          onDirtyChange={setDirtyEntry}
           onToast={onToast}
         />
       )}

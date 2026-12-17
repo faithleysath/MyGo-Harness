@@ -1,4 +1,5 @@
 import { useRef, useState } from "preact/hooks";
+import type { VfsEntryInfo } from "../shared/types.ts";
 import { readStoredInspectorWidth } from "./explorerTypes.ts";
 
 export function useInspectorSelection() {
@@ -9,7 +10,7 @@ export function useInspectorSelection() {
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const renameInputRef = useRef<HTMLInputElement>(null);
-  const renameSession = useRef<string | null>(null);
+  const renameSession = useRef<VfsEntryInfo | null>(null);
   const resizeCleanup = useRef<(() => void) | null>(null);
 
   // Right preview/editor inspector pane
@@ -17,12 +18,12 @@ export function useInspectorSelection() {
   const [inspectorEditInit, setInspectorEditInit] = useState(false);
   const [inspectorExpanded, setInspectorExpanded] = useState(false);
   const [inspectorWidth, setInspectorWidth] = useState<number>(readStoredInspectorWidth);
-  const [previewDirty, setPreviewDirty] = useState(false);
+  const [dirtyEntry, setDirtyEntry] = useState<VfsEntryInfo | null>(null);
   return {
     selectedPaths, setSelectedPaths, anchorPath, setAnchorPath, focusedPath, setFocusedPath, renamingPath,
     setRenamingPath, renameDraft, setRenameDraft, renameInputRef, renameSession, resizeCleanup,
     inspectorOpen, setInspectorOpen, inspectorEditInit, setInspectorEditInit, inspectorExpanded,
-    setInspectorExpanded, inspectorWidth, setInspectorWidth, previewDirty, setPreviewDirty
+    setInspectorExpanded, inspectorWidth, setInspectorWidth, previewDirty: !!dirtyEntry, dirtyEntry, setDirtyEntry
   };
 }
 

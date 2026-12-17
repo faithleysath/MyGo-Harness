@@ -18,7 +18,7 @@ export function SkillEditor({ name, catalogHash, onDirtyChange, onOpenVfsPath, o
   catalogHash?: string;
   onDirtyChange: (dirty: boolean) => void;
   onOpenVfsPath?: (path: string) => void;
-  onDelete: () => void;
+  onDelete: (skill: SkillDetailResp["skill"]) => void;
   onSaved: () => Promise<void>;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
 }) {
@@ -200,7 +200,7 @@ export function SkillEditor({ name, catalogHash, onDirtyChange, onOpenVfsPath, o
         <div class="row gap-1">
           {onOpenVfsPath && <button type="button" class="btn-ghost btn-xs" onClick={() => onOpenVfsPath(activePath)}><Icon n="folderOpen" s={12} />{t("Open in Files")}</button>}
           {active !== "SKILL.md" && <button type="button" class="btn-ghost btn-xs" disabled={locked} title={t("Remove file")} aria-label={t("Remove file")} onClick={() => setConfirm("remove")}><Icon n="trash" s={12} /></button>}
-          <button type="button" class="btn-danger-muted btn-xs" disabled={saving} onClick={onDelete}>{t("Delete skill")}</button>
+          <button type="button" class="btn-danger-muted btn-xs" disabled={saving || !base} onClick={() => base && onDelete(base.skill)}>{t("Delete skill")}</button>
           <button type="button" class="btn-primary btn-xs" disabled={locked || !dirty} onClick={() => void save()}>{saving && <Spinner size={12} />}{saving ? t("Saving…") : t("Save")}</button>
         </div>
       </div>

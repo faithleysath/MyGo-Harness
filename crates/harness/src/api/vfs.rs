@@ -262,6 +262,7 @@ async fn write(
 #[serde(deny_unknown_fields)]
 struct DeleteQuery {
     path: String,
+    expected_id: Option<EntryId>,
     #[serde(default)]
     recursive: bool,
 }
@@ -270,7 +271,10 @@ async fn delete(
     actor: MediaPrincipal,
     Query(q): Query<DeleteQuery>,
 ) -> ApiResult<Json<Value>> {
-    let n = app.db.remove_vfs(q.path, q.recursive, actor.0).await?;
+    let n = app
+        .db
+        .remove_vfs(q.path, q.recursive, q.expected_id, actor.0)
+        .await?;
     Ok(Json(json!({"removed":n})))
 }
 
@@ -290,6 +294,7 @@ async fn make_dir(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Transfer {
+    expected_id: Option<EntryId>,
     from: String,
     to: String,
 }
@@ -301,7 +306,7 @@ async fn transfer(
 ) -> Result<Json<Value>> {
     let n = app
         .db
-        .transfer_vfs(req.from, req.to, moving, actor.0)
+        .transfer_vfs(req.from, req.to, moving, req.expected_id, actor.0)
         .await?;
     Ok(Json(if moving {
         json!({"moved":n})

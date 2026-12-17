@@ -15,8 +15,8 @@ export function createVfsSkill(body: {
   return apiFetch<SkillSummary>("/skills", { method: "POST", body });
 }
 
-export function deleteVfsSkill(name: string) {
-  return apiFetch<void>(`/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
+export function deleteVfsSkill({ name, entry_id }: SkillSummary) {
+  return apiFetch<void>(`/skills/${encodeURIComponent(name)}?expected_id=${encodeURIComponent(entry_id)}`, { method: "DELETE" });
 }
 
 export function getVfsSkill(name: string, options: RequestOptions = {}) {

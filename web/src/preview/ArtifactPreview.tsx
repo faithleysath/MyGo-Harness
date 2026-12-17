@@ -1,19 +1,13 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { errorMessage } from "../shared/errors.ts";
 import { useI18n } from "../shared/i18n.ts";
-import { Markdown } from "./markdown.tsx";
 import * as vfsApi from "../api/vfs.ts";
 
 export interface ArtifactPreviewProps {
   vfsDir: string;
-  artifactType: string;
+  artifactType: "html" | "slides";
   entryFile?: string;
   revKey?: string | number;
-  /** Optional preloaded map of relative path -> text content (used in Workbench & historical Snapshot preview). */
-  filesMap?: Record<string, string> | null;
-  /** Compact mode for inline Canvas cards (non-interactive thumbnail preview). */
-  compact?: boolean;
-  theme?: "light" | "dark";
 }
 
 interface SlideItem {
@@ -23,8 +17,6 @@ interface SlideItem {
   bullets?: string[];
   body?: string;
   code?: string;
-  layout?: string;
-  accent?: string;
 }
 
 interface SlideDeck {
@@ -56,27 +48,18 @@ function bundleHtmlDocument(
   }
 
   // Inline local relative <link rel="stylesheet" href="...">
+  function inlineStyle(match: string, href: string) {
+    if (/^(https?:|data:|\/\/)/i.test(href)) return match;
+    const rel = normalizeRel(href.split("?")[0]);
+    return rel in normFiles ? `<style data-vfs="${rel}">\n${normFiles[rel]}\n</style>` : match;
+  }
   html = html.replace(
     /<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi,
-    (match, href: string) => {
-      if (/^(https?:|data:|\/\/)/i.test(href)) return match;
-      const rel = normalizeRel(href.split("?")[0]);
-      if (rel in normFiles) {
-        return `<style data-vfs="${rel}">\n${normFiles[rel]}\n</style>`;
-      }
-      return match;
-    }
+    inlineStyle
   );
   html = html.replace(
     /<link\b[^>]*href=["']([^"']+)["'][^>]*rel=["']stylesheet["'][^>]*\/?>/gi,
-    (match, href: string) => {
-      if (/^(https?:|data:|\/\/)/i.test(href)) return match;
-      const rel = normalizeRel(href.split("?")[0]);
-      if (rel in normFiles) {
-        return `<style data-vfs="${rel}">\n${normFiles[rel]}\n</style>`;
-      }
-      return match;
-    }
+    inlineStyle
   );
 
   // Inline local relative SVG images in <img src="*.svg">
@@ -97,14 +80,6 @@ function bundleHtmlDocument(
   }
 
   return html;
-}
-
-function wrapSvgDocument(svgText: string, theme: "light" | "dark"): string {
-  const bg = theme === "dark" ? "#0f1117" : "#f8fafc";
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
-html,body{margin:0;padding:0;width:100%;height:100%;background:${bg};display:flex;align-items:center;justify-content:center;overflow:hidden;}
-svg{max-width:94%;max-height:94%;height:auto;width:auto;display:block;}
-</style></head><body>${svgText || "<div style='color:#64748b;font:14px system-ui'>Empty SVG</div>"}</body></html>`;
 }
 
 function parseSlideDeck(files: Record<string, string>, entryFile?: string): SlideDeck {
@@ -156,9 +131,6 @@ export function ArtifactPreview({
   artifactType,
   entryFile,
   revKey,
-  filesMap,
-  compact = false,
-  theme = "light",
 }: ArtifactPreviewProps) {
   const { t, locale } = useI18n();
   const [showSource, setShowSource] = useState(false);
@@ -168,15 +140,9 @@ export function ArtifactPreview({
   const [loadError, setLoadError] = useState("");
   const [slideIdx, setSlideIdx] = useState(0);
 
-  // Load files from VFS only when filesMap is not supplied directly
   useEffect(() => {
     setLoadError("");
     setLoadedFiles(null);
-    if (filesMap != null) {
-      setLoadedFiles(filesMap);
-      setLoading(false);
-      return;
-    }
     if (!vfsDir) {
       setLoadedFiles({});
       setLoading(false);
@@ -191,7 +157,7 @@ export function ArtifactPreview({
         const fileEntries = (listRes.entries || [])
           .filter((e) => e.entry_type === "file" && e.revision_id && /\.(?:html?|css|js|mjs|svg|md|markdown|json|txt)$/i.test(e.name))
           .sort((a, b) => Number(b.path === prefix + entryFile) - Number(a.path === prefix + entryFile))
-          .slice(0, compact ? 8 : 32);
+          .slice(0, 32);
         const out: Record<string, string> = Object.create(null);
         await Promise.all(
           fileEntries.map(async (e) => {
@@ -216,23 +182,16 @@ export function ArtifactPreview({
       }
     })();
     return () => ctrl.abort();
-  }, [vfsDir, revKey, filesMap, compact, entryFile]);
+  }, [vfsDir, revKey, entryFile]);
 
-  const effectiveFiles = filesMap ?? loadedFiles ?? {};
-  const kind = (artifactType || "html").toLowerCase();
-  const isIframeKind = kind === "html" || kind === "svg";
+  const effectiveFiles = loadedFiles ?? {};
+  const kind = artifactType;
+  const isIframeKind = kind === "html";
 
   const srcDoc = useMemo(() => {
     if (!isIframeKind) return "";
-    if (kind === "svg") {
-      const svgKey =
-        (entryFile && normalizeRel(entryFile) in effectiveFiles ? normalizeRel(entryFile) : null) ||
-        Object.keys(effectiveFiles).find((k) => k.endsWith(".svg")) ||
-        Object.keys(effectiveFiles)[0];
-      return wrapSvgDocument(svgKey ? effectiveFiles[svgKey] : "", theme);
-    }
     return bundleHtmlDocument(effectiveFiles, entryFile || "index.html");
-  }, [isIframeKind, kind, effectiveFiles, entryFile, theme]);
+  }, [isIframeKind, effectiveFiles, entryFile]);
 
   // Slides deck parsing
   const deck = useMemo(
@@ -248,21 +207,20 @@ export function ArtifactPreview({
 
   if (isIframeKind) {
     const names = Object.keys(effectiveFiles);
-    const fallback = kind === "svg" ? /\.svg$/i : /\.html?$/i;
+    const fallback = /\.html?$/i;
     const entry = names.find(name => name === entryFile) || names.find(name => fallback.test(name));
     const sourceFile = names.includes(selectedFile) ? selectedFile : entry || names[0];
     const source = showSource || !entry || !fallback.test(entry);
     return <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      {(!compact || source) && names.length > 0 && <div class="row gap-1">
+      {names.length > 0 && <div class="row gap-1">
         {entry && fallback.test(entry) && <button type="button" class="btn-ghost btn-xs" aria-pressed={source}
           onClick={() => setShowSource(value => !value)}>{source ? t("Preview") : locale === "zh" ? "查看源码" : "View source"}</button>}
         {source && names.length > 1 && <select class="mono xs" value={sourceFile} aria-label={locale === "zh" ? "源文件" : "Source file"}
           onChange={e => setSelectedFile(e.currentTarget.value)}>{names.map(name => <option key={name} value={name}>{name}</option>)}</select>}
       </div>}
       {source ? <pre class="md-pre" style={{ overflow: "auto" }}>{sourceFile ? effectiveFiles[sourceFile] : t("(empty)")}</pre> :
-        <div class={`art-iframe-stage ${compact ? "is-compact" : ""}`}>
+        <div class="art-iframe-stage">
           <iframe class="art-iframe" title="Artifact preview" sandbox="" referrerPolicy="no-referrer" srcDoc={srcDoc} />
-          {compact && <div class="art-compact-shield" />}
         </div>}
     </div>;
   }
@@ -270,7 +228,7 @@ export function ArtifactPreview({
   if (kind === "slides") {
     const slide = deck.slides[clampedSlide];
     return (
-      <div class={`art-slides-stage ${compact ? "is-compact" : ""}`}>
+      <div class="art-slides-stage">
         <div class="art-slide-frame">
           {slide ? (
             <div class="art-slide-content">
@@ -323,15 +281,5 @@ export function ArtifactPreview({
       </div>
     );
   }
-
-  // Markdown / Text document preview
-  const mdKey =
-    (entryFile && normalizeRel(entryFile) in effectiveFiles ? normalizeRel(entryFile) : null) ||
-    Object.keys(effectiveFiles).find((k) => k.endsWith(".md")) ||
-    Object.keys(effectiveFiles)[0];
-  const mdText = mdKey ? effectiveFiles[mdKey] : "";
-  const visibleText = compact ? mdText.slice(0, 1200) : mdText;
-  return <div class={`art-md-stage ${compact ? "is-compact" : ""}`}>
-    {kind === "markdown" || kind === "md" ? <Markdown text={visibleText || `_${t("(empty)")}_`} /> : <pre class="md-pre">{visibleText}</pre>}
-  </div>;
+  return null;
 }
