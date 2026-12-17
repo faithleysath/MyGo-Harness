@@ -91,7 +91,6 @@ pub(crate) struct Connections {
     slots: HashMap<(BranchId, McpServerId), (Arc<Slot>, Instant)>,
     configs: std::collections::VecDeque<(McpServerId, Arc<config::Endpoint>, usize)>,
     failures: HashMap<McpServerId, ConnectFailure>,
-    observed: shape::ObservedCache,
     oauth: oauth::Runtime,
 }
 impl Connections {
@@ -190,7 +189,6 @@ impl Connections {
     fn forget(&mut self, id: McpServerId) {
         self.configs.retain(|(key, _, _)| *key != id);
         self.failures.remove(&id);
-        self.observed.forget_server(id);
         self.slots.retain(|(_, server), (slot, _)| {
             if *server == id {
                 slot.retire();
@@ -405,44 +403,6 @@ impl Db {
         self.call(move |s| {
             s.runtime.mcp.clear_failure(id);
             Ok(())
-        })
-        .await
-    }
-    pub async fn observe_mcp_result(
-        &self,
-        id: McpServerId,
-        revision: i64,
-        tool: String,
-        value: Value,
-    ) -> Result<()> {
-        self.call(move |s| {
-            s.runtime
-                .mcp
-                .observed
-                .record_tool_result(id, revision, &tool, &value);
-            Ok(())
-        })
-        .await
-    }
-    pub async fn mcp_output_shapes(
-        &self,
-        server_id: McpServerId,
-        revision: i64,
-        lookup_keys: Vec<(String, [u8; 32])>,
-    ) -> Result<HashMap<String, (&'static str, String)>> {
-        self.call(move |s| {
-            let mut out = HashMap::new();
-            for (name, fp) in lookup_keys {
-                if let Some(obs) = s
-                    .runtime
-                    .mcp
-                    .observed
-                    .lookup_for_tool(server_id, revision, &name, fp)
-                {
-                    out.insert(name, obs);
-                }
-            }
-            Ok(out)
         })
         .await
     }

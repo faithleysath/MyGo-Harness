@@ -18,7 +18,7 @@ use mygo_state::store::{
     },
 };
 use mygo_tools::Reply;
-use mygo_types::id::{BranchId, McpServerId, MessageId};
+use mygo_types::id::{BranchId, MessageId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -207,18 +207,25 @@ struct Discovery {
     compact: bool,
 }
 
-struct DiscoveredTool {
-    name: String,
-    description: Option<String>,
-    input_schema: serde_json::Map<String, Value>,
-    output_schema: Option<serde_json::Map<String, Value>>,
-    fingerprint: [u8; 32],
+fn insert_schema(
+    entry: &mut serde_json::Map<String, Value>,
+    key: &str,
+    schema: &Value,
+    compact: bool,
+) {
+    if compact && let Some(ts) = shape::render_json_schema_ts(schema) {
+        entry.insert(key.into(), Value::String(ts));
+        if key == "output" {
+            entry.insert("outputSource".into(), Value::String("schema".into()));
+        }
+    } else {
+        entry.insert(format!("{key}Schema"), schema.clone());
+    }
 }
 
 async fn discover(
-    history: Option<(&Db, McpServerId, i64)>,
     client: &Client,
-    slot: Option<&Slot>,
+    slot: &Slot,
     query: Discovery,
     allowed: Option<&BTreeSet<String>>,
 ) -> std::result::Result<Reply, AttemptError> {
@@ -228,9 +235,7 @@ async fn discover(
     let mut seen = HashSet::new();
     let mut count = 0;
     for _ in 0..64 {
-        if let Some(slot) = slot {
-            slot.check()?;
-        }
+        slot.check()?;
         seen.insert(cursor.clone());
         let page = client.list_tools(cursor).await?;
         let raw_tools = page
@@ -247,7 +252,7 @@ async fn discover(
         if cursor.is_some() && seen.contains(&cursor) {
             return Err("MCP tool list repeated a cursor".to_string().into());
         }
-        let mut matched = Vec::new();
+        let mut tools = Vec::new();
         for tool in raw_tools {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 return Err(McpError::InvalidResponse.into());
@@ -262,84 +267,20 @@ async fn discover(
             {
                 continue;
             }
-            let Some(schema) = tool.get("inputSchema").and_then(Value::as_object) else {
-                return Err(McpError::InvalidResponse.into());
-            };
-            let output_schema = tool.get("outputSchema").and_then(Value::as_object).cloned();
-            let fingerprint = shape::tool_fingerprint(description, schema);
-            matched.push(DiscoveredTool {
-                name: name.to_owned(),
-                description: description.map(str::to_owned),
-                input_schema: schema.clone(),
-                output_schema,
-                fingerprint,
-            });
-        }
-        if !matched.is_empty() || cursor.is_none() || count >= 4096 {
-            let lookup_keys: Vec<(String, [u8; 32])> = matched
-                .iter()
-                .map(|t| (t.name.clone(), t.fingerprint))
-                .collect();
-            let observed_map = match history {
-                Some((db, server_id, revision)) => db
-                    .mcp_output_shapes(server_id, revision, lookup_keys)
-                    .await
-                    .unwrap_or_default(),
-                None => Default::default(),
-            };
-
-            let mut tools = Vec::with_capacity(matched.len());
-            for item in matched {
-                let observed = if item.output_schema.is_none() {
-                    observed_map.get(&item.name)
-                } else {
-                    None
-                };
-                if compact {
-                    let mut entry = serde_json::Map::new();
-                    entry.insert("name".into(), Value::String(item.name));
-                    entry.insert(
-                        "description".into(),
-                        item.description.map_or(Value::Null, Value::String),
-                    );
-                    let input_val = Value::Object(item.input_schema);
-                    if let Some(ts) = shape::render_json_schema_ts(&input_val) {
-                        entry.insert("input".into(), Value::String(ts));
-                    } else {
-                        entry.insert("inputSchema".into(), input_val);
-                    }
-                    if let Some(out_schema) = item.output_schema {
-                        let out_val = Value::Object(out_schema);
-                        if let Some(ts) = shape::render_json_schema_ts(&out_val) {
-                            entry.insert("output".into(), Value::String(ts));
-                            entry.insert("outputSource".into(), Value::String("schema".into()));
-                        } else {
-                            entry.insert("outputSchema".into(), out_val);
-                        }
-                    } else if let Some((source, ts)) = observed {
-                        entry.insert("output".into(), Value::String(ts.clone()));
-                        entry.insert("outputSource".into(), Value::String((*source).into()));
-                    }
-                    tools.push(Value::Object(entry));
-                } else {
-                    let mut entry = serde_json::Map::new();
-                    entry.insert("name".into(), Value::String(item.name));
-                    entry.insert(
-                        "description".into(),
-                        item.description.map_or(Value::Null, Value::String),
-                    );
-                    entry.insert("inputSchema".into(), Value::Object(item.input_schema));
-                    if let Some(out_schema) = item.output_schema {
-                        entry.insert("outputSchema".into(), Value::Object(out_schema));
-                    } else if let Some((source, ts)) = observed {
-                        entry.insert(
-                            "observedOutput".into(),
-                            json!({"source": source, "type": ts}),
-                        );
-                    }
-                    tools.push(Value::Object(entry));
-                }
+            let input = tool
+                .get("inputSchema")
+                .filter(|s| s.is_object())
+                .ok_or(McpError::InvalidResponse)?;
+            let mut entry = serde_json::Map::new();
+            entry.insert("name".into(), Value::String(name.to_owned()));
+            entry.insert("description".into(), Value::from(description));
+            insert_schema(&mut entry, "input", input, compact);
+            if let Some(output) = tool.get("outputSchema").filter(|s| s.is_object()) {
+                insert_schema(&mut entry, "output", output, compact);
             }
+            tools.push(Value::Object(entry));
+        }
+        if !tools.is_empty() || cursor.is_none() || count >= 4096 {
             let mut reply = json!({"nextCursor":cursor});
             reply["tools"] = Value::Array(tools);
             return Ok(Reply::value(reply));
@@ -429,14 +370,7 @@ pub async fn execute(
                 stage("discovering");
                 let query = serde_json::from_value(args.clone())
                     .map_err(|_| "expected string query, cursor, and optional boolean compact")?;
-                discover(
-                    Some((&mcp.db, server_id, server_revision)),
-                    client,
-                    Some(&slot),
-                    query,
-                    allowed,
-                )
-                .await
+                discover(client, &slot, query, allowed).await
             }
             _ => {
                 stage(match op {
@@ -483,25 +417,8 @@ pub async fn execute(
             .db
             .record_mcp_failure(server_id, server_revision, reason)
             .await;
-    } else {
-        if !was_connected && connected {
-            let _ = mcp.db.clear_mcp_failure(server_id).await;
-        }
-        if op == "mcp.call"
-            && let Ok(reply) = &result
-            && reply.value["isError"] != true
-            && let Some(tool_name) = tool
-        {
-            let _ = mcp
-                .db
-                .observe_mcp_result(
-                    server_id,
-                    server_revision,
-                    tool_name.to_owned(),
-                    reply.value.clone(),
-                )
-                .await;
-        }
+    } else if !was_connected && connected {
+        let _ = mcp.db.clear_mcp_failure(server_id).await;
     }
     let status = match &result {
         Ok(v) if v.value["isError"] == true => "tool_error",

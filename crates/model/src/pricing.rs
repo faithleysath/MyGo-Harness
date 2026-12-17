@@ -363,19 +363,16 @@ pub fn cache_saved_nano_usd(
     }
     let input_rate = tier.rates.input.as_deref()?;
     let cache_rate = tier.rates.cache_read.as_deref()?;
-    let mut base_int = 0u128;
-    let mut base_frac = Vec::new();
-    add_scaled_cost(input_rate, cached, &mut base_int, &mut base_frac)?;
-    if base_frac.first().is_some_and(|&d| d >= 5) {
-        base_int = base_int.checked_add(1)?;
-    }
-    let mut read_int = 0u128;
-    let mut read_frac = Vec::new();
-    add_scaled_cost(cache_rate, cached, &mut read_int, &mut read_frac)?;
-    if read_frac.first().is_some_and(|&d| d >= 5) {
-        read_int = read_int.checked_add(1)?;
-    }
-    i64::try_from(base_int.saturating_sub(read_int)).ok()
+    let rounded = |rate: &str| {
+        let mut whole = 0u128;
+        let mut frac = Vec::new();
+        add_scaled_cost(rate, cached, &mut whole, &mut frac)?;
+        if frac.first().is_some_and(|&d| d >= 5) {
+            whole = whole.checked_add(1)?;
+        }
+        Some(whole)
+    };
+    i64::try_from(rounded(input_rate)?.saturating_sub(rounded(cache_rate)?)).ok()
 }
 
 fn count(value: &Value) -> Option<i64> {

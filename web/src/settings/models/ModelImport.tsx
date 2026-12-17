@@ -5,7 +5,6 @@ import { formatTokens } from "../../shared/format.ts";
 import { useI18n } from "../../shared/i18n.ts";
 import {
   activeModelKeys,
-  deduplicateModels,
   existingModelKeys,
   modelMetadata,
   presetKey,
@@ -55,7 +54,7 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
         if (source === "remote") {
           const data = await modelsApi.remoteModels(provider.id, { signal: controller.signal });
           if (!current) return;
-          setRemote(deduplicateModels(data.models));
+          setRemote(data.models);
           setWarning(data.warning || "");
         } else {
           const data = await loadPresets();
@@ -86,7 +85,7 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
   const candidates = useMemo(() => {
     if (source === "remote") return remote;
     const chosen = presetOptions.find((p) => presetKey(p) === preset);
-    return deduplicateModels((chosen?.models ?? []).map((model) => ({ ...model, exists: false, matched: true })));
+    return (chosen?.models ?? []).map((model) => ({ ...model, exists: false, matched: true }));
   }, [source, remote, presetOptions, preset]);
   const existing = useMemo(() => existingModelKeys(models, provider.id), [models, provider.id]);
   const unavailable = (model: RemoteModel) => model.exists || existing.has(model.model_key) || completed.has(model.model_key);

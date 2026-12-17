@@ -1,4 +1,4 @@
-import type { CatalogModel, ModelInfo, PresetCatalog, PresetProvider, ProviderInfo, ProviderProtocol, RemoteModel } from "../../shared/types.ts";
+import type { CatalogModel, ModelInfo, PresetCatalog, PresetProvider, ProviderInfo, ProviderProtocol } from "../../shared/types.ts";
 
 export const protocols: Record<ProviderProtocol, { name: string; baseUrl: string; modalities: string[] }> = {
   "openai-responses": { name: "OpenAI Responses", baseUrl: "https://api.openai.com/v1", modalities: ["text", "image", "audio", "video"] },
@@ -62,20 +62,6 @@ export function matchingPresets(provider: ProviderInfo, presets: PresetProvider[
 export function uniqueBestPreset(provider: ProviderInfo, presets: PresetProvider[]): PresetProvider | null {
   const matches = matchingPresets(provider, presets);
   return matches.length && (matches.length === 1 || matches[0].score > matches[1].score) ? matches[0].preset : null;
-}
-
-export function deduplicateModels(models: RemoteModel[]): RemoteModel[] {
-  const unique = new Map<string, RemoteModel>();
-  for (const model of models) {
-    if (!model.model_key) continue;
-    const previous = unique.get(model.model_key);
-    if (!previous) unique.set(model.model_key, model);
-    else {
-      const preferred = model.matched && !previous.matched ? model : previous;
-      unique.set(model.model_key, { ...preferred, exists: previous.exists || model.exists });
-    }
-  }
-  return [...unique.values()];
 }
 
 export function modelMetadata(model: CatalogModel, protocol: ProviderProtocol) {

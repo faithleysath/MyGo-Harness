@@ -220,8 +220,6 @@ function sameBranch(a: BranchInfo, b: BranchInfo): boolean {
 }
 
 type TimerId = ReturnType<typeof setTimeout>;
-type ScheduleFn = (fn: () => void, ms: number) => TimerId;
-type CancelScheduleFn = (id: TimerId) => void;
 
 type BufferedBranchEvent =
   | { kind: "event"; name: string; data: BranchDeltaPayload }
@@ -233,11 +231,9 @@ export interface GlobalBranchSyncOptions {
   getBranch?: (id: string) => BranchInfo | undefined;
   onSnapshot: (merged: BranchInfo[]) => void;
   onDelta: (name: string, data: BranchDeltaPayload) => void;
-  onLocalPatchApplied?: (updated: BranchInfo) => void;
+  onLocalPatchApplied: (updated: BranchInfo) => void;
   onDeleted?: (id: string) => void;
   onError?: (msg: string) => void;
-  schedule?: ScheduleFn;
-  cancelSchedule?: CancelScheduleFn;
 }
 
 export interface GlobalBranchSync {
@@ -265,8 +261,6 @@ export function createGlobalBranchSync({
   onLocalPatchApplied,
   onDeleted,
   onError,
-  schedule = setTimeout,
-  cancelSchedule = clearTimeout,
 }: GlobalBranchSyncOptions): GlobalBranchSync {
   let disposed = false;
   let latestSeq = 0;
@@ -284,7 +278,7 @@ export function createGlobalBranchSync({
   const clearRefreshRetry = (id: string): void => {
     const timer = refreshRetryTimers.get(id);
     if (timer !== undefined) {
-      cancelSchedule(timer);
+      clearTimeout(timer);
       refreshRetryTimers.delete(id);
     }
     refreshRetryDelays.delete(id);
@@ -292,7 +286,7 @@ export function createGlobalBranchSync({
 
   const clearAllRefreshRetries = (): void => {
     for (const timer of refreshRetryTimers.values()) {
-      cancelSchedule(timer);
+      clearTimeout(timer);
     }
     refreshRetryTimers.clear();
     refreshRetryDelays.clear();
@@ -310,7 +304,7 @@ export function createGlobalBranchSync({
 
   const clearRetry = (): void => {
     if (retryTimer !== null) {
-      cancelSchedule(retryTimer);
+      clearTimeout(retryTimer);
       retryTimer = null;
     }
   };
@@ -346,7 +340,7 @@ export function createGlobalBranchSync({
       onError?.(errorMessage(err));
       const delay = retryDelay;
       retryDelay = Math.min(retryDelay * 2, 8000);
-      retryTimer = schedule(() => {
+      retryTimer = setTimeout(() => {
         retryTimer = null;
         void sync();
       }, delay);
@@ -374,7 +368,7 @@ export function createGlobalBranchSync({
     if (getBranch && !getBranch(id)) return;
     const prevTimer = refreshRetryTimers.get(id);
     if (prevTimer !== undefined) {
-      cancelSchedule(prevTimer);
+      clearTimeout(prevTimer);
       refreshRetryTimers.delete(id);
     }
     if (!isRetry) refreshRetryDelays.delete(id);
@@ -391,8 +385,7 @@ export function createGlobalBranchSync({
       if (activeBuffer !== null) {
         activeBuffer.events.push({ kind: "local_patch", data: fresh });
       }
-      if (onLocalPatchApplied) onLocalPatchApplied(fresh);
-      else onDelta("branch.updated", fresh);
+      onLocalPatchApplied(fresh);
     } catch (err) {
       if (disposed || refreshSeqById.get(id) !== myRefreshSeq) return;
       const status = (err as { status?: number })?.status;
@@ -413,7 +406,7 @@ export function createGlobalBranchSync({
       }
       const delay = refreshRetryDelays.get(id) ?? 1000;
       refreshRetryDelays.set(id, Math.min(delay * 2, 8000));
-      const timer = schedule(() => {
+      const timer = setTimeout(() => {
         refreshRetryTimers.delete(id);
         if (disposed || deletedIds.has(id)) return;
         if (refreshSeqById.get(id) !== myRefreshSeq) return;
@@ -442,8 +435,7 @@ export function createGlobalBranchSync({
       if (activeBuffer !== null) {
         activeBuffer.events.push({ kind: "local_patch", data: updated });
       }
-      if (onLocalPatchApplied) onLocalPatchApplied(updated);
-      else onDelta("branch.updated", updated);
+      onLocalPatchApplied(updated);
       return true;
     }
     if (existing && sameBranch(existing, updated)) return false;
@@ -483,10 +475,8 @@ export interface BranchSyncOptions {
   onItems: (items: HistoryItem[], before?: boolean) => void;
   onReplaceItems?: (items: HistoryItem[]) => void;
   onHasMore: (hasMore: boolean) => void;
-  onSidecars?: () => Promise<void> | void;
+  onSidecars: () => Promise<void> | void;
   onError?: (msg: string) => void;
-  schedule?: ScheduleFn;
-  cancelSchedule?: CancelScheduleFn;
 }
 
 export interface BranchSync {
@@ -498,7 +488,6 @@ export interface BranchSync {
   onLiveItem: (item: HistoryItem) => void;
   onWithdrawal: (id: string, view?: string) => void;
   dispose: () => void;
-  getState: () => { initialLoaded: boolean; syncedThroughId: string; gapOpen: boolean; knownView: string };
 }
 
 export function createBranchSync({
@@ -511,8 +500,6 @@ export function createBranchSync({
   onHasMore,
   onSidecars,
   onError,
-  schedule = setTimeout,
-  cancelSchedule = clearTimeout,
 }: BranchSyncOptions): BranchSync {
   let disposed = false;
   let initialLoaded = false;
@@ -553,13 +540,12 @@ export function createBranchSync({
 
   const clearRetry = (): void => {
     if (retryTimer !== null) {
-      cancelSchedule(retryTimer);
+      clearTimeout(retryTimer);
       retryTimer = null;
     }
   };
 
   const triggerSidecars = (): void => {
-    if (!onSidecars) return;
     Promise.resolve()
       .then(() => onSidecars())
       .catch(() => {});
@@ -659,7 +645,7 @@ export function createBranchSync({
       } else if (shouldScheduleRetry && !disposed) {
         const delay = retryDelay;
         retryDelay = Math.min(retryDelay * 2, 8000);
-        retryTimer = schedule(() => {
+        retryTimer = setTimeout(() => {
           retryTimer = null;
           void runSync();
         }, delay);
@@ -765,7 +751,5 @@ export function createBranchSync({
     clearRetry();
   };
 
-  const getState = () => ({ initialLoaded, syncedThroughId, gapOpen, knownView });
-
-  return { start, onReady, onResync, onReset, onLiveItem, onWithdrawal, loadOlder, dispose, getState };
+  return { start, onReady, onResync, onReset, onLiveItem, onWithdrawal, loadOlder, dispose };
 }

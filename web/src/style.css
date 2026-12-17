@@ -1976,11 +1976,6 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
   white-space: nowrap;
   flex-shrink: 0;
 }
-.kind-user_message { background: var(--accent-soft); color: var(--accent); }
-.kind-assistant_message { background: var(--ok-soft); color: var(--ok); }
-.kind-function_call, .kind-function_call_output { background: var(--accent-soft); color: var(--accent); }
-.kind-codemode_event { background: var(--warn-soft); color: var(--warn); }
-.kind-withdrawal { background: var(--danger-soft); color: var(--danger); }
 
 /* Composer & Floating Active Tasks Popover */
 .composer-wrap {
@@ -2997,12 +2992,7 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
 .seg-tool { background: #39c5cf; }
 .seg-commit { background: #6e7681; }
 
-.kind-seg-user_message { background: #4d6bfe; }
-.kind-seg-assistant_message { background: #2da44e; }
 .kind-seg-reasoning { background: #a371f7; }
-.kind-seg-function_call { background: #0969da; }
-.kind-seg-function_call_output { background: #218bff; }
-.kind-seg-codemode_event { background: #d29922; }
 
 .obs-kv-grid {
   display: grid;
