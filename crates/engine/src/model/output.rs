@@ -99,13 +99,13 @@ impl Turn<'_> {
             if self.hard.is_cancelled() {
                 return Ok(());
             }
-            let parent = crate::delegation::current()?;
-            let delegated = parent.delegated();
+            let parent = crate::access::current()?;
+            let agent_scope = parent.for_agent();
             let call_ctx = mygo_state::store::tasks::Call {
                 bid,
                 id,
                 call,
-                delegation: std::sync::Arc::new(delegated),
+                scope: std::sync::Arc::new(agent_scope),
             };
             if name == "codemode_wait" {
                 self.out.deferred_waits.push((call_ctx, args));

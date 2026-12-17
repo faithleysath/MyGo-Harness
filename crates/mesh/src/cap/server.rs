@@ -1,7 +1,7 @@
 use super::CapServer;
 use super::wire::{
-    CAP_CHUNK_MAX, CAP_REQ_READ_TIMEOUT, CapClientMsg, CapReq, CapServerMsg, DelegatedRequest,
-    HostErrorWire, MAX_CAP_BYTE_PERMITS, MAX_GLOBAL_INBOUND_CAP, read_cap_frame, write_cap_frame,
+    CAP_CHUNK_MAX, CAP_REQ_READ_TIMEOUT, CapClientMsg, CapReq, CapServerMsg, HostErrorWire,
+    MAX_CAP_BYTE_PERMITS, MAX_GLOBAL_INBOUND_CAP, ScopedRequest, read_cap_frame, write_cap_frame,
 };
 use super::wire::{CAP_REQ_BODY_MAX, CAP_REQ_HEADER_MAX};
 use super::wire::{sleep_deadline, write_chunked_frames};
@@ -126,7 +126,7 @@ impl CapServer {
         let _cancel_on_exit = call_cancel.clone().drop_guard();
         let read = tokio::time::timeout(
             CAP_REQ_READ_TIMEOUT,
-            read_cap_frame::<DelegatedRequest<CapReq>>(
+            read_cap_frame::<ScopedRequest<CapReq>>(
                 &mut recv,
                 CAP_REQ_HEADER_MAX,
                 CAP_REQ_BODY_MAX,
@@ -144,7 +144,7 @@ impl CapServer {
         };
 
         let (
-            DelegatedRequest {
+            ScopedRequest {
                 authority,
                 operation: req,
             },
@@ -168,7 +168,7 @@ impl CapServer {
         let ctx = match self
             .cluster
             .db
-            .authorize_capability(authority.target, authority.delegation.forwarded(&from_peer))
+            .authorize_capability(authority.target, authority.scope.forwarded(&from_peer))
             .await
         {
             Ok(ctx) => ctx,
@@ -238,7 +238,7 @@ impl CapServer {
                 }
             }
         };
-        mygo_state::store::delegation::scope(Arc::new(ctx), dispatch).await
+        mygo_state::store::access::scope(Arc::new(ctx), dispatch).await
     }
 
     fn spawn_passive_cancel_watcher(
@@ -377,14 +377,14 @@ impl CapServer {
         let cmd_progress = progress.clone();
         let principal = actor.principal();
         let cmd_cancel = call_cancel.clone();
-        let mut cmd_handle =
-            self.workers
-                .spawn(mygo_state::store::delegation::inherit(async move {
-                    let preview = CommandPreview::Remote(&cmd_progress);
-                    command
-                        .execute(&s, principal, stdin_vec, cmd_cancel, &preview)
-                        .await
-                }));
+        let mut cmd_handle = self
+            .workers
+            .spawn(mygo_state::store::access::inherit(async move {
+                let preview = CommandPreview::Remote(&cmd_progress);
+                command
+                    .execute(&s, principal, stdin_vec, cmd_cancel, &preview)
+                    .await
+            }));
 
         let cmd_res = loop {
             tokio::select! {

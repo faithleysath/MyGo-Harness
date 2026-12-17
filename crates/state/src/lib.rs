@@ -10,4 +10,4 @@ pub mod resources;
 pub mod store;
 pub mod vfs;
 
-use store::{Error, Result, delegation, principal};
+use store::{Error, Result, access, principal};

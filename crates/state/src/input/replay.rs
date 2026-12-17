@@ -21,7 +21,7 @@ pub enum ReplayFrame {
 pub struct Replay {
     run: RunId,
     sources: Arc<Vec<super::MessageMedia>>,
-    authority: Arc<mygo_trust::delegation::AccessScope>,
+    authority: Arc<mygo_trust::access::AccessScope>,
     wire: Arc<Wire>,
 }
 
@@ -29,7 +29,7 @@ impl RunInput {
     pub fn replay(&self) -> Result<Replay> {
         Ok(Replay {
             run: self.call_id,
-            authority: crate::delegation::current()?,
+            authority: crate::access::current()?,
             sources: self.sources.clone(),
             wire: self.wire.clone(),
         })

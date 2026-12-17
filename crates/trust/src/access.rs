@@ -31,7 +31,7 @@ impl AccessScope {
         self
     }
 
-    pub fn delegated(&self) -> Self {
+    pub fn for_agent(&self) -> Self {
         Self {
             from_agent: true,
             direct_admin: false,

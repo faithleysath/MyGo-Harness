@@ -558,7 +558,7 @@ impl ExecPlane {
                         branch_id: bid,
                         target: peer.node_id.clone(),
                         anchor,
-                        delegation: Box::new(ctx),
+                        scope: Box::new(ctx),
                     };
                     decode_remote_branch(
                         self.exec_rpc(&peer.node_id, &req, EXEC_OP_TIMEOUT).await?,
@@ -1007,7 +1007,7 @@ impl ExecPlane {
             .exec_rpc(
                 peer_id,
                 &ExecReq::EnqueueMessage {
-                    delegation: Box::new((*mygo_state::store::delegation::current()?).clone()),
+                    scope: Box::new((*mygo_state::store::access::current()?).clone()),
                     branch_id: bid,
                     content,
                     idempotency_key: key,
@@ -1051,7 +1051,7 @@ impl ExecPlane {
             .exec_rpc(
                 peer_id,
                 &ExecReq::PatchBranch {
-                    delegation: Box::new((*mygo_state::store::delegation::current()?).clone()),
+                    scope: Box::new((*mygo_state::store::access::current()?).clone()),
                     branch_id: bid,
                     fields,
                 },

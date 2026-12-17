@@ -16,10 +16,10 @@ use mygo_host::{
 };
 use mygo_state::{
     cluster::presence::PresenceState,
-    store::{Db, Error, Result, delegation},
+    store::{Db, Error, Result, access},
 };
 use mygo_tools::{HostError, Reply};
-use mygo_trust::{delegation::AccessScope, identity::PeerInfo};
+use mygo_trust::{access::AccessScope, identity::PeerInfo};
 use mygo_types::Branch;
 pub use native_ops::{CapabilityContext, PreparedCommand};
 use serde_json::Value;
@@ -130,10 +130,10 @@ impl Capabilities {
     }
     pub async fn checked(&self, context: &AccessScope) -> Result<AccessScope> {
         let local = &self.local;
-        self.db.check_delegation(context, &local.node_id).await
+        self.db.check_scope(context, &local.node_id).await
     }
     async fn checked_current(&self) -> Result<AccessScope> {
-        self.checked(delegation::current()?.as_ref()).await
+        self.checked(access::current()?.as_ref()).await
     }
     pub async fn require_proc_spawn(&self) -> Result<()> {
         self.checked_current().await.map(|_| ())

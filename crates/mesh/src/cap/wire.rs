@@ -91,11 +91,13 @@ impl From<HostErrorWire> for HostError {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Authority {
     pub(super) target: String,
-    pub(super) delegation: mygo_trust::delegation::AccessScope,
+    #[serde(rename = "delegation")]
+    pub(super) scope: mygo_trust::access::AccessScope,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct DelegatedRequest<T> {
+#[serde(rename = "DelegatedRequest")]
+pub(super) struct ScopedRequest<T> {
     pub(super) authority: Authority,
     pub(super) operation: T,
 }
@@ -106,14 +108,14 @@ pub(super) async fn write_request(
     req: &CapReq,
     body: Option<Bytes>,
 ) -> std::result::Result<(), String> {
-    let ctx = mygo_state::store::delegation::current().map_err(|e| e.to_string())?;
+    let ctx = mygo_state::store::access::current().map_err(|e| e.to_string())?;
     let authority = Authority {
         target: peer.node_id.clone(),
-        delegation: (*ctx).clone(),
+        scope: (*ctx).clone(),
     };
     write_cap_frame(
         send,
-        &DelegatedRequest {
+        &ScopedRequest {
             authority,
             operation: req,
         },

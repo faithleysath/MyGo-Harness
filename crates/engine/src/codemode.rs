@@ -40,7 +40,7 @@ struct HostInput {
     live: Arc<Mutex<LiveState>>,
 }
 pub(crate) struct Host {
-    delegation: Arc<mygo_trust::delegation::AccessScope>,
+    scope: Arc<mygo_trust::access::AccessScope>,
     services: Arc<crate::Capabilities>,
     cap: crate::native_ops::CapabilityContext,
     directory_id: String,
@@ -60,7 +60,7 @@ impl Host {
             live,
         } = input;
         Self {
-            delegation: call.delegation.clone(),
+            scope: call.scope.clone(),
             services: engine.capabilities().clone(),
             cap: crate::native_ops::CapabilityContext {
                 live,

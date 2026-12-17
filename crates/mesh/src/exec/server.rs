@@ -1,6 +1,6 @@
 use mygo_engine::MediaActor;
 use mygo_events::NextBranchNotice;
-use mygo_trust::delegation::AccessScope;
+use mygo_trust::access::AccessScope;
 use mygo_types::id::{BranchId, InboxId};
 use std::sync::Arc;
 
@@ -124,7 +124,7 @@ impl ExecServer {
                 return;
             }
         };
-        mygo_state::store::delegation::scope(std::sync::Arc::new(ctx), async {
+        mygo_state::store::access::scope(std::sync::Arc::new(ctx), async {
             match req {
                 ExecReq::PresenceSync {
                     presence,
@@ -179,16 +179,16 @@ impl ExecServer {
                     branch_id,
                     target,
                     anchor,
-                    delegation,
+                    scope,
                 } => {
                     let result = async {
                         if target != self.plane.net.local.node_id {
                             return Err(Error::forbidden("remote execution not authorized"));
                         }
-                        let delegation = self.checked_delegation(&from_peer, *delegation).await?;
+                        let scope = self.checked_scope(&from_peer, *scope).await?;
                         self.plane.sync.catch_up(&from_peer).await?;
-                        mygo_state::store::delegation::scope(
-                            delegation,
+                        mygo_state::store::access::scope(
+                            scope,
                             self.engine.start_remote(branch_id, anchor),
                         )
                         .await
@@ -211,13 +211,13 @@ impl ExecServer {
                     content,
                     idempotency_key,
                     entry_ids,
-                    delegation,
+                    scope,
                 } => {
                     let res = async {
-                        let ctx = self.checked_delegation(&from_peer, *delegation).await?;
+                        let ctx = self.checked_scope(&from_peer, *scope).await?;
                         let principal = MediaActor::peer(&from_peer, ctx.from_agent).principal();
                         self.prepare_local_write(branch_id)?;
-                        mygo_state::store::delegation::scope(
+                        mygo_state::store::access::scope(
                             ctx,
                             self.plane.db.enqueue_user_local(
                                 branch_id,
@@ -246,11 +246,11 @@ impl ExecServer {
                 ExecReq::PatchBranch {
                     branch_id,
                     fields,
-                    delegation,
+                    scope,
                 } => {
                     let res = async {
-                        let ctx = self.checked_delegation(&from_peer, *delegation).await?;
-                        mygo_state::store::delegation::scope(
+                        let ctx = self.checked_scope(&from_peer, *scope).await?;
+                        mygo_state::store::access::scope(
                             ctx,
                             self.handle_patch_local(branch_id, fields),
                         )
@@ -300,15 +300,11 @@ impl ExecServer {
         .await;
     }
 
-    async fn checked_delegation(
-        &self,
-        from_peer: &str,
-        delegation: AccessScope,
-    ) -> Result<Arc<AccessScope>> {
+    async fn checked_scope(&self, from_peer: &str, scope: AccessScope) -> Result<Arc<AccessScope>> {
         let ctx = self
             .engine
             .capabilities()
-            .checked(&delegation.forwarded(from_peer))
+            .checked(&scope.forwarded(from_peer))
             .await?;
         Ok(Arc::new(ctx))
     }

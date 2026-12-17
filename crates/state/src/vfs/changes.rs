@@ -11,8 +11,8 @@ fn check_transfer(
         if token.is_cancelled() {
             return Err(Error::conflict("task cancelled"));
         }
-        let ctx = crate::delegation::current()?;
-        crate::delegation::refresh(&ctx, conn)?;
+        let ctx = crate::access::current()?;
+        crate::access::refresh(&ctx, conn)?;
     }
     crate::media::require_active_caller(conn, actor)
 }

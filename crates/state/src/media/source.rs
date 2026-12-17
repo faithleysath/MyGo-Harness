@@ -59,8 +59,8 @@ pub(crate) fn require_active_caller(conn: &Connection, principal: &str) -> Resul
     if principal.is_empty() || principal.len() > 1024 || principal.chars().any(char::is_control) {
         return Err(Error::forbidden("invalid caller principal"));
     }
-    if let Ok(ctx) = crate::delegation::current() {
-        crate::delegation::refresh(&ctx, conn)?;
+    if let Ok(ctx) = crate::access::current() {
+        crate::access::refresh(&ctx, conn)?;
     }
     let Some(peer) = principal
         .strip_prefix("peer:")

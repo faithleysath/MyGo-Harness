@@ -57,14 +57,16 @@ enum ExecReq {
         branch_id: BranchId,
         target: String,
         anchor: mygo_state::store::RunAnchor,
-        delegation: Box<mygo_trust::delegation::AccessScope>,
+        #[serde(rename = "delegation")]
+        scope: Box<mygo_trust::access::AccessScope>,
     },
     PauseRun {
         branch_id: BranchId,
         hard: bool,
     },
     EnqueueMessage {
-        delegation: Box<mygo_trust::delegation::AccessScope>,
+        #[serde(rename = "delegation")]
+        scope: Box<mygo_trust::access::AccessScope>,
         branch_id: BranchId,
         content: Value,
         idempotency_key: Option<String>,
@@ -76,7 +78,8 @@ enum ExecReq {
         inbox_id: InboxId,
     },
     PatchBranch {
-        delegation: Box<mygo_trust::delegation::AccessScope>,
+        #[serde(rename = "delegation")]
+        scope: Box<mygo_trust::access::AccessScope>,
         branch_id: BranchId,
         fields: Map<String, Value>,
     },

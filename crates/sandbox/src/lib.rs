@@ -47,7 +47,7 @@ pub trait Host: Send + Sync + 'static {
     type Permit: Send + 'static;
 
     fn identity(&self) -> Identity<'_>;
-    /// Runs on the submitting executor. Recheck delegation before each request.
+    /// Runs on the submitting executor. Recheck the access scope before each request.
     fn call(
         &self,
         request: Request<Self::Blob>,

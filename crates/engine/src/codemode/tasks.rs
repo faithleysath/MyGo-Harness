@@ -163,9 +163,7 @@ impl TaskSupervisor {
         let cancel = host.cap.cancel.clone();
         let (done, finish) = oneshot::channel();
         let submitted = engine.pool.submit(slot, host, code, cancel, done);
-        workers.spawn(crate::delegation::inherit(
-            self.supervise(finish, submitted),
-        ));
+        workers.spawn(crate::access::inherit(self.supervise(finish, submitted)));
     }
     async fn supervise(
         self,

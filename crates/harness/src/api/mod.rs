@@ -4,7 +4,6 @@ mod branches;
 mod calls;
 pub(crate) mod catalog;
 mod cluster;
-mod delegation;
 mod dialogue;
 pub(crate) mod docs;
 mod host_files;
@@ -103,7 +102,7 @@ pub fn routes(app: App) -> Router {
 pub fn bind_routes(app: &App, internal: &InternalRouter) -> Router {
     let public = routes(app.clone()).layer(axum::middleware::from_fn_with_state(
         app.clone(),
-        delegation::dispatch,
+        access::dispatch,
     ));
     internal.bind(
         public
@@ -116,7 +115,7 @@ pub fn bind_routes(app: &App, internal: &InternalRouter) -> Router {
         .merge(
             cluster::proxy_routes(app.clone()).layer(axum::middleware::from_fn_with_state(
                 app.clone(),
-                delegation::dispatch,
+                access::dispatch,
             )),
         )
         .layer(axum::Extension(access::direct(app)))

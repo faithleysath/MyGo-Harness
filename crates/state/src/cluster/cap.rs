@@ -1,5 +1,5 @@
 use crate::{Error, Result, store::Db};
-use mygo_trust::delegation::AccessScope;
+use mygo_trust::access::AccessScope;
 impl Db {
     pub async fn authorize_capability(
         &self,
@@ -10,7 +10,7 @@ impl Db {
             if target != s.local_node_id {
                 return Err(Error::forbidden("wrong capability target"));
             }
-            crate::delegation::refresh(&scope, &s.conn)?;
+            crate::access::refresh(&scope, &s.conn)?;
             Ok(scope)
         })
         .await

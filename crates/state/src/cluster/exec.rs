@@ -6,9 +6,9 @@ use crate::{
         identity::{ResolvedNode, get_peer, resolve_node_target},
         ledger::{branch_complete, probe_heads},
     },
-    store::{Db, branch, delegation},
+    store::{Db, access, branch},
 };
-use mygo_trust::{delegation::AccessScope, identity::PeerInfo};
+use mygo_trust::{access::AccessScope, identity::PeerInfo};
 use mygo_types::{
     BranchStatus,
     id::{BranchId, MessageId},
@@ -33,7 +33,7 @@ pub struct Occupancy {
 
 impl Db {
     pub async fn authorize_exec_peer(&self, caller_id: String) -> Result<AccessScope> {
-        self.call(move |s| delegation::remote(&s.conn, &caller_id, &s.local_node_id))
+        self.call(move |s| access::remote(&s.conn, &caller_id, &s.local_node_id))
             .await
     }
 

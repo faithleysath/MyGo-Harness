@@ -1,6 +1,6 @@
 use crate::{Error, Result, blobs, media::BlobSource, store::Db};
 use bytes::Bytes;
-use mygo_trust::delegation::AccessScope;
+use mygo_trust::access::AccessScope;
 use mygo_types::{BlobOwnerKind, ResolvedBlobRef, id::RunId};
 use rusqlite::Connection;
 use std::sync::Arc;

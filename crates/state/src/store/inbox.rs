@@ -335,8 +335,8 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
             ));
         }
     } else {
-        let ctx = crate::delegation::current()?;
-        crate::delegation::refresh(&ctx, tx)?;
+        let ctx = crate::access::current()?;
+        crate::access::refresh(&ctx, tx)?;
         if let Some(target) = turn
             .as_ref()
             .and_then(|t| t.target)

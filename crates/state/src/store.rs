@@ -2,8 +2,8 @@ mod start;
 pub use start::{RunAnchor, RunInput, StartGate, StartRun, StartedRun};
 mod signals;
 use signals::CommitSignals;
+pub mod access;
 mod counts;
-pub mod delegation;
 mod error;
 pub use error::{Error, Result};
 mod maintenance;
@@ -583,9 +583,9 @@ impl Db {
         f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (send, recv) = oneshot::channel();
-        let delegation = delegation::current().ok();
+        let scope = access::current().ok();
         let cmd = Command::Call(Box::new(move |store| {
-            delegation::sync_with(delegation, || {
+            access::sync_with(scope, || {
                 send_erased_reply(
                     send,
                     f(store).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
@@ -630,12 +630,12 @@ impl Db {
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         let (send, recv) = oneshot::channel();
-        let delegation = delegation::current().ok();
+        let scope = access::current().ok();
         let cmd = Command::Write(Write {
             start_branch,
             expected_run_gen,
             apply: Box::new(move |tx, active| {
-                let result = delegation::sync_with(delegation.clone(), || {
+                let result = access::sync_with(scope.clone(), || {
                     tx.and_then(|tx| {
                         let before = tx.conn.total_changes();
                         let value = apply(tx, active)?;
@@ -649,7 +649,7 @@ impl Db {
                         let result = match committed {
                             Ok(()) => result
                                 .and_then(|value| {
-                                    delegation::sync_with(delegation, || publish(store, value))
+                                    access::sync_with(scope, || publish(store, value))
                                 })
                                 .map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
                             Err(error) => Err(error.clone()),

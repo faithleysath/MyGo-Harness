@@ -1,6 +1,6 @@
 use super::*;
-use crate::store::delegation;
-use mygo_trust::delegation::AccessScope;
+use crate::store::access;
+use mygo_trust::access::AccessScope;
 use rusqlite::params;
 
 impl Retry {
@@ -31,7 +31,7 @@ impl Retry {
     }
 }
 
-// The verified worker delegation follows the upload even when the HTTP client
+// The verified worker access scope follows the upload even when the HTTP client
 // polls it outside the worker task. Check current grants on each bounded read.
 pub(crate) fn check_media_authority(
     s: &crate::store::Store,
@@ -48,7 +48,7 @@ pub(crate) fn check_media_authority(
     {
         return Err(Error::forbidden("upload attempt no longer active"));
     }
-    delegation::refresh(&ctx, &s.conn)
+    access::refresh(&ctx, &s.conn)
 }
 
 pub(crate) fn begin_attempt(
@@ -63,7 +63,7 @@ pub(crate) fn begin_attempt(
         _permit,
     } = input;
     sample.verify(tx, bid)?;
-    delegation::refresh(delegation::current()?.as_ref(), tx)?;
+    access::refresh(access::current()?.as_ref(), tx)?;
     if sample.base.inbox.is_empty() && !crate::store::needs_model(tx, bid)? {
         return Err(Error::input_changed("no pending model input"));
     }

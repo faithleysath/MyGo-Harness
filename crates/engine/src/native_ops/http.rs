@@ -30,7 +30,7 @@ fn internal_request(path: &str, method: Method) -> crate::Result<Builder> {
     Ok(Request::builder()
         .method(method)
         .uri(uri)
-        .extension((*crate::delegation::current()?).clone()))
+        .extension((*crate::access::current()?).clone()))
 }
 
 fn parse_stream_slot<'a>(

@@ -1,7 +1,7 @@
 mod execution;
-use crate::{Engine, Result, delegation};
+use crate::{Engine, Result, access};
 use mygo_state::store::{RunAnchor, StartGate, StartRun, WakeDispatch};
-use mygo_trust::delegation::AccessScope;
+use mygo_trust::access::AccessScope;
 use mygo_types::{
     Branch,
     id::{BranchId, HistoryId},
@@ -61,7 +61,7 @@ impl Engine {
     }
     fn wake(self: &Arc<Self>, bid: BranchId, ticket: HistoryId) {
         let engine = self.clone();
-        self.workers.spawn(delegation::inherit(async move {
+        self.workers.spawn(access::inherit(async move {
             let start = Start {
                 engine: &engine,
                 bid,
@@ -108,7 +108,7 @@ impl Start<'_> {
         let worker = engine.clone();
         db.start_run(request, move |run| {
             let tracker = worker.workers.clone();
-            tracker.spawn(delegation::inherit(worker.run(run)));
+            tracker.spawn(access::inherit(worker.run(run)));
         })
         .await
     }

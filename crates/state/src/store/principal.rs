@@ -1,4 +1,4 @@
-use super::delegation::current;
+use super::access::current;
 use crate::{Error, Result};
 
 pub const LOCAL_PRINCIPAL: &str = "user";

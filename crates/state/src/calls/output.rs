@@ -70,7 +70,7 @@ impl Db {
                         json!({"status": "error", "error": TRUNCATED_TOOL_ERROR}).to_string(),
                     );
                     let origin = store::tasks::Call {
-                        delegation: crate::delegation::current()?,
+                        scope: crate::access::current()?,
                         bid,
                         id,
                         call,

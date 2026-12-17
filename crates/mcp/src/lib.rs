@@ -10,7 +10,7 @@ use capabilities::AttemptError;
 use client::{Client, McpError};
 pub use diagnostics::{Probe, probe};
 use mygo_state::store::{
-    Db, Result, delegation,
+    Db, Result, access,
     mcp::{
         BYTE_LIMIT, ClientControl, ClientStatus, Slot, SlotKey,
         config::{Endpoint, Transport},
@@ -161,7 +161,7 @@ pub async fn reap_idle(db: Db, stop: CancellationToken) {
 
 async fn require_access(mcp: &Mcp) -> Result<()> {
     mcp.db
-        .check_delegation(delegation::current()?.as_ref(), &mcp.settings.node_id)
+        .check_scope(access::current()?.as_ref(), &mcp.settings.node_id)
         .await?;
     Ok(())
 }
