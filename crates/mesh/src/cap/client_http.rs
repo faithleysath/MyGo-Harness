@@ -156,7 +156,7 @@ pub(super) async fn execute_remote_http(
                 upload_task.abort();
                 break Err(HostError::coded(
                     "ENODEUNREACH",
-                    format!("node {} disconnected during {op}", &peer.name),
+                    format!("node {} disconnected during {op}", peer.name),
                 ));
             }
             _ = sleep_deadline(&wait_deadline) => {
@@ -304,7 +304,7 @@ async fn finish_remote_http_wait(
         _ = host.cancel.cancelled() => Err("cancelled".into()),
         _ = peer_cancel.cancelled() => Err(HostError::coded(
             "ENODEUNREACH",
-            format!("node {} disconnected during {op}", &peer.name),
+            format!("node {} disconnected during {op}", peer.name),
         )),
         _ = sleep_deadline(&wait_deadline) => Err(HostError::coded(
             "ETIMEDOUT",

@@ -28,6 +28,6 @@ pub(super) fn sync_with<T>(ctx: Option<Arc<AccessScope>>, f: impl FnOnce() -> T)
 
 pub fn current() -> Result<Arc<AccessScope>> {
     ACTIVE
-        .try_with(|c| Arc::clone(c))
+        .try_with(Arc::clone)
         .map_err(|_| Error::forbidden("missing delegation"))
 }

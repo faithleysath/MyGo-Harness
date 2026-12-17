@@ -176,10 +176,10 @@ impl Db {
                 {
                     return Err(Error::conflict("remote input changed since start request"));
                 }
-                if matches!(gate, StartGate::Standalone) {
-                    if crate::cluster::identity::count_peers(conn)? > 0 {
-                        return Err(Error::membership_changed());
-                    }
+                if matches!(gate, StartGate::Standalone)
+                    && crate::cluster::identity::count_peers(conn)? > 0
+                {
+                    return Err(Error::membership_changed());
                 }
                 let current = branch(conn, bid)?;
                 if automatic

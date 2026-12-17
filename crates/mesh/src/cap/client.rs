@@ -187,7 +187,7 @@ async fn execute_remote_simple_call(
         _ = host.cancel.cancelled() => Err("cancelled".into()),
         _ = peer_cancel.cancelled() => Err(HostError::coded(
             "ENODEUNREACH",
-            format!("node {} disconnected during {op}", &peer.name),
+            format!("node {} disconnected during {op}", peer.name),
         )),
         frame = read_cap_frame::<CapServerMsg>(
             guard.recv.as_mut().unwrap(),
@@ -207,7 +207,7 @@ async fn execute_remote_simple_call(
             Err(ReadFrameErr::Protocol(e)) => Err(e.into()),
             Err(ReadFrameErr::Transport(e)) => Err(HostError::coded(
                 "ENODEUNREACH",
-                format!("node {} disconnected during {op}: {e}", &peer.name),
+                format!("node {} disconnected during {op}: {e}", peer.name),
             )),
         }
     }
@@ -343,7 +343,7 @@ async fn execute_remote_proc(
                 return Err(if cancel_armed {
                     HostError::coded(
                         "ENODEUNREACH",
-                        format!("node {} disconnected during proc.exec", &peer.name),
+                        format!("node {} disconnected during proc.exec", peer.name),
                     )
                 } else {
                     HostError::from("cancelled")
@@ -446,7 +446,7 @@ async fn execute_remote_proc(
                         return Err(if cancel_armed {
                             HostError::coded(
                                 "ENODEUNREACH",
-                                format!("node {} disconnected during proc.exec: {e}", &peer.name),
+                                format!("node {} disconnected during proc.exec: {e}", peer.name),
                             )
                         } else {
                             HostError::from("cancelled")
@@ -492,7 +492,7 @@ async fn read_remote_fs_bytes(
             _ = peer_cancel.cancelled() => {
                 return Err(HostError::coded(
                     "ENODEUNREACH",
-                    format!("node {} disconnected during file read", &peer.name),
+                    format!("node {} disconnected during file read", peer.name),
                 ));
             }
             res = next_stream_frame(&mut guard, &budget) => res?,
