@@ -1,9 +1,9 @@
-mod account;
-mod coord;
+pub(super) mod account;
+
 mod login;
 use crate::{Error, Result, store::Db};
-pub use account::{Account, Authorization, RefreshSave, RefreshSnapshot, needs_refresh};
-pub use coord::{Precheck, ReconciledOAuth, RefreshCoordination, RefreshPlan};
+pub use account::{Access, Account, Authorization, RefreshSave, RefreshSnapshot};
+
 pub use login::{Grant, LoginAttempt, LoginStart, PendingLogin, Status};
 use mygo_types::id::McpServerId;
 use rusqlite::{OptionalExtension, params};
@@ -43,7 +43,7 @@ pub struct TokenResponse {
     pub token_type: String,
     #[serde(default)]
     pub expires_in: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
@@ -84,28 +84,14 @@ pub fn now_epoch_secs() -> u64 {
 
 pub const LOGIN_TTL: u32 = 600;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct PendingRefreshState {
-    pub coordinator: String,
-    pub fp: String,
-}
-
-impl PendingRefreshState {
-    fn clear_if_current(
-        &self,
-        conn: &rusqlite::Connection,
-        id: McpServerId,
-        generation: &str,
-    ) -> Result<()> {
-        conn.execute("UPDATE mcp_oauth SET pending_refresh=NULL WHERE server_id=?1 AND generation=?2
-             AND json_extract(pending_refresh,'$.coordinator')=?3 AND json_extract(pending_refresh,'$.fp')=?4", params![id, generation, self.coordinator, self.fp])?;
-        Ok(())
+impl StoredCredentials {
+    fn split(mut self) -> Result<(String, Option<String>)> {
+        let refresh = self
+            .token_response
+            .as_mut()
+            .and_then(|t| t.refresh_token.take());
+        Ok((encode(&self)?, refresh))
     }
-}
-
-// Credentials are always serialized from the same typed representation.
-fn credentials_fingerprint(raw: &str) -> String {
-    blake3::hash(raw.as_bytes()).to_hex().to_string()
 }
 
 pub(crate) fn clear_login(conn: &rusqlite::Connection, id: McpServerId) -> Result<()> {
@@ -133,7 +119,7 @@ fn stage(tx: &mut crate::store::DbTx<'_>, id: McpServerId) -> Result<()> {
 
 fn revoke(tx: &mut crate::store::DbTx<'_>, id: McpServerId) -> Result<()> {
     let ts = tx.tick_hlc()?;
-    tx.execute("UPDATE mcp_oauth SET revoked=1,credentials=NULL,binding=NULL,pending_refresh=NULL,rejected=0,hlc_ts=? WHERE server_id=?", (ts, id))?;
+    tx.execute("UPDATE mcp_oauth SET revoked=1,refreshable=0,refresh_token=NULL,credentials=NULL,binding=NULL,pending_refresh=NULL,rejected=0,hlc_ts=? WHERE server_id=?", (ts, id))?;
     stage(tx, id)
 }
 
@@ -143,64 +129,35 @@ pub(crate) fn validate_grant(
     endpoint: &str,
 ) -> Result<()> {
     let invalid = || Error::bad("invalid replicated OAuth grant");
+    if !mygo_trust::crypto::is_valid_node_id(&g.refresher_node_id)
+        || g.generation.rsplit(':').next() != Some(&g.refresher_node_id)
+    {
+        return Err(invalid());
+    }
     if g.revoked {
-        return if g.binding.is_none()
-            && g.credentials.is_none()
-            && !g.rejected
-            && g.generation < g.hlc_ts
-        {
+        return if g.credentials.is_none() && !g.refreshable && g.generation < g.hlc_ts {
             Ok(())
         } else {
             Err(invalid())
         };
     }
-    let binding: Binding =
-        decode(g.binding.as_deref().ok_or_else(invalid)?).map_err(|_| invalid())?;
     let creds: StoredCredentials =
         decode(g.credentials.as_deref().ok_or_else(invalid)?).map_err(|_| invalid())?;
     let token = creds.token_response.as_ref().ok_or_else(invalid)?;
-    let meta = &binding.metadata;
-    let mut base = parse(endpoint)?;
-    base.set_query(None);
-    let resource = parse(&binding.resource)?;
-    validate_endpoint(&resource)?;
-    let redirect = parse(&binding.redirect_uri)?;
-    validate_endpoint(&redirect)?;
-    if !is_resource_id_valid(&base, &resource)
-        || redirect.query().is_some()
+    let issuer = parse(creds.issuer.as_deref().ok_or_else(invalid)?)?;
+    validate_endpoint(&issuer)?;
+    if (parse(endpoint)?.scheme() == "https" && issuer.scheme() != "https")
         || config
-            .redirect_uri
-            .as_deref()
-            .is_some_and(|u| Url::parse(u).ok().as_ref() != Some(&redirect))
-        || config.client_id.as_ref().is_some_and(|id| {
-            id != &binding.client_id || config.client_secret != binding.client_secret
-        })
-        || binding.client_id.trim().is_empty()
-        || creds.client_id != binding.client_id
-        || meta.issuer.is_none()
-        || creds.issuer != meta.issuer
+            .client_id
+            .as_ref()
+            .is_some_and(|id| id != &creds.client_id)
+        || creds.client_id.trim().is_empty()
         || token.access_token.is_empty()
         || !token.token_type.eq_ignore_ascii_case("bearer")
-        || (g.rejected && token.refresh_token.is_none())
+        || token.refresh_token.is_some()
     {
         return Err(invalid());
     }
-    for raw in [
-        meta.issuer.as_deref(),
-        Some(&meta.authorization_endpoint),
-        Some(&meta.token_endpoint),
-        meta.registration_endpoint.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let url = parse(raw)?;
-        validate_endpoint(&url)?;
-        if base.scheme() == "https" && url.scheme() != "https" {
-            return Err(invalid());
-        }
-    }
-    g.binding = Some(encode(&binding)?);
     g.credentials = Some(encode(&creds)?);
     Ok(())
 }
@@ -212,16 +169,6 @@ pub fn is_resource_id_valid(expected: &Url, actual: &Url) -> bool {
         && (exp == act
             || (exp.starts_with(act)
                 && (act.ends_with('/') || exp.as_bytes().get(act.len()) == Some(&b'/'))))
-}
-
-fn credentials_need_refresh(raw_credentials: Option<&str>, rejected: bool) -> bool {
-    let Some(raw) = raw_credentials else {
-        return false;
-    };
-    let Ok(creds) = decode::<StoredCredentials>(raw) else {
-        return false;
-    };
-    needs_refresh(&creds, rejected)
 }
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -284,7 +231,7 @@ impl Config {
 #[derive(Default)]
 pub(super) struct Runtime {
     listeners: HashMap<McpServerId, (String, CancellationToken)>,
-    refresh: HashMap<String, Weak<Mutex<()>>>,
+    pub(super) refresh: HashMap<String, Weak<Mutex<()>>>,
 }
 impl Runtime {
     pub(super) fn cancel_login(&mut self, id: McpServerId) {
@@ -305,116 +252,6 @@ impl super::Connections {
         refresh.insert(generation.to_owned(), Arc::downgrade(&gate));
         gate
     }
-}
-
-// A grant comparison for a short one-hop detach reservation. Configuration
-// edits unrelated to the authorization do not invalidate the reservation.
-pub struct GrantCopy {
-    pub stamp: [u8; 32],
-    mgen: i64,
-    expires: std::time::Instant,
-}
-
-impl GrantCopy {
-    pub(crate) fn check(
-        grant: &crate::cluster::ledger::McpOAuthGrantWire,
-        conn: &rusqlite::Connection,
-        id: McpServerId,
-        approval: Option<&Self>,
-    ) -> Result<()> {
-        if grant.revoked || !published(conn, id)? {
-            return Ok(());
-        }
-        if let Some(copy) = approval
-            && std::time::Instant::now() < copy.expires
-            && grant_stamp(grant)? == copy.stamp
-        {
-            return crate::cluster::identity::assert_membership_gen(conn, copy.mgen);
-        }
-        Err(Error::conflict(
-            "OAuth authorization changed; sync and retry detaching",
-        ))
-    }
-}
-
-fn published(conn: &rusqlite::Connection, id: McpServerId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT 1 FROM sync_digests WHERE item_key=json_array('mcp_servers',?)")?
-        .exists([id])?)
-}
-
-fn grant_stamp(grant: &crate::cluster::ledger::McpOAuthGrantWire) -> Result<[u8; 32]> {
-    Ok(*blake3::hash(encode(grant)?.as_bytes()).as_bytes())
-}
-
-impl Db {
-    pub async fn mcp_grant_copy(&self, id: McpServerId, mgen: i64) -> Result<Option<GrantCopy>> {
-        self.call(move |s| {
-            crate::cluster::identity::assert_membership_gen(&s.conn, mgen)?;
-            if !published(&s.conn, id)? {
-                return Ok(None);
-            }
-            let Some(grant) = crate::cluster::ledger::load_mcp_wire(&s.conn, id)?
-                .and_then(|m| m.oauth)
-                .filter(|g| !g.revoked)
-            else {
-                return Ok(None);
-            };
-            let _guard = guard_grant_copy(&s.conn, &mut s.runtime.mcp, id)?;
-            Ok(Some(GrantCopy {
-                stamp: grant_stamp(&grant)?,
-                mgen,
-                expires: std::time::Instant::now() + Duration::from_secs(3),
-            }))
-        })
-        .await
-    }
-}
-
-pub(crate) fn reserve_grant(
-    conn: &rusqlite::Connection,
-    mcp: &mut super::Connections,
-    id: McpServerId,
-    stamp: [u8; 32],
-) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
-    if !published(conn, id)? {
-        return Ok(None);
-    }
-    let grant = crate::cluster::ledger::load_mcp_wire(conn, id)?
-        .and_then(|m| m.oauth)
-        .ok_or_else(|| Error::conflict("OAuth authorization not synchronized"))?;
-    if grant_stamp(&grant)? != stamp {
-        return Err(Error::conflict("OAuth authorization not synchronized"));
-    }
-    guard_grant_copy(conn, mcp, id)
-}
-
-// Called on the SQLite worker in the same operation that copies the grant.
-// The generation gate also covers an issuer request whose response is still in flight.
-pub(super) fn guard_grant_copy(
-    conn: &rusqlite::Connection,
-    mcp: &mut super::Connections,
-    id: McpServerId,
-) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
-    let row: Option<(String, Option<String>)> = conn
-        .prepare_cached(
-            "SELECT generation,pending_refresh FROM mcp_oauth
-             JOIN mcp_servers ON id=server_id WHERE server_id=? AND shared=1 AND deleted=0",
-        )?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    let Some((generation, pending_raw)) = row else {
-        return Ok(None);
-    };
-    if pending_raw.is_some() {
-        return Err(Error::conflict(
-            "OAuth refresh is awaiting confirmation; sync or sign in again before detaching",
-        ));
-    }
-    mcp.refresh_gate(&generation)
-        .try_lock_owned()
-        .map(Some)
-        .map_err(|_| Error::conflict("OAuth refresh in progress; retry detaching later"))
 }
 
 pub fn parse(value: &str) -> Result<Url> {

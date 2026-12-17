@@ -27,30 +27,17 @@ pub(super) fn parameter(url: &Url, name: &str) -> Result<String> {
     Ok(value.1.into_owned())
 }
 
-pub(super) fn callback_initiator_node(url: &str) -> Result<Option<String>> {
-    let parsed = parse(url)?;
-    validate_endpoint(&parsed)?;
-    let state = parameter(&parsed, "state")?;
-    Ok(state
-        .split_once('.')
-        .map(|(prefix, _)| prefix)
-        .filter(|prefix| mygo_trust::crypto::is_valid_node_id(prefix))
-        .map(str::to_owned))
-}
-
 pub async fn start(mcp: &Mcp, id: McpServerId) -> Result<(Login, Option<CallbackListener>)> {
     let LoginStart {
         account,
         server,
         timeout,
-        local_node_id,
     } = mcp.db.begin_mcp_login(id).await?;
     tokio::time::timeout(
         timeout,
         prepare(
             &mcp.client,
             &account,
-            &local_node_id,
             server.url,
             server.oauth,
             server.headers,
@@ -63,7 +50,7 @@ pub async fn start(mcp: &Mcp, id: McpServerId) -> Result<(Login, Option<Callback
 async fn prepare(
     client: &reqwest::Client,
     account: &LoginAttempt,
-    local_node_id: &str,
+
     endpoint: String,
     config: Config,
     headers: BTreeMap<String, String>,
@@ -117,8 +104,7 @@ async fn prepare(
         client_secret,
         redirect_uri: redirect_uri.clone(),
     };
-    let (authorization_url, pending) =
-        build_authorization_url(&binding, &scope_refs, local_node_id)?;
+    let (authorization_url, pending) = build_authorization_url(&binding, &scope_refs)?;
     let expires_at = pending.created_at + u64::from(LOGIN_TTL);
     let stop = CancellationToken::new();
     let listener_stop = listener.is_some().then(|| stop.clone());

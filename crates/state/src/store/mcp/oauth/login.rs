@@ -13,7 +13,6 @@ pub struct LoginStart {
     pub account: LoginAttempt,
     pub server: Server,
     pub timeout: Duration,
-    pub local_node_id: String,
 }
 pub struct PendingLogin {
     pub account: LoginAttempt,
@@ -24,6 +23,7 @@ pub struct PendingLogin {
 }
 pub struct Grant {
     pub refresh_pending: bool,
+    pub refresh_token: Option<String>,
     pub endpoint: Option<String>,
     pub credentials: Option<String>,
     pub binding: Option<String>,
@@ -38,7 +38,7 @@ fn take(
     timeout: Duration,
 ) -> Result<Grant> {
     let (generation, grant) = tx.query_row(
-        "SELECT generation,json_extract(config_json,'$.url'),credentials,binding,pending_refresh IS NOT NULL FROM mcp_servers
+        "SELECT generation,json_extract(config_json,'$.url'),credentials,binding,pending_refresh IS NOT NULL,refresh_token FROM mcp_servers
          LEFT JOIN mcp_oauth ON server_id=id WHERE id=? AND deleted=0",
         [id],
         |r| {
@@ -49,6 +49,7 @@ fn take(
                     credentials: r.get(2)?,
                     binding: r.get(3)?,
                     refresh_pending: r.get(4)?,
+                    refresh_token: r.get(5)?,
                     timeout,
                 },
             ))
@@ -77,6 +78,10 @@ enum OAuthStatus {
 #[derive(Serialize)]
 pub struct Status {
     status: OAuthStatus,
+    generation: Option<String>,
+    refresher_node_id: Option<String>,
+    is_local_refresher: bool,
+    refreshable: bool,
 }
 
 impl Db {
@@ -85,68 +90,22 @@ impl Db {
             let sql = format!(
                 "SELECT json_type(config_json,'$.oauth') IS 'object', ({}),
                     p.pending IS NOT NULL AND p.expires_at>unixepoch(),
-                    CASE WHEN o.pending_refresh IS NOT NULL THEN o.generation END
+                    CASE WHEN NOT o.revoked THEN o.generation END,o.pending_refresh IS NOT NULL,
+                    CASE WHEN NOT o.revoked THEN o.refresher_node_id END,coalesce(o.refreshable,0)
                  FROM mcp_servers m LEFT JOIN mcp_oauth o ON m.id=o.server_id
                  LEFT JOIN mcp_pending_login p ON m.id=p.server_id WHERE m.id=? AND deleted=0",
                 account::AUTHORIZED_SQL
             );
-            let (enabled, authorized, login, refresh): (bool, bool, bool, Option<String>) =
+            let (
+                enabled,
+                authorized,
+                login,
+                generation,
+                pending_refresh,
+                refresher_node_id,
+                refreshable,
+            ): (bool, bool, bool, Option<String>, bool, Option<String>, bool) =
                 s.conn.query_row(&sql, [id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?;
-            let in_flight = refresh.as_ref().is_some_and(|generation| {
-                s.runtime
-                    .mcp
-                    .refresh_gate(generation)
-                    .try_lock_owned()
-                    .is_err()
-            });
-            let status = if !enabled {
-                OAuthStatus::Disabled
-            } else if authorized && (refresh.is_none() || in_flight) {
-                OAuthStatus::Authorized
-            } else if login {
-                OAuthStatus::Pending
-            } else {
-                OAuthStatus::Required
-            };
-            Ok(Status { status })
-        })
-        .await
-    }
-
-    pub async fn mcp_callback_peer(&self, target: String) -> Result<bool> {
-        self.call(move |s| {
-            Ok(s.conn
-                .prepare_cached("SELECT 1 FROM cluster_peers WHERE node_id=?")?
-                .exists([target])?)
-        })
-        .await
-    }
-    pub async fn begin_mcp_login(&self, id: McpServerId) -> Result<LoginStart> {
-        let db = self.clone();
-        // An unresolved request can be replaced by an explicit login, but not
-        // while its issuer response is still being processed.
-        let (generation, gate, _) = self.mcp_logout_gate(id).await?;
-        let _guard = gate
-            .map(|gate| gate.try_lock_owned())
-            .transpose()
-            .map_err(|_| Error::conflict("OAuth refresh in progress"))?;
-        self.write(
-            move |tx| {
-                let sql = format!("SELECT transport,config_json,headers_json,timeout_ms,m.auth_ref,o.hlc_ts,
-                json_type(config_json,'$.oauth') IS 'object',(pending_refresh IS NULL OR o.generation IS NOT ?2) AND ({}) FROM mcp_servers m
-                LEFT JOIN mcp_oauth o ON m.id=o.server_id WHERE m.id=?1 AND NOT deleted", account::AUTHORIZED_SQL);
-                let (transport, raw, headers, ms, auth_ref, previous, oauth, authorized): (
-                    String,
-                    String,
-                    String,
-                    u32,
-                    String,
-                    Option<String>,
-                    bool,
-                    bool,
-                ) = tx.query_row(&sql, params![id, generation], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -155,14 +114,48 @@ impl Db {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
-                        r.get(7)?,
                     ))
+                })?;
+            let in_flight = pending_refresh
+                && generation.as_ref().is_some_and(|generation| {
+                    s.runtime
+                        .mcp
+                        .refresh_gate(generation)
+                        .try_lock_owned()
+                        .is_err()
+                });
+            let status = if !enabled {
+                OAuthStatus::Disabled
+            } else if login {
+                OAuthStatus::Pending
+            } else if authorized && (!pending_refresh || in_flight) {
+                OAuthStatus::Authorized
+            } else {
+                OAuthStatus::Required
+            };
+            Ok(Status {
+                status,
+                generation,
+                is_local_refresher: refresher_node_id.as_ref() == Some(&s.local_node_id),
+                refresher_node_id,
+                refreshable,
+            })
+        })
+        .await
+    }
+
+    pub async fn begin_mcp_login(&self, id: McpServerId) -> Result<LoginStart> {
+        let db = self.clone();
+        self.write(
+            move |tx| {
+                let (transport, raw, headers, ms, auth_ref, previous, oauth): (String,String,String,u32,String,Option<String>,bool) =
+                    tx.query_row("SELECT transport,config_json,headers_json,timeout_ms,m.auth_ref,o.generation,
+                json_type(config_json,'$.oauth') IS 'object' FROM mcp_servers m
+                LEFT JOIN mcp_oauth o ON m.id=o.server_id WHERE m.id=? AND NOT deleted", [id], |r| {
+                    Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))
                 })?;
                 if !oauth {
                     return Err(Error::bad("MCP server has no OAuth configuration"));
-                }
-                if authorized {
-                    return Err(Error::conflict("MCP OAuth already authorized; sign out before replacing the account"));
                 }
                 let mut server: Server = decode(&raw)?;
                 server.headers = decode(&headers)?;
@@ -170,13 +163,12 @@ impl Db {
                 let fp =
                     crate::cluster::ledger::auth_config_fingerprint(&transport, &raw, &headers);
                 let login_id = crate::cluster::ledger::random_ref()?;
-                tx.execute("INSERT OR REPLACE INTO mcp_pending_login(server_id,login_id,previous_hlc,auth_ref,auth_fingerprint)
+                tx.execute("INSERT OR REPLACE INTO mcp_pending_login(server_id,login_id,previous_generation,auth_ref,auth_fingerprint)
                 VALUES(?,?,?,?,?)", params![id, login_id, previous, auth_ref, fp])?;
                 Ok(LoginStart {
                     account: LoginAttempt { db, id, login_id },
                     server,
                     timeout: Duration::from_millis(ms.into()),
-                    local_node_id: crate::cluster::identity::load_local_node(tx)?.node_id,
                 })
             },
             move |s, start| {
@@ -358,7 +350,7 @@ impl LoginAttempt {
 
     pub async fn confirm(self, credentials: StoredCredentials) -> Result<()> {
         let Self { db, id, login_id } = self;
-        let credentials = encode(&credentials)?;
+        let (credentials, refresh_token) = credentials.split()?;
         db.write(
             move |tx| {
                 // The consumed attempt and the pre-login grant must both still be current.
@@ -366,7 +358,7 @@ impl LoginAttempt {
                     .query_row("SELECT p.auth_ref,p.auth_fingerprint,p.binding,m.transport,m.config_json,m.headers_json
                 FROM mcp_pending_login p JOIN mcp_servers m ON p.server_id=m.id LEFT JOIN mcp_oauth o ON m.id=o.server_id
                 WHERE m.id=? AND NOT m.deleted AND p.login_id=? AND p.pending IS NULL AND p.expires_at>unixepoch() AND p.binding IS NOT NULL
-                    AND p.auth_ref=m.auth_ref AND o.hlc_ts IS p.previous_hlc", params![id, login_id], |r| {
+                    AND p.auth_ref=m.auth_ref AND o.generation IS p.previous_generation", params![id, login_id], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -392,12 +384,13 @@ impl LoginAttempt {
                     hlc_ts: ts,
                     auth_ref,
                     auth_fingerprint,
-                    binding: Some(binding),
+                    refresher_node_id:tx.node_id.to_owned(),
                     credentials: Some(credentials),
-                    rejected: false,
+                    refreshable:refresh_token.is_some(),
                     revoked: false,
                 }
                 .write(tx, id)?;
+                tx.execute("UPDATE mcp_oauth SET binding=?,refresh_token=? WHERE server_id=?",params![binding,refresh_token,id])?;
                 clear_login(tx, id)?;
                 stage(tx, id)
             },

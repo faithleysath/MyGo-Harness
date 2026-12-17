@@ -25,12 +25,17 @@ fn protocol(operation: &str, code: i64, message: &str) -> String {
     format!("{operation}: MCP protocol error ({code}): {hint}")
 }
 
-fn transport_reason(error: &McpError) -> Option<String> {
+pub(super) fn transport_reason(error: &McpError) -> Option<String> {
     match error {
         McpError::ResponseTooLarge(max_size) => Some(format!("response exceeds {max_size} bytes")),
         McpError::HttpStatus(status) => Some(format!("HTTP {status}")),
         McpError::SessionExpired => Some("HTTP 404; session expired".into()),
         McpError::UnexpectedContentType => Some("unexpected response content type".into()),
+        McpError::RefresherOffline(name) => Some(format!(
+            "OAuth refresher {} offline; wait for it to reconnect or sign in on this node to take over",
+            sanitize_message(name)
+        )),
+        McpError::RefreshRetry => Some("OAuth refresh unavailable; retry later".into()),
         McpError::AuthRequired => Some("HTTP authentication or scope required".into()),
         McpError::ConnectFailed => Some("endpoint connection failed".into()),
         McpError::TimedOut => Some("HTTP request timed out".into()),

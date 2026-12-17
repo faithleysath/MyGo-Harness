@@ -84,7 +84,9 @@ fn list_error(error: McpError) -> String {
     if let McpError::Protocol { code, .. } = error {
         return format!("MCP protocol error ({code})");
     }
-    "MCP catalog request failed; check the connection and server capabilities".into()
+    super::errors::transport_reason(&error).unwrap_or_else(|| {
+        "MCP catalog request failed; check the connection and server capabilities".into()
+    })
 }
 
 pub async fn probe(mcp: &Mcp, id: McpServerId) -> Result<Probe> {

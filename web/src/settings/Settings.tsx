@@ -183,6 +183,7 @@ export function Settings({
           )}
           {tab === "mcp" && (
             <McpTab
+              hostClusterStatus={hostClusterStatus}
               refreshNonce={mcpRefreshNonce}
               onToast={onToast}
               onEditingChange={handleEditingChange}

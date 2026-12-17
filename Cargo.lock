@@ -1859,7 +1859,6 @@ dependencies = [
  "mygo-host",
  "mygo-state",
  "mygo-tools",
- "mygo-trust",
  "mygo-types",
  "reqwest",
  "serde",

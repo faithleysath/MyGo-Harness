@@ -81,20 +81,24 @@ CREATE TABLE mcp_oauth (
     hlc_ts TEXT NOT NULL,
     auth_ref TEXT NOT NULL,
     auth_fingerprint TEXT NOT NULL,
-    binding TEXT,
-    credentials TEXT,
-    pending_refresh TEXT CHECK (pending_refresh IS NULL OR json_valid(pending_refresh)),
-    rejected INTEGER NOT NULL CHECK (rejected IN (0,1)),
+    refresher_node_id TEXT NOT NULL,
+    credentials TEXT CHECK (json_type(credentials,'$.token_response.refresh_token') IS NULL),
+    refreshable INTEGER NOT NULL CHECK (refreshable IN (0,1)),
     revoked INTEGER NOT NULL CHECK (revoked IN (0,1)),
-    CHECK (CASE WHEN revoked THEN binding IS NULL AND credentials IS NULL AND pending_refresh IS NULL AND NOT rejected
-                ELSE binding IS NOT NULL AND credentials IS NOT NULL END)
+    binding TEXT,
+    refresh_token TEXT,
+    pending_refresh INTEGER CHECK (pending_refresh IS NULL OR (pending_refresh=1 AND refresh_token IS NOT NULL)),
+    rejected INTEGER NOT NULL DEFAULT 0 CHECK (rejected IN (0,1)),
+    CHECK (refresh_token IS NULL OR (binding IS NOT NULL AND refreshable)),
+    CHECK (CASE WHEN revoked THEN binding IS NULL AND credentials IS NULL AND NOT refreshable AND NOT rejected
+                ELSE credentials IS NOT NULL END)
 );
 
 -- Local attempts never replace a confirmed grant, even while exchanging the code.
 CREATE TABLE mcp_pending_login (
     server_id TEXT PRIMARY KEY,
     login_id TEXT NOT NULL,
-    previous_hlc TEXT,
+    previous_generation TEXT,
     expires_at INTEGER,
     auth_ref TEXT NOT NULL,
     auth_fingerprint TEXT NOT NULL,
@@ -449,4 +453,4 @@ CREATE TABLE cluster_peers (
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
-PRAGMA user_version = 26;
+PRAGMA user_version = 27;

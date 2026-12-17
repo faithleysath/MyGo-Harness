@@ -295,21 +295,6 @@ impl ExecServer {
                     self.handle_subscribe_events(branch_id, send, peer_cancel)
                         .await;
                 }
-                ExecReq::OAuthCallback { server_id, url } => {
-                    let res = async {
-                        self.plane
-                            .db
-                            .check_oauth_peer(
-                                &from_peer,
-                                self.plane.net.membership_gen(),
-                                server_id,
-                            )
-                            .await?;
-                        mygo_mcp::oauth::complete_local(&self.plane.db, server_id, &url, None).await
-                    }
-                    .await;
-                    Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
-                }
             }
         })
         .await;

@@ -5,7 +5,7 @@ pub mod shape;
 use super::Db;
 use crate::{Error, Result};
 use mygo_types::id::{BranchId, McpServerId};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{
@@ -231,39 +231,34 @@ impl Connections {
             return Ok(out);
         }
         let mut servers = HashMap::with_capacity(ids.len());
-        let mut stmt = conn.prepare_cached(
-            "SELECT s.id,s.name,s.transport,s.config_json,o.credentials,CASE WHEN p.expires_at>unixepoch() THEN p.pending END,o.rejected
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT s.id,s.name,s.transport,json_type(s.config_json,'$.oauth') IS 'object',({}),
+            p.pending IS NOT NULL AND p.expires_at>unixepoch(),CASE WHEN pending_refresh IS NOT NULL THEN generation END,
+            json_extract(credentials,'$.token_received_at')+json_extract(credentials,'$.token_response.expires_in')
              FROM mcp_servers s LEFT JOIN mcp_oauth o ON o.server_id=s.id LEFT JOIN mcp_pending_login p ON p.server_id=s.id
-             WHERE s.id IN (SELECT value FROM json_each(?1)) AND s.deleted=0",
-        )?;
+             WHERE s.id IN (SELECT value FROM json_each(?1)) AND s.deleted=0",oauth::account::AUTHORIZED_SQL
+        ))?;
         let mut rows = stmt.query([json!(ids)])?;
         while let Some(r) = rows.next()? {
             let server_id: McpServerId = r.get(0)?;
-            let (Ok(name), Ok(transport), Ok(config)) = (
-                r.get::<_, String>(1),
-                r.get::<_, String>(2),
-                r.get::<_, String>(3),
-            ) else {
-                continue;
-            };
-            let oauth = serde_json::from_str::<Value>(&config).is_ok_and(|v| !v["oauth"].is_null());
-            let (status, expires) = if oauth {
-                match (
-                    r.get::<_, Option<String>>(4),
-                    r.get::<_, Option<String>>(5),
-                    r.get::<_, bool>(6),
-                ) {
-                    (Ok(Some(creds)), Ok(_), Ok(false)) => (
-                        "authorized",
-                        serde_json::from_str::<Value>(&creds)
-                            .ok()
-                            .and_then(|v| v["expires_at"].as_i64()),
-                    ),
-                    (Ok(_), Ok(Some(_)), Ok(_)) => ("pending", None),
-                    _ => ("required", None),
-                }
-            } else {
+            let name: String = r.get(1)?;
+            let transport: String = r.get(2)?;
+            let pending: Option<String> = r.get(6)?;
+            let uncertain = pending.is_some_and(|g| {
+                self.oauth
+                    .refresh
+                    .get(&g)
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_none_or(|gate| gate.try_lock().is_ok())
+            });
+            let (status, expires) = if !r.get::<_, bool>(3)? {
                 ("disabled", None)
+            } else if r.get::<_, bool>(5)? {
+                ("pending", None)
+            } else if r.get::<_, bool>(4)? && !uncertain {
+                ("authorized", r.get::<_, Option<i64>>(7)?)
+            } else {
+                ("required", None)
             };
             servers.insert(server_id, (name, transport, status, expires));
         }

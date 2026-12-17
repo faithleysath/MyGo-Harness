@@ -332,7 +332,7 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
                 id,
                 "mcp_oauth",
                 "server_id",
-                "server_id,generation,hlc_ts,auth_ref,auth_fingerprint,binding,credentials,rejected,revoked",
+                "server_id,generation,hlc_ts,auth_ref,auth_fingerprint,refresher_node_id,credentials,refreshable,revoked",
             )?;
         }
     }

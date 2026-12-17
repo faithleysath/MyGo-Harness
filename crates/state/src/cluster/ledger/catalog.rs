@@ -286,7 +286,7 @@ fn read_mcp(conn: &Connection, id: McpServerId) -> Result<Option<(McpServerWire,
     Ok(conn
         .prepare_cached("SELECT m.id,m.name,m.description,m.enabled,m.transport,m.allowed_tools,
         m.config_json,m.headers_json,m.timeout_ms,m.auth_ref,m.hlc_ts,m.deleted,m.shared,
-        o.generation,o.hlc_ts,o.auth_ref,o.revoked,o.auth_fingerprint,o.binding,o.credentials,o.rejected
+        o.generation,o.hlc_ts,o.auth_ref,o.revoked,o.auth_fingerprint,o.refresher_node_id,o.credentials,o.refreshable
         FROM mcp_servers m LEFT JOIN mcp_oauth o ON o.server_id=m.id WHERE m.id=?")?
         .query_row([id], |r| {
             let oauth = match r.get(13)? {
@@ -297,9 +297,9 @@ fn read_mcp(conn: &Connection, id: McpServerId) -> Result<Option<(McpServerWire,
                     auth_ref: r.get(15)?,
                     revoked: r.get(16)?,
                     auth_fingerprint: r.get(17)?,
-                    binding: r.get(18)?,
+                    refresher_node_id: r.get(18)?,
                     credentials: r.get(19)?,
-                    rejected: r.get(20)?,
+                    refreshable: r.get(20)?,
                 }),
             };
             Ok((
@@ -330,48 +330,26 @@ pub(crate) fn load_mcp_wire(conn: &Connection, id: McpServerId) -> Result<Option
 
 impl McpOAuthGrantWire {
     pub(crate) fn write(&self, conn: &Connection, id: McpServerId) -> Result<()> {
-        conn.prepare_cached("INSERT INTO mcp_oauth(server_id,generation,hlc_ts,auth_ref,auth_fingerprint,binding,credentials,rejected,revoked)
+        conn.prepare_cached("INSERT INTO mcp_oauth(server_id,generation,hlc_ts,auth_ref,auth_fingerprint,refresher_node_id,credentials,refreshable,revoked)
             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(server_id) DO UPDATE SET generation=excluded.generation,
             hlc_ts=excluded.hlc_ts,auth_ref=excluded.auth_ref,auth_fingerprint=excluded.auth_fingerprint,
-            binding=excluded.binding,credentials=excluded.credentials,rejected=excluded.rejected,
-            revoked=excluded.revoked,pending_refresh=CASE WHEN generation=excluded.generation AND credentials=excluded.credentials
-            AND binding=excluded.binding THEN pending_refresh END")?.execute(params![
+            refresher_node_id=excluded.refresher_node_id,credentials=excluded.credentials,refreshable=excluded.refreshable,
+            revoked=excluded.revoked,rejected=0,
+            binding=CASE WHEN generation=excluded.generation AND NOT excluded.revoked THEN binding END,
+            refresh_token=CASE WHEN generation=excluded.generation AND NOT excluded.revoked THEN refresh_token END,
+            pending_refresh=CASE WHEN generation=excluded.generation AND NOT excluded.revoked THEN pending_refresh END")?.execute(params![
             id,
             self.generation,
             self.hlc_ts,
             self.auth_ref,
             self.auth_fingerprint,
-            self.binding,
+            self.refresher_node_id,
             self.credentials,
-            self.rejected,
+            self.refreshable,
             self.revoked
         ])?;
         Ok(())
     }
-    // A 401 is evidence about this exact token, not a newer credential.
-    // Combine it only for equal grant versions. It must never break a tie
-    // between two different credentials or outrank a successful rotation.
-    fn supersedes(&self, previous: &Self) -> Result<bool> {
-        if self.order() != previous.order() {
-            return Ok(self.order() > previous.order());
-        }
-        let value = self.credential_value();
-        let old = previous.credential_value();
-        if value == old {
-            return Ok(self.rejected && !previous.rejected);
-        }
-        wins(&value, &old, (), ())
-    }
-
-    fn credential_value(&self) -> (&str, &str, Option<&str>, Option<&str>) {
-        (
-            &self.auth_ref,
-            &self.auth_fingerprint,
-            self.binding.as_deref(),
-            self.credentials.as_deref(),
-        )
-    }
-
     fn order(&self) -> (&str, bool, &str) {
         (&self.generation, self.revoked, &self.hlc_ts)
     }
@@ -429,18 +407,13 @@ pub(crate) fn merge_mcp_server_wire(
         let current = local_grant.filter(|_| same_auth);
         let take_grant = match &current {
             None => true,
-            Some(prev) => g.supersedes(prev)?,
+            Some(prev) => g.order() > prev.order(),
         };
         if take_grant {
-            let binding_changed = current.as_ref().is_none_or(|prev| {
-                prev.generation != g.generation
-                    || prev.revoked != g.revoked
-                    || prev.binding != g.binding
-            });
-            cancel_login |= binding_changed
-                || current.as_ref().is_some_and(|prev| {
-                    prev.credentials != g.credentials || prev.rejected != g.rejected
-                });
+            let binding_changed = current
+                .as_ref()
+                .is_none_or(|prev| prev.generation != g.generation || prev.revoked != g.revoked);
+            cancel_login |= binding_changed;
             evict_pool |= binding_changed;
             g.write(tx, id)?;
             changed = true;

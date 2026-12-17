@@ -517,14 +517,13 @@ pub(crate) fn validate_wire(w: &mut McpServerWire) -> Result<()> {
 
 fn save(
     tx: &mut crate::store::DbTx<'_>,
-    update: Option<(McpServerId, &mut super::Connections)>,
+    id: Option<McpServerId>,
     fields: Fields,
-    approval: Option<oauth::GrantCopy>,
 ) -> Result<(McpServerInfo, Option<ledger::McpChange>)> {
     if fields.is_empty() {
         return Err(Error::bad("expected MCP configuration fields"));
     }
-    let id = update.as_ref().map(|(id, _)| *id);
+
     let old = id.map(|id| load(tx, id)).transpose()?;
     let mut doc = json!({});
     if let Some(row) = &old {
@@ -576,26 +575,12 @@ fn save(
             || prev.cwd != c.cwd
     });
     let auth_ref = match id {
-        Some(id) if !auth_changed => {
+        Some(id) if !auth_changed && !detach => {
             tx.query_row("SELECT auth_ref FROM mcp_servers WHERE id=?", [id], |r| {
                 r.get(0)
             })?
         }
         _ => ledger::random_ref()?,
-    };
-    let mut grant = None;
-    let _guard = if let Some((old_id, mcp)) = update
-        && detach
-        && !auth_changed
-    {
-        let guard = oauth::guard_grant_copy(tx, mcp, old_id)?;
-        grant = ledger::load_mcp_wire(tx, old_id)?.and_then(|m| m.oauth);
-        if let Some(g) = &grant {
-            oauth::GrantCopy::check(g, tx, old_id, approval.as_ref())?;
-        }
-        guard
-    } else {
-        None
     };
     let next_id = match id {
         Some(id) if !detach => id,
@@ -612,9 +597,7 @@ fn save(
     wire(&c, id, auth_ref, ts).write(tx, c.shared, true)?;
     let cancel_login =
         auth_changed || detach || old.as_ref().is_some_and(|s| s.cfg.enabled && !c.enabled);
-    if let Some(g) = grant {
-        g.write(tx, id)?;
-    } else if old.is_some() && !detach {
+    if old.is_some() && !detach {
         if auth_changed {
             oauth::clear(tx, id)?;
         } else if cancel_login {
@@ -652,24 +635,12 @@ impl Db {
         self.call(move |s| by_id(&s.conn, id)).await
     }
     pub async fn create_mcp_server(&self, fields: Fields) -> Result<McpServerInfo> {
-        self.write(
-            move |tx| save(tx, None, fields, None),
-            |_, (info, _)| Ok(info),
-        )
-        .await
+        self.write(move |tx| save(tx, None, fields), |_, (info, _)| Ok(info))
+            .await
     }
-    pub async fn patch_mcp_server(
-        &self,
-        id: McpServerId,
-        fields: Fields,
-        approval: Option<oauth::GrantCopy>,
-    ) -> Result<McpServerInfo> {
+    pub async fn patch_mcp_server(&self, id: McpServerId, fields: Fields) -> Result<McpServerInfo> {
         self.call(move |s| {
-            let mut connections = std::mem::take(&mut s.runtime.mcp);
-            let result =
-                s.transaction(|tx| save(tx, Some((id, &mut connections)), fields, approval));
-            s.runtime.mcp = connections;
-            let (value, change) = result?;
+            let (value, change) = s.transaction(|tx| save(tx, Some(id), fields))?;
             if let Some(change) = change {
                 s.runtime.mcp.apply_sync_change(change);
             }

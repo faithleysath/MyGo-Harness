@@ -18,6 +18,8 @@ pub(super) const KNOWN_VERSIONS: &[&str] =
 pub(super) enum McpError {
     Protocol { code: i64, message: String },
     AuthRequired,
+    RefresherOffline(String),
+    RefreshRetry,
     SessionExpired,
     HttpStatus(u16),
     ResponseTooLarge(usize),
@@ -506,28 +508,33 @@ impl HttpTransport {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(McpError::TransportClosed);
         }
-        let token = self.inner.http.acquire_token(&self.inner.url).await?;
-        let (mut headers, session_was_attached) = self.build_headers();
-        if let Some(t) = token.as_deref() {
-            super::oauth::HttpClient::attach_bearer(&mut headers, t)?;
-        }
+        let request = self.inner.http.http.post(&self.inner.url).body(payload);
+        let mut retried = false;
+        let (response, session_was_attached) = loop {
+            let token = self.inner.http.acquire_token(&self.inner.url).await?;
+            let (mut headers, session_was_attached) = self.build_headers();
+            if let Some(t) = token.as_deref() {
+                super::oauth::HttpClient::attach_bearer(&mut headers, t)?;
+            }
 
-        let response = self
-            .inner
-            .http
-            .http
-            .post(&self.inner.url)
-            .headers(headers)
-            .body(payload)
-            .send()
-            .await
-            .map_err(classify_reqwest_error)?;
-
-        let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
+            let response = request
+                .try_clone()
+                .ok_or(McpError::InvalidResponse)?
+                .headers(headers)
+                .send()
+                .await
+                .map_err(classify_reqwest_error)?;
+            if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+                break (response, session_was_attached);
+            }
+            let oauth = token.is_some();
             self.inner.http.on_unauthorized(token).await;
-            return Err(McpError::AuthRequired);
-        }
+            if !oauth || retried {
+                return Err(McpError::AuthRequired);
+            }
+            retried = true;
+        };
+        let status = response.status();
         if status == reqwest::StatusCode::FORBIDDEN
             && super::oauth::header_has_bearer_challenge(response.headers())
         {

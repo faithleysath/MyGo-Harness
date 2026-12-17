@@ -16,20 +16,6 @@ impl Db {
             .await
     }
 
-    pub async fn reserve_mcp_grant(
-        &self,
-        peer: String,
-        mgen: i64,
-        id: McpServerId,
-        stamp: [u8; 32],
-    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
-        self.call(move |s| {
-            gov::authorize(&s.conn, &peer, mgen)?;
-            crate::store::mcp::oauth::reserve_grant(&s.conn, &mut s.runtime.mcp, id, stamp)
-        })
-        .await
-    }
-
     pub async fn merge_oauth_mcp(
         &self,
         peer: &str,
@@ -42,7 +28,6 @@ impl Db {
         }
         let peer = peer.to_owned();
         self.call(move |s| {
-            // The coordinator controls peer fanout. Presence and local invalidation still follow commit.
             let (changed, invalidation) = s.transaction_silent(|tx| {
                 authorize_oauth_peer(tx, &peer, mgen, server_id)?;
                 merge_mcp_server_wire(tx, wire)

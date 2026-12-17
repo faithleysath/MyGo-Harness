@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use mygo_state::store::mcp::oauth::RefreshCoordination;
+use mygo_mcp::oauth::OAuthRefreshStatus;
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -112,40 +112,15 @@ impl Coordinator for ExecPlane {
 impl mygo_mcp::oauth::Coordinator for ExecPlane {
     fn coordinate_refresh<'a>(
         &'a self,
+        peer: &'a str,
         id: McpServerId,
         generation: &'a str,
         rejected_token_hash: Option<[u8; 32]>,
-    ) -> BoxFuture<'a, Result<RefreshCoordination>> {
-        Box::pin(crate::sync::oauth::coordinate_refresh(
-            &self.sync,
-            id,
-            generation,
-            rejected_token_hash,
-        ))
-    }
-    fn forward_callback(
-        &self,
-        peer: String,
-        server_id: McpServerId,
-        url: String,
-    ) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            // The state prefix is a routing hint, not authority to disclose the code.
-            self.db
-                .check_oauth_peer(&peer, self.net.membership_gen(), server_id)
-                .await?;
-            match self
-                .exec_rpc(
-                    &peer,
-                    &ExecReq::OAuthCallback { server_id, url },
-                    EXEC_OP_TIMEOUT,
-                )
-                .await?
-            {
-                ExecResp::Ack => Ok(()),
-                _ => Err(Error::internal("unexpected remote OAuthCallback response")),
-            }
-        })
+    ) -> BoxFuture<'a, Result<OAuthRefreshStatus>> {
+        Box::pin(
+            self.sync
+                .send_oauth_refresh_rpc(peer, id, generation, rejected_token_hash),
+        )
     }
 }
 

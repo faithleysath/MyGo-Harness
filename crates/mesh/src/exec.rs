@@ -1,4 +1,4 @@
-use mygo_types::id::{BranchId, EntryId, InboxId, McpServerId, MessageId};
+use mygo_types::id::{BranchId, EntryId, InboxId, MessageId};
 use std::{sync::Arc, time::Duration};
 
 use iroh::endpoint::{RecvStream, SendStream};
@@ -95,10 +95,6 @@ enum ExecReq {
     },
     SubscribeBranchEvents {
         branch_id: BranchId,
-    },
-    OAuthCallback {
-        server_id: McpServerId,
-        url: String,
     },
 }
 

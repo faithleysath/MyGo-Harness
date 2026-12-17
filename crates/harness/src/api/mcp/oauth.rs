@@ -1,4 +1,4 @@
-use crate::api::http::{ApiResult, Json};
+use crate::api::http::{ApiResult, Json, Query};
 use crate::{Error, Result, daemon::App};
 use axum::{
     Router,
@@ -45,8 +45,18 @@ async fn callback(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn logout(State(app): State<App>, Path(id): Path<McpServerId>) -> ApiResult<StatusCode> {
-    oauth::logout(&app.mcp, id).await?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Logout {
+    generation: Option<String>,
+}
+
+async fn logout(
+    State(app): State<App>,
+    Path(id): Path<McpServerId>,
+    Query(query): Query<Logout>,
+) -> ApiResult<StatusCode> {
+    oauth::logout(&app.mcp, id, query.generation).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -6,6 +6,8 @@ import type {
   McpFormState,
   McpOAuthAction,
   McpOAuthLoginInfo,
+  McpOAuthStatusResponse,
+  ClusterStatus,
   McpProbeResult,
   McpSecretAction,
   McpServerInfo,
@@ -14,6 +16,7 @@ import type {
 } from "../shared/types.ts";
 import { ActionMenu, InlineConfirm, useImeGuard } from "../ui/ui.tsx";
 import type { ToastItem } from "../ui/ui.tsx";
+import { clusterStatus } from "../api/cluster.ts";
 import * as mcpApi from "../api/mcp.ts";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
@@ -180,17 +183,19 @@ function buildMcpPayload(f: McpFormState): Partial<mcpApi.CreateServerInput> {
 }
 
 export function McpTab({
+  hostClusterStatus: host,
   refreshNonce,
   onToast,
   onEditingChange,
 }: {
+  hostClusterStatus?: ClusterStatus | null;
   refreshNonce: number;
   onToast?: ToastFn;
   onEditingChange?: (editing: boolean) => void;
 }) {
   const { t } = useI18n();
   const [servers, setServers] = useState<McpServerInfo[]>([]);
-  const [oauth, setOauth] = useState<Record<string, string>>({});
+  const [oauth, setOauth] = useState<Record<string, McpOAuthStatusResponse>>({});
   const [probe, setProbe] = useState<Record<string, McpProbeResult>>({});
   const [busyTestId, setBusyTestId] = useState<string | null>(null);
   const [confirmDelId, setConfirmDelId] = useState<string | null>(null);
@@ -219,10 +224,10 @@ export function McpTab({
         .filter((s) => s.has_oauth)
         .map(async (s) => {
           const info = await mcpApi.status(s.id);
-          return [s.id, info.status] as const;
+          return [s.id, info] as const;
         })
     );
-    const nextOauth: Record<string, string> = {};
+    const nextOauth: Record<string, McpOAuthStatusResponse> = {};
     for (const res of settled) {
       if (res.status === "fulfilled") {
         nextOauth[res.value[0]] = res.value[1];
@@ -245,6 +250,28 @@ export function McpTab({
       await load();
     } catch (e) {
       setErr(errorMessage(e));
+    }
+  };
+
+  const logout = async (id: string, grant: McpOAuthStatusResponse) => {
+    const { generation, refresher_node_id: owner } = grant;
+    if (!generation || !owner) throw new Error(t("Cannot confirm the refresh node. Logout cancelled."));
+    let target: string | null | undefined;
+    if (!grant.is_local_refresher) {
+      const current = await clusterStatus({ scope: "host" });
+      if (current.self.node_id === owner) {
+        target = null;
+      } else {
+        const peer = current.peers.find(p => p.node_id === owner);
+        if (peer?.online === true && peer.can_proxy_api) target = owner;
+        else if (peer?.online !== false) throw new Error(t("Cannot confirm the refresh node. Logout cancelled."));
+      }
+    }
+    try {
+      await mcpApi.logout(id, generation, target);
+    } catch (error) {
+      await load();
+      throw error;
     }
   };
 
@@ -529,7 +556,7 @@ export function McpTab({
           </div>
           {form.orig?.shared && !form.shared && (
             <div class="muted small">
-              {t("Disabling cluster sync detaches this server into a new local copy and removes the old shared server from other nodes.")}
+              {t("Disabling cluster sync removes the shared server and copies only its configuration. Sign in again on the new local server.")}
             </div>
           )}
           <div class="sticky-form-actions">
@@ -547,7 +574,12 @@ export function McpTab({
           const testing = busyTestId === s.id;
           const confirmingDel = confirmDelId === s.id;
           const pr = probe[s.id];
-          const oauthState = oauth[s.id];
+          const grant = oauth[s.id];
+          const oauthState = grant?.status;
+          const owner = grant?.refresher_node_id;
+          const onHost = Boolean(owner && owner === host?.self.node_id);
+          const peer = host?.peers.find(p => p.node_id === owner);
+          const online = grant?.is_local_refresher || onHost || peer?.online;
           const isAuthorized = oauthState === "authorized";
           const oauthLabel =
             oauthState === "authorized"
@@ -578,6 +610,12 @@ export function McpTab({
                     {s.has_oauth && (
                       <span class={`pill ${isAuthorized ? "pill-succeeded" : ""}`}>
                         OAuth: {oauthLabel}
+                      </span>
+                    )}
+                    {s.shared && owner && (
+                      <span class="muted small wrap-anywhere">
+                        {t("Refresh node")}: {onHost ? host?.self.name : peer?.name || owner} · {online === undefined ? t("Unknown") : online ? t("Online") : t("Offline")}
+                        {!grant.refreshable && ` · ${t("Access token only")}`}
                       </span>
                     )}
                   </div>
@@ -614,18 +652,19 @@ export function McpTab({
                       >
                         {testing ? t("Testing…") : t("Test")}
                       </button>
-                      {s.has_oauth && !isAuthorized && (
+                      {s.has_oauth && (
                         <button
                           type="button"
                           class="btn-ghost btn-xs"
                           onClick={() =>
                             void run(async () => {
                               const res = await mcpApi.login(s.id);
+                              setCallbackUrl(c => ({ ...c, [s.id]: "" }));
                               setLoginInfo((l) => ({ ...l, [s.id]: res }));
                             })
                           }
                         >
-                          {t("Login")}
+                          {isAuthorized ? t("Reauthorize on this node") : t("Login")}
                         </button>
                       )}
                       <button type="button" class="btn-ghost btn-xs" onClick={() => setForm(createMcpForm(s))}>
@@ -634,12 +673,11 @@ export function McpTab({
                       <ActionMenu
                         ariaLabel={t("More actions")}
                         items={[
-                          ...(s.has_oauth && isAuthorized
+                          ...(s.has_oauth && owner && grant.generation
                             ? [
                                 {
                                   label: t("Logout"),
-                                  onClick: () =>
-                                    void run(() => mcpApi.logout(s.id).then(() => undefined)),
+                                  onClick: () => void run(() => logout(s.id, grant)),
                                 },
                               ]
                             : []),
@@ -676,7 +714,7 @@ export function McpTab({
                 </div>
               )}
 
-              {loginInfo[s.id] && (
+              {loginInfo[s.id] && oauthState === "pending" && (
                 <div class="form-box">
                   <div class="small">
                     {t("Authorize here:")}{" "}
@@ -696,6 +734,7 @@ export function McpTab({
                       onClick={() =>
                         void run(async () => {
                           await mcpApi.callback(s.id, { url: callbackUrl[s.id] || "" });
+                          setCallbackUrl(c => ({ ...c, [s.id]: "" }));
                           setLoginInfo((l) => ({ ...l, [s.id]: null }));
                         })
                       }

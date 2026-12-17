@@ -387,7 +387,11 @@ export interface McpProbeResult {
 }
 
 export interface McpOAuthStatusResponse {
-  status: string;
+  status: "authorized" | "disabled" | "required" | "pending";
+  generation: string | null;
+  refresher_node_id: string | null;
+  is_local_refresher: boolean;
+  refreshable: boolean;
 }
 
 export interface McpOAuthLoginInfo {

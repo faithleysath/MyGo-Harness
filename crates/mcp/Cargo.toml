@@ -9,7 +9,6 @@ publish.workspace = true
 mygo-base = { workspace = true, features = ["url"] }
 mygo-types.workspace = true
 mygo-tools.workspace = true
-mygo-trust.workspace = true
 mygo-host.workspace = true
 mygo-state.workspace = true
 aws-lc-rs.workspace = true

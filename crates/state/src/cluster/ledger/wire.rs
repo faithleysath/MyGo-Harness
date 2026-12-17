@@ -56,9 +56,9 @@ pub struct McpOAuthGrantWire {
     pub auth_ref: String,
     pub revoked: bool,
     pub auth_fingerprint: String,
-    pub binding: Option<String>,
+    pub refresher_node_id: String,
     pub credentials: Option<String>,
-    pub rejected: bool,
+    pub refreshable: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

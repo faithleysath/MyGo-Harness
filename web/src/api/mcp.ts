@@ -59,8 +59,11 @@ export function login(id: string) {
   });
 }
 
-export function logout(id: string) {
-  return apiFetch<void>(`/mcp/servers/${encodeURIComponent(id)}/oauth`, { method: "DELETE" });
+export function logout(id: string, generation: string, hostTarget?: string | null) {
+  const path = `/mcp/servers/${encodeURIComponent(id)}/oauth?generation=${encodeURIComponent(generation)}`;
+  if (hostTarget === undefined) return apiFetch<void>(path, { method: "DELETE" });
+  const prefix = hostTarget ? `/nodes/${encodeURIComponent(hostTarget)}/api` : "";
+  return apiFetch<void>(prefix + path, { method: "DELETE", scope: "host" });
 }
 
 export function callback(id: string, body: { url: string }) {

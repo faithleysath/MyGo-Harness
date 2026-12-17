@@ -10,29 +10,23 @@ pub(super) use transport::HttpClient;
 use crate::Mcp;
 use futures_util::future::BoxFuture;
 use mygo_state::store::mcp::oauth::{
-    Account, Binding, Config, LOGIN_TTL, Precheck, RefreshCoordination, decode, parse,
-    validate_endpoint,
+    Account, Binding, Config, LOGIN_TTL, decode, parse, validate_endpoint,
 };
 use mygo_state::store::{Db, Error, Result};
 use mygo_types::id::McpServerId;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub trait Coordinator: Send + Sync {
     fn coordinate_refresh<'a>(
         &'a self,
+        peer: &'a str,
         id: McpServerId,
         generation: &'a str,
         rejected_token_hash: Option<[u8; 32]>,
-    ) -> BoxFuture<'a, Result<RefreshCoordination>>;
-    fn forward_callback(
-        &self,
-        peer: String,
-        id: McpServerId,
-        url: String,
-    ) -> BoxFuture<'_, Result<()>>;
+    ) -> BoxFuture<'a, Result<OAuthRefreshStatus>>;
 }
 
 #[derive(Serialize)]
@@ -48,20 +42,14 @@ pub struct CallbackListener {
 }
 
 pub async fn callback(mcp: &Mcp, id: McpServerId, url: String) -> Result<()> {
-    if let Some(peer) = flow::callback_initiator_node(&url)?
-        && peer != mcp.settings.node_id
-        && mcp.db.mcp_callback_peer(peer.clone()).await?
-    {
-        return mcp.coordinator.forward_callback(peer, id, url).await;
-    }
     complete_local(&mcp.db, id, &url, None).await
 }
 
-pub async fn logout(mcp: &Mcp, id: McpServerId) -> Result<()> {
+pub async fn logout(mcp: &Mcp, id: McpServerId, expected: Option<String>) -> Result<()> {
     // An accepted logout must finish revocation even if the HTTP caller disconnects.
     let db = mcp.db.clone();
     mcp.workers
-        .spawn(async move { revoke::logout(&db, id).await })
+        .spawn(async move { revoke::logout(&db, id, expected).await })
         .await
         .map_err(|_| {
             Error::internal("OAuth logout interrupted; check the local login and remote grant")
@@ -70,6 +58,7 @@ pub async fn logout(mcp: &Mcp, id: McpServerId) -> Result<()> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OAuthRefreshStatus {
+    Offline,
     Refreshed,
     UpToDate,
     ReauthRequired,
@@ -80,64 +69,29 @@ pub enum OAuthRefreshStatus {
 pub struct OAuthRefreshOutcome {
     pub status: OAuthRefreshStatus,
     pub server: Option<mygo_state::cluster::ledger::McpServerWire>,
-    pub error: Option<String>,
 }
 
 pub async fn refresh_shared(
     db: &Db,
+    workers: &tokio_util::task::TaskTracker,
     id: McpServerId,
     generation: &str,
     rejected_token_hash: Option<[u8; 32]>,
 ) -> Result<OAuthRefreshOutcome> {
-    let gate = db.mcp_refresh_gate(generation).await?;
-    let _guard = gate.lock_owned().await;
-    let pre = db
-        .mcp_refresh_precheck(id, generation, rejected_token_hash)
-        .await?;
-    let status = match pre {
-        Precheck::Uncertain(server) => {
-            return Ok(OAuthRefreshOutcome {
-                status: OAuthRefreshStatus::Uncertain,
-                server,
-                error: None,
-            });
-        }
-        Precheck::Early { server, error } => {
-            return Ok(OAuthRefreshOutcome {
-                status: OAuthRefreshStatus::ReauthRequired,
-                server,
-                error: Some(error.into()),
-            });
-        }
-        Precheck::Proceed {
-            account,
-            binding,
-            endpoint,
-            reject_token,
-            needs_refresh,
-        } => {
-            if !needs_refresh {
-                OAuthRefreshStatus::UpToDate
-            } else {
-                if let Some(tok) = reject_token {
-                    account.reject(tok).await;
-                }
-                let base = flow::discovery_base(&endpoint)?;
-                let oauth_http = client::OAuthHttp::new(&base).map_err(Error::internal)?;
-                match token::acquire_valid_token(&oauth_http, &binding, &account).await {
-                    Ok(_) | Err(token::TokenError::Retired) => OAuthRefreshStatus::Refreshed,
-                    Err(token::TokenError::ReauthRequired) => OAuthRefreshStatus::ReauthRequired,
-                    Err(token::TokenError::Transient) => OAuthRefreshStatus::Retryable,
-                    Err(token::TokenError::Uncertain) => OAuthRefreshStatus::Uncertain,
-                }
+    let endpoint = db.mcp_probe_endpoint(id).await?;
+    let status = match db.mcp_authorization(id, endpoint.revision, true).await {
+        Ok(auth) if auth.is_refresher && auth.account.generation == generation => {
+            let guard = auth.gate.clone().lock_owned().await;
+            match token::owner(Arc::new(auth), guard, workers, rejected_token_hash).await {
+                Ok((status, _)) => status,
+                Err(token::TokenError::Retired) => OAuthRefreshStatus::Refreshed,
+                Err(token::TokenError::ReauthRequired) => OAuthRefreshStatus::ReauthRequired,
+                Err(token::TokenError::Transient) => OAuthRefreshStatus::Retryable,
+                Err(token::TokenError::Uncertain) => OAuthRefreshStatus::Uncertain,
             }
         }
+        _ => OAuthRefreshStatus::ReauthRequired,
     };
-
-    let server = db.mcp_refresh_wire(id, None).await?;
-    Ok(OAuthRefreshOutcome {
-        status,
-        server,
-        error: None,
-    })
+    let server = db.mcp_refresh_wire(id).await?;
+    Ok(OAuthRefreshOutcome { status, server })
 }

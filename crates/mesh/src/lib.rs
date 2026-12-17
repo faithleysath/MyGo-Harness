@@ -258,7 +258,7 @@ impl Cluster {
             start.streams,
             net.clone(),
             start.signal,
-            policy.clone(),
+            workers.clone(),
         );
         let fetch: Arc<dyn mygo_state::store::BlobFetch> = sync.clone();
         start.db.attach_blob_fetch(Arc::downgrade(&fetch));

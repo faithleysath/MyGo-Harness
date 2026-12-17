@@ -14,7 +14,7 @@ fn incomplete(reason: &str) -> Error {
     Error::new(
         StatusCode::BAD_GATEWAY,
         format!(
-            "Local OAuth credentials cleared. {reason}. Revoke the grant at the authorization server."
+            "OAuth credentials cleared locally; shared logout will sync to peers. {reason}. Revoke the grant at the authorization server."
         ),
     )
 }
@@ -65,8 +65,15 @@ async fn send_revocation(
     Ok(())
 }
 
-pub(super) async fn logout(db: &Db, id: McpServerId) -> Result<()> {
+pub(super) async fn logout(db: &Db, id: McpServerId, expected: Option<String>) -> Result<()> {
     let (generation, gate, timeout) = db.mcp_logout_gate(id).await?;
+    // Reject stale views before waiting; take_mcp_grant checks the same generation
+    // again in the write transaction, including for unconditional callers.
+    if expected.is_some() && expected != generation {
+        return Err(Error::conflict(
+            "OAuth login changed; refresh before signing out",
+        ));
+    }
     // A refresh that already sent its request may rotate both tokens. Wait outside
     // SQLite for its save. On timeout the generation-guarded revocation still wins.
     let guard = match gate {
@@ -88,8 +95,13 @@ async fn remote(grant: Grant, refresh_in_flight: bool) -> Result<()> {
     let Some(tokens) = creds.token_response else {
         return Ok(());
     };
-    let binding: Binding =
-        decode(grant.binding.as_deref().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let binding: Binding = decode(
+        grant
+            .binding
+            .as_deref()
+            .ok_or_else(|| incomplete("Only the refresher can revoke upstream"))?,
+    )
+    .map_err(|_| invalid())?;
     if binding.client_id != creds.client_id
         || creds
             .issuer
@@ -118,7 +130,7 @@ async fn remote(grant: Grant, refresh_in_flight: bool) -> Result<()> {
             "access_token",
             grant.timeout,
         );
-        if let Some(refresh) = tokens.refresh_token.as_deref() {
+        if let Some(refresh) = grant.refresh_token.as_deref() {
             // RFC 7009 accepts already-revoked tokens. Attempt both even if one fails.
             let (refresh, access) = tokio::join!(
                 send_revocation(
@@ -137,8 +149,10 @@ async fn remote(grant: Grant, refresh_in_flight: bool) -> Result<()> {
         } else {
             access.await?;
         }
+    } else {
+        return Err(incomplete("No revocation endpoint advertised"));
     }
-    if grant.refresh_pending || (refresh_in_flight && tokens.refresh_token.is_some()) {
+    if grant.refresh_pending || (refresh_in_flight && grant.refresh_token.is_some()) {
         return Err(incomplete(
             "A concurrent token request may have rotated the refresh token",
         ));

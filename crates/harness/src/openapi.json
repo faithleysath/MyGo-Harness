@@ -1886,7 +1886,7 @@
             "$ref": "#/components/responses/Error403"
           }
         },
-        "description": "更新服务。已发出的调用可收尾，后续调用使用新配置。将 shared 从 true 改为 false 时，会分离为新的本地服务 ID 并从集群移除旧共享条目。需要复制的 OAuth 授权正在刷新、结果待确认或与在线同伴状态不一致时返回 409。请先同步再重试，无法确认刷新结果时需重新授权。"
+        "description": "更新服务。已发出的调用可收尾，后续调用使用新配置。将 shared 从 true 改为 false 时，会分离为新的本地服务 ID 并从集群移除旧共享条目。仅复制配置，不复制 OAuth 授权；新服务需重新登录。"
       }
     },
     "/mcp/servers/{id}/oauth": {
@@ -1895,7 +1895,7 @@
           "MCP"
         ],
         "summary": "查询 OAuth 登录状态。凭据不会出现在响应中。",
-        "description": "刷新结果无法确认时返回 required。请先同步确认是否已轮换，仍无法恢复时可重新登录。",
+        "description": "刷新节点离线时授权仍保留，令牌需续期时请等待该节点上线或在本机重新登录。刷新结果无法确认时刷新节点返回 required，不自动重发。",
         "operationId": "status",
         "parameters": [
           { "$ref": "#/components/parameters/PathId" }
@@ -1932,10 +1932,17 @@
         "tags": [
           "MCP"
         ],
-        "summary": "清除本地凭据、取消登录并关闭缓存连接。授权服务器声明撤销端点时，同时撤销远端令牌。",
+        "summary": "清除本机授权并同步同代撤销。优先在刷新节点执行以同时撤销上游令牌。",
         "operationId": "logout",
         "parameters": [
-          { "$ref": "#/components/parameters/PathId" }
+          { "$ref": "#/components/parameters/PathId" },
+          {
+            "name": "generation",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" },
+            "description": "仅退出所见代次的授权。代理退出时应携带查询状态得到的代次，避免误撤销新授权。"
+          }
         ],
         "responses": {
           "204": {
@@ -1948,7 +1955,7 @@
             "$ref": "#/components/responses/Error404_2"
           },
           "409": {
-            "description": "等待期间已开始新登录",
+            "description": "预期代次与当前授权不一致，或等待期间授权已更换；未执行退出。",
             "content": {
               "application/json": {
                 "schema": {
@@ -1961,7 +1968,7 @@
             "$ref": "#/components/responses/Error500"
           },
           "502": {
-            "description": "本地已登出，远端撤销未确认",
+            "description": "已登出并记录共享撤销；非刷新节点或上游撤销未确认时请到授权服务器撤销。",
             "content": {
               "application/json": {
                 "schema": {
@@ -1984,7 +1991,7 @@
         "tags": [
           "MCP"
         ],
-        "summary": "手动提交浏览器重定向后的完整 URL，适用于浏览器和 daemon 在不同机器上。",
+        "summary": "向发起登录的节点提交完整重定向 URL。远程浏览器请在该节点视图手动粘贴。",
         "operationId": "callback",
         "parameters": [
           { "$ref": "#/components/parameters/PathId" }
@@ -2027,36 +2034,6 @@
           "500": {
             "$ref": "#/components/responses/Error500"
           },
-          "429": {
-            "description": "远端执行并发达到上限",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "发起登录的对端节点暂不可用",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "504": {
-            "description": "跨节点 OAuth 回调转发超时",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
           "403": {
             "$ref": "#/components/responses/Error403"
           }
@@ -2070,6 +2047,7 @@
         ],
         "summary": "获取授权地址。在浏览器中完成登录，默认使用 10 分钟有效的本地回调。",
         "operationId": "login",
+        "description": "允许覆盖重登，换码成功前保留原授权；成功后本节点成为新一代刷新节点。",
         "parameters": [
           { "$ref": "#/components/parameters/PathId" }
         ],
@@ -8644,10 +8622,12 @@
       },
       "McpOAuthStatus": {
         "type": "object",
-        "required": [
-          "status"
-        ],
+        "required": ["status", "generation", "refresher_node_id", "is_local_refresher", "refreshable"],
         "properties": {
+          "generation": { "type": ["string", "null"], "description": "当前授权代次，未登录或已撤销时为空。" },
+          "refresher_node_id": { "type": ["string", "null"], "description": "当前登录节点；无有效授权记录时为空。" },
+          "is_local_refresher": { "type": "boolean" },
+          "refreshable": { "type": "boolean", "description": "签发端是否提供刷新令牌，不表示本机持有。" },
           "status": {
             "$ref": "#/components/schemas/OAuthStatus"
           }

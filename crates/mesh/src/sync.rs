@@ -19,12 +19,11 @@ use crate::{
         RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
     },
 };
-use mygo_mcp::oauth::{OAuthRefreshOutcome, OAuthRefreshStatus};
+use mygo_mcp::oauth::{OAuthRefreshStatus, refresh_shared};
 use mygo_state::{cluster::ClusterSignal, cluster::ledger::McpServerWire, store::Db};
 use mygo_trust::identity::PeerInfo;
 
 mod blob;
-pub(super) mod oauth;
 mod reconcile;
 use mygo_state::cluster::sync::{
     MAX_CHUNK_BYTES,
@@ -77,19 +76,11 @@ enum RpcReq {
         offset: u64,
         len: u32,
     },
-    HasMcpServer {
-        server_id: McpServerId,
-    },
-    OAuthDetach {
-        server_id: McpServerId,
-        stamp: [u8; 32],
-    },
+
     OAuthRefresh {
         server_id: McpServerId,
         generation: String,
-        caller_server: Option<Box<McpServerWire>>,
         rejected_token_hash: Option<[u8; 32]>,
-        hops_left: u8,
     },
 }
 
@@ -111,13 +102,10 @@ enum RpcResp {
     MessageChunk,
     BlobAvailable,
     BlobChunk,
-    McpServerPresence {
-        active: bool,
-    },
+
     OAuthRefreshResult {
         status: OAuthRefreshStatus,
         server: Option<Box<McpServerWire>>,
-        error: Option<String>,
     },
     Error {
         message: String,
@@ -193,7 +181,6 @@ pub struct PeerSyncStats {
 }
 
 pub struct SyncEngine {
-    local: Arc<crate::LocalNodePolicy>,
     db: Db,
     pub(super) streams: Hub,
     net: Arc<ClusterNet>,
@@ -203,7 +190,7 @@ pub struct SyncEngine {
     walks: Mutex<HashMap<(i64, String), Walk>>,
     record_batches: Semaphore,
     record_supplies: Semaphore,
-    mcp_locks: WeakMap<McpServerId, AsyncMutex<()>>,
+    workers: TaskTracker,
     att_locks: WeakMap<[u8; 32], AsyncMutex<()>>,
     att_byte_budget: Arc<Semaphore>,
     data_slots: Semaphore,
@@ -225,12 +212,11 @@ impl SyncEngine {
         streams: Hub,
         net: Arc<ClusterNet>,
         signal: Arc<ClusterSignal>,
-        local: Arc<crate::LocalNodePolicy>,
+        workers: TaskTracker,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
             streams,
-            local,
             net,
             signal,
             gov_locks: WeakMap::default(),
@@ -238,7 +224,7 @@ impl SyncEngine {
             walks: Mutex::default(),
             record_batches: Semaphore::new(4),
             record_supplies: Semaphore::new(4),
-            mcp_locks: WeakMap::default(),
+            workers,
             att_locks: WeakMap::default(),
             att_byte_budget: Arc::new(Semaphore::new(MAX_ATT_BYTE_PERMITS)),
             data_slots: Semaphore::new(32),
@@ -276,11 +262,6 @@ impl SyncEngine {
                 last_sync_error: status,
             },
         );
-    }
-
-    fn mcp_lock(&self, server_id: McpServerId) -> Arc<AsyncMutex<()>> {
-        self.mcp_locks
-            .get_or_insert_with(&server_id, || AsyncMutex::new(()))
     }
 
     pub(crate) fn on_membership_switched(&self) {
@@ -676,17 +657,7 @@ impl SyncEngine {
                         .map_err(|_| Error::internal("record supply scheduler closed"))?)
                 } else { None };
                 let record_reply=matches!(&req,RpcReq::RecordRoot|RpcReq::RecordPrefix{..}|RpcReq::ReadRecords{..}|RpcReq::MessageChunk{..});
-                // Reply while holding only the generation gate, never a DB transaction.
-                // The initiator's commit deadline starts before its request and is shorter.
-                if let RpcReq::OAuthDetach {server_id,stamp} = req {
-                    let guard = self.db.reserve_mcp_grant(from_peer.clone(),conn_gen,server_id,stamp).await?;
-                    let start=tokio::time::Instant::now();
-                    write_frame_timed(&mut send,encode_rpc(&RpcResp::Ack)?.into(),None,RPC_WRITE_DEADLINE).await?;
-                    if guard.is_some() {
-                        tokio::time::sleep_until(start+Duration::from_secs(4)).await;
-                    }
-                    return Ok(None);
-                }
+
                 let (reply, body) = self.dispatch_rpc(&from_peer, req, conn_gen).await?;
                 if let RpcResp::RecordStream(descriptor) = reply {
                     let Some(raw)=body else{return Err(Error::internal("missing record stream"));};
@@ -824,48 +795,32 @@ impl SyncEngine {
                 self.serve_blob(from_peer, conn_gen, request, Some((offset, len)))
                     .await
             }
-            RpcReq::OAuthDetach { .. } => unreachable!("handled with generation guard"),
-            RpcReq::HasMcpServer { server_id } => {
-                let active = self
-                    .db
-                    .check_oauth_peer(from_peer, conn_gen, server_id)
-                    .await
-                    .is_ok();
-                Ok((RpcResp::McpServerPresence { active }, None))
-            }
             RpcReq::OAuthRefresh {
                 server_id,
                 generation,
-                caller_server,
                 rejected_token_hash,
-                hops_left,
             } => {
-                match oauth::handle_refresh_rpc(
-                    self,
-                    (from_peer, conn_gen),
+                self.db
+                    .check_oauth_peer(from_peer, conn_gen, server_id)
+                    .await?;
+                let result = refresh_shared(
+                    &self.db,
+                    &self.workers,
                     server_id,
-                    generation,
-                    caller_server.map(|s| *s),
+                    &generation,
                     rejected_token_hash,
-                    hops_left,
                 )
-                .await
-                {
-                    Ok(res) => {
-                        self.db
-                            .check_oauth_peer(from_peer, conn_gen, server_id)
-                            .await?;
-                        Ok((
-                            RpcResp::OAuthRefreshResult {
-                                status: res.status,
-                                server: res.server.map(Box::new),
-                                error: res.error,
-                            },
-                            None,
-                        ))
-                    }
-                    Err(err) => Ok((RpcResp::Error { message: err.1 }, None)),
-                }
+                .await?;
+                self.db
+                    .check_oauth_peer(from_peer, conn_gen, server_id)
+                    .await?;
+                Ok((
+                    RpcResp::OAuthRefreshResult {
+                        status: result.status,
+                        server: result.server.map(Box::new),
+                    },
+                    None,
+                ))
             }
         }
     }
@@ -1101,129 +1056,46 @@ impl SyncEngine {
         Ok(summary)
     }
 
-    pub async fn confirm_mcp_detach(
+    pub(crate) async fn send_oauth_refresh_rpc(
         &self,
-        id: McpServerId,
-    ) -> Result<Option<mygo_state::store::mcp::oauth::GrantCopy>> {
-        let mgen = self.net.membership_gen();
-        let Some(copy) = self.db.mcp_grant_copy(id, mgen).await? else {
-            return Ok(None);
-        };
-        let stamp = copy.stamp;
-        let conflict =
-            || Error::conflict("Cannot confirm shared OAuth grant; sync and retry after refresh");
-        let mut checks = stream::iter(self.net.online_peer_ids())
-            .map(|peer| async move {
-                self.db.check_oauth_peer(&peer, mgen, id).await?;
-                match self
-                    .rpc(
-                        &peer,
-                        mgen,
-                        &RpcReq::OAuthDetach {
-                            server_id: id,
-                            stamp,
-                        },
-                        Duration::from_secs(2),
-                    )
-                    .await
-                {
-                    Ok((RpcResp::Ack, body)) if body.is_empty() => Ok(()),
-                    _ => {
-                        self.enqueue_inbound_dirty(mgen, peer, false, true);
-                        Err(conflict())
-                    }
-                }
-            })
-            .buffer_unordered(4);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while let Some(result) = checks.next().await {
-                result?;
-            }
-            Ok::<_, Error>(())
-        })
-        .await
-        .map_err(|_| conflict())??;
-        Ok(Some(copy))
-    }
-
-    async fn query_mcp_participants(&self, server_id: McpServerId) -> Vec<String> {
-        let online = self.net.online_peer_ids();
-        let mgen = self.net.membership_gen();
-        stream::iter(online).map(|peer| async move {
-            self.db.check_oauth_peer(&peer,mgen,server_id).await.ok()?;
-            let reply=self.rpc(&peer,mgen,&RpcReq::HasMcpServer { server_id },RPC_TIMEOUT_SHORT).await.ok()?;
-            matches!(reply,(RpcResp::McpServerPresence{active:true}, ref body) if body.is_empty()).then_some(peer)
-        }).buffer_unordered(4).filter_map(std::future::ready).collect().await
-    }
-
-    async fn send_oauth_refresh_rpc(
-        &self,
-        destination: (&str, i64),
+        peer: &str,
         server_id: McpServerId,
-        generation: String,
-        caller_server: Option<McpServerWire>,
+        generation: &str,
         rejected_token_hash: Option<[u8; 32]>,
-        hops_left: u8,
-    ) -> Result<OAuthRefreshOutcome> {
-        let (peer_id, mgen) = destination;
-        self.db.check_oauth_peer(peer_id, mgen, server_id).await?;
-        match self
+    ) -> Result<OAuthRefreshStatus> {
+        if !self.net.is_peer_online(peer) {
+            return Ok(OAuthRefreshStatus::Offline);
+        }
+        let mgen = self.net.membership_gen();
+        self.db.check_oauth_peer(peer, mgen, server_id).await?;
+        let (
+            RpcResp::OAuthRefreshResult {
+                status,
+                server: Some(server),
+            },
+            _,
+        ) = self
             .rpc(
-                peer_id,
+                peer,
                 mgen,
                 &RpcReq::OAuthRefresh {
                     server_id,
-                    generation,
-                    caller_server: caller_server.map(Box::new),
+                    generation: generation.to_owned(),
                     rejected_token_hash,
-                    hops_left,
                 },
                 RPC_TIMEOUT_OAUTH,
             )
             .await?
+        else {
+            return Err(Error::internal("unexpected OAuthRefresh RPC response"));
+        };
+        if self
+            .db
+            .merge_oauth_mcp(peer, mgen, server_id, *server)
+            .await?
         {
-            (
-                RpcResp::OAuthRefreshResult {
-                    status,
-                    server,
-                    error,
-                },
-                _,
-            ) => Ok(OAuthRefreshOutcome {
-                status,
-                server: server.map(|s| *s),
-                error,
-            }),
-            _ => Err(Error::internal("unexpected OAuthRefresh RPC response")),
-        }
-    }
-
-    async fn merge_mcp_wire(
-        &self,
-        peer: &str,
-        server_id: McpServerId,
-        mgen: i64,
-        wire: McpServerWire,
-        notify_on_change: bool,
-    ) -> Result<bool> {
-        let changed = self.db.merge_oauth_mcp(peer, mgen, server_id, wire).await?;
-        if changed && notify_on_change {
             self.signal.notify_changes(true, false);
         }
-        Ok(changed)
-    }
-
-    async fn sync_catalog_for_oauth(&self, mgen: i64, priority_peer: Option<&str>) {
-        if let Some(peer) = priority_peer
-            && self.net.is_peer_online(peer)
-        {
-            let _ = self.pull_records_from_peer(peer, mgen).await;
-        }
-        let peers = self.net.online_peer_ids();
-        stream::iter(peers)
-            .for_each_concurrent(4, |peer| async move {
-                let _ = self.pull_records_from_peer(&peer, mgen).await;
-            })
-            .await;
+        Ok(status)
     }
 }
