@@ -52,6 +52,31 @@ impl ClusterNet {
         ids
     }
 
+    // Serialize the check and mutation with removal from the main peer map.
+    // A replacement main connection must not revive a cancelled exec stream.
+    pub(crate) fn with_online_exec_peer<R>(
+        &self,
+        node_id: &str,
+        cancel: &CancellationToken,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.with_active_peer(node_id, |peer| {
+            // An evicted stream can outlive its pool entry until cancellation runs.
+            let current = self
+                .exec_peers
+                .lock()
+                .unwrap()
+                .get(node_id)
+                .is_some_and(|entries| {
+                    entries.iter().any(|e| {
+                        e.membership_gen == peer.membership_gen && &e.peer_cancel == cancel
+                    })
+                });
+            (current && !cancel.is_cancelled()).then(f)
+        })
+        .flatten()
+    }
+
     pub(crate) fn is_peer_online(&self, node_id: &str) -> bool {
         self.with_active_peer(node_id, |_| ()).is_some()
     }
@@ -67,7 +92,8 @@ impl ClusterNet {
             .map(|e| e.conn.clone())
     }
 
-    fn notify_peer_offline(&self, node_id: &str) {
+    // Caller holds peers through removal and invalidation. Publish only after unlocking.
+    fn clear_peer_locked(&self, node_id: &str) -> impl FnOnce() + use<> {
         self.clear_aux_for_peer(AuxKind::Cap, node_id, 3, b"peer offline");
         self.clear_aux_for_peer(AuxKind::Exec, node_id, 3, b"peer offline");
         self.connected_peers.lock().unwrap().remove(node_id);
@@ -78,8 +104,14 @@ impl ClusterNet {
             .unwrap()
             .as_ref()
             .and_then(Weak::upgrade);
-        if let Some(plane) = plane {
-            plane.on_peer_offline(node_id);
+        let update = plane.map(|plane| {
+            let changed = plane.clear_peer_presence(node_id);
+            (plane, changed)
+        });
+        move || {
+            if let Some((plane, changed)) = update {
+                plane.publish_presence_changes(changed);
+            }
         }
     }
 
@@ -126,20 +158,30 @@ impl ClusterNet {
     }
 
     pub(crate) fn disconnect_peer(&self, node_id: &str) {
-        if let Some(entry) = self.peers.lock().unwrap().remove(node_id) {
+        let mut peers = self.peers.lock().unwrap();
+        if let Some(entry) = peers.remove(node_id) {
             entry.conn.close(3u32.into(), b"peer removed");
         };
-        self.notify_peer_offline(node_id);
+        let publish = self.clear_peer_locked(node_id);
+        drop(peers);
+        publish();
     }
 
     pub(crate) fn disconnect_all_peers(&self, reason: &[u8]) {
-        let entries: Vec<(String, PeerEntry)> = self.peers.lock().unwrap().drain().collect();
-        for (nid, entry) in entries {
-            entry.conn.close(3u32.into(), reason);
-            self.notify_peer_offline(&nid);
-        }
+        let mut peers = self.peers.lock().unwrap();
+        let updates: Vec<_> = peers
+            .drain()
+            .map(|(nid, entry)| {
+                entry.conn.close(3u32.into(), reason);
+                self.clear_peer_locked(&nid)
+            })
+            .collect();
         self.drain_aux_all(AuxKind::Cap, 3, reason);
         self.drain_aux_all(AuxKind::Exec, 3, reason);
+        drop(peers);
+        for publish in updates {
+            publish();
+        }
     }
 }
 
@@ -619,7 +661,7 @@ impl ClusterNet {
         }
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::AcqRel);
-        let old = {
+        let (old, publish) = {
             if self.membership_gen() != mgen || gen_cancel.is_cancelled() {
                 conn.close(2u32.into(), b"cluster changed");
                 return;
@@ -639,7 +681,13 @@ impl ClusterNet {
                     }
                 }
             }
-            peers.insert(
+            // A reconnect may beat the closed connection's reader to this lock.
+            // A live transport upgrade, in contrast, retains the same exec pool.
+            let publish = peers
+                .get(&remote_id)
+                .filter(|prev| prev.conn.close_reason().is_some())
+                .map(|_| self.clear_peer_locked(&remote_id));
+            let old = peers.insert(
                 remote_id.clone(),
                 PeerEntry {
                     conn_id,
@@ -648,8 +696,12 @@ impl ClusterNet {
                     is_outbound,
                     connected_since: mygo_base::utc::now_ms(),
                 },
-            )
+            );
+            (old, publish)
         };
+        if let Some(publish) = publish {
+            publish();
+        }
         if let Some(prev) = old {
             prev.conn.close(4u32.into(), b"superseded connection");
         }
@@ -678,16 +730,12 @@ impl ClusterNet {
                     }
                 }
             }
-            let removed = {
-                let mut peers = net.peers.lock().unwrap();
-                if peers.get(&reader_remote).is_some_and(|e| e.conn_id == conn_id) {
-                    peers.remove(&reader_remote).is_some()
-                } else {
-                    false
-                }
-            };
-            if removed {
-                net.notify_peer_offline(&reader_remote);
+            let mut peers = net.peers.lock().unwrap();
+            if peers.get(&reader_remote).is_some_and(|e| e.conn_id == conn_id) {
+                peers.remove(&reader_remote);
+                let publish = net.clear_peer_locked(&reader_remote);
+                drop(peers);
+                publish();
             }
         });
 

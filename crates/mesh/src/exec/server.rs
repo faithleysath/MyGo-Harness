@@ -130,7 +130,14 @@ impl ExecServer {
                     presence,
                     want_reply,
                 } => {
-                    self.plane.apply_remote_presence(&from_peer, presence);
+                    if !self.plane.apply_remote_presence(
+                        &from_peer,
+                        &peer_cancel,
+                        Some(presence),
+                        None,
+                    ) {
+                        return;
+                    }
                     let resp = if want_reply {
                         let reply_presence = self.plane.presence().local_snapshot();
                         ExecResp::Presence {

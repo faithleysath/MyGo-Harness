@@ -29,7 +29,10 @@ use mygo_state::cluster::{
     exec::GatePurpose,
     presence::{NodePresence, PresenceState, RunClaim},
 };
-use mygo_state::{cluster::identity::ResolvedNode, store::Db};
+use mygo_state::{
+    cluster::identity::ResolvedNode,
+    store::{Db, StartGate},
+};
 use mygo_types::Branch;
 
 #[derive(Clone, Debug)]
@@ -199,11 +202,10 @@ impl ExecPlane {
         self.presence.local_changed.notify_one();
     }
 
-    pub(crate) fn on_peer_offline(&self, peer_id: &str) {
+    pub(crate) fn clear_peer_presence(&self, peer_id: &str) -> Vec<BranchId> {
         self.pending_peer_sync.lock().unwrap().remove(peer_id);
         self.acked_seq.lock().unwrap().remove(peer_id);
-        let changed = self.presence.clear_peer(peer_id);
-        self.publish_presence_changes(changed);
+        self.presence.clear_peer(peer_id)
     }
 
     pub(crate) fn on_membership_switched(&self) {
@@ -248,24 +250,17 @@ impl ExecPlane {
         sent_seq: u64,
         timeout: Duration,
     ) -> bool {
-        let Ok(reply) = self.exec_rpc_encoded(peer_id, bytes, timeout).await else {
+        let Ok((reply, peer_cancel)) = self.exec_rpc_encoded(peer_id, bytes, timeout).await else {
             return false;
         };
-        if !self.net.is_peer_online(peer_id) {
-            return false;
-        }
-        {
-            let mut acked = self.acked_seq.lock().unwrap();
-            let cur = acked.entry(peer_id.to_owned()).or_insert(0);
-            *cur = (*cur).max(sent_seq);
-        }
-        if let ExecResp::Presence { presence } = reply {
-            self.apply_remote_presence(peer_id, presence);
-        }
-        true
+        let incoming = match reply {
+            ExecResp::Presence { presence } => Some(presence),
+            _ => None,
+        };
+        self.apply_remote_presence(peer_id, &peer_cancel, incoming, Some(sent_seq))
     }
 
-    fn publish_presence_changes(&self, changed: Vec<BranchId>) {
+    pub(crate) fn publish_presence_changes(&self, changed: Vec<BranchId>) {
         if changed.is_empty() || self.stopping.is_cancelled() {
             return;
         }
@@ -275,9 +270,27 @@ impl ExecPlane {
         });
     }
 
-    pub(super) fn apply_remote_presence(&self, from_peer: &str, incoming: NodePresence) {
-        let changed = self.presence.apply_remote_presence(from_peer, incoming);
-        self.publish_presence_changes(changed);
+    pub(super) fn apply_remote_presence(
+        &self,
+        from_peer: &str,
+        peer_cancel: &CancellationToken,
+        incoming: Option<NodePresence>,
+        sent_seq: Option<u64>,
+    ) -> bool {
+        let Some(changed) = self.net.with_online_exec_peer(from_peer, peer_cancel, || {
+            if let Some(seq) = sent_seq {
+                let mut acked = self.acked_seq.lock().unwrap();
+                let cur = acked.entry(from_peer.to_owned()).or_insert(0);
+                *cur = (*cur).max(seq);
+            }
+            incoming.map(|snapshot| self.presence.apply_remote_presence(from_peer, snapshot))
+        }) else {
+            return false;
+        };
+        if let Some(changed) = changed {
+            self.publish_presence_changes(changed);
+        }
+        true
     }
 
     async fn presence_loop(&self) {
@@ -385,7 +398,7 @@ impl ExecPlane {
         &self,
         peer_id: &str,
         cancel: &CancellationToken,
-    ) -> Result<(Connection, SendStream, RecvStream)> {
+    ) -> Result<(Connection, CancellationToken, SendStream, RecvStream)> {
         let peer = self.db.exec_peer(peer_id.to_owned()).await?;
         if !self.net.is_peer_online(&peer.node_id) {
             return Err(Error::new(
@@ -393,12 +406,12 @@ impl ExecPlane {
                 format!("target node '{}' is offline", peer.name),
             ));
         }
-        let (conn, _, send, recv) = self
+        let (conn, peer_cancel, send, recv) = self
             .net
             .open_aux_stream(crate::net::AuxKind::Exec, &peer, cancel)
             .await
             .map_err(|e| Error::new(http::StatusCode::SERVICE_UNAVAILABLE, e))?;
-        Ok((conn, send, recv))
+        Ok((conn, peer_cancel, send, recv))
     }
 
     async fn exec_rpc(
@@ -411,6 +424,7 @@ impl ExecPlane {
             .map_err(|e| Error::internal(format!("exec encode failed: {e}")))?;
         self.exec_rpc_encoded(peer_id, bytes.into(), timeout_dur)
             .await
+            .map(|(reply, _)| reply)
     }
 
     async fn exec_rpc_encoded(
@@ -418,11 +432,12 @@ impl ExecPlane {
         peer_id: &str,
         bytes: Bytes,
         timeout_dur: Duration,
-    ) -> Result<ExecResp> {
+    ) -> Result<(ExecResp, CancellationToken)> {
         let cancel = self.stopping.child_token();
         let active_conn: Mutex<Option<Connection>> = Mutex::new(None);
         let res = tokio::time::timeout(timeout_dur, async {
-            let (conn, mut send, mut recv) = self.open_exec_stream(peer_id, &cancel).await?;
+            let (conn, peer_cancel, mut send, mut recv) =
+                self.open_exec_stream(peer_id, &cancel).await?;
             *active_conn.lock().unwrap() = Some(conn.clone());
             if let Err(e) = write_framed_chunks(&mut send, bytes, Bytes::new(), "exec").await {
                 self.net.evict_exec_conn(peer_id, &conn);
@@ -438,7 +453,7 @@ impl ExecPlane {
             .await
             {
                 Ok(ExecResp::Error { status, message }) => Err(wire_error(status, message)),
-                Ok(resp) => Ok(resp),
+                Ok(resp) => Ok((resp, peer_cancel)),
                 Err(ReadExecErr::Protocol(msg)) => Err(Error::internal(msg)),
                 Err(ReadExecErr::Transport(msg)) => {
                     self.net.evict_exec_conn(peer_id, &conn);
@@ -584,7 +599,7 @@ impl ExecPlane {
     async fn start_run_local(&self, start: &Start<'_>) -> Result<Branch> {
         let bid = start.branch();
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match start.local(true).await {
+            match start.local(StartGate::Standalone).await {
                 Err(err) if err.is_membership_changed() => {}
                 other => return other,
             }
@@ -594,7 +609,7 @@ impl ExecPlane {
         let _guard = lock.lock().await;
 
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match start.local(true).await {
+            match start.local(StartGate::Standalone).await {
                 Err(err) if err.is_membership_changed() => {}
                 other => return other,
             }
@@ -608,21 +623,15 @@ impl ExecPlane {
         }
 
         // Fast local path when this node already occupies the branch (e.g., background tasks).
-        if self.presence.local_owner(bid).is_some() {
+        if let Some(epoch) = self.presence.local_epoch(bid) {
             if start.is_wake() {
-                return start.local(false).await;
+                return start.local(StartGate::Resume(epoch)).await;
             }
             self.db
-                .validate_pre_probe_preconditions(
-                    bid,
-                    GatePurpose::Run {
-                        require_model_caps: true,
-                    },
-                    true,
-                )
+                .validate_pre_probe_preconditions(bid, GatePurpose::Run, true)
                 .await?;
             self.db.ensure_branch_blobs(bid).await?;
-            let started = start.local(false).await?;
+            let started = start.local(StartGate::Resume(epoch)).await?;
             let peers = self.net.online_peer_ids();
             if !peers.is_empty()
                 && let Some(plane) = self.self_weak.get().and_then(Weak::upgrade)
@@ -634,15 +643,8 @@ impl ExecPlane {
             return Ok(started);
         }
 
-        let gate = self
-            .acquire_connected_gate(
-                bid,
-                GatePurpose::Run {
-                    require_model_caps: true,
-                },
-            )
-            .await?;
-        let started = start.local(false).await;
+        let gate = self.acquire_connected_gate(bid, GatePurpose::Run).await?;
+        let started = start.local(StartGate::Coordinated).await;
         self.finish_connected_start(bid, gate, started).await
     }
 
@@ -691,12 +693,6 @@ impl ExecPlane {
         bid: BranchId,
         purpose: GatePurpose,
     ) -> Result<ConnectedGate> {
-        let require_model_caps = matches!(
-            purpose,
-            GatePurpose::Run {
-                require_model_caps: true
-            }
-        );
         let is_delete = matches!(purpose, GatePurpose::Delete);
         let max_attempts = if is_delete { 4 } else { 6 };
 
@@ -708,7 +704,7 @@ impl ExecPlane {
                 self.db
                     .validate_pre_probe_preconditions(bid, purpose, true)
                     .await?;
-                if known_pre > 0 && require_model_caps {
+                if known_pre > 0 && !is_delete {
                     self.db.ensure_branch_blobs(bid).await?;
                 }
                 if self.net.online_peer_ids().is_empty() {
@@ -889,7 +885,7 @@ impl ExecPlane {
                 ));
             }
 
-            if matches!(purpose, GatePurpose::Run { .. }) {
+            if !is_delete {
                 let missing_blobs = match self.db.validate_post_probe_run_ready(bid).await {
                     Ok(v) => v,
                     Err(err) => {
@@ -897,7 +893,7 @@ impl ExecPlane {
                         return Err(err);
                     }
                 };
-                if require_model_caps && missing_blobs {
+                if missing_blobs {
                     claim_guard.release_now().await;
                     self.db.ensure_branch_blobs(bid).await?;
                     if attempt + 1 < max_attempts {
@@ -1247,7 +1243,7 @@ impl ExecPlane {
         cancel: &CancellationToken,
         failures: &mut u32,
     ) {
-        let Ok((conn, mut send, mut recv)) = self.open_exec_stream(peer, cancel).await else {
+        let Ok((conn, _, mut send, mut recv)) = self.open_exec_stream(peer, cancel).await else {
             return;
         };
         if write_exec_frame(

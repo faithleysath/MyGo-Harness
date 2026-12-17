@@ -56,10 +56,16 @@ impl RunInput {
     }
 }
 
+pub enum StartGate {
+    Standalone,
+    Coordinated,
+    Resume(u64),
+}
+
 pub struct StartRun {
     pub bid: BranchId,
     pub ticket: Option<HistoryId>,
-    pub verify_standalone: bool,
+    pub gate: StartGate,
     pub anchor: Option<RunAnchor>,
 }
 
@@ -153,9 +159,13 @@ impl Db {
         let StartRun {
             bid,
             ticket,
-            verify_standalone,
+            gate,
             anchor,
         } = request;
+        let resume = match gate {
+            StartGate::Resume(epoch) => Some((self.presence.clone(), epoch)),
+            _ => None,
+        };
         self.grouped_write(
             Some((bid, ticket)),
             None,
@@ -166,7 +176,7 @@ impl Db {
                 {
                     return Err(Error::conflict("remote input changed since start request"));
                 }
-                if verify_standalone {
+                if matches!(gate, StartGate::Standalone) {
                     if crate::cluster::identity::count_peers(conn)? > 0 {
                         return Err(Error::membership_changed());
                     }
@@ -200,6 +210,13 @@ impl Db {
                         return Ok((branch(conn, bid)?, StartEffect::Idle(now)));
                     }
                     return Ok((current, StartEffect::None));
+                }
+                // Remote claim grants and local occupancy changes run on this same
+                // SQLite queue, so neither can interleave before worker registration.
+                if let Some((presence, epoch)) = resume
+                    && !presence.can_resume(bid, epoch)
+                {
+                    return Err(Error::conflict("branch occupancy changed; retry start"));
                 }
                 let saved = if unfinished {
                     super::publish_tools(conn, bid, true, None, Some(current.head_message_id))?.0

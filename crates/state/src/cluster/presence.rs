@@ -74,7 +74,7 @@ struct PresenceInner {
     local_node_id: String,
     instance_id: u64,
     local_seq: u64,
-    local: HashMap<BranchId, BranchOccupancy>,
+    local: HashMap<BranchId, (u64, BranchOccupancy)>,
     local_net: Option<PeerNetSummary>,
     remote: HashMap<String, NodePresence>,
     local_claims: HashMap<BranchId, LocalClaim>,
@@ -205,11 +205,14 @@ impl PresenceState {
     pub(crate) fn set_local(&self, bid: BranchId, next: Option<BranchOccupancy>) -> bool {
         let changed = {
             let mut inner = self.inner.lock().unwrap();
-            let unchanged = inner.local.get(&bid) == next.as_ref();
+            let unchanged = inner.local.get(&bid).map(|(_, occ)| occ) == next.as_ref();
             if !unchanged {
                 match next {
                     Some(occ) => {
-                        inner.local.insert(bid, occ);
+                        // Keep the epoch across status changes, never across a vacancy.
+                        let seq = inner.local_seq;
+                        let epoch = inner.local.get(&bid).map_or(seq, |(epoch, _)| *epoch);
+                        inner.local.insert(bid, (epoch, occ));
                     }
                     None => {
                         inner.local.remove(&bid);
@@ -229,7 +232,32 @@ impl PresenceState {
     }
 
     pub fn local_owner(&self, bid: BranchId) -> Option<BranchOccupancy> {
-        self.inner.lock().unwrap().local.get(&bid).cloned()
+        self.inner
+            .lock()
+            .unwrap()
+            .local
+            .get(&bid)
+            .map(|(_, occ)| occ.clone())
+    }
+
+    pub fn local_epoch(&self, bid: BranchId) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .local
+            .get(&bid)
+            .map(|(epoch, _)| *epoch)
+    }
+
+    pub(crate) fn can_resume(&self, bid: BranchId, epoch: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        Self::prune_expired_claims_locked(&mut inner, Instant::now());
+        inner
+            .local
+            .get(&bid)
+            .is_some_and(|(current, _)| *current == epoch)
+            && !inner.remote_claims.contains_key(&bid)
+            && Self::remote_owner_locked(&inner, bid).is_none()
     }
 
     pub fn remote_owner(&self, bid: BranchId) -> Option<(String, BranchOccupancy)> {
@@ -299,7 +327,8 @@ impl PresenceState {
 
     pub fn local_snapshot(&self) -> NodePresence {
         let inner = self.inner.lock().unwrap();
-        let mut branches: Vec<BranchOccupancy> = inner.local.values().cloned().collect();
+        let mut branches: Vec<BranchOccupancy> =
+            inner.local.values().map(|(_, occ)| occ.clone()).collect();
         branches.sort_by_key(|o| o.branch_id);
         branches.truncate(MAX_PRESENCE_BRANCHES_PER_NODE);
         NodePresence {
@@ -471,7 +500,6 @@ impl PresenceState {
             return Err(("branch run claim superseded; retry".to_owned(), true));
         }
         local.committing = true;
-        local.expires_at = now + CLAIM_TTL;
         Ok(())
     }
 

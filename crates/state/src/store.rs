@@ -1,5 +1,5 @@
 mod start;
-pub use start::{RunAnchor, RunInput, StartRun, StartedRun};
+pub use start::{RunAnchor, RunInput, StartGate, StartRun, StartedRun};
 mod signals;
 use signals::CommitSignals;
 mod counts;

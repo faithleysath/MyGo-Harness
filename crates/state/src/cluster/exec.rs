@@ -17,7 +17,7 @@ use rusqlite::OptionalExtension;
 
 #[derive(Clone, Copy)]
 pub enum GatePurpose {
-    Run { require_model_caps: bool },
+    Run,
     Delete,
 }
 
@@ -187,12 +187,10 @@ impl Db {
                         ));
                     }
                 }
-                GatePurpose::Run { require_model_caps } => {
-                    if require_model_caps {
-                        crate::catalog::available_capabilities(&s.conn, current.model_id)?;
-                        if current.status == BranchStatus::Pausing {
-                            return Err(Error::conflict("branch is pausing"));
-                        }
+                GatePurpose::Run => {
+                    crate::catalog::available_capabilities(&s.conn, current.model_id)?;
+                    if current.status == BranchStatus::Pausing {
+                        return Err(Error::conflict("branch is pausing"));
                     }
                     if require_branch_complete && !branch_complete(&s.conn, bid)? {
                         return Err(Error::conflict(

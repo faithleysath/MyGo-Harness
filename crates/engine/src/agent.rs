@@ -1,6 +1,6 @@
 mod execution;
 use crate::{Engine, Result, delegation};
-use mygo_state::store::{RunAnchor, StartRun, WakeDispatch};
+use mygo_state::store::{RunAnchor, StartGate, StartRun, WakeDispatch};
 use mygo_trust::delegation::AccessScope;
 use mygo_types::{
     Branch,
@@ -40,7 +40,7 @@ impl Engine {
             ticket: None,
         };
         if node.is_none() && self.presence.known_peer_count() == 0 {
-            match start.local(true).await {
+            match start.local(StartGate::Standalone).await {
                 Err(err) if err.is_membership_changed() => {
                     self.coordinator.start(&start, None).await
                 }
@@ -91,7 +91,7 @@ impl Start<'_> {
     pub async fn outbound(&self) -> Result<AccessScope> {
         self.engine.capabilities().checked_current().await
     }
-    pub async fn local(&self, verify_standalone: bool) -> Result<Branch> {
+    pub async fn local(&self, gate: StartGate) -> Result<Branch> {
         let engine = self.engine;
         let bid = self.bid;
         engine.capabilities().checked_current().await?;
@@ -102,7 +102,7 @@ impl Start<'_> {
         let request = StartRun {
             bid,
             ticket: self.ticket,
-            verify_standalone,
+            gate,
             anchor: self.anchor.clone(),
         };
         let worker = engine.clone();
