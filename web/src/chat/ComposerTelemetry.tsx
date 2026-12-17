@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { errorMessage } from "../shared/errors.ts";
 import {
   formatBytesCompact,
-  formatCost,
   formatTokens,
   formatTps,
   totalCallTokens,
@@ -265,9 +264,6 @@ export function ComposerTelemetry({
               <span class={`telemetry-sub ${cachePct >= 50 ? "is-good" : ""}`}>
                 {t("cache hit")} {cachePct}%
               </span>
-            )}
-            {summary.cost_nano_usd > 0 && (
-              <span class="telemetry-sub mono">{formatCost(summary.cost_nano_usd)}</span>
             )}
           </span>
         </button>

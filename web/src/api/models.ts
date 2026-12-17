@@ -1,7 +1,5 @@
 import type {
   ModelInfo,
-  PresetCatalog,
-  PriceBook,
   ProviderInfo,
   ProviderProtocol,
   RemoteModels,
@@ -18,7 +16,6 @@ type CreateModelInput = {
   context_window_tokens?: number | null;
   input_modalities: Array<string>;
   model_key: string;
-  pricing?: PriceBook | null;
   provider_id: string;
   reasoning_efforts?: Array<string>;
   cache_ttls?: Array<string>;
@@ -34,10 +31,6 @@ export function listModels(includeArchived = false) {
 
 export function listProviders(includeArchived = false) {
   return apiFetch<ProviderInfo[]>(`/providers${includeArchived ? "?include_archived=true" : ""}`);
-}
-
-export function catalogPresets(refresh = false) {
-  return apiFetch<PresetCatalog>(`/catalog/presets${refresh ? "?refresh=1" : ""}`);
 }
 
 export function createProvider(body: {
@@ -61,7 +54,6 @@ type PatchModelInput = {
   context_window_tokens?: number | null;
   input_modalities?: Array<string>;
   model_key?: string;
-  pricing?: PriceBook | null;
   provider_id?: string;
   reasoning_efforts?: Array<string>;
   cache_ttls?: Array<string>;

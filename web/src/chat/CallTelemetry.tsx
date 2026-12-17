@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { errorMessage } from "../shared/errors.ts";
-import { formatAbsTime, formatBytesCompact, formatCost, formatDuration, formatRate, formatTokens, formatTps, totalInputTokens } from "../shared/format.ts";
+import { formatAbsTime, formatBytesCompact, formatDuration, formatRate, formatTokens, formatTps, totalInputTokens } from "../shared/format.ts";
 import { useI18n } from "../shared/i18n.ts";
 import type { Msg } from "../shared/i18n.ts";
 import { getRun } from "../api/branches.ts";
@@ -70,7 +70,6 @@ export function CallTelemetryDetail({
       <div class="meta-inline mono">
         <strong>{t("Attempt")} #{call.attempt_no}</strong>
         <span>{call.outcome}</span>
-        <span>{formatCost(call.cost_nano_usd)}</span>
         <span>{t("Input head")} #{call.input_end_position} {call.input_head_message_id}</span>
       </div>
       {call.error_summary && <p class="err-inline">{call.error_summary}</p>}
@@ -173,11 +172,6 @@ export function CallTelemetryDetail({
           {t("Output")} {call.output_tokens == null ? "—" : formatTokens(call.output_tokens)}
           {(call.reasoning_tokens ?? 0) > 0 ? ` (${t("reasoning")} ${formatTokens(call.reasoning_tokens)})` : ""}
         </span>
-        {(call.cache_saved_nano_usd ?? 0) > 0 && (
-          <span class="obs-ok-text">
-            {t("saved")} {formatCost(call.cache_saved_nano_usd)}
-          </span>
-        )}
       </div>
 
       <div class="meta-inline muted">

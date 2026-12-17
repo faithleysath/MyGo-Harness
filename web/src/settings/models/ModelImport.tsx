@@ -1,34 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ApiError } from "../../api/http.ts";
 import { errorMessage } from "../../shared/errors.ts";
-import { formatTokens } from "../../shared/format.ts";
 import { useI18n } from "../../shared/i18n.ts";
-import {
-  activeModelKeys,
-  existingModelKeys,
-  modelMetadata,
-  presetKey,
-  uniqueBestPreset,
-} from "./providerPresets.ts";
-import type { ModelInfo, PresetCatalog, ProviderInfo, RemoteModel } from "../../shared/types.ts";
+import type { ModelInfo, ProviderInfo, RemoteModel } from "../../shared/types.ts";
 import * as modelsApi from "../../api/models.ts";
+
+function existingModelKeys(models: ModelInfo[], providerId: string): Set<string> {
+  return new Set(models.filter((model) => model.provider_id === providerId).map((model) => model.model_key));
+}
+
+function activeModelKeys(models: ModelInfo[], providerId: string): Set<string> {
+  return new Set(models.filter((model) => model.provider_id === providerId && !model.archived_at).map((model) => model.model_key));
+}
 
 const PAGE_SIZE = 75;
 
-export function ModelImport({ provider, source, models, loadPresets, onRefresh, onClose, onBusyChange, onChangeSource }: {
+export function ModelImport({ provider, models, onRefresh, onClose, onBusyChange }: {
   provider: ProviderInfo;
-  source: "remote" | "preset";
   models: ModelInfo[];
-  loadPresets: () => Promise<PresetCatalog | null>;
   onRefresh: () => Promise<void>;
   onClose: () => void;
   onBusyChange: (busy: boolean) => void;
-  onChangeSource?: (source: "remote" | "preset") => void;
 }) {
   const { t } = useI18n();
-  const [catalog, setCatalog] = useState<PresetCatalog | null>(null);
-  const [remote, setRemote] = useState<RemoteModel[]>([]);
-  const [preset, setPreset] = useState("");
+  const [candidates, setRemote] = useState<RemoteModel[]>([]);
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -36,7 +31,6 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
   const [errors, setErrors] = useState(new Map<string, string>());
   const [loadError, setLoadError] = useState("");
   const [refreshError, setRefreshError] = useState("");
-  const [warning, setWarning] = useState("");
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
   const [summary, setSummary] = useState<{ imported: number; skipped: number; failed: number } | null>(null);
@@ -48,26 +42,11 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
     const controller = new AbortController();
     setLoading(true);
     setLoadError("");
-    setWarning("");
     const load = async () => {
       try {
-        if (source === "remote") {
-          const data = await modelsApi.remoteModels(provider.id, { signal: controller.signal });
-          if (!current) return;
-          setRemote(data.models);
-          setWarning(data.warning || "");
-        } else {
-          const data = await loadPresets();
-          if (!current) return;
-          if (!data) {
-            setLoadError(t("Could not load the models.dev catalog."));
-            return;
-          }
-          setCatalog(data);
-          setWarning(data.warning || "");
-          const matching = uniqueBestPreset(provider, data.providers);
-          setPreset(matching?.models.length ? presetKey(matching) : "");
-        }
+        const data = await modelsApi.remoteModels(provider.id, { signal: controller.signal });
+        if (!current) return;
+        setRemote(data.models);
       } catch (error) {
         if (current) setLoadError(errorMessage(error));
       } finally {
@@ -76,22 +55,13 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
     };
     void load();
     return () => { current = false; controller.abort(); };
-  }, [provider.id, source, reload]);
+  }, [provider.id, reload]);
 
-  const presetOptions = useMemo(
-    () => catalog?.providers.filter((p) => p.protocol === provider.protocol && p.models.length > 0) ?? [],
-    [catalog, provider.protocol],
-  );
-  const candidates = useMemo(() => {
-    if (source === "remote") return remote;
-    const chosen = presetOptions.find((p) => presetKey(p) === preset);
-    return (chosen?.models ?? []).map((model) => ({ ...model, exists: false, matched: true }));
-  }, [source, remote, presetOptions, preset]);
   const existing = useMemo(() => existingModelKeys(models, provider.id), [models, provider.id]);
   const unavailable = (model: RemoteModel) => model.exists || existing.has(model.model_key) || completed.has(model.model_key);
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return candidates.filter((model) => !needle || `${model.model_key} ${model.name}`.toLowerCase().includes(needle));
+    return candidates.filter((model) => !needle || model.model_key.toLowerCase().includes(needle));
   }, [candidates, query]);
   const pageCount = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
@@ -114,7 +84,7 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
       while (next < selectedModels.length) {
         const model = selectedModels[next++];
         try {
-          await modelsApi.createModel({ provider_id: provider.id, model_key: model.model_key, ...modelMetadata(model, provider.protocol) });
+          await modelsApi.createModel({ provider_id: provider.id, model_key: model.model_key, input_modalities: ["text"] });
           succeeded.add(model.model_key);
         } catch (error) {
           if (error instanceof ApiError && error.status === 409) conflicts.set(model.model_key, errorMessage(error));
@@ -157,47 +127,16 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
           <span class="pill">{provider.name}</span>
         </div>
         <div class="row gap-1">
-          {onChangeSource && (
-            <div class="segmented">
-              <button
-                type="button"
-                class={`seg-btn ${source === "remote" ? "active" : ""}`}
-                disabled={importing}
-                onClick={() => source !== "remote" && onChangeSource("remote")}
-              >
-                {t("Remote API")}
-              </button>
-              <button
-                type="button"
-                class={`seg-btn ${source === "preset" ? "active" : ""}`}
-                disabled={importing}
-                onClick={() => source !== "preset" && onChangeSource("preset")}
-              >
-                {t("models.dev")}
-              </button>
-            </div>
-          )}
           <button type="button" class="btn-ghost btn-xs" disabled={importing} onClick={onClose}>{t("Close")}</button>
         </div>
       </div>
       {loading && <div class="muted small" role="status">{t("Loading…")}</div>}
-      {warning && <div class="model-import-warning" role="status">{t("Catalog warning:")} {warning}</div>}
       {loadError && <div class="err-inline" role="alert">{loadError} <button type="button" class="link-btn" onClick={() => setReload((n) => n + 1)}>{t("Try again")}</button></div>}
-      {!loading && !loadError && source === "preset" && (
-        <label class="field">
-          <span>{t("Catalog provider")}</span>
-          <select value={preset} disabled={importing} onChange={(event) => { setPreset(event.currentTarget.value); setPage(0); setSelected(new Set()); setErrors(new Map()); setSummary(null); }}>
-            <option value="">{t("Select a matching provider")}</option>
-            {presetOptions.map((p) => <option key={presetKey(p)} value={presetKey(p)}>{p.name} ({p.id})</option>)}
-          </select>
-          {!preset && <span>{t("No provider matched automatically. Choose one with the same protocol.")}</span>}
-        </label>
-      )}
-      {!loading && !loadError && (source === "remote" || preset) && (
+      {!loading && !loadError && (
         <>
           <label class="field">
             <span>{t("Search models")}</span>
-            <input type="search" value={query} onInput={(event) => { setQuery(event.currentTarget.value); setPage(0); }} placeholder={t("Model name or key…")} />
+            <input type="search" value={query} onInput={(event) => { setQuery(event.currentTarget.value); setPage(0); }} placeholder={t("Model key…")} />
           </label>
           <div class="model-import-actions">
             <button type="button" class="btn-ghost btn-xs" disabled={importing || !pageModels.some((m) => !unavailable(m))} onClick={() => setSelected((old) => new Set([...old, ...pageModels.filter((m) => !unavailable(m)).map((m) => m.model_key)]))}>{t("Select visible")}</button>
@@ -209,7 +148,6 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
             {pageModels.map((model) => {
               const exists = unavailable(model);
               const error = errors.get(model.model_key);
-              const rates = model.pricing?.versions[0]?.default_tiers[0]?.rates;
               return (
                 <div class="model-import-item" key={model.model_key}>
                   <label class="model-import-choice">
@@ -223,24 +161,8 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
                     }} />
                     <span class="model-import-description">
                       <strong class="mono">{model.model_key}</strong>
-                      {model.name && model.name !== model.model_key && <span>{model.name}</span>}
-                      <span class="meta-inline muted small">
-                        <span>{t("Context Window")}: {model.context_window_tokens == null ? "—" : formatTokens(model.context_window_tokens)}</span>
-                        <span>{t("Max output tokens")}: {model.max_output_tokens == null ? "—" : formatTokens(model.max_output_tokens)}</span>
-                      </span>
-                      <span class="meta-inline muted small">
-                        <span>{t("Price / 1M tokens")}:</span>
-                        {rates ? (
-                          <>
-                            <span class="mono">{t("Input")} {rates.input == null ? "—" : "$" + rates.input}</span>
-                            <span class="mono">{t("Output")} {rates.output == null ? "—" : "$" + rates.output}</span>
-                          </>
-                        ) : (
-                          <span>—</span>
-                        )}
-                      </span>
                     </span>
-                    {exists ? <span class="pill">{t("Already added")}</span> : source === "remote" && model.matched ? <span class="pill pill-succeeded">{t("Matched")}</span> : null}
+                    {exists ? <span class="pill">{t("Already added")}</span> : null}
                   </label>
                   {error && <div class="err-inline" role="alert">{error}</div>}
                 </div>

@@ -1,42 +1,5 @@
 import type { TextAnchor } from "../documents/documentText.ts";
 
-export interface PriceRates {
-  input?: string | null;
-  output?: string | null;
-  cache_read?: string | null;
-  cache_write?: string | null;
-  cache_write_1h?: string | null;
-}
-
-export interface PriceTier {
-  up_to_input_tokens?: number | null;
-  rates: PriceRates;
-}
-
-export interface PricePeriod {
-  weekdays: number[];
-  start_minute: number;
-  end_minute: number;
-  exclude_holidays?: boolean;
-  tiers: PriceTier[];
-}
-
-export interface PriceCalendar {
-  covered_years?: number[] | null;
-  holiday_dates?: string[] | null;
-}
-
-export interface PriceVersion extends PriceCalendar {
-  effective_from: number | string;
-  default_tiers: PriceTier[];
-  periods?: PricePeriod[];
-}
-
-export interface PriceBook extends PriceCalendar {
-  timezone: string;
-  versions: PriceVersion[];
-}
-
 export type ThemePref = "system" | "light" | "dark";
 
 declare module "preact" {
@@ -279,43 +242,17 @@ export interface ModelInfo {
   input_modalities: string[];
   reasoning_efforts: string[];
   cache_ttls?: string[];
-  pricing: PriceBook | null;
   archived_at: number | null;
   provider_archived_at: number | null;
 }
 
-export interface CatalogModel {
+export interface RemoteModel {
   model_key: string;
-  name: string;
-  context_window_tokens: number | null;
-  max_output_tokens: number | null;
-  input_modalities: string[];
-  reasoning_efforts: string[];
-  cache_ttls?: string[];
-  pricing: PriceBook | null;
-}
-
-export interface PresetProvider {
-  id: string;
-  name: string;
-  protocol: ProviderProtocol;
-  base_url: string;
-  models: CatalogModel[];
-}
-
-export interface PresetCatalog {
-  providers: PresetProvider[];
-  warning: string | null;
-}
-
-export interface RemoteModel extends CatalogModel {
   exists: boolean;
-  matched: boolean;
 }
 
 export interface RemoteModels {
   models: RemoteModel[];
-  warning: string | null;
 }
 
 export type McpTransport = "streamable-http" | "stdio";
@@ -408,9 +345,6 @@ export interface CallsSummary {
   cache_write_1h_tokens: number;
   output_tokens: number;
   reasoning_tokens: number;
-  cost_nano_usd: number;
-  cache_saved_nano_usd: number;
-  unpriced_succeeded_count: number;
   last_input_tokens: number | null;
   total_request_bytes: number;
   total_response_bytes: number;
@@ -477,7 +411,6 @@ export interface LlmCallInfo {
   cache_write_1h_tokens: number | null;
   output_tokens: number | null;
   reasoning_tokens: number | null;
-  cost_nano_usd: number | null;
   request_bytes: number | null;
   response_bytes: number | null;
   ttfb_ms: number | null;
@@ -488,10 +421,8 @@ export interface LlmCallInfo {
   tx_bytes_per_sec: number | null;
   rx_bytes_per_sec: number | null;
   cache_hit_ratio: number | null;
-  cache_saved_nano_usd: number | null;
   metrics: CallMetrics | null;
   raw_usage: unknown;
-  pricing_snapshot: unknown;
 }
 
 export type ComposerInputPart = { type: "text"; text: string } | { type: ComposerAttachment["kind"]; upload_id: string };

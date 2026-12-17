@@ -13,9 +13,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 mod discovery;
-mod presets;
 
-pub use discovery::{Discovery, reap_idle};
+pub use discovery::Discovery;
 
 type Document = Json<Map<String, Value>>;
 pub fn routes() -> Router<App> {

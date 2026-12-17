@@ -63,10 +63,10 @@ export function GlobalModals() {
       },
       {
         id: "go-usage",
-        label: t("Usage & Cost"),
+        label: t("Usage"),
         icon: "chart",
         shortcut: "⌘3",
-        keywords: "usage cost tokens telemetry billing",
+        keywords: "usage tokens telemetry",
         onRun: () => navigateRoute("usage"),
       },
       {

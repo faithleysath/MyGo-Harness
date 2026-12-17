@@ -43,7 +43,6 @@ pub struct ModelWire {
     pub input_modalities: String,
     pub reasoning_efforts: String,
     pub cache_ttls: String,
-    pub pricing: Option<String>,
     pub archived_at: Option<i64>,
     pub hlc_ts: String,
 }

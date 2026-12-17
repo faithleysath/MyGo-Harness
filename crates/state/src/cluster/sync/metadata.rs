@@ -229,23 +229,6 @@ fn accept_run(tx: &DbTx<'_>, incoming: &Value, columns: &str) -> Result<bool> {
             return Err(Error::conflict("immutable run attempt changed"));
         }
     }
-    // Billing can annotate the frozen tariff with the tier actually used at settlement.
-    fn tariff(row: &Value) -> Result<Option<Value>> {
-        row["pricing_snapshot"]
-            .as_str()
-            .map(|raw| {
-                let mut value: Value =
-                    serde_json::from_str(raw).map_err(|_| Error::bad("invalid frozen tariff"))?;
-                if let Some(obj) = value.as_object_mut() {
-                    obj.remove("matched_tier_index");
-                }
-                Ok(value)
-            })
-            .transpose()
-    }
-    if tariff(&saved)? != tariff(incoming)? {
-        return Err(Error::conflict("immutable run tariff changed"));
-    }
     if saved["outcome"] == incoming["outcome"] {
         if columns.split(',').any(|col| saved[col] != incoming[col]) {
             return Err(Error::conflict("immutable run receipt changed"));

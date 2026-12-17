@@ -908,56 +908,6 @@
         }
       }
     },
-    "/catalog/presets": {
-      "get": {
-        "tags": [
-          "供应商"
-        ],
-        "summary": "读取 models.dev 供应商预设",
-        "description": "目录缓存 6 小时。刷新失败时有旧缓存会返回 200 和 warning，首次获取失败返回 502。",
-        "operationId": "catalog_presets",
-        "parameters": [
-          {
-            "name": "refresh",
-            "in": "query",
-            "schema": {
-              "type": "integer",
-              "enum": [
-                0,
-                1
-              ],
-              "default": 0
-            },
-            "description": "1 表示立刻刷新目录。"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "读取 models.dev 供应商预设",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PresetDirectory"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "502": { "$ref": "#/components/responses/UpstreamRequestFailed" },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          }
-        }
-      }
-    },
     "/cluster": {
       "get": {
         "tags": [
@@ -3120,7 +3070,7 @@
           "供应商"
         ],
         "summary": "拉取供应商模型列表",
-        "description": "使用已保存的端点和凭据。自动分页、去重并匹配该供应商的目录元数据。目录不可用时返回候选项和 warning。",
+        "description": "使用已保存的端点和凭据直连供应商，自动分页、去重，并标记同一供应商下已存在的模型（含归档记录）。",
         "operationId": "remote_models",
         "parameters": [
           { "$ref": "#/components/parameters/ProviderId" }
@@ -4836,7 +4786,7 @@
         "tags": [
           "Runs"
         ],
-        "summary": "Summarize run usage and costs",
+        "summary": "Summarize run usage",
         "description": "可按 branch_id 或 model_id 筛选。",
         "operationId": "summarize_runs",
         "parameters": [
@@ -4847,7 +4797,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Summarize run usage and costs",
+            "description": "Summarize run usage",
             "content": {
               "application/json": {
                 "schema": {
@@ -7422,30 +7372,6 @@
         ],
         "additionalProperties": false
       },
-      "Calendar": {
-        "type": "object",
-        "properties": {
-          "covered_years": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "type": "integer",
-              "format": "int32"
-            }
-          },
-          "holiday_dates": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
       "CallMetrics": {
         "type": "object",
         "description": "单次调用的阶段耗时、流式抖动、重试明细与上游请求标识。",
@@ -8226,17 +8152,6 @@
         ],
         "additionalProperties": false
       },
-      "EffectiveFrom": {
-        "oneOf": [
-          {
-            "type": "integer",
-            "format": "int64"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
       "ErrorBody": {
         "type": "object",
         "required": [
@@ -8992,16 +8907,6 @@
           "model_key": {
             "type": "string"
           },
-          "pricing": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/PriceBook"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "provider_id": {
             "type": "string"
           },
@@ -9038,7 +8943,6 @@
           "max_output_tokens",
           "input_modalities",
           "reasoning_efforts",
-          "pricing",
           "archived_at",
           "provider_archived_at",
           "cache_ttls"
@@ -9077,16 +8981,6 @@
           },
           "model_key": {
             "type": "string"
-          },
-          "pricing": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/PriceBook"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "provider_archived_at": {
             "type": [
@@ -9154,16 +9048,6 @@
           },
           "model_key": {
             "type": "string"
-          },
-          "pricing": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/PriceBook"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "provider_id": {
             "type": "string"
@@ -9475,83 +9359,6 @@
         ],
         "additionalProperties": false
       },
-      "Period": {
-        "type": "object",
-        "required": [
-          "weekdays",
-          "start_minute",
-          "end_minute",
-          "tiers"
-        ],
-        "properties": {
-          "end_minute": {
-            "type": "integer",
-            "format": "int32",
-            "description": "结束分钟（不含），必须大于起始分钟。",
-            "maximum": 1440,
-            "minimum": 1
-          },
-          "exclude_holidays": {
-            "type": "boolean"
-          },
-          "start_minute": {
-            "type": "integer",
-            "format": "int32",
-            "description": "起始分钟（含）。",
-            "maximum": 1439,
-            "minimum": 0
-          },
-          "tiers": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Tier"
-            }
-          },
-          "weekdays": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "ISO 星期，星期一为 1，星期日为 7。",
-            "minItems": 1
-          }
-        },
-        "additionalProperties": false
-      },
-      "PeriodRule": {
-        "type": "object",
-        "required": [
-          "weekdays",
-          "start_minute",
-          "end_minute",
-          "exclude_holidays"
-        ],
-        "properties": {
-          "end_minute": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "exclude_holidays": {
-            "type": "boolean"
-          },
-          "start_minute": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "weekdays": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            }
-          }
-        }
-      },
       "PermissionEntry": {
         "type": "object",
         "required": [
@@ -9633,181 +9440,6 @@
             "items": {
               "$ref": "#/components/schemas/PermissionEntry"
             }
-          }
-        }
-      },
-      "PresetDirectory": {
-        "type": "object",
-        "required": [
-          "providers",
-          "warning"
-        ],
-        "properties": {
-          "providers": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ProviderPreset"
-            }
-          },
-          "warning": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
-      "PresetModel": {
-        "type": "object",
-        "required": [
-          "model_key",
-          "name",
-          "context_window_tokens",
-          "max_output_tokens",
-          "input_modalities",
-          "reasoning_efforts",
-          "pricing",
-          "cache_ttls"
-        ],
-        "properties": {
-          "model_key": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "context_window_tokens": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "minimum": 1
-          },
-          "max_output_tokens": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "minimum": 1
-          },
-          "input_modalities": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "enum": [
-                "text",
-                "image",
-                "audio",
-                "video"
-              ]
-            }
-          },
-          "reasoning_efforts": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "pricing": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/PriceBook"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "cache_ttls": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "enum": [
-                "5m",
-                "1h"
-              ]
-            },
-            "description": "Anthropic prompt cache TTL options supported by this model (5m or 1h)."
-          }
-        }
-      },
-      "PriceBook": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Calendar"
-          },
-          {
-            "type": "object",
-            "required": [
-              "timezone",
-              "versions"
-            ],
-            "properties": {
-              "timezone": {
-                "type": "string",
-                "description": "只接受 UTC。",
-                "example": "UTC",
-                "pattern": "^UTC$"
-              },
-              "versions": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/Version"
-                },
-                "minItems": 1
-              }
-            }
-          }
-        ]
-      },
-      "PricingSnapshot": {
-        "type": "object",
-        "required": [
-          "timezone",
-          "effective_from",
-          "period_index",
-          "period",
-          "tiers",
-          "matched_tier_index"
-        ],
-        "properties": {
-          "effective_from": {
-            "$ref": "#/components/schemas/EffectiveFrom"
-          },
-          "matched_tier_index": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 0
-          },
-          "period": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/PeriodRule"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "period_index": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 0
-          },
-          "tiers": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Tier"
-            }
-          },
-          "timezone": {
-            "type": "string"
           }
         }
       },
@@ -9954,36 +9586,6 @@
         "additionalProperties": false,
         "minProperties": 1
       },
-      "ProviderPreset": {
-        "type": "object",
-        "required": [
-          "id",
-          "name",
-          "protocol",
-          "base_url",
-          "models"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "protocol": {
-            "$ref": "#/components/schemas/ProviderProtocol"
-          },
-          "base_url": {
-            "type": "string"
-          },
-          "models": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/PresetModel"
-            }
-          }
-        }
-      },
       "ProviderProtocol": {
         "type": "string",
         "enum": [
@@ -9991,43 +9593,6 @@
           "openai-chat",
           "anthropic-messages"
         ]
-      },
-      "Rates": {
-        "type": "object",
-        "properties": {
-          "cache_read": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "cache_write": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "input": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "output": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "cache_write_1h": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "1h prompt cache write rate (USD per 1M tokens, nonnegative decimal string)."
-          }
-        },
-        "additionalProperties": false
       },
       "ReleaseSettings": {
         "type": "object",
@@ -10102,34 +9667,25 @@
         }
       },
       "RemoteModel": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/PresetModel"
+        "type": "object",
+        "required": [
+          "model_key",
+          "exists"
+        ],
+        "properties": {
+          "model_key": {
+            "type": "string"
           },
-          {
-            "type": "object",
-            "required": [
-              "exists",
-              "matched"
-            ],
-            "properties": {
-              "exists": {
-                "type": "boolean",
-                "description": "同一供应商已有此模型（含归档记录）。"
-              },
-              "matched": {
-                "type": "boolean",
-                "description": "是否匹配到该供应商的目录元数据。"
-              }
-            }
+          "exists": {
+            "type": "boolean",
+            "description": "同一供应商已有此模型（含归档记录）。"
           }
-        ]
+        }
       },
       "RemoteModelList": {
         "type": "object",
         "required": [
-          "models",
-          "warning"
+          "models"
         ],
         "properties": {
           "models": {
@@ -10137,12 +9693,6 @@
             "items": {
               "$ref": "#/components/schemas/RemoteModel"
             }
-          },
-          "warning": {
-            "type": [
-              "string",
-              "null"
-            ]
           }
         }
       },
@@ -11374,27 +10924,6 @@
           }
         }
       },
-      "Tier": {
-        "type": "object",
-        "required": [
-          "rates"
-        ],
-        "properties": {
-          "rates": {
-            "$ref": "#/components/schemas/Rates",
-            "description": "每百万 token 的美元单价，使用非负十进制字符串。"
-          },
-          "up_to_input_tokens": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "输入 token 数的闭区间上限。末档为 null，表示无上限。"
-          }
-        },
-        "additionalProperties": false
-      },
       "TopContextItemDiag": {
         "type": "object",
         "properties": {
@@ -11530,39 +11059,6 @@
           }
         }
       },
-      "Version": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Calendar"
-          },
-          {
-            "type": "object",
-            "required": [
-              "effective_from",
-              "default_tiers"
-            ],
-            "properties": {
-              "default_tiers": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/Tier"
-                },
-                "minItems": 1
-              },
-              "effective_from": {
-                "$ref": "#/components/schemas/EffectiveFrom",
-                "description": "生效时刻，RFC3339 字符串或 Unix 毫秒时间戳。"
-              },
-              "periods": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/Period"
-                }
-              }
-            }
-          }
-        ]
-      },
       "WriterStatsSnapshot": {
         "type": "object",
         "required": [
@@ -11608,7 +11104,6 @@
         "required": [
           "cache_read_tokens",
           "cache_write_tokens",
-          "cost_nano_usd",
           "error_summary",
           "finished_at",
           "http_status",
@@ -11617,7 +11112,6 @@
           "input_uncached_tokens",
           "model_id",
           "output_tokens",
-          "pricing_snapshot",
           "raw_usage",
           "reasoning_effort",
           "started_at",
@@ -11626,7 +11120,6 @@
           "duration_ms",
           "reasoning_tokens",
           "cache_hit_ratio",
-          "cache_saved_nano_usd",
           "request_bytes",
           "response_bytes",
           "ttfb_ms",
@@ -11658,14 +11151,6 @@
               "null"
             ],
             "format": "int64"
-          },
-          "cost_nano_usd": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "费用，单位为十亿分之一美元。无法结算时为 null。"
           },
           "error_summary": {
             "type": [
@@ -11713,17 +11198,6 @@
               "null"
             ],
             "format": "int64"
-          },
-          "pricing_snapshot": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/PricingSnapshot",
-                "description": "记录调用时选用的 UTC 价目表版本、时段和阶梯。"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "raw_usage": {
             "type": [
@@ -11776,14 +11250,6 @@
               "null"
             ],
             "description": "Prompt Cache 命中率（0..1）。"
-          },
-          "cache_saved_nano_usd": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "本次调用靠 Prompt Cache 节省的费用（十亿分之一美元）。"
           },
           "request_bytes": {
             "type": [
@@ -11879,7 +11345,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Prompt cache write tokens billed at the 1h TTL tier."
+            "description": "Prompt cache write tokens with a 1h TTL."
           },
           "branch_id": {
             "anyOf": [
@@ -11924,11 +11390,8 @@
           "cache_read_tokens",
           "cache_write_tokens",
           "output_tokens",
-          "cost_nano_usd",
-          "unpriced_succeeded_count",
           "last_input_tokens",
           "reasoning_tokens",
-          "cache_saved_nano_usd",
           "retry_count",
           "total_request_bytes",
           "total_response_bytes",
@@ -11966,15 +11429,6 @@
             "type": "integer",
             "format": "int64"
           },
-          "cost_nano_usd": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "unpriced_succeeded_count": {
-            "type": "integer",
-            "format": "int64",
-            "description": "成功但因未配置或未命中价目表而无法计费的调用次数。"
-          },
           "last_input_tokens": {
             "type": [
               "integer",
@@ -11986,11 +11440,6 @@
           "reasoning_tokens": {
             "type": "integer",
             "format": "int64"
-          },
-          "cache_saved_nano_usd": {
-            "type": "integer",
-            "format": "int64",
-            "description": "筛选范围内靠 Prompt Cache 累计节省的费用（十亿分之一美元）。"
           },
           "retry_count": {
             "type": "integer",

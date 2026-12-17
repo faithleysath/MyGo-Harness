@@ -477,10 +477,6 @@ async fn start_daemon_components(
         app.db.clone(),
         app.stopping.clone(),
     ));
-    app.workers.spawn(catalog::reap_idle(
-        app.discovery.clone(),
-        app.stopping.clone(),
-    ));
     app.workers
         .spawn(store::keep_wal_mark(app.db.clone(), app.stopping.clone()));
     let web = webui::routes();

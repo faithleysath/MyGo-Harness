@@ -424,10 +424,9 @@ struct Model {
     reasoning_efforts: Vec<String>,
     #[serde(default)]
     cache_ttls: Vec<String>,
-    pricing: Option<Value>,
 }
 
-const MODEL: &str = "SELECT id,provider_id,model_key,context_window_tokens,max_output_tokens,input_modalities,reasoning_efforts,cache_ttls,pricing,archived_at,provider_archived_at FROM model_catalog";
+const MODEL: &str = "SELECT id,provider_id,model_key,context_window_tokens,max_output_tokens,input_modalities,reasoning_efforts,cache_ttls,archived_at,provider_archived_at FROM model_catalog";
 
 fn string_array(row: &Row, index: usize) -> rusqlite::Result<Vec<String>> {
     let raw: String = row.get(index)?;
@@ -460,17 +459,8 @@ pub(crate) fn validate_synced_model(m: &mut crate::cluster::ledger::ModelWire) -
         input_modalities: strings(&m.input_modalities)?,
         reasoning_efforts: strings(&m.reasoning_efforts)?,
         cache_ttls: strings(&m.cache_ttls)?,
-        pricing: m
-            .pricing
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|_| Error::bad("invalid replicated model pricing"))?,
     };
     model.validate()?;
-    if model.pricing.as_ref().is_some_and(Value::is_null) {
-        return Err(Error::bad("invalid replicated model pricing"));
-    }
     *m = model.wire(m.id, m.archived_at, std::mem::take(&mut m.hlc_ts));
     Ok(())
 }
@@ -490,7 +480,6 @@ impl Model {
             input_modalities: json!(self.input_modalities).to_string(),
             reasoning_efforts: json!(self.reasoning_efforts).to_string(),
             cache_ttls: json!(self.cache_ttls).to_string(),
-            pricing: self.pricing.map(|v| v.to_string()),
             archived_at,
             hlc_ts,
         }
@@ -504,7 +493,6 @@ impl Model {
             input_modalities: string_array(row, 5)?,
             reasoning_efforts: string_array(row, 6)?,
             cache_ttls: string_array(row, 7)?,
-            pricing: row.get(8)?,
         })
     }
 
@@ -546,8 +534,7 @@ impl Model {
         {
             return Err(Error::bad("expected distinct cache_ttls from 5m, 1h"));
         }
-        mygo_model::pricing::validate(self.pricing.as_ref().unwrap_or(&Value::Null))
-            .map_err(Into::into)
+        Ok(())
     }
 
     fn check_update(&self, conn: &Connection, id: ModelId, old: &Self) -> Result<()> {
@@ -612,7 +599,6 @@ pub struct ModelInfo {
     input_modalities: Vec<String>,
     reasoning_efforts: Vec<String>,
     cache_ttls: Vec<String>,
-    pricing: Option<Value>,
     archived_at: Option<i64>,
     provider_archived_at: Option<i64>,
 }
@@ -628,9 +614,8 @@ fn public_model(row: &Row) -> rusqlite::Result<ModelInfo> {
         input_modalities: model.input_modalities,
         reasoning_efforts: model.reasoning_efforts,
         cache_ttls: model.cache_ttls,
-        pricing: model.pricing,
-        archived_at: row.get(9)?,
-        provider_archived_at: row.get(10)?,
+        archived_at: row.get(8)?,
+        provider_archived_at: row.get(9)?,
     })
 }
 

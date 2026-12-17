@@ -1,12 +1,3 @@
-export function formatCost(nanoUsd: number | null | undefined): string {
-  if (nanoUsd == null) return "—";
-  const usd = nanoUsd / 1e9;
-  if (usd === 0) return "$0.00";
-  if (usd < 0.0001) return `$${usd.toFixed(6)}`;
-  if (usd < 0.1) return `$${usd.toFixed(4)}`;
-  return `$${usd.toFixed(3)}`;
-}
-
 export function formatTokens(n: number | null | undefined): string {
   if (n == null) return "0";
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;

@@ -2,11 +2,11 @@ mod completion;
 pub mod input;
 mod messages;
 mod parts;
-pub mod pricing;
 mod report;
 mod request;
 pub mod responses;
 pub mod retry;
+pub mod usage;
 pub mod wire;
 
 pub use completion::{Decoder as CompletionDecoder, DeltaSink, ItemStart};

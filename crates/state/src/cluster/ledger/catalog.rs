@@ -151,12 +151,12 @@ impl ProviderSecretWire {
 impl ModelWire {
     pub(crate) fn write(&self, conn: &Connection) -> Result<()> {
         conn.prepare_cached("INSERT INTO llm_models(id,provider_id,model_key,context_window_tokens,
-            max_output_tokens,input_modalities,reasoning_efforts,cache_ttls,pricing,archived_at,hlc_ts)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            max_output_tokens,input_modalities,reasoning_efforts,cache_ttls,archived_at,hlc_ts)
+            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
             provider_id=excluded.provider_id, model_key=excluded.model_key,
             context_window_tokens=excluded.context_window_tokens,max_output_tokens=excluded.max_output_tokens,
             input_modalities=excluded.input_modalities,reasoning_efforts=excluded.reasoning_efforts,
-            cache_ttls=excluded.cache_ttls,pricing=excluded.pricing,archived_at=excluded.archived_at,hlc_ts=excluded.hlc_ts")?.execute(params![
+            cache_ttls=excluded.cache_ttls,archived_at=excluded.archived_at,hlc_ts=excluded.hlc_ts")?.execute(params![
             self.id,
             self.provider_id,
             self.model_key,
@@ -165,7 +165,6 @@ impl ModelWire {
             self.input_modalities,
             self.reasoning_efforts,
             self.cache_ttls,
-            self.pricing,
             self.archived_at,
             self.hlc_ts
         ])?;
@@ -182,7 +181,7 @@ pub(crate) fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<()> {
     id::observe_id(w.provider_id);
     let old = tx
         .prepare_cached("SELECT id,provider_id,model_key,context_window_tokens,max_output_tokens,
-        input_modalities,reasoning_efforts,cache_ttls,pricing,archived_at,hlc_ts FROM llm_models WHERE id=?")?
+        input_modalities,reasoning_efforts,cache_ttls,archived_at,hlc_ts FROM llm_models WHERE id=?")?
         .query_row([w.id], |r| {
             from_row_fields!(
                 r,
@@ -195,7 +194,6 @@ pub(crate) fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<()> {
                     input_modalities,
                     reasoning_efforts,
                     cache_ttls,
-                    pricing,
                     archived_at,
                     hlc_ts
                 }

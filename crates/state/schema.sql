@@ -33,7 +33,6 @@ CREATE TABLE llm_models (
     input_modalities TEXT NOT NULL CHECK(json_type(input_modalities)='array'),
     reasoning_efforts TEXT NOT NULL CHECK(json_type(reasoning_efforts)='array'),
     cache_ttls TEXT NOT NULL DEFAULT '[]' CHECK(json_type(cache_ttls)='array'),
-    pricing TEXT CHECK(pricing IS NULL OR json_type(pricing)='object'),
     archived_at INTEGER,
     hlc_ts TEXT NOT NULL
 );
@@ -48,7 +47,6 @@ SELECT m.id,
        m.input_modalities,
        m.reasoning_efforts,
        m.cache_ttls,
-       m.pricing,
        m.archived_at,
        p.archived_at AS provider_archived_at,
        p.protocol,
@@ -374,9 +372,6 @@ CREATE TABLE runs (
     cache_write_1h_tokens INTEGER CHECK (cache_write_1h_tokens>=0),
     output_tokens INTEGER CHECK (output_tokens>=0),
     reasoning_tokens INTEGER CHECK (reasoning_tokens>=0),
-    pricing_snapshot TEXT CHECK (pricing_snapshot IS NULL OR json_valid(pricing_snapshot)),
-    cache_saved_nano_usd INTEGER NOT NULL DEFAULT 0 CHECK(cache_saved_nano_usd>=0),
-    cost_nano_usd INTEGER CHECK (cost_nano_usd>=0),
     request_bytes INTEGER CHECK (request_bytes>=0),
     response_bytes INTEGER CHECK (response_bytes>=0),
     ttfb_ms INTEGER CHECK (ttfb_ms>=0),
@@ -453,4 +448,4 @@ CREATE TABLE cluster_peers (
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
-PRAGMA user_version = 27;
+PRAGMA user_version = 28;

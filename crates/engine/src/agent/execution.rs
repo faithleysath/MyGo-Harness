@@ -97,7 +97,7 @@ impl Engine {
         let last_http_status = output.report.http_status;
         let mut report = std::mem::take(&mut output.report);
         report.attach_retries(prior_retries);
-        // The buffered terminal reply and its billing record can commit together.
+        // The buffered terminal reply and its usage record can commit together.
         let final_report = if streamed.is_ok() && output.final_item.is_some() {
             Some(DeferredReport::new(report))
         } else {

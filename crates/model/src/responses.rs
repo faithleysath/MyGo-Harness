@@ -70,7 +70,7 @@ struct Frame<'a> {
     response: Option<ResponseMetadata>,
 }
 
-// Responses terminal events may repeat the whole model output. Deserialize only billing metadata.
+// Responses terminal events may repeat the whole model output. Deserialize only usage metadata.
 #[derive(Deserialize)]
 struct ResponseMetadata {
     id: Option<String>,

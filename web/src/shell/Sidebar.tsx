@@ -344,7 +344,7 @@ export function Sidebar() {
             >
               <span class="row gap-2 truncate">
                 <Icon n="chart" s={14} />
-                <span class="truncate">{t("Usage & Cost")}</span>
+                <span class="truncate">{t("Usage")}</span>
               </span>
               <kbd class="kbd-hint">⌘3</kbd>
             </button>

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { errorMessage } from "../shared/errors.ts";
-import { formatBytesCompact, formatCost, formatDuration, formatTokens, formatTps, totalInputTokens } from "../shared/format.ts";
+import { formatBytesCompact, formatDuration, formatTokens, formatTps, totalInputTokens } from "../shared/format.ts";
 import { CallTelemetryDetail } from "../chat/CallTelemetry.tsx";
 import { formatRelTimeLoc, statusText, useI18n } from "../shared/i18n.ts";
 import { Icon } from "../ui/Icons.tsx";
@@ -177,17 +177,6 @@ export function UsageView({
             <div class="kpi-grid">
               <div class="kpi">
                 <span class="meta-inline">
-                  <span>{t("Total Cost")}</span>
-                  {(summary.cache_saved_nano_usd ?? 0) > 0 && (
-                    <span class="obs-ok-text xs mono">
-                      {t("saved")} {formatCost(summary.cache_saved_nano_usd)}
-                    </span>
-                  )}
-                </span>
-                <strong class="mono">{formatCost(summary.cost_nano_usd)}</strong>
-              </div>
-              <div class="kpi">
-                <span class="meta-inline">
                   <span>{t("Calls")}</span>
                   {summary.failed_count > 0 && (
                     <span class="err-text">{summary.failed_count} {t("err")}</span>
@@ -266,7 +255,7 @@ export function UsageView({
                 description={
                   hasFilter
                     ? t("Adjust the branch or time range to inspect earlier usage.")
-                    : t("Send a message in any conversation to track tokens, speed, and cost.")
+                    : t("Send a message in any conversation to track tokens and speed.")
                 }
                 actions={
                   hasFilter ? (
@@ -333,7 +322,6 @@ export function UsageView({
                         {c.error_summary && <div class="err-text truncate">{c.error_summary}</div>}
                       </div>
                       <div class="call-head-metrics mono">
-                        <div>{formatCost(c.cost_nano_usd)}</div>
                         <div class="muted small">
                           {c.input_uncached_tokens == null ? "—" : formatTokens(totalInputTokens(c))} → {c.output_tokens == null ? "—" : formatTokens(c.output_tokens)}
                         </div>

@@ -104,7 +104,7 @@ export function TopBar() {
       },
     ];
     items.push({
-      label: t("Usage & Cost"),
+      label: t("Usage"),
       icon: "chart",
       onClick: () => onOpenBranchUsage(branch.id),
     });
@@ -266,7 +266,7 @@ export function TopBar() {
           ) : (
             <div class="topbar-page-title">
               <Icon n="chart" s={15} cls="muted" />
-              <span>{t("Usage & Cost")}</span>
+              <span>{t("Usage")}</span>
             </div>
           )}
         </div>

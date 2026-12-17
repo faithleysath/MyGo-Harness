@@ -4,9 +4,9 @@ use crate::{
     store::{Db, DbTx},
 };
 use mygo_base::truncate_utf8;
-use mygo_model::{Report, pricing, retry::MAX_ERROR_SUMMARY_BYTES};
+use mygo_model::{Report, retry::MAX_ERROR_SUMMARY_BYTES, usage};
 use mygo_types::id::{BranchId, MessageId, ModelId, RunId};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -48,20 +48,10 @@ pub(crate) fn finish(
     at: i64,
 ) -> Result<()> {
     tx.savepoint("finish_call", |tx| {
-        let Some(snapshot) = tx
-            .prepare_cached(
-                "SELECT pricing_snapshot FROM runs WHERE id=? AND outcome='running' AND replica_writer='' AND origin_node_id=(SELECT node_id FROM local_node WHERE id=1)",
-            )?
-            .query_row([id], |r| r.get::<_, Option<Value>>(0))
-            .optional()?
-        else {
-            return Ok(());
-        };
         let full_usage = report.usage.as_ref().filter(|v| v.is_object());
-        let bill = pricing::settle(
+        let counts = usage::extract(
             report.protocol,
             report.cache_ttl.as_deref(),
-            snapshot,
             full_usage,
         );
         let stored_usage = full_usage.and_then(|v| bounded_json(v, MAX_STORED_RAW_USAGE_BYTES));
@@ -78,11 +68,11 @@ pub(crate) fn finish(
         }
         let stored_metrics = report.metrics.as_ref().filter(|v| v.is_object())
             .and_then(|v| bounded_json(v, MAX_STORED_METRICS_BYTES));
-        tx.prepare_cached(
+        let updated = tx.prepare_cached(
             "UPDATE runs SET finished_at=?, outcome=?, error_summary=?, upstream_response_id=?,
                  http_status=?, raw_usage=?, input_uncached_tokens=?, cache_read_tokens=?, cache_write_tokens=?,
-                 cache_write_1h_tokens=?, output_tokens=?, cost_nano_usd=?, pricing_snapshot=?, cache_saved_nano_usd=?,
-                 request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, metrics=? WHERE id=? AND outcome='running'",
+                 cache_write_1h_tokens=?, output_tokens=?,
+                 request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, metrics=? WHERE id=? AND outcome='running' AND replica_writer='' AND origin_node_id=(SELECT node_id FROM local_node WHERE id=1)",
         )?
         .execute(params![
             at,
@@ -91,23 +81,22 @@ pub(crate) fn finish(
             stored_response_id,
             report.http_status,
             stored_usage,
-            bill.input_uncached_tokens,
-            bill.cache_read_tokens,
-            bill.cache_write_tokens,
-            bill.cache_write_1h_tokens,
-            bill.output_tokens,
-            bill.cost_nano_usd,
-            bill.snapshot,
-            pricing::cache_saved_nano_usd(bill.snapshot.as_ref(), bill.cache_read_tokens).unwrap_or(0),
+            counts.input_uncached_tokens,
+            counts.cache_read_tokens,
+            counts.cache_write_tokens,
+            counts.cache_write_1h_tokens,
+            counts.output_tokens,
             report.request_bytes.filter(|v| *v >= 0),
             report.response_bytes.filter(|v| *v >= 0),
             report.ttfb_ms.filter(|v| *v >= 0),
             report.ttft_ms.filter(|v| *v >= 0),
-            bill.reasoning_tokens,
+            counts.reasoning_tokens,
             stored_metrics,
             id
         ])?;
-        tx.stage_graph();
+        if updated != 0 {
+            tx.stage_graph();
+        }
         Ok(())
     })
 }
@@ -128,7 +117,6 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
     let cache_read_tokens: Option<i64> = r.get("cache_read_tokens")?;
     let cache_write_tokens: Option<i64> = r.get("cache_write_tokens")?;
     let output_tokens: Option<i64> = r.get("output_tokens")?;
-    let pricing_snapshot: Option<Value> = r.get("pricing_snapshot")?;
     let request_bytes: Option<i64> = r.get("request_bytes")?;
     let response_bytes: Option<i64> = r.get("response_bytes")?;
     let ttfb_ms: Option<i64> = r.get("ttfb_ms")?;
@@ -142,8 +130,6 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
         }
         _ => None,
     };
-    let cache_saved_nano_usd =
-        pricing::cache_saved_nano_usd(pricing_snapshot.as_ref(), cache_read_tokens);
     let generation_ms = duration_ms
         .and_then(|d| ttft_ms.map(|t| d - t))
         .filter(|ms| *ms > 0);
@@ -187,10 +173,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
         "cache_write_1h_tokens": r.get::<_, Option<i64>>("cache_write_1h_tokens")?,
         "output_tokens": output_tokens,
         "reasoning_tokens": r.get::<_, Option<i64>>("reasoning_tokens")?,
-        "pricing_snapshot": pricing_snapshot,
-        "cost_nano_usd": r.get::<_, Option<i64>>("cost_nano_usd")?,
         "cache_hit_ratio": cache_hit_ratio,
-        "cache_saved_nano_usd": cache_saved_nano_usd,
         "request_bytes": request_bytes,
         "response_bytes": response_bytes,
         "ttfb_ms": ttfb_ms,
@@ -442,8 +425,6 @@ pub async fn summary(db: &Db, q: SummaryFilter) -> Result<Value> {
                    coalesce(sum(coalesce(cache_write_1h_tokens, 0)), 0),
                    coalesce(sum(coalesce(output_tokens, 0)), 0),
                    coalesce(sum(coalesce(reasoning_tokens, 0)), 0),
-                   coalesce(sum(coalesce(cost_nano_usd, 0)), 0),
-                   coalesce(sum(CASE WHEN outcome='ok' AND cost_nano_usd IS NULL THEN 1 ELSE 0 END), 0),
                    coalesce(sum(attempt_no>1), 0),
                    coalesce(sum(coalesce(request_bytes, 0)), 0),
                    coalesce(sum(coalesce(response_bytes, 0)), 0),
@@ -451,8 +432,8 @@ pub async fn summary(db: &Db, q: SummaryFilter) -> Result<Value> {
                    avg(CASE WHEN outcome='ok' AND ttft_ms IS NOT NULL THEN CAST(ttft_ms AS REAL) END),
                    avg(CASE WHEN outcome='ok' AND output_tokens > 0 AND finished_at IS NOT NULL AND ttft_ms IS NOT NULL
                                  AND (finished_at - started_at - ttft_ms) > 0
-                            THEN (CAST(output_tokens AS REAL) * 1000.0) / CAST(finished_at - started_at - ttft_ms AS REAL) END), coalesce(sum(cache_saved_nano_usd),0)", " FROM (SELECT ",
-                  "outcome,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,cost_nano_usd,cache_saved_nano_usd,",
+                            THEN (CAST(output_tokens AS REAL) * 1000.0) / CAST(finished_at - started_at - ttft_ms AS REAL) END)", " FROM (SELECT ",
+                  "outcome,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,",
                   "attempt_no,request_bytes,response_bytes,ttfb_ms,ttft_ms,finished_at,started_at"),
                 " ORDER BY rowid)");
             let mut stmt = s.conn.prepare_cached(aggregate_sql)?;
@@ -468,16 +449,13 @@ pub async fn summary(db: &Db, q: SummaryFilter) -> Result<Value> {
                     "cache_write_1h_tokens": r.get::<_, i64>(6)?,
                     "output_tokens": r.get::<_, i64>(7)?,
                     "reasoning_tokens": r.get::<_, i64>(8)?,
-                    "cost_nano_usd": r.get::<_, i64>(9)?,
-                    "cache_saved_nano_usd": r.get::<_, i64>(17)?,
-                    "unpriced_succeeded_count": r.get::<_, i64>(10)?,
                     "last_input_tokens": Value::Null,
-                    "retry_count": r.get::<_, i64>(11)?,
-                    "total_request_bytes": r.get::<_, i64>(12)?,
-                    "total_response_bytes": r.get::<_, i64>(13)?,
-                    "avg_ttfb_ms": round2(r.get(14)?),
-                    "avg_ttft_ms": round2(r.get(15)?),
-                    "avg_net_tps": round2(r.get(16)?),
+                    "retry_count": r.get::<_, i64>(9)?,
+                    "total_request_bytes": r.get::<_, i64>(10)?,
+                    "total_response_bytes": r.get::<_, i64>(11)?,
+                    "avg_ttfb_ms": round2(r.get(12)?),
+                    "avg_ttft_ms": round2(r.get(13)?),
+                    "avg_net_tps": round2(r.get(14)?),
                 }))
             }).transpose()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let mut last = s.conn.prepare_cached(call_query!(q, small,

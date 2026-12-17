@@ -3,8 +3,6 @@
 //! - On macOS, `Direct` routes allocations `>= 32 KiB` (with alignment `<= page size`)
 //!   directly through `mmap`/`munmap`, bypassing Apple's medium malloc zone which retains
 //!   freed pages in RSS. Smaller allocations go straight to `std::alloc::System`.
-//! - On Linux glibc, `trim()` calls `malloc_trim(0)` after large short-lived parses (such
-//!   as `models.dev` catalog refreshes) to return freed arena pages to the OS.
 
 #[cfg(target_os = "macos")]
 pub use macos::Direct;
@@ -146,20 +144,6 @@ mod macos {
                     new_ptr
                 }
             }
-        }
-    }
-}
-
-/// Hint the C allocator to return unused heap pages to the OS after large temporary bursts.
-pub fn trim() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-        }
-        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
-        unsafe {
-            let _ = malloc_trim(0);
         }
     }
 }

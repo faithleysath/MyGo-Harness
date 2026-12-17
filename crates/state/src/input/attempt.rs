@@ -138,15 +138,13 @@ pub(crate) fn begin_attempt(
         })
         .collect::<Result<Vec<_>>>()?;
     let source::Target { settings, url } = sample.target;
-    let (key,book):(Option<String>,_)=tx.prepare_cached("SELECT p.api_key,m.pricing FROM provider_catalog p JOIN llm_models m ON m.provider_id=p.id WHERE m.id=?")?
-        .query_row([settings.model_id],|r|Ok((r.get(0)?,crate::pricing::compiled_book(r,1)?)))?;
+    let key: Option<String> = tx
+        .prepare_cached("SELECT p.api_key FROM provider_catalog p JOIN llm_models m ON m.provider_id=p.id WHERE m.id=?")?
+        .query_row([settings.model_id], |r| r.get(0))?;
     let now = mygo_base::utc::now_ms();
-    let pricing = book
-        .as_ref()
-        .and_then(|b| mygo_model::pricing::snapshot(b, now));
     tx.prepare_cached("INSERT INTO runs(id,branch_id,attempt_no,input_end_position,input_head_message_id,origin_node_id,
-        outcome,model_id,reasoning_effort,cache_ttl,started_at,pricing_snapshot)
-        VALUES(?,?,?,?,?,?,'running',?,?,?,?,?)")?.execute(params![run,bid,no,end,head,tx.node_id,settings.model_id,settings.effort,settings.cache_ttl,now,pricing])?;
+        outcome,model_id,reasoning_effort,cache_ttl,started_at)
+        VALUES(?,?,?,?,?,?,'running',?,?,?,?)")?.execute(params![run,bid,no,end,head,tx.node_id,settings.model_id,settings.effort,settings.cache_ttl,now])?;
     tx.stage_graph();
     let retry = Retry {
         previous: run,

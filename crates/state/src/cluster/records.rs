@@ -145,7 +145,7 @@ static PROJECTIONS: [Projection; 18] = [
     project!(
         "llm_models",
         "model.upsert",
-        "id,provider_id,model_key,context_window_tokens,max_output_tokens,input_modalities,reasoning_efforts,cache_ttls,pricing,archived_at,hlc_ts",
+        "id,provider_id,model_key,context_window_tokens,max_output_tokens,input_modalities,reasoning_efforts,cache_ttls,archived_at,hlc_ts",
         "id",
         "1"
     ),
@@ -166,7 +166,7 @@ static PROJECTIONS: [Projection; 18] = [
     project!(
         "runs",
         "run.receipt",
-        "id,branch_id,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,pricing_snapshot,cost_nano_usd,cache_saved_nano_usd,request_bytes,response_bytes,ttfb_ms,ttft_ms,metrics,input_head_message_id",
+        "id,branch_id,attempt_no,input_end_position,origin_node_id,outcome,model_id,reasoning_effort,cache_ttl,started_at,finished_at,upstream_response_id,http_status,error_summary,raw_usage,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,request_bytes,response_bytes,ttfb_ms,ttft_ms,metrics,input_head_message_id",
         "id",
         "1",
         Run
