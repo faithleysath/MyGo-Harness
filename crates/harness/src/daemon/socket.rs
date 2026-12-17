@@ -51,7 +51,12 @@ pub(crate) fn query_json<T: serde::de::DeserializeOwned>(
     route: &str,
 ) -> io::Result<Option<T>> {
     let timeout = Duration::from_secs(2);
-    let (code, body) = exchange(path, "GET", route, None, timeout, timeout, 65_536)?;
+    let (code, body) = exchange(path, timeout, timeout, 65_536, |stream| {
+        write!(
+            stream,
+            "GET {route} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+    })?;
     if code != 200 {
         return Ok(None);
     }
@@ -72,15 +77,23 @@ pub(crate) fn call_json<T: serde::de::DeserializeOwned>(
     body: Option<&serde_json::Value>,
     timeout: Duration,
 ) -> io::Result<Option<T>> {
-    let (code, body_bytes) = exchange(
-        path,
-        method,
-        route,
-        body,
-        timeout,
-        Duration::from_secs(10),
-        262_144,
-    )?;
+    let (code, body_bytes) = exchange(path, timeout, Duration::from_secs(10), 262_144, |stream| {
+        write!(
+            stream,
+            "{method} {route} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n"
+        )?;
+        if let Some(value) = body {
+            let bytes = serde_json::to_vec(value)?;
+            write!(
+                stream,
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                bytes.len()
+            )?;
+            stream.write_all(&bytes)
+        } else {
+            stream.write_all(b"\r\n")
+        }
+    })?;
     if code == 204 {
         return Ok(None);
     }
@@ -107,32 +120,15 @@ pub fn query_runtime(path: &Path) -> io::Result<Option<RuntimeInfo>> {
 
 fn exchange(
     path: &Path,
-    method: &str,
-    route: &str,
-    body: Option<&serde_json::Value>,
     timeout: Duration,
     write_timeout: Duration,
     limit: u64,
+    write_request: impl FnOnce(&mut UnixStream) -> io::Result<()>,
 ) -> io::Result<(u16, axum::body::Bytes)> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(write_timeout))?;
-    let payload = body
-        .map(|v| serde_json::to_vec(v).map_err(|e| io::Error::other(e.to_string())))
-        .transpose()?;
-    if let Some(bytes) = payload.as_deref() {
-        write!(
-            stream,
-            "{method} {route} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            bytes.len()
-        )?;
-        stream.write_all(bytes)?;
-    } else {
-        write!(
-            stream,
-            "{method} {route} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        )?;
-    }
+    write_request(&mut stream)?;
     let mut buf = Vec::new();
     (&stream).take(limit).read_to_end(&mut buf)?;
     let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {

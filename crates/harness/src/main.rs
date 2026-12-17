@@ -3,13 +3,11 @@
 mod api;
 mod cli;
 mod daemon;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod platform;
 mod update;
 
 use cli::{Cli, style::Style};
 use mygo_state::store::{Error, Result};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use platform::{install, service};
 use std::{io, process::ExitCode};
 
@@ -43,7 +41,6 @@ fn main() -> ExitCode {
         Ok(Cli::Launcher) => {
             return platform::launcher::run().map_or_else(cli_error, |()| ExitCode::SUCCESS);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Ok(Cli::Update(scope, channel, source)) => {
             return update::run(scope, channel, source)
                 .map_or_else(cli_error, |_| ExitCode::SUCCESS);
@@ -52,11 +49,9 @@ fn main() -> ExitCode {
         Ok(Cli::Permissions(action)) => {
             return platform::macos::cli::run(action).unwrap_or_else(cli_error);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Ok(Cli::Webui(options)) => {
             return options.run().map_or_else(cli_error, |()| ExitCode::SUCCESS);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Ok(Cli::Manage(scope, action)) => {
             #[cfg(unix)]
             let system_query = scope == install::Scope::System

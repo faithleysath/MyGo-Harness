@@ -780,7 +780,6 @@ export interface SubmittedComposerSnapshot {
 export type SystemMode = "service_user" | "service_system" | "standalone";
 export type UpdatePhase =
   | "idle"
-  | "checking"
   | "downloading"
   | "installing"
   | "restarting"
@@ -834,17 +833,6 @@ export interface UpdateCheck {
   releases: ReleaseSummary[];
 }
 
-export interface ChangelogEntry {
-  version: string;
-  date: string | null;
-  body: string;
-}
-
-export interface ChangelogResponse {
-  current_version: string;
-  release_version: string;
-  entries: ChangelogEntry[];
-}
 
 export interface MacBundleInfo {
   installed_as_app: boolean;

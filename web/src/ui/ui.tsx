@@ -311,6 +311,29 @@ export type ActionMenuItem =
       onClick: () => void;
     };
 
+function useMenuFocus(items: (ActionMenuItem | ContextMenuItem)[] | undefined) {
+  const [focusIdx, setFocusIdx] = useState(-1);
+  const actionableIndices = useMemo(() => {
+    const out: number[] = [];
+    items?.forEach((it, idx) => {
+      if (it.type !== "separator" && !it.disabled) out.push(idx);
+    });
+    return out;
+  }, [items]);
+  const moveFocus = (dir: 1 | -1) => {
+    if (!actionableIndices.length) return;
+    const cur = actionableIndices.indexOf(focusIdx);
+    const next =
+      cur === -1
+        ? dir === 1
+          ? 0
+          : actionableIndices.length - 1
+        : (cur + dir + actionableIndices.length) % actionableIndices.length;
+    setFocusIdx(actionableIndices[next]);
+  };
+  return { focusIdx, setFocusIdx, actionableIndices, moveFocus };
+}
+
 export function ActionMenu({
   items,
   ariaLabel,
@@ -325,17 +348,9 @@ export function ActionMenu({
   iconSize?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const [focusIdx, setFocusIdx] = useState(-1);
+  const { focusIdx, setFocusIdx, moveFocus } = useMenuFocus(items);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-
-  const actionableIndices = useMemo(() => {
-    const out: number[] = [];
-    items.forEach((it, idx) => {
-      if (it.type !== "separator" && !it.disabled) out.push(idx);
-    });
-    return out;
-  }, [items]);
 
   useEffect(() => {
     if (!open) {
@@ -362,18 +377,6 @@ export function ActionMenu({
   }, [open]);
 
   if (!items.length) return null;
-
-  const moveFocus = (dir: 1 | -1) => {
-    if (!actionableIndices.length) return;
-    const cur = actionableIndices.indexOf(focusIdx);
-    const next =
-      cur === -1
-        ? dir === 1
-          ? 0
-          : actionableIndices.length - 1
-        : (cur + dir + actionableIndices.length) % actionableIndices.length;
-    setFocusIdx(actionableIndices[next]);
-  };
 
   const onWrapKeyDown = (e: KeyboardEvent) => {
     if (!open) return;
@@ -954,16 +957,8 @@ export function ContextMenu({
   onCloseRef.current = onClose;
   const selfCloserRef = useRef<() => void>(() => onCloseRef.current());
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-  const [activeIdx, setActiveIdx] = useState(-1);
-
-  const actionableIndices = useMemo(() => {
-    if (!menu) return [] as number[];
-    const out: number[] = [];
-    menu.items.forEach((it, idx) => {
-      if (it.type !== "separator" && !it.disabled) out.push(idx);
-    });
-    return out;
-  }, [menu]);
+  const { focusIdx: activeIdx, setFocusIdx: setActiveIdx, actionableIndices, moveFocus } =
+    useMenuFocus(menu?.items);
 
   useLayoutEffect(() => {
     const el = menuRef.current;
@@ -1053,18 +1048,6 @@ export function ContextMenu({
   }, [menu]);
 
   if (!menu || menu.items.length === 0) return null;
-
-  const moveFocus = (dir: 1 | -1) => {
-    if (actionableIndices.length === 0) return;
-    const curPos = actionableIndices.indexOf(activeIdx);
-    const nextPos =
-      curPos === -1
-        ? dir === 1
-          ? 0
-          : actionableIndices.length - 1
-        : (curPos + dir + actionableIndices.length) % actionableIndices.length;
-    setActiveIdx(actionableIndices[nextPos]);
-  };
 
   const onMenuKeyDown = (e: KeyboardEvent) => {
     if (e.key === "ArrowDown") {

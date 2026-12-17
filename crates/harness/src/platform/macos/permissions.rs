@@ -833,10 +833,9 @@ pub fn request_permissions(
                 ));
             }
         }
-        input.ids.clone()
+        input.ids
     };
 
-    let mut requested = Vec::new();
     let mut opened_settings = Vec::new();
     let mut notes = Vec::new();
 
@@ -846,7 +845,6 @@ pub fn request_permissions(
         }
     };
     for id in &targets {
-        requested.push(id.clone());
         match id.as_str() {
             "accessibility" => prompt_if_needed(check_accessibility),
             "screen_recording" => prompt_if_needed(check_screen_recording),
@@ -902,7 +900,7 @@ pub fn request_permissions(
     }
 
     Ok(RequestPermissionsResult {
-        requested,
+        requested: targets,
         opened_settings,
         revealed_app,
         notes,

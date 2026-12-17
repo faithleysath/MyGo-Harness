@@ -121,7 +121,6 @@ export function useShell() {
     open: boolean;
     tab: SettingsTabId;
   }>({ open: false, tab: "models" });
-  const [changelogOpen, setChangelogOpen] = useState(false);
   const [dismissedErrKey, setDismissedErrKey] = useState("");
   const [errExpanded, setErrExpanded] = useState(false);
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
@@ -540,8 +539,8 @@ export function useShell() {
     sidebarOpen, setSidebarOpen, searchOpen, setSearchOpen, paletteOpen,
     setPaletteOpen, sidebarWidth, rightDrawerOpen, setRightDrawerOpen, rightDrawerWidth, activeDocId, setDocDirty,
     docReturnRoute, embedLightbox,
-    setEmbedLightbox, canvasFocusTarget, sidebarCollapsed, settingsState, setSettingsState, changelogOpen,
-    setChangelogOpen, setDismissedErrKey, errExpanded, setErrExpanded, confirmState, setConfirmState,
+    setEmbedLightbox, canvasFocusTarget, sidebarCollapsed, settingsState, setSettingsState,
+    setDismissedErrKey, errExpanded, setErrExpanded, confirmState, setConfirmState,
     searchInputRef, guardNavigation, navigateRoute, toggleSidebarCollapse,
     handleChangeSidebarWidth, toggleRightDrawer, handleChangeRightDrawerWidth, openSidebar, openSettings,
     closeSettings, openModelsSettings, openUsageForBranch, openLibrary, handleOpenBranch,

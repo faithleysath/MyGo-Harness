@@ -3263,40 +3263,6 @@
         }
       }
     },
-    "/system/changelog": {
-      "get": {
-        "tags": [
-          "系统"
-        ],
-        "summary": "读取内置更新日志",
-        "description": "返回编译期嵌入二进制的 CHANGELOG.md 结构化版本条目。",
-        "operationId": "get_system_changelog",
-        "responses": {
-          "200": {
-            "description": "内置更新日志",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ChangelogResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          }
-        }
-      }
-    },
     "/system/info": {
       "get": {
         "tags": [
@@ -3506,16 +3472,6 @@
           "409": {
             "$ref": "#/components/responses/Error409"
           },
-          "501": {
-            "description": "当前平台不支持服务重启",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
           "500": {
             "$ref": "#/components/responses/Error500"
           },
@@ -3610,16 +3566,6 @@
           },
           "401": {
             "$ref": "#/components/responses/Error401"
-          },
-          "501": {
-            "description": "当前平台不支持在线更新检查",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
           },
           "502": {
             "description": "访问更新源失败",
@@ -7503,50 +7449,6 @@
         }
       },
 
-      "ChangelogEntry": {
-        "type": "object",
-        "required": [
-          "version",
-          "date",
-          "body"
-        ],
-        "properties": {
-          "version": {
-            "type": "string"
-          },
-          "date": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "body": {
-            "type": "string"
-          }
-        }
-      },
-      "ChangelogResponse": {
-        "type": "object",
-        "required": [
-          "current_version",
-          "release_version",
-          "entries"
-        ],
-        "properties": {
-          "current_version": {
-            "type": "string"
-          },
-          "release_version": {
-            "type": "string"
-          },
-          "entries": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ChangelogEntry"
-            }
-          }
-        }
-      },
       "ClusterOwnerPassword": {
         "type": "string",
         "writeOnly": true,
@@ -11026,7 +10928,6 @@
             "type": "string",
             "enum": [
               "idle",
-              "checking",
               "downloading",
               "installing",
               "restarting",

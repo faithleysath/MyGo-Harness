@@ -22,7 +22,7 @@ interface SidebarTreeProps {
 export function SidebarTree({ query, selfId, ime, setCtxMenu }: SidebarTreeProps) {
   const {
     route, setSidebarOpen,
-    handleOpenBranch: onSelectBranch, handleCreateBranch, handleForkBranch: onForkBranch, handleSelectCanvas: onSelectCanvas, handleCreateCanvas: onCreateCanvas,
+    handleOpenBranch: onSelectBranch, handleForkBranch: onForkBranch, handleSelectCanvas: onSelectCanvas, handleCreateCanvas: onCreateCanvas,
     handleRequestDeleteCanvas: onRequestDeleteCanvas, handleCreateBranchInCanvas: onCreateBranchInCanvas, handleRenameBranch: onRenameBranch, handleRequestDeleteBranch: onRequestDeleteBranch,
     handleLocateBranchOnCanvas: onLocateBranch
   } = useShellControls();
@@ -32,7 +32,6 @@ export function SidebarTree({ query, selfId, ime, setCtxMenu }: SidebarTreeProps
   const branches = useAppSelector(s => s.branches);
   const activeId = useAppSelector(s => s.activeId);
   const onRenameCanvas = (cid: string, nextTitle: string) => void storeRenameCanvas(cid, nextTitle);
-  const onCreate = () => handleCreateBranch();
   const onClose = () => setSidebarOpen(false);
   const { locale, t } = useI18n();
   const zh = locale === "zh";
@@ -137,8 +136,7 @@ export function SidebarTree({ query, selfId, ime, setCtxMenu }: SidebarTreeProps
     : sorted;
 
   const createBranchHere = (id: string) => {
-    if (onCreateBranchInCanvas) onCreateBranchInCanvas(id);
-    else { onSelectCanvas(id || null, false); onCreate(); }
+    onCreateBranchInCanvas(id);
     onClose();
   };
 

@@ -76,11 +76,5 @@ pub fn release_sources(value: &str) -> io::Result<Vec<Url>> {
             urls.push(url);
         }
     }
-    if urls.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "at least one release source is required",
-        ));
-    }
     Ok(urls)
 }

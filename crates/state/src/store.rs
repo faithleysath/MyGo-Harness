@@ -258,18 +258,7 @@ impl WriterStats {
         self.batches_total.fetch_add(1, Ordering::Relaxed);
         self.ops_total.fetch_add(ops as u64, Ordering::Relaxed);
         self.last_commit_ms.store(ms, Ordering::Relaxed);
-        let mut cur = self.max_commit_ms.load(Ordering::Relaxed);
-        while ms > cur {
-            match self.max_commit_ms.compare_exchange_weak(
-                cur,
-                ms,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(v) => cur = v,
-            }
-        }
+        self.max_commit_ms.fetch_max(ms, Ordering::Relaxed);
     }
 }
 

@@ -193,14 +193,14 @@ fn embed_static_text() {
         &out_dir.join("openapi.json.lz4"),
         minify_json(&openapi).as_bytes(),
     );
-
-    let changelog = repo_root().join("CHANGELOG.md");
-    println!("cargo::rerun-if-changed={}", changelog.display());
-    let changelog = std::fs::read(changelog).expect("read CHANGELOG.md");
-    write_lz4(&out_dir.join("CHANGELOG.md.lz4"), &changelog);
 }
 
 fn main() {
+    let os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
+    assert!(
+        matches!(os.as_str(), "macos" | "linux" | "windows"),
+        "unsupported target OS: {os}"
+    );
     ensure_webui();
     embed_static_text();
     println!("cargo::rerun-if-env-changed=MYGO_RELEASE_SOURCE");

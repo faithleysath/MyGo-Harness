@@ -2,12 +2,10 @@ mod cluster;
 mod daemon_client;
 mod exec;
 pub(crate) mod style;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) mod webui;
 
 #[cfg(target_os = "macos")]
 use crate::platform::macos;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::platform::{install, service};
 use crate::{BIN_NAME, DEFAULT_PORT, DEFAULT_PORT_ATTEMPTS, VERSION, update};
 #[cfg(unix)]
@@ -25,7 +23,6 @@ fn help() {
     println!("A single-binary AI agent runtime with a built-in WebUI and P2P clustering.\n");
     s.usage("mygo <COMMAND> [OPTIONS]");
     s.section("Commands:");
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         s.row("webui", "Open the local WebUI and sign in automatically");
         s.row(
@@ -47,7 +44,6 @@ fn help() {
         "daemon",
         "Start the agent daemon with WebUI, HTTP/SSE API and P2P clustering",
     );
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         s.row("update", "Verify and install the latest release in place");
         #[cfg(unix)]
@@ -134,11 +130,8 @@ pub(crate) enum Cli {
     Run(DaemonOptions),
     Exec(exec::Options),
     Cluster(cluster::Options),
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Manage(install::Scope, service::Action),
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Webui(webui::Options),
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Update(install::Scope, Option<String>, Option<String>),
     #[cfg(target_os = "macos")]
     Permissions(macos::cli::Action),
@@ -212,7 +205,7 @@ impl<I: Iterator<Item = OsString>> CliArgs<I> {
             "-f" => "--follow",
             "-n" => "--lines",
             "--description" => "--desc",
-            "--preset" => "--role",
+            #[cfg(unix)]
             "--socket" => "--unix-socket",
             other => other,
         };
@@ -294,7 +287,6 @@ pub(crate) fn parse() -> std::result::Result<Cli, String> {
         Some("exec") => return exec::parse(args),
         Some("cluster") => return cluster::parse(args),
         Some("daemon") => return DaemonOptions::parse(args),
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Some("update") => return update::parse(args),
         Some("permissions") => {
             cfg_select! {

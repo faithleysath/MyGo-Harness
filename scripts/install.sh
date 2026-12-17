@@ -401,7 +401,7 @@ main() {
     say "MyGo Harness $tag installed successfully."
     case "$FIREWALL_STATUS" in
         opened)
-            say "Firewall: allowed UDP ${DEFAULT_P2P_RANGE} (IPv4/IPv6) via ${FIREWALL_TOOL} for P2P clustering and private STUN witness."
+            say "Firewall: allowed UDP ${DEFAULT_P2P_RANGE} (IPv4/IPv6) via ${FIREWALL_TOOL} for P2P clustering."
             say "Note: if this machine is behind a cloud security group, also allow inbound UDP ${DEFAULT_P2P_RANGE}."
             ;;
         hint)
@@ -412,7 +412,7 @@ main() {
             say "  (If behind a cloud security group, also allow inbound UDP ${DEFAULT_P2P_RANGE}.)"
             ;;
         cloud_only)
-            say "Note: default P2P clustering & private STUN witness ports are UDP ${DEFAULT_P2P_RANGE} (allow inbound in cloud security group if public)."
+            say "Note: for P2P clustering on public servers, allow inbound UDP ${DEFAULT_P2P_RANGE} in the cloud security group."
             ;;
     esac
     say "Next steps:"
@@ -424,7 +424,7 @@ main() {
     else
         case "$target" in
             *-apple-darwin)
-                say "  mygo permissions      # one-click macOS permissions wizard (or Settings -> General in WebUI)"
+                say "  mygo permissions      # one-click macOS permissions wizard (or Settings -> Permissions in WebUI)"
                 ;;
         esac
         say "  mygo webui            # open the WebUI and sign in automatically"

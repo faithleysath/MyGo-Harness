@@ -92,7 +92,7 @@ export function GeneralTab({
       <ConfirmDialog
         open={confirmSignOut}
         title={t("Sign out of this browser?")}
-        description={t("You will need the daemon Bearer token (or tray shortcut) to reconnect.")}
+        description={t("Run mygo webui or enter the daemon Bearer token to reconnect.")}
         confirmLabel={t("Sign out")}
         danger
         onConfirm={() => {

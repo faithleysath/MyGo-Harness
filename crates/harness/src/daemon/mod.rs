@@ -309,18 +309,15 @@ async fn serve(
     parent: &mut Option<io::Stdout>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     observability::mark_started();
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let pending_update = update::begin_pending_update(Path::new("."))?;
     let started = match start_daemon_components(options, parent).await {
         Ok(parts) => {
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if let Some(pending) = pending_update.as_ref() {
                 update::settle_pending_update(Path::new("."), pending);
             }
             parts
         }
         Err(err) => {
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             if let Some(pending) = pending_update.as_ref()
                 && pending.attempts >= update::MAX_PENDING_ATTEMPTS
             {

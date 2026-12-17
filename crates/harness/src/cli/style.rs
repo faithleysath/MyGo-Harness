@@ -68,7 +68,6 @@ impl Style {
     pub fn good(self, value: &str) -> impl fmt::Display {
         self.paint("\x1b[32m", value)
     }
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn warning(self, value: &str) -> impl fmt::Display {
         self.paint("\x1b[33m", value)
     }
@@ -109,7 +108,6 @@ impl Style {
         self.row("-h, --help", "Show this help");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn scope_option(self) {
         #[cfg(unix)]
         self.row(

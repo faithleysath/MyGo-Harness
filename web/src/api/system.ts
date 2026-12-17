@@ -1,5 +1,4 @@
 import type {
-  ChangelogResponse,
   MacPermissionsSnapshot,
   MacRequestPermissionsResult,
   MacSetupSigningResult,
@@ -15,9 +14,6 @@ export function getRuntime(signal?: AbortSignal): Promise<RuntimeSnapshot> {
   return apiFetch<RuntimeSnapshot>("/runtime", { signal });
 }
 
-export function getSystemChangelog() {
-  return apiFetch<ChangelogResponse>("/system/changelog");
-}
 
 export function getSystemInfo() {
   return apiFetch<SystemInfo>("/system/info");

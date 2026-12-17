@@ -91,7 +91,7 @@ impl ConnectArgs {
         let explicit_token = self.token.clone().or(env_token);
 
         #[cfg(unix)]
-        let use_local_socket = self.socket.is_some();
+        let use_local_socket = self.system || self.socket.is_some();
         #[cfg(not(unix))]
         let use_local_socket = false;
 

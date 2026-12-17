@@ -1,19 +1,13 @@
 pub mod config;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) mod release;
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{
     cli::Cli,
     platform::{install::Scope, service},
 };
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use config::release_sources;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use mygo_state::store::ReleaseSettings;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use serde::{Deserialize, Serialize};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::{
     env,
     ffi::OsString,
@@ -24,7 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn help() {
     let s = crate::cli::style::Style::stdout();
     s.usage("mygo update [OPTIONS]");
@@ -43,7 +36,6 @@ fn help() {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
     let mut args = crate::cli::CliArgs::new(args);
     #[cfg(unix)]
@@ -719,11 +711,10 @@ pub(crate) fn resolve_target_binary(scope: Option<Scope>) -> io::Result<PathBuf>
             env::current_exe()?
         }
     } else {
-        let installed = Scope::User.binary().ok();
         let current = env::current_exe()?;
         #[cfg(unix)]
         {
-            if let Some(installed) = installed
+            if let Some(installed) = Scope::User.binary().ok()
                 && installed.try_exists().unwrap_or(false)
                 && crate::platform::install::same_file(&current, &installed).unwrap_or(false)
             {
@@ -732,9 +723,8 @@ pub(crate) fn resolve_target_binary(scope: Option<Scope>) -> io::Result<PathBuf>
                 current
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = installed;
             current
         }
     };

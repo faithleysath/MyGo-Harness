@@ -22,14 +22,12 @@ function SoftwareUpdatesPanel({
   updateCheck,
   updateChecking,
   updateCheckErr,
-  onOpenChangelog,
   onToast,
 }: {
   systemInfo: SystemInfo | null;
   updateCheck: UpdateCheck | null;
   updateChecking: boolean;
   updateCheckErr: string;
-  onOpenChangelog: () => void;
   onToast?: ToastFn;
 }) {
   const { locale, t } = useI18n();
@@ -133,10 +131,6 @@ function SoftwareUpdatesPanel({
       <div class="panel-head">
         <h4>{t("Software updates")}</h4>
         <div class="row gap-1" style="flex-wrap:wrap">
-          <button type="button" class="btn-ghost btn-xs" onClick={onOpenChangelog}>
-            <Icon n="fileText" s={12} />
-            <span>{t("Changelog")}</span>
-          </button>
           <button
             type="button"
             class="btn-ghost btn-xs"
@@ -580,14 +574,12 @@ export function SystemTab({
   updateCheck,
   updateChecking,
   updateCheckErr,
-  onOpenChangelog,
   onToast,
 }: {
   systemInfo: SystemInfo | null;
   updateCheck: UpdateCheck | null;
   updateChecking: boolean;
   updateCheckErr: string;
-  onOpenChangelog: () => void;
   onToast?: ToastFn;
 }) {
   const { t } = useI18n();
@@ -599,7 +591,6 @@ export function SystemTab({
         updateCheck={updateCheck}
         updateChecking={updateChecking}
         updateCheckErr={updateCheckErr}
-        onOpenChangelog={onOpenChangelog}
         onToast={onToast}
       />
       <RuntimePanel />

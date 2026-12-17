@@ -7,7 +7,6 @@ import {
 } from "../app/appStore.ts";
 import { useMemo } from "preact/hooks";
 import { PROXIED_NODE_ID, nodeWebuiUrl } from "../api/http.ts";
-import { ChangelogModal } from "../settings/ChangelogModal.tsx";
 import { CommandPalette } from "./CommandPalette.tsx";
 import type { CommandPaletteAction } from "./CommandPalette.tsx";
 import { Settings } from "../settings/Settings.tsx";
@@ -18,7 +17,7 @@ export function GlobalModals() {
   const {
     themePref, setThemePrefState, localePref, setLocalePrefState, t,
     paletteOpen, setPaletteOpen, embedLightbox,
-    setEmbedLightbox, settingsState, changelogOpen, setChangelogOpen, confirmState, setConfirmState,
+    setEmbedLightbox, settingsState, confirmState, setConfirmState,
     navigateRoute, cycleTheme, toggleRightDrawer, openSettings, closeSettings, openLibrary,
     handleOpenBranch, handleCreateBranch, openDoc, openVfsPath, handleClusterChanged,
     handleSignOut
@@ -130,7 +129,6 @@ export function GlobalModals() {
       updateChecking={updateChecking}
       updateCheckErr={updateCheckErr}
       initialTab={settingsState.tab}
-      onOpenChangelog={() => setChangelogOpen(true)}
       onSetThemePref={setThemePrefState}
       onSetLocalePref={setLocalePrefState}
       onRefreshCatalog={loadCatalog}
@@ -138,11 +136,6 @@ export function GlobalModals() {
       onToast={showToast}
       onSignOut={handleSignOut}
       onClose={closeSettings}
-    />
-    <ChangelogModal
-      open={changelogOpen}
-      updateCheck={updateCheck}
-      onClose={() => setChangelogOpen(false)}
     />
     <ModalDialog
       open={restartState !== "idle"}
@@ -203,7 +196,7 @@ export function GlobalModals() {
           <div class="tab-stack">
             <p class="small" style="margin:0">
               {t(
-                "The service restarted with a new session token. Run mygo webui (or open WebUI from the tray) to sign in automatically, or enter the new token manually."
+                "The service restarted with a new session token. Run mygo webui to sign in automatically, or enter the new token manually."
               )}
             </p>
             <div class="row gap-1">

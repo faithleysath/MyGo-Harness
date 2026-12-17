@@ -17,7 +17,6 @@
   --surface: #ffffff;
   --surface-2: #f4f6f9;
   --surface-elevated: #ffffff;
-  --surface-glass: rgba(255, 255, 255, 0.9);
   --hover: #e9ecf1;
   --active-item: #e2e6ee;
   --ink: #15171c;
@@ -88,7 +87,6 @@
   --surface: #171b24;
   --surface-2: #1d222e;
   --surface-elevated: #232938;
-  --surface-glass: rgba(24, 29, 39, 0.88);
   --hover: #222836;
   --active-item: #293042;
   --ink: #eef0f4;
@@ -1244,7 +1242,6 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   justify-content: center;
   flex-shrink: 0;
 }
-.drawer-node-ic.kind-artifact { background: var(--accent-soft); color: var(--accent); }
 .drawer-node-meta {
   display: flex;
   flex-direction: column;
@@ -2391,10 +2388,6 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   max-width: calc(100vw - 32px);
   max-height: 88vh;
 }
-.modal-changelog {
-  width: min(700px, calc(100vw - 32px));
-  height: min(640px, 82vh);
-}
 .modal-compact {
   width: min(440px, calc(100vw - 32px));
   height: fit-content;
@@ -2533,7 +2526,7 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   outline: none;
 }
 
-/* Software Updates & Changelog */
+/* Software Updates */
 .system-meta-row {
   display: flex;
   align-items: center;
@@ -2584,28 +2577,6 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
 .release-settings-summary:hover { color: var(--ink); }
 .release-settings-summary::-webkit-details-marker { display: none; }
 
-.changelog-list { display: flex; flex-direction: column; gap: 16px; }
-.changelog-entry {
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: var(--surface);
-  overflow: hidden;
-  min-width: 0;
-}
-.changelog-entry-head {
-  padding: 10px 14px;
-  background: var(--surface-2);
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.changelog-entry-body {
-  padding: 12px 14px;
-  font-size: var(--text-base);
-}
 
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: var(--text-sm); min-width: 0; }
@@ -5071,7 +5042,7 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   .vfs-toolbar { flex-wrap: wrap; }
   .status-banner { padding: 8px 12px; }
   .status-banner-row { flex-wrap: wrap; gap: 6px; }
-  .modal:not(.modal-compact), .modal-changelog { width: calc(100vw - 16px); max-width: calc(100vw - 16px); height: 90vh; }
+  .modal:not(.modal-compact) { width: calc(100vw - 16px); max-width: calc(100vw - 16px); height: 90vh; }
   .confirm-dialog, .cmd-palette-modal { margin-top: 8vh; }
   .settings-shell { flex-direction: column; }
   .settings-nav {
@@ -5088,7 +5059,7 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   .tab-btn { width: auto; flex-shrink: 0; }
   .setting-row { flex-direction: column; align-items: flex-start; }
   .setting-row-info { min-width: 0; width: 100%; }
-  .grid-2, .role-grid { grid-template-columns: 1fr; }
+  .grid-2 { grid-template-columns: 1fr; }
   .kpi-grid { grid-template-columns: 1fr; }
   .msg-copy-wrap { opacity: 1; }
   .step-group-body { margin-left: 6px; padding-left: 10px; }

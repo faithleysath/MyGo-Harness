@@ -321,14 +321,10 @@ fn wait_for_enter_or_grant(sock: &Path, perm_id: &str, detectable: bool) -> io::
         return Ok(false);
     }
     let done = Arc::new(AtomicBool::new(false));
-    let entered = Arc::new(AtomicBool::new(false));
-
-    let entered_bg = entered.clone();
     let done_bg = done.clone();
     thread::spawn(move || {
         let mut line = String::new();
         let _ = io::stdin().read_line(&mut line);
-        entered_bg.store(true, Ordering::Release);
         done_bg.store(true, Ordering::Release);
     });
 

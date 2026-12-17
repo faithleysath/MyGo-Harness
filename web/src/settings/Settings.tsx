@@ -36,7 +36,6 @@ export interface SettingsProps {
   updateChecking: boolean;
   updateCheckErr: string;
   initialTab?: SettingsTabId;
-  onOpenChangelog: () => void;
   onSetThemePref: (pref: ThemePref) => void;
   onSetLocalePref: (pref: LocalePref) => void;
   onRefreshCatalog: () => Promise<void>;
@@ -64,7 +63,6 @@ export function Settings({
   updateChecking,
   updateCheckErr,
   initialTab,
-  onOpenChangelog,
   onSetThemePref,
   onSetLocalePref,
   onRefreshCatalog,
@@ -215,7 +213,6 @@ export function Settings({
               updateCheck={updateCheck}
               updateChecking={updateChecking}
               updateCheckErr={updateCheckErr}
-              onOpenChangelog={onOpenChangelog}
               onToast={onToast}
             />
           )}

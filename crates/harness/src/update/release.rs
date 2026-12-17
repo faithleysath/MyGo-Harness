@@ -407,7 +407,6 @@ pub(crate) async fn check(
 ) -> io::Result<UpdateCheck> {
     let current_ver = parse_version(current).ok_or_else(|| invalid("invalid current version"))?;
     let mut clients = Clients::default();
-    let mut last_err = None;
     for (idx, source) in sources.iter().enumerate() {
         let result = tokio::time::timeout(
             Duration::from_secs(30),
@@ -464,12 +463,11 @@ pub(crate) async fn check(
             }
             Err(err) if err.kind() != ErrorKind::InvalidData && idx + 1 < sources.len() => {
                 tracing::debug!(%source, %err, "update check source failed; trying fallback");
-                last_err = Some(err);
             }
             Err(err) => return Err(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| invalid("no update sources configured")))
+    Err(invalid("no update sources configured"))
 }
 
 pub(crate) async fn download(
@@ -480,7 +478,6 @@ pub(crate) async fn download(
     directory: &Path,
 ) -> io::Result<Option<(String, tempfile::NamedTempFile)>> {
     let mut clients = Clients::default();
-    let mut last_err = None;
     for (idx, source) in sources.iter().enumerate() {
         let result = tokio::time::timeout(
             Duration::from_secs(900),
@@ -500,12 +497,11 @@ pub(crate) async fn download(
             Ok(outcome) => return Ok(outcome),
             Err(err) if err.kind() != ErrorKind::InvalidData && idx + 1 < sources.len() => {
                 eprintln!("update source {source} failed ({err}); trying fallback...");
-                last_err = Some(err);
             }
             Err(err) => return Err(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| invalid("no update sources configured")))
+    Err(invalid("no update sources configured"))
 }
 
 async fn download_inner(

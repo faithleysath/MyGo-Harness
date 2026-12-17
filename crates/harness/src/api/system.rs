@@ -1,6 +1,5 @@
 use crate::api::http::{ApiResult, Json, Query};
 use crate::{Error, Result, daemon::App};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{
     platform::{install::Scope, service},
     update::{self, config::release_sources, release::UpdateCheck},
@@ -16,11 +15,8 @@ use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::time::{Duration, Instant};
 
-const EMBEDDED_CHANGELOG_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/CHANGELOG.md.lz4"));
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 const UPDATE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug, Serialize)]
@@ -44,33 +40,18 @@ impl Default for UpdateJobStatus {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct CachedCheck {
     key: (String, String),
     fetched_at: Instant,
     data: UpdateCheck,
 }
 
+#[derive(Default)]
 pub struct SystemState {
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     update_cache: tokio::sync::Mutex<Option<CachedCheck>>,
     status: Mutex<UpdateJobStatus>,
     busy: AtomicBool,
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     scope: OnceLock<Option<Scope>>,
-}
-
-impl Default for SystemState {
-    fn default() -> Self {
-        Self {
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            update_cache: tokio::sync::Mutex::new(None),
-            status: Mutex::new(UpdateJobStatus::default()),
-            busy: AtomicBool::new(false),
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            scope: OnceLock::new(),
-        }
-    }
 }
 
 impl SystemState {
@@ -102,7 +83,6 @@ impl SystemState {
         status
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn try_claim_busy(&self, app: &App, conflict_msg: &'static str) -> Result<BusyGuard> {
         if self
             .busy
@@ -114,7 +94,6 @@ impl SystemState {
         Ok(BusyGuard::new(app.clone()))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn running_scope(&self) -> Option<Scope> {
         if let Some(&scope) = self.scope.get() {
             return scope;
@@ -126,97 +105,24 @@ impl SystemState {
         *self.scope.get_or_init(|| detected)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     async fn clear_cache(&self) {
         *self.update_cache.lock().await = None;
     }
 
     pub async fn mode(&self) -> &'static str {
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        {
-            match self.running_scope().await {
-                #[cfg(unix)]
-                Some(Scope::System) => "service_system",
-                Some(Scope::User) => "service_user",
-                None => "standalone",
-            }
+        match self.running_scope().await {
+            #[cfg(unix)]
+            Some(Scope::System) => "service_system",
+            Some(Scope::User) => "service_user",
+            None => "standalone",
         }
     }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ChangelogEntry {
-    pub version: String,
-    pub date: Option<String>,
-    pub body: String,
-}
-
-#[derive(Serialize)]
-struct ChangelogResponse {
-    current_version: &'static str,
-    release_version: &'static str,
-    entries: &'static [ChangelogEntry],
 }
 
 fn release_version() -> &'static str {
     crate::VERSION
         .split_once('+')
         .map_or(crate::VERSION, |(v, _)| v)
-}
-
-fn parse_changelog(text: &str) -> Vec<ChangelogEntry> {
-    let mut entries = Vec::new();
-    let mut current: Option<(String, Option<String>, Vec<&str>)> = None;
-
-    let flush = |entries: &mut Vec<ChangelogEntry>,
-                 current: Option<(String, Option<String>, Vec<&str>)>| {
-        if let Some((version, date, lines)) = current {
-            let body = lines.join("\n").trim().to_owned();
-            if !body.is_empty() {
-                entries.push(ChangelogEntry {
-                    version,
-                    date,
-                    body,
-                });
-            }
-        }
-    };
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("## ") {
-            flush(&mut entries, current.take());
-            let rest = rest.trim();
-            let (version, date) = if let Some(inner) = rest.strip_prefix('[')
-                && let Some((ver, after)) = inner.split_once(']')
-            {
-                let date = after
-                    .trim()
-                    .strip_prefix('-')
-                    .map(|d| d.trim().to_owned())
-                    .filter(|d| !d.is_empty());
-                (ver.trim().to_owned(), date)
-            } else if let Some((ver, after)) = rest.split_once(" - ") {
-                (
-                    ver.trim().to_owned(),
-                    Some(after.trim().to_owned()).filter(|d| !d.is_empty()),
-                )
-            } else {
-                (rest.to_owned(), None)
-            };
-            current = Some((version, date, Vec::new()));
-        } else if let Some((_, _, ref mut lines)) = current {
-            lines.push(line);
-        }
-    }
-    flush(&mut entries, current);
-    entries
-}
-
-fn embedded_changelog_entries() -> &'static [ChangelogEntry] {
-    static ENTRIES: OnceLock<Vec<ChangelogEntry>> = OnceLock::new();
-    ENTRIES
-        .get_or_init(|| parse_changelog(&mygo_base::decompress_asset_str(EMBEDDED_CHANGELOG_LZ4)))
 }
 
 #[derive(Serialize)]
@@ -248,7 +154,6 @@ pub fn routes(app: App) -> Router {
     Router::new()
         .route("/system/info", get(get_info))
         .route("/system/updates", get(check_updates))
-        .route("/system/changelog", get(get_changelog))
         .route("/system/update", post(start_update))
         .route("/system/restart", post(trigger_restart))
         .route("/system/permissions", get(get_permissions))
@@ -266,7 +171,6 @@ pub fn routes(app: App) -> Router {
 
 async fn get_info(State(app): State<App>) -> ApiResult<Json<SystemInfo>> {
     let mode = app.system.mode().await;
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let (can_update, can_restart) = (
         update::platform_asset().is_ok(),
         app.system.running_scope().await.is_some(),
@@ -288,63 +192,49 @@ async fn get_info(State(app): State<App>) -> ApiResult<Json<SystemInfo>> {
     }))
 }
 
-async fn get_changelog() -> Json<ChangelogResponse> {
-    Json(ChangelogResponse {
-        current_version: crate::VERSION,
-        release_version: release_version(),
-        entries: embedded_changelog_entries(),
-    })
-}
-
 async fn check_updates(
     State(app): State<App>,
     Query(query): Query<UpdatesQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    {
-        let refresh = is_truthy(query.refresh.as_deref());
-        let saved = app.db.release_settings().await?;
-        let (channel, source) =
-            update::effective_release_config(saved).map_err(|e| Error::bad(e.to_string()))?;
-        let key = (channel.clone(), source.clone());
-        if !refresh {
-            let guard = app.system.update_cache.lock().await;
-            if let Some(cached) = guard.as_ref()
-                && cached.key == key
-                && cached.fetched_at.elapsed() < UPDATE_CACHE_TTL
-            {
-                return Ok(Json(
-                    serde_json::to_value(&cached.data)
-                        .map_err(|e| Error::internal(e.to_string()))?,
-                ));
-            }
-        }
-        let sources = release_sources(&source).map_err(|e| Error::bad(e.to_string()))?;
-        let asset = update::platform_asset().ok();
-        let checked = update::release::check(&sources, &channel, crate::VERSION, asset.as_deref())
-            .await
-            .map_err(|e| Error::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let refresh = is_truthy(query.refresh.as_deref());
+    let saved = app.db.release_settings().await?;
+    let (channel, source) =
+        update::effective_release_config(saved).map_err(|e| Error::bad(e.to_string()))?;
+    let key = (channel.clone(), source.clone());
+    if !refresh {
+        let guard = app.system.update_cache.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.key == key
+            && cached.fetched_at.elapsed() < UPDATE_CACHE_TTL
         {
-            let mut guard = app.system.update_cache.lock().await;
-            *guard = Some(CachedCheck {
-                key,
-                fetched_at: Instant::now(),
-                data: checked.clone(),
-            });
+            return Ok(Json(
+                serde_json::to_value(&cached.data).map_err(|e| Error::internal(e.to_string()))?,
+            ));
         }
-        Ok(Json(
-            serde_json::to_value(&checked).map_err(|e| Error::internal(e.to_string()))?,
-        ))
     }
+    let sources = release_sources(&source).map_err(|e| Error::bad(e.to_string()))?;
+    let asset = update::platform_asset().ok();
+    let checked = update::release::check(&sources, &channel, crate::VERSION, asset.as_deref())
+        .await
+        .map_err(|e| Error::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    {
+        let mut guard = app.system.update_cache.lock().await;
+        *guard = Some(CachedCheck {
+            key,
+            fetched_at: Instant::now(),
+            data: checked.clone(),
+        });
+    }
+    Ok(Json(
+        serde_json::to_value(&checked).map_err(|e| Error::internal(e.to_string()))?,
+    ))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct BusyGuard {
     app: App,
     armed: bool,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl BusyGuard {
     fn new(app: App) -> Self {
         Self { app, armed: true }
@@ -354,7 +244,6 @@ impl BusyGuard {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         if self.armed {
@@ -363,7 +252,6 @@ impl Drop for BusyGuard {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn blocking_io<T: Send + 'static>(
     f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> std::io::Result<T> {
@@ -383,98 +271,61 @@ fn map_input_io_err(e: std::io::Error) -> Error {
 }
 
 async fn start_update(State(app): State<App>) -> ApiResult<(StatusCode, Json<UpdateJobStatus>)> {
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    {
-        let asset = update::platform_asset()
-            .map_err(|e| Error::new(StatusCode::NOT_IMPLEMENTED, e.to_string()))?;
-        let mut guard = app
-            .system
-            .try_claim_busy(&app, "an update or restart is already in progress")?;
-        let saved = app.db.release_settings().await?;
-        let (channel, source) =
-            update::effective_release_config(saved).map_err(|e| Error::bad(e.to_string()))?;
-        let sources = release_sources(&source).map_err(|e| Error::bad(e.to_string()))?;
-        let scope = app.system.running_scope().await;
-        let dest = blocking_io(move || update::resolve_target_binary(scope))
-            .await
-            .map_err(|e| Error::internal(e.to_string()))?;
-        let dir = update::work_dir(&dest).map_err(|e| Error::internal(e.to_string()))?;
-        let dest_for_probe = dest.clone();
-        let installed_ver = blocking_io(move || update::probe_version(&dest_for_probe))
-            .await
-            .map_err(|e| Error::internal(e.to_string()))?;
+    let asset = update::platform_asset()
+        .map_err(|e| Error::new(StatusCode::NOT_IMPLEMENTED, e.to_string()))?;
+    let mut guard = app
+        .system
+        .try_claim_busy(&app, "an update or restart is already in progress")?;
+    let saved = app.db.release_settings().await?;
+    let (channel, source) =
+        update::effective_release_config(saved).map_err(|e| Error::bad(e.to_string()))?;
+    let sources = release_sources(&source).map_err(|e| Error::bad(e.to_string()))?;
+    let scope = app.system.running_scope().await;
+    let dest = blocking_io(move || update::resolve_target_binary(scope))
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?;
+    let dir = update::work_dir(&dest).map_err(|e| Error::internal(e.to_string()))?;
+    let dest_for_probe = dest.clone();
+    let installed_ver = blocking_io(move || update::probe_version(&dest_for_probe))
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?;
 
-        let status = app.system.set_phase(&app, "downloading", None, None, None);
-        guard.disarm();
+    let status = app.system.set_phase(&app, "downloading", None, None, None);
 
-        let bg_app = app.clone();
-        // Run outside `app.workers` so self-restart does not deadlock `app.shutdown()`.
-        tokio::spawn(async move {
-            let mut bg_guard = BusyGuard::new(bg_app.clone());
-            let (version, file) =
-                match update::release::download(&sources, &channel, &installed_ver, &asset, &dir)
-                    .await
-                {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => {
-                        bg_app.system.clear_cache().await;
-                        bg_app.system.set_phase(
-                            &bg_app,
-                            "up_to_date",
-                            None,
-                            Some(format!("Already running latest version ({installed_ver}).")),
-                            None,
-                        );
-                        return;
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "webui update download failed");
-                        bg_app.system.set_phase(
-                            &bg_app,
-                            "error",
-                            None,
-                            None,
-                            Some(err.to_string()),
-                        );
-                        return;
-                    }
-                };
-
-            bg_app
-                .system
-                .set_phase(&bg_app, "installing", Some(version.clone()), None, None);
-
-            let prev_path = match scope.map(|_| update::prev_backup_path(&dest)).transpose() {
-                Ok(p) => p,
-                Err(err) => {
+    let bg_app = app.clone();
+    // Run outside `app.workers` so self-restart does not deadlock `app.shutdown()`.
+    tokio::spawn(async move {
+        let (version, file) =
+            match update::release::download(&sources, &channel, &installed_ver, &asset, &dir).await
+            {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    bg_app.system.clear_cache().await;
                     bg_app.system.set_phase(
                         &bg_app,
-                        "error",
-                        Some(version),
+                        "up_to_date",
                         None,
-                        Some(err.to_string()),
+                        Some(format!("Already running latest version ({installed_ver}).")),
+                        None,
                     );
                     return;
                 }
+                Err(err) => {
+                    tracing::warn!(%err, "webui update download failed");
+                    bg_app
+                        .system
+                        .set_phase(&bg_app, "error", None, None, Some(err.to_string()));
+                    return;
+                }
             };
-            let (d_inst, p_inst, i_inst, v_inst) = (
-                dest.clone(),
-                prev_path.clone(),
-                installed_ver.clone(),
-                version.clone(),
-            );
-            if let Err(err) = blocking_io(move || {
-                update::install_downloaded_binary(
-                    &d_inst,
-                    &i_inst,
-                    &v_inst,
-                    file,
-                    p_inst.as_deref(),
-                )
-            })
-            .await
-            {
-                tracing::warn!(%err, "webui update install failed");
+
+        bg_app
+            .system
+            .set_phase(&bg_app, "installing", Some(version.clone()), None, None);
+
+        let prev_path = match scope.map(|_| update::prev_backup_path(&dest)).transpose() {
+            Ok(p) => p,
+            Err(err) => {
                 bg_app.system.set_phase(
                     &bg_app,
                     "error",
@@ -484,125 +335,143 @@ async fn start_update(State(app): State<App>) -> ApiResult<(StatusCode, Json<Upd
                 );
                 return;
             }
-
-            bg_app.system.clear_cache().await;
-
-            if let Some(scope) = scope {
-                let data_dir = bg_app
-                    .db
-                    .db_path()
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                if let Some(prev) = prev_path.as_ref() {
-                    let pending = update::PendingUpdate {
-                        from_version: installed_ver.clone(),
-                        to_version: version.clone(),
-                        dest: dest.clone(),
-                        prev: prev.clone(),
-                        attempts: 0,
-                        created_at: mygo_base::utc::now_ms(),
-                    };
-                    let dir_w = data_dir.clone();
-                    if let Err(err) =
-                        blocking_io(move || update::write_pending_update(&dir_w, &pending)).await
-                    {
-                        tracing::warn!(%err, "failed to record pending update marker");
-                    }
-                }
-                bg_app
-                    .system
-                    .set_phase(&bg_app, "restarting", Some(version.clone()), None, None);
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                if let Err(err) = blocking_io(move || service::trigger_self_restart(scope)).await {
-                    tracing::error!(%err, "failed to restart service after update");
-                    let rollback_note = if let Some(prev) = prev_path.clone() {
-                        match blocking_io(move || {
-                            update::clear_pending_update(&data_dir);
-                            update::restore_backup(&dest, &prev)
-                        })
-                        .await
-                        {
-                            Ok(()) => format!("; rolled back to {installed_ver}"),
-                            Err(e) => format!("; rollback failed: {e}"),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    bg_app.system.set_phase(
-                        &bg_app,
-                        "error",
-                        Some(version),
-                        None,
-                        Some(format!(
-                            "Update installed, but service restart failed: {err}{rollback_note}"
-                        )),
-                    );
-                    return;
-                }
-                bg_guard.disarm();
-            } else {
-                bg_app.system.set_phase(
-                    &bg_app,
-                    "updated",
-                    Some(version),
-                    Some(
-                        "Binary updated on disk. Restart the daemon to use the new version.".into(),
-                    ),
-                    None,
-                );
-            }
-        });
-
-        Ok((StatusCode::ACCEPTED, Json(status)))
-    }
-}
-
-async fn trigger_restart(State(app): State<App>) -> ApiResult<(StatusCode, Json<UpdateJobStatus>)> {
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    {
-        let Some(scope) = app.system.running_scope().await else {
-            return Err(Error::conflict(
-                "restart from WebUI is only available when running as a managed background service",
-            )
-            .into());
         };
-        let mut guard = app
-            .system
-            .try_claim_busy(&app, "an update or restart is already in progress")?;
-        let status = app.system.set_phase(&app, "restarting", None, None, None);
-        guard.disarm();
-        let bg_app = app.clone();
-        tokio::spawn(async move {
-            let mut bg_guard = BusyGuard::new(bg_app.clone());
+        let (d_inst, p_inst, i_inst, v_inst) = (
+            dest.clone(),
+            prev_path.clone(),
+            installed_ver.clone(),
+            version.clone(),
+        );
+        if let Err(err) = blocking_io(move || {
+            update::install_downloaded_binary(&d_inst, &i_inst, &v_inst, file, p_inst.as_deref())
+        })
+        .await
+        {
+            tracing::warn!(%err, "webui update install failed");
+            bg_app
+                .system
+                .set_phase(&bg_app, "error", Some(version), None, Some(err.to_string()));
+            return;
+        }
+
+        bg_app.system.clear_cache().await;
+
+        if let Some(scope) = scope {
+            let data_dir = bg_app
+                .db
+                .db_path()
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            if let Some(prev) = prev_path.as_ref() {
+                let pending = update::PendingUpdate {
+                    from_version: installed_ver.clone(),
+                    to_version: version.clone(),
+                    dest: dest.clone(),
+                    prev: prev.clone(),
+                    attempts: 0,
+                    created_at: mygo_base::utc::now_ms(),
+                };
+                let dir_w = data_dir.clone();
+                if let Err(err) =
+                    blocking_io(move || update::write_pending_update(&dir_w, &pending)).await
+                {
+                    tracing::warn!(%err, "failed to record pending update marker");
+                }
+            }
+            bg_app
+                .system
+                .set_phase(&bg_app, "restarting", Some(version.clone()), None, None);
             tokio::time::sleep(Duration::from_millis(350)).await;
             if let Err(err) = blocking_io(move || service::trigger_self_restart(scope)).await {
-                tracing::error!(%err, "failed to restart service");
+                tracing::error!(%err, "failed to restart service after update");
+                let rollback_note = if let Some(prev) = prev_path.clone() {
+                    match blocking_io(move || {
+                        update::clear_pending_update(&data_dir);
+                        update::restore_backup(&dest, &prev)
+                    })
+                    .await
+                    {
+                        Ok(()) => format!("; rolled back to {installed_ver}"),
+                        Err(e) => format!("; rollback failed: {e}"),
+                    }
+                } else {
+                    String::new()
+                };
                 bg_app.system.set_phase(
                     &bg_app,
                     "error",
+                    Some(version),
                     None,
-                    None,
-                    Some(format!("Service restart failed: {err}")),
+                    Some(format!(
+                        "Update installed, but service restart failed: {err}{rollback_note}"
+                    )),
                 );
                 return;
             }
-            bg_guard.disarm();
-        });
-        Ok((StatusCode::ACCEPTED, Json(status)))
-    }
+            guard.disarm();
+        } else {
+            bg_app.system.set_phase(
+                &bg_app,
+                "updated",
+                Some(version),
+                Some("Binary updated on disk. Restart the daemon to use the new version.".into()),
+                None,
+            );
+        }
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(status)))
+}
+
+async fn trigger_restart(State(app): State<App>) -> ApiResult<(StatusCode, Json<UpdateJobStatus>)> {
+    let Some(scope) = app.system.running_scope().await else {
+        return Err(Error::conflict(
+            "restart from WebUI is only available when running as a managed background service",
+        )
+        .into());
+    };
+    let guard = app
+        .system
+        .try_claim_busy(&app, "an update or restart is already in progress")?;
+    let status = app.system.set_phase(&app, "restarting", None, None, None);
+    dispatch_restart(guard, scope);
+    Ok((StatusCode::ACCEPTED, Json(status)))
+}
+
+fn dispatch_restart(mut guard: BusyGuard, scope: Scope) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if let Err(err) = blocking_io(move || service::trigger_self_restart(scope)).await {
+            tracing::error!(%err, "failed to restart service");
+            guard.app.system.set_phase(
+                &guard.app,
+                "error",
+                None,
+                None,
+                Some(format!("Service restart failed: {err}")),
+            );
+            return;
+        }
+        guard.disarm();
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_only<T>(feature: &str) -> ApiResult<T> {
+    Err(Error::new(
+        StatusCode::NOT_IMPLEMENTED,
+        format!("macOS {feature} is only available on macOS"),
+    )
+    .into())
 }
 
 async fn get_permissions(State(app): State<App>) -> ApiResult<Json<serde_json::Value>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        Err(Error::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "macOS permission management is only available on macOS".into(),
-        )
-        .into())
+        macos_only("permission management")
     }
     #[cfg(target_os = "macos")]
     {
@@ -626,11 +495,7 @@ async fn request_permissions(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, body);
-        Err(Error::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "macOS permission management is only available on macOS".into(),
-        )
-        .into())
+        macos_only("permission management")
     }
     #[cfg(target_os = "macos")]
     {
@@ -660,11 +525,7 @@ async fn open_permission_settings(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, body);
-        Err(Error::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "macOS permission management is only available on macOS".into(),
-        )
-        .into())
+        macos_only("permission management")
     }
     #[cfg(target_os = "macos")]
     {
@@ -688,11 +549,7 @@ async fn setup_permission_signing(State(app): State<App>) -> ApiResult<Json<serd
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        Err(Error::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "macOS local code signing is only available on macOS".into(),
-        )
-        .into())
+        macos_only("local code signing")
     }
     #[cfg(target_os = "macos")]
     {
@@ -703,7 +560,7 @@ async fn setup_permission_signing(State(app): State<App>) -> ApiResult<Json<serd
             )
             .into());
         }
-        let mut guard = app.system.try_claim_busy(
+        let guard = app.system.try_claim_busy(
             &app,
             "an update, restart, or signing task is already in progress",
         )?;
@@ -715,15 +572,7 @@ async fn setup_permission_signing(State(app): State<App>) -> ApiResult<Json<serd
 
         let restarting = scope == Some(Scope::User);
         if restarting {
-            let bg_app = app.clone();
-            guard.disarm();
-            tokio::spawn(async move {
-                let mut bg_guard = BusyGuard::new(bg_app.clone());
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                let _ = tokio::task::spawn_blocking(|| service::trigger_self_restart(Scope::User))
-                    .await;
-                bg_guard.disarm();
-            });
+            dispatch_restart(guard, Scope::User);
         }
 
         let message = if restarting {

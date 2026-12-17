@@ -20,7 +20,7 @@ export function clampSidebarWidth(w: number): number {
 
 export function Sidebar() {
   const {
-    themePref, route, sidebarOpen: open, setSidebarOpen, searchOpen,
+    runningBranchCount: runningCount, themePref, route, sidebarOpen: open, setSidebarOpen, searchOpen,
     setSearchOpen: onSetSearchOpen, setPaletteOpen, sidebarWidth: width, sidebarCollapsed: collapsed, searchInputRef,
     navigateRoute: onNavigateRoute, cycleTheme: onCycleTheme, toggleSidebarCollapse: onToggleCollapse, handleChangeSidebarWidth: onChangeWidth, openSettings,
     handleCreateBranch, handleCreateCanvas: onCreateCanvas,
@@ -73,10 +73,6 @@ export function Sidebar() {
       el.removeAttribute("inert");
     }
   }, [collapsed, open]);
-
-  const runningCount = branches.filter(
-    (b) => b.status === "running" || b.status === "pausing"
-  ).length;
 
   const themeLabel =
     themePref === "system" ? t("System") : themePref === "dark" ? t("Dark") : t("Light");
