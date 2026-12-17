@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-base"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "blake3",
  "url",
@@ -1742,14 +1742,14 @@ dependencies = [
 
 [[package]]
 name = "mygo-build-tools"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "mygo-base",
 ]
 
 [[package]]
 name = "mygo-engine"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1778,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-events"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "getrandom 0.4.3",
  "mygo-types",
@@ -1790,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-harness"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1829,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-host"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -1847,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-mcp"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-mesh"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-model"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "blake3",
  "mygo-base",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-sandbox"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-state"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-tools"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "bytes",
  "mygo-types",
@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-trust"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "mygo-types"
-version = "0.2.1"
+version = "0.3.0-rc.1"
 dependencies = [
  "getrandom 0.4.3",
  "mygo-base",

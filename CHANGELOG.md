@@ -6,6 +6,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.3.0-rc.1] - 2026-12-17
+
+### Breaking Changes
+- **Rebuild local data before upgrading**: SQLite schema **3 → 28** is incompatible with v0.2.1. Stop the daemon and back up the entire data directory on each device, including the database and blobs. Start with a fresh data directory and recreate the data you need. There is no in-place migration.
+- **Upgrade all cluster nodes together**: cluster wire protocol **5 → 35** does not support mixed versions. Recreate the cluster and admit devices with offline grants. Existing identities, tickets and governance records cannot be reused.
+- **Update API clients**: conversations now use `/branches` and `/messages` instead of `/sessions`. Use `/runs` for execution records and `/uploads` for staged files in place of `/calls` and `/attachments`.
+
+### Added
+- **Versioned workspace**: browse files by path or stable entry ID, import files from a node, compare revision heads and merge conflicting text edits. Create snapshots, restore them or fork them into a new destination.
+- **Directory canvases**: arrange files and conversation branches side by side, connect placements with links and comment on entries.
+- **Workspace skills**: discover skills and manage their directories and files through the WebUI and `/skills` API.
+- **Branch history and recovery**: inspect the ordered messages in a branch, import a prefix from another branch and review individual run attempts and diagnostics.
+
+### Changed
+- **Conversation inputs** are compiled from the live branch at run time. Messages are immutable, and each branch has its own inbox, tasks and event stream.
+- **Cluster trust and sync** now use Ed25519 device identities, an encrypted Owner vault and independently signed membership entries. Devices reconcile offline changes when they reconnect. Shared MCP OAuth refresh credentials stay on the device where you signed in.
+- **Storage and networking**: peers transfer blobs by content hash and track references locally. Cluster connectivity uses native iroh discovery, local mDNS and configurable trusted relays.
+- **Build layout**: split the Rust application into a Cargo workspace while retaining a single `mygo` executable.
+
+### Fixed
+- Protect unsaved edits during file and branch navigation, reject stale file identities and recover branch input after synchronization.
+- Recheck branch occupancy on resume and discard stale presence information after a peer reconnects.
+- Ignore late task timers and duplicate completions. Count reported model usage even when an HTTP or streaming request ends in an error.
+
+### Removed
+- Removed online join tickets, Root/Admin governance commands, standalone Workers and per-node custom ACLs. Offline grants are now the only admission method.
+- Removed built-in pricing, the models.dev catalog and provider presets. Usage reports track tokens without estimating cost.
+- Removed the embedded changelog and `/system/changelog`. Release notes are available on GitHub.
+
 ## [v0.2.1] - 2026-12-05
 
 ### Changed
