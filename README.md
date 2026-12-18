@@ -60,6 +60,12 @@ mygo daemon --foreground  # foreground mode, logs to stderr
 - **Hybrid Post-Quantum P2P Cluster**: Connect trusted devices over QUIC with hybrid post-quantum TLS and Ed25519 device identities. Admit devices through offline grants bound to an Owner-signed membership list. Automatically reconcile independent membership changes and repository data when connectivity returns. Run tools and conversations across members, and switch between remote WebUI consoles through a single-hop proxy.
 - **Multi-Protocol Models, MCP & Cross-Platform Integration**: Stateless replay across OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages with prompt-cache optimization, token usage tracking, and call diagnostics; `stdio` and `streamable-http` MCP with OAuth 2.1; unified CLI across macOS, Linux, and Windows, plus macOS `.app` bundling, local self-signing, and unattended TCC permissions management.
 
+### Release mirror
+
+[mygo.isok.dev](https://mygo.isok.dev) is served from `hk-vps:/srv/www/mygo.isok.dev/`.
+For deployment and verification, see `remote-hosts/hk-vps/sites/mygo.isok.dev/README.md` in
+`git@git.isok.dev:faithleysath/personal-ops.git` (local checkout: `/Users/laysath/Documents/ChatGPT/个人运维`).
+
 ### Architecture Decisions
 
 Core low-level architecture decisions live in [**docs/adr/README.md**](docs/adr/README.md).
