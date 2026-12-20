@@ -1,5 +1,743 @@
 {
   "openapi": "3.1.0",
-  "info": { "title": "MyGo", "version": "0.3.0-rc.1" },
-  "paths": {}
+  "info": {
+    "title": "MyGo",
+    "version": "2.0"
+  },
+  "components": {
+    "securitySchemes": {
+      "admin": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "Arguments": {
+        "type": "object",
+        "properties": {
+          "uri": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "mime": {
+            "type": "string"
+          },
+          "uploadId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "inboxId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "append",
+              "fork",
+              "enqueue",
+              "withdraw",
+              "configure"
+            ]
+          },
+          "baseRevision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expectedHead": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merge": {
+            "type": "boolean"
+          },
+          "body": {},
+          "payload": {},
+          "value": {}
+        }
+      }
+    }
+  },
+  "security": [
+    {
+      "admin": []
+    }
+  ],
+  "paths": {
+    "/v1/fs": {
+      "get": {
+        "operationId": "Read",
+        "parameters": [
+          {
+            "name": "uri",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      },
+      "put": {
+        "operationId": "Write",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "uri",
+                  "baseRevision"
+                ]
+              }
+            }
+          }
+        },
+        "description": "Create with baseRevision null. Supply text or uploadId, or kind=stream. For text three-way merge set merge=true."
+      },
+      "delete": {
+        "operationId": "Delete",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "uri"
+                ]
+              }
+            }
+          }
+        },
+        "description": "Files require baseRevision. Streams require expectedHead."
+      }
+    },
+    "/v1/fs/mkdir": {
+      "post": {
+        "operationId": "Mkdir",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "uri"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/fs/mv": {
+      "post": {
+        "operationId": "Move",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "uri",
+                  "to"
+                ]
+              }
+            }
+          }
+        },
+        "description": "Files require baseRevision. Streams require expectedHead."
+      }
+    },
+    "/v1/fs/cp": {
+      "post": {
+        "operationId": "Copy",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "uri",
+                  "to"
+                ]
+              }
+            }
+          }
+        },
+        "description": "Files require baseRevision. Streams require expectedHead."
+      }
+    },
+    "/v1/fs/glob": {
+      "post": {
+        "operationId": "Glob",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "uri",
+                  "pattern"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/fs/list": {
+      "get": {
+        "operationId": "List",
+        "parameters": [
+          {
+            "name": "uri",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/fs/stat": {
+      "get": {
+        "operationId": "Stat",
+        "parameters": [
+          {
+            "name": "uri",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/entries/{id}": {
+      "get": {
+        "operationId": "Entry",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/entries/{id}/revisions": {
+      "get": {
+        "operationId": "Revisions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/entries/{id}/call": {
+      "post": {
+        "operationId": "Call",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "action"
+                ]
+              }
+            }
+          }
+        },
+        "description": "Stream actions require expectedHead (null for empty). append: kind, body; fork: uri and optional at; enqueue: kind, payload; withdraw: inboxId; configure: group and value. Blob parts: {type: blob, uploadId}."
+      }
+    },
+    "/v1/branches/{id}/records": {
+      "get": {
+        "operationId": "Records",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/branches/{id}/inbox": {
+      "get": {
+        "operationId": "Inbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Exclusive: last inboxId of the previous page, including withdrawn items.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 128,
+              "default": 64
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pending items in order, up to limit and 1 MiB. Continue with the last inboxId until an empty array."
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/snapshots": {
+      "get": {
+        "operationId": "Snapshots",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "Snapshot",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "uri"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/uploads": {
+      "post": {
+        "operationId": "Upload",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/blobs/{hash}": {
+      "get": {
+        "operationId": "Blob",
+        "parameters": [
+          {
+            "name": "hash",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "owner_kind",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "owner_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "slot",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/system/status": {
+      "get": {
+        "operationId": "Status",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/system/doctor": {
+      "get": {
+        "operationId": "Doctor",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/docs": {
+      "get": {
+        "operationId": "Docs",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "security": []
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "Spec",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "security": []
+      }
+    },
+    "/_runtime": {
+      "get": {
+        "operationId": "Runtime",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "security": [],
+        "description": "Owner-only local IPC. Never served on TCP. Cache-Control: no-store."
+      }
+    }
+  }
 }

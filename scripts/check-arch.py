@@ -103,10 +103,36 @@ def checks():
     yield from schema((ROOT / 'crates/state/schema.sql').read_text())
     if run('git', 'ls-files', '--', 'crates/harness/src/webui/'):
         yield 'generated webui must not be tracked'
-    # M1: replace the empty route set with the HTTP registry and compare both ways.
+    source = (ROOT / 'crates/harness/src/routes.rs').read_text()
+    routes = re.findall(r'\(\s*"(GET|PUT|POST|DELETE|PATCH)"\s*,\s*"([^"]+)"', source)
     spec = json.loads((ROOT / 'crates/harness/src/openapi.json').read_text())
-    if spec['paths']:
-        yield 'OpenAPI paths present without a route registry'
+    methods = {'get', 'put', 'post', 'delete', 'patch', 'options', 'trace', 'head'}
+    documented = {(m.upper(), path) for path, item in spec['paths'].items()
+                  for m in item if m in methods}
+    if not routes or len(routes) != len(set(routes)):
+        yield 'empty or duplicate route registry'
+    for pair in sorted(set(routes) ^ documented):
+        yield f'OpenAPI mismatch: {pair}'
+
+    allowed = {
+        'entries': 'id,parent_id,name,kind,ext_type,meta,field_clocks,deleted,deleted_ts',
+        'file_revisions': 'id,entry_id,parents,blob_hash,byte_len,mime,author,ts',
+        'snapshots': 'id,root_entry_id,label,manifest_hash,manifest_len,retained_refs',
+        'records': 'id,parent,kind,body,ts',
+        'stream_heads': 'stream_id,record_id,tag,removed',
+        'turn_settled': 'record_id',
+        'inbox': 'id,branch_id,kind,idempotency_key,request_hash,payload,source,target_node,origin_node,notify,withdrawn,ts',
+    }
+    source = (ROOT / 'crates/state/src/sync.rs').read_text()
+    projections = re.findall(r'\(\s*"(\w+)"\s*,\s*"(\w+)"\s*,\s*"([^"]+)"\s*,?\s*\)', source)
+    if len(projections) != len(allowed) or {t: cols for t, _, cols in projections} != allowed:
+        yield 'sync projections differ from the business column allowlist'
+    sql = (ROOT / 'crates/state/schema.sql').read_text()
+    for table, key, cols in projections:
+        match = re.search(r'CREATE TABLE ' + table + r'\s*\((.*?)\);', sql, re.S)
+        names = set(re.findall(r'\b(\w+)\s+(?:TEXT|BLOB|INTEGER)\b', match[1])) if match else set()
+        if key not in cols.split(',') or not names.issuperset(cols.split(',')):
+            yield f'{table}: invalid sync key or missing columns'
 
 
 if __name__ == '__main__':

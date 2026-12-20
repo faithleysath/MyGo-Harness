@@ -143,15 +143,18 @@ fn valid_suffix(suffix: &[u8]) -> bool {
 
 impl<K: Prefix> Id<K> {
     pub fn new() -> Result<Self, getrandom::Error> {
-        let raw = next_uuidv7()?;
+        Ok(Self::from_bytes(next_uuidv7()?))
+    }
+
+    fn from_bytes(raw: [u8; 16]) -> Self {
         let mut bytes = [0u8; 30];
         bytes[..3].copy_from_slice(K::PREFIX);
         bytes[3] = b'_';
         encode_base32(raw, &mut bytes[4..]);
-        Ok(Self {
+        Self {
             bytes,
             _kind: PhantomData,
-        })
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -161,6 +164,18 @@ impl<K: Prefix> Id<K> {
 
     pub fn suffix(&self) -> &str {
         &self.as_str()[4..]
+    }
+}
+
+impl EntryId {
+    pub fn reserved(self, slot: &str) -> Self {
+        let mut h = blake3::Hasher::new_derive_key("MyGo reserved entry v2");
+        h.update(self.as_str().as_bytes()).update(slot.as_bytes());
+        let mut raw = *h.finalize().as_bytes().first_chunk::<16>().unwrap();
+        // UUIDv8, disjoint from ordinary v7 entries.
+        raw[6] = 0x80 | (raw[6] & 15);
+        raw[8] = 0x80 | (raw[8] & 63);
+        Self::from_bytes(raw)
     }
 }
 
