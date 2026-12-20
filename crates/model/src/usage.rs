@@ -15,11 +15,11 @@ fn count(value: &Value) -> Option<i64> {
 }
 
 pub fn extract(
-    protocol: mygo_types::Protocol,
+    protocol: mygo_foundation::Protocol,
     cache_ttl: Option<&str>,
     usage: Option<&Value>,
 ) -> Usage {
-    use mygo_types::Protocol;
+    use mygo_foundation::Protocol;
     let mut result = Usage::default();
     let Some(usage) = usage else { return result };
     // Messages reports three disjoint input counters.

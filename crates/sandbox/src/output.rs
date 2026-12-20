@@ -1,11 +1,11 @@
 use bytes::Bytes;
-use mygo_tools::{
-    limits::{TASK_BYTES, TOOL_RESULT_TEXT_BYTES as MAX_TEXT_BYTES},
-    output::{Output, OutputBlob, Part},
-};
-use mygo_types::{
+use mygo_foundation::{
     BlobOwnerKind,
     id::{EntryId, RevisionId, UploadId},
+};
+use mygo_foundation::{
+    limits::{TASK_BYTES, TOOL_RESULT_TEXT_BYTES as MAX_TEXT_BYTES},
+    output::{Output, OutputBlob, Part},
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -289,7 +289,7 @@ impl<B: OutputBlob> Blocks<B> {
         bytes: &[u8],
     ) -> Result<(), String> {
         if bytes.is_empty()
-            || bytes.len() > mygo_tools::limits::MAX_ATTACHMENT_BYTES
+            || bytes.len() > mygo_foundation::limits::MAX_ATTACHMENT_BYTES
             || !matches!(kind.as_str(), "image" | "audio" | "video" | "file")
         {
             return Err(

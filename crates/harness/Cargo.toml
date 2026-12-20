@@ -9,59 +9,5 @@ publish.workspace = true
 name = "mygo"
 path = "src/main.rs"
 
-[dependencies]
-mygo-base = { workspace = true, features = ["blake3", "url"] }
-mygo-types.workspace = true
-mygo-state.workspace = true
-mygo-tools.workspace = true
-mygo-events.workspace = true
-mygo-trust.workspace = true
-mygo-host.workspace = true
-mygo-sandbox.workspace = true
-mygo-mcp.workspace = true
-mygo-engine.workspace = true
-mygo-mesh.workspace = true
-axum.workspace = true
-base64.workspace = true
-blake3.workspace = true
-form_urlencoded.workspace = true
-futures-util.workspace = true
-getrandom.workspace = true
-reqwest.workspace = true
-rustls.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-subtle.workspace = true
-tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "net", "time", "fs", "io-util"] }
-tokio-util = { workspace = true, features = ["io", "codec", "rt"] }
-tower.workspace = true
-tracing.workspace = true
-zeroize.workspace = true
-
-[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
-semver.workspace = true
-
-[build-dependencies]
-mygo-build-tools.workspace = true
-semver.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "net", "process", "termios"] }
-
-[target.'cfg(windows)'.build-dependencies]
-find-msvc-tools.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi",
-    "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock",
-    "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
-    "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_LibraryLoader", "Win32_System_Pipes",
-    "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading",
-    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
-] }
-
 [lints]
 workspace = true

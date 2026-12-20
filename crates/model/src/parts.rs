@@ -1,10 +1,10 @@
 use crate::input::{media_kind, require};
-use mygo_types::Protocol;
+use mygo_foundation::Protocol;
 use serde_json::Value;
 
 use super::wire::{MediaInputs, Page};
 use crate::{Error, Result};
-use mygo_types::ResolvedBlobRef;
+use mygo_foundation::ResolvedBlobRef;
 
 fn check_protocol_mime(protocol: Protocol, mime: &str) -> Result<()> {
     let essence = mime.split(';').next().unwrap_or(mime).trim();

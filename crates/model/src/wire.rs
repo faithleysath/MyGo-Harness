@@ -6,9 +6,9 @@ use crate::{
     Error, Result,
     input::{Settings, SourceRow},
 };
-use mygo_types::{
+use mygo_foundation::{
     Protocol, ResolvedBlobRef,
-    id::{BranchId, MessageId, ProviderId},
+    id::{EntryId, ProviderId, RecordId},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -251,7 +251,7 @@ pub struct MediaRef {
 impl From<&ResolvedBlobRef> for MediaRef {
     fn from(value: &ResolvedBlobRef) -> Self {
         Self {
-            blob_hash: mygo_base::hex_encode(&value.hash),
+            blob_hash: mygo_foundation::hex_encode(&value.hash),
             byte_len: value.byte_len,
             mime_type: value.mime_type.clone(),
             filename: value.filename.clone(),
@@ -293,9 +293,9 @@ impl Wire {
         }
         for m in &self.media {
             if m.blob_hash.len() != 64
-                || mygo_base::hex_decode_32(&m.blob_hash).is_err()
+                || mygo_foundation::hex_decode_32(&m.blob_hash).is_err()
                 || m.byte_len < 0
-                || m.byte_len as usize > mygo_types::MAX_BLOB_BYTES
+                || m.byte_len as usize > mygo_foundation::MAX_BLOB_BYTES
                 || m.filename.len() > 1024
                 || m.mime_type.len() > 255
             {
@@ -470,10 +470,10 @@ fn cache_prefix(key: [u8; 32], wire: &Wire, messages: &Messages) {
 
 pub fn compile(
     settings: &Settings,
-    bid: BranchId,
+    bid: EntryId,
     rows: &[SourceRow],
     media: &MediaInputs,
-    head: Option<MessageId>,
+    head: Option<RecordId>,
     history_len: usize,
 ) -> Result<Wire> {
     let protocol = settings.protocol;
@@ -496,7 +496,7 @@ pub fn compile(
         .iter()
         .find(|p| p.key == key)
         .cloned();
-    let mut pairs = mygo_tools::ToolPairs::<&str>::default();
+    let mut pairs = mygo_foundation::ToolPairs::<&str>::default();
     for row in rows.iter().filter(|r| r.send) {
         pairs.visit(&row.kind, row.payload["call_id"].as_str())?;
     }

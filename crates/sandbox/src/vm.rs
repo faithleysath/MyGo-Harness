@@ -7,10 +7,10 @@ use bindings::{install, settle};
 use blocks::blocks;
 
 use super::{Blocks, Host, Outcome, Request};
-use mygo_tools::limits::{
+use mygo_foundation::limits::{
     BODY_LIMIT as IO_BYTES, GLOBAL_IO_SLOTS, HOST_CALLS, MEMORY_BYTES, STACK_BYTES,
 };
-use mygo_tools::{HostError, JsMemorySnapshot, Reply};
+use mygo_foundation::{HostError, JsMemorySnapshot, Reply};
 use rquickjs::{
     AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Persistent, Promise,
     Result as JsResult, Value, context::EvalOptions,
@@ -88,7 +88,7 @@ impl Scripts {
                 let context = rquickjs::Context::full(&rt).map_err(|e| e.to_string())?;
                 context.with(|ctx| {
                     let compile = |lz4: &[u8]| {
-                        let source = mygo_base::decompress_asset_str(lz4);
+                        let source = mygo_foundation::decompress_asset_str(lz4);
                         compile_factory(&ctx, &source).map_err(|e| describe(&ctx, e))
                     };
                     Ok(Self {

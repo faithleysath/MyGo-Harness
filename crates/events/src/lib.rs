@@ -4,7 +4,7 @@ mod sse;
 mod stream;
 use draft::{ActiveDraft, DraftItem, DraftState, RelayUpdate};
 pub use frame::{Notice, text_frame};
-use mygo_types::id::{BranchId, MessageId, RunId};
+use mygo_foundation::id::{EntryId, RecordId, RunId};
 use serde::Serialize;
 use serde_json::{Value, json};
 pub use sse::SseLines;
@@ -62,10 +62,10 @@ impl BranchStream {
             .map_or(0, |tx| tx.receiver_count())
     }
 
-    fn send(&mut self, name: &'static str, message_id: Option<MessageId>, data: &impl Serialize) {
+    fn send(&mut self, name: &'static str, record_id: Option<RecordId>, data: &impl Serialize) {
         if let Some(tx) = self.tx.as_ref().and_then(|w| w.upgrade())
             && tx.receiver_count() > 0
-            && let Ok(notice) = Notice::json(self.next_seq, name, message_id, data)
+            && let Ok(notice) = Notice::json(self.next_seq, name, record_id, data)
         {
             self.next_seq = self.next_seq.wrapping_add(1);
             let _ = tx.send(notice);
@@ -144,7 +144,7 @@ pub struct HubStats {
 struct HubInner {
     global: broadcast::Sender<Notice>,
     instance_id: String,
-    branches: Mutex<HashMap<BranchId, Arc<Mutex<BranchStream>>>>,
+    branches: Mutex<HashMap<EntryId, Arc<Mutex<BranchStream>>>>,
     lagged_resyncs: AtomicU64,
     relayed_dedups: AtomicU64,
 }
@@ -169,7 +169,7 @@ impl Hub {
 
     fn with_branch<R>(
         &self,
-        bid: BranchId,
+        bid: EntryId,
         create: bool,
         f: impl FnOnce(&mut BranchStream) -> R,
     ) -> Option<R> {
@@ -232,7 +232,7 @@ impl Hub {
         stats
     }
 
-    pub fn branch_stats(&self, bid: BranchId) -> (usize, usize) {
+    pub fn branch_stats(&self, bid: EntryId) -> (usize, usize) {
         self.with_branch(bid, false, |s| (s.subscribers(), s.local.draft_bytes()))
             .unwrap_or_default()
     }
@@ -269,14 +269,14 @@ impl Hub {
         format!("{}:{}", self.0.instance_id, changes + 1)
     }
 
-    pub fn view_token(&self, bid: BranchId) -> String {
+    pub fn view_token(&self, bid: EntryId) -> String {
         self.view(
             self.with_branch(bid, false, |s| s.view_changes)
                 .unwrap_or_default(),
         )
     }
 
-    pub fn bump_view_rev(&self, bid: BranchId) -> String {
+    pub fn bump_view_rev(&self, bid: EntryId) -> String {
         self.with_branch(bid, true, |s| {
             s.view_changes += 1;
             s.local.snapshot = None;
@@ -285,28 +285,28 @@ impl Hub {
         .unwrap()
     }
 
-    pub fn has_branch_subscribers(&self, bid: BranchId) -> bool {
+    pub fn has_branch_subscribers(&self, bid: EntryId) -> bool {
         self.with_branch(bid, false, |s| s.subscribers() > 0)
             .unwrap_or(false)
     }
 
-    pub fn publish_branch(&self, bid: BranchId, name: &'static str, data: Value) {
+    pub fn publish_branch(&self, bid: EntryId, name: &'static str, data: Value) {
         self.publish_branch_serializable(bid, name, None, &data);
     }
 
     pub fn publish_branch_serializable<T: Serialize>(
         &self,
-        bid: BranchId,
+        bid: EntryId,
         name: &'static str,
-        message_id: Option<MessageId>,
+        record_id: Option<RecordId>,
         data: &T,
     ) {
-        self.with_branch(bid, false, |s| s.send(name, message_id, data));
+        self.with_branch(bid, false, |s| s.send(name, record_id, data));
     }
 
     fn subscribe_branch(
         &self,
-        bid: BranchId,
+        bid: EntryId,
         upstream: bool,
         launch: Option<impl FnOnce() -> (CancellationToken, Option<String>)>,
     ) -> (
@@ -357,11 +357,11 @@ impl Hub {
 
     pub fn relay_event(
         &self,
-        bid: BranchId,
+        bid: EntryId,
         cancel: &CancellationToken,
         name: &str,
         data: &str,
-        message_id: Option<MessageId>,
+        record_id: Option<RecordId>,
     ) -> Result<(), RelayError> {
         if name.is_empty() || name.contains(['\r', '\n']) {
             return Err(RelayError("invalid remote SSE event name"));
@@ -373,7 +373,7 @@ impl Hub {
                 seq: 0,
                 name_len: name.len(),
                 remote: true,
-                message_id,
+                record_id,
                 frame: text_frame(name, data),
             });
         self.with_branch(bid, false, |s| {
@@ -397,7 +397,7 @@ impl Hub {
         .unwrap_or(Ok(()))
     }
 
-    pub fn reset_relay(&self, bid: BranchId, cancel: &CancellationToken, peer: Option<String>) {
+    pub fn reset_relay(&self, bid: EntryId, cancel: &CancellationToken, peer: Option<String>) {
         self.with_branch(bid, false, |s| {
             let Some(relay) = &mut s.relay else {
                 return;
@@ -410,7 +410,7 @@ impl Hub {
         });
     }
 
-    fn lag_recovery(&self, bid: BranchId, browser: bool) -> (String, Option<Notice>, u64) {
+    fn lag_recovery(&self, bid: EntryId, browser: bool) -> (String, Option<Notice>, u64) {
         self.with_branch(bid, false, |s| {
             (
                 self.view(s.view_changes),
@@ -421,7 +421,7 @@ impl Hub {
         .unwrap_or_else(|| (self.view(0), None, 0))
     }
 
-    pub fn start_call(&self, bid: BranchId, run_id: RunId) {
+    pub fn start_call(&self, bid: EntryId, run_id: RunId) {
         self.with_branch(bid, true, |entry| {
             entry.local.snapshot = None;
             entry.local.draft = Some(ActiveDraft::new(run_id));
@@ -430,7 +430,7 @@ impl Hub {
 
     pub fn item_started(
         &self,
-        bid: BranchId,
+        bid: EntryId,
         run_id: RunId,
         output_index: u32,
         kind: String,
@@ -467,7 +467,7 @@ impl Hub {
 
     pub fn append_delta(
         &self,
-        bid: BranchId,
+        bid: EntryId,
         run_id: RunId,
         output_index: u32,
         field: &'static str,
@@ -498,7 +498,7 @@ impl Hub {
         });
     }
 
-    pub fn finish_item(&self, bid: BranchId, run_id: RunId, output_index: u32) {
+    pub fn finish_item(&self, bid: EntryId, run_id: RunId, output_index: u32) {
         self.with_branch(bid, false, |entry| {
             if entry.local.finish(run_id, output_index) && entry.upstreams > 0 {
                 // Saved history has no output index. Mirror the runner's exact removal on QUIC.
@@ -511,7 +511,7 @@ impl Hub {
         });
     }
 
-    pub fn clear_call(&self, bid: BranchId, run_id: RunId, emit_clear: bool) {
+    pub fn clear_call(&self, bid: EntryId, run_id: RunId, emit_clear: bool) {
         self.with_branch(bid, false, |entry| {
             if let Some(had_items) = entry.local.clear(run_id) {
                 if had_items && emit_clear {
@@ -523,7 +523,7 @@ impl Hub {
         });
     }
 
-    pub fn remove_branch(&self, bid: BranchId) {
+    pub fn remove_branch(&self, bid: EntryId) {
         self.0.branches.lock().unwrap().remove(&bid);
     }
 }

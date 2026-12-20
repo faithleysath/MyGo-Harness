@@ -2,13 +2,13 @@ use crate::{
     DeltaSink, Error, INSTRUCTIONS, ItemStart, Report, Result, StreamError, fatal, input::Settings,
     is_transient_upstream_error, transient, upstream_error,
 };
-use mygo_tools::strict_definitions;
-use mygo_types::id::BranchId;
+use mygo_foundation::id::EntryId;
+use mygo_foundation::strict_definitions;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
-pub(super) fn prefix(bid: BranchId, input: &Settings) -> Result<Vec<u8>> {
+pub(super) fn prefix(bid: EntryId, input: &Settings) -> Result<Vec<u8>> {
     static STATIC_TOOLS_AND_DEV: OnceLock<Vec<u8>> = OnceLock::new();
     static STATIC_TOOLS_PREFIX: OnceLock<Vec<u8>> = OnceLock::new();
     let use_default_sys = input.system_prompt == INSTRUCTIONS;

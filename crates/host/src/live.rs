@@ -4,8 +4,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use mygo_base::utc;
-use mygo_tools::JsMemorySnapshot;
+use mygo_foundation::JsMemorySnapshot;
+use mygo_foundation::utc;
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time::Instant};
 

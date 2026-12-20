@@ -1,4 +1,4 @@
-use mygo_types::id::MessageId;
+use mygo_foundation::id::RecordId;
 use serde::Serialize;
 use tokio_util::bytes::Bytes;
 #[derive(Clone)]
@@ -6,7 +6,7 @@ pub struct Notice {
     pub(super) seq: u64,
     pub(super) name_len: usize,
     pub(super) remote: bool,
-    pub(super) message_id: Option<MessageId>,
+    pub(super) record_id: Option<RecordId>,
     pub(super) frame: Bytes,
 }
 
@@ -14,7 +14,7 @@ impl Notice {
     pub(super) fn json(
         seq: u64,
         name: &'static str,
-        message_id: Option<MessageId>,
+        record_id: Option<RecordId>,
         value: &impl Serialize,
     ) -> serde_json::Result<Self> {
         let mut frame = Vec::new();
@@ -27,7 +27,7 @@ impl Notice {
             seq,
             name_len: name.len(),
             remote: false,
-            message_id,
+            record_id,
             frame: frame.into(),
         })
     }
@@ -45,8 +45,8 @@ impl Notice {
         std::str::from_utf8(&self.frame[start..start + self.name_len]).expect("SSE event name")
     }
 
-    pub fn message_id(&self) -> Option<MessageId> {
-        self.message_id
+    pub fn record_id(&self) -> Option<RecordId> {
+        self.record_id
     }
 
     // Only compact JSON produced by json() enters a Notice.

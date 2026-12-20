@@ -2,12 +2,12 @@ mod js_runtime;
 mod output;
 mod vm;
 
-use mygo_tools::output::OutputBlob;
+use mygo_foundation::output::OutputBlob;
 pub use output::Blocks;
 pub use vm::{Pool, io_slots_stats};
 
-use mygo_tools::{HostError, JsMemorySnapshot, Reply};
-use mygo_types::id::BranchId;
+use mygo_foundation::id::EntryId;
+use mygo_foundation::{HostError, JsMemorySnapshot, Reply};
 use serde_json::Value;
 
 pub struct Outcome<B> {
@@ -25,7 +25,7 @@ impl<B> Outcome<B> {
 }
 
 pub struct Identity<'a> {
-    pub branch: BranchId,
+    pub branch: EntryId,
     pub directory: &'a str,
     pub task: Option<String>,
 }

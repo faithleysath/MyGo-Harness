@@ -65,7 +65,7 @@ fn redact_detail(detail: &str, key: Option<&str>) -> String {
         Some(key) => detail.replace(key, "[redacted]"),
         None => detail.to_owned(),
     };
-    mygo_base::truncate_utf8(&redacted, limit)
+    mygo_foundation::truncate_utf8(&redacted, limit)
 }
 
 pub fn upstream_error(
@@ -185,7 +185,7 @@ pub fn parse_retry_after<'a>(
                 num.min(MAX_RETRY_AFTER.as_secs_f64()),
             ));
         }
-        if let Some(target_ms) = mygo_base::utc::parse_http_date_ms(raw) {
+        if let Some(target_ms) = mygo_foundation::utc::parse_http_date_ms(raw) {
             let delta = target_ms - now_ms;
             if delta > 0 {
                 return Some(Duration::from_millis(delta as u64).min(MAX_RETRY_AFTER));

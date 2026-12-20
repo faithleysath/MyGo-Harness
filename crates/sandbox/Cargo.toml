@@ -6,9 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-mygo-base = { workspace = true, features = ["blake3"] }
-mygo-types.workspace = true
-mygo-tools.workspace = true
+mygo-foundation.workspace = true
 base64.workspace = true
 bytes.workspace = true
 rquickjs.workspace = true

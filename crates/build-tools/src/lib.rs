@@ -187,7 +187,7 @@ pub fn write_lz4(path: &Path, raw: &[u8]) {
         path.display()
     );
     assert_eq!(
-        mygo_base::decompress_asset(&compressed),
+        mygo_foundation::decompress_asset(&compressed),
         raw,
         "LZ4 round-trip failed for {}",
         path.display()

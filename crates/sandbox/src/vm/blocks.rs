@@ -1,7 +1,7 @@
 use super::web_api::raw_binary;
 use crate::{Blocks, OutputBlob};
-use mygo_types::BlobOwnerKind;
-use mygo_types::id::{EntryId, MessageId, RevisionId, UploadId};
+use mygo_foundation::BlobOwnerKind;
+use mygo_foundation::id::{EntryId, RecordId, RevisionId, UploadId};
 use rquickjs::{
     Ctx, Exception, Function, Object, Result as JsResult, String as JsString, TypedArray, Value,
 };
@@ -44,7 +44,7 @@ pub(super) fn blocks<'js, B: OutputBlob>(
     if let Some(array) = value.as_array() {
         // Array::len assumes a small integer; QuickJS also permits huge sparse arrays.
         let len: f64 = array.as_object().get("length")?;
-        if len > (mygo_tools::limits::TASK_BYTES / 2) as f64 {
+        if len > (mygo_foundation::limits::TASK_BYTES / 2) as f64 {
             return Err(Exception::throw_range(
                 ctx,
                 "array exceeds task output budget",
@@ -203,8 +203,8 @@ fn try_parse_block<'js, B: OutputBlob>(
                     BlobOwnerKind::TempUpload => {
                         owner_id.parse::<UploadId>().is_ok() && slot.is_empty()
                     }
-                    BlobOwnerKind::MessagePart => {
-                        owner_id.parse::<MessageId>().is_ok()
+                    BlobOwnerKind::RecordPart => {
+                        owner_id.parse::<RecordId>().is_ok()
                             && slot.parse::<usize>().is_ok_and(|n| n.to_string() == slot)
                     }
                 };
@@ -217,7 +217,7 @@ fn try_parse_block<'js, B: OutputBlob>(
                 if (part.contains_key("blob_hash")?
                     && !hash
                         .as_deref()
-                        .is_some_and(|s| mygo_base::hex_decode_32(s).is_ok()))
+                        .is_some_and(|s| mygo_foundation::hex_decode_32(s).is_ok()))
                     || (part.contains_key("mime_type")?
                         && !mime.as_deref().is_some_and(|s| B::valid_mime(&kind, s)))
                     || (part.contains_key("filename")? && filename.is_none())

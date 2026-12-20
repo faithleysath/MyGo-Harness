@@ -7,9 +7,7 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
-mygo-base = { workspace = true, features = ["blake3"] }
-mygo-types.workspace = true
-mygo-tools.workspace = true
+mygo-foundation.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

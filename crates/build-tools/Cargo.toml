@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-mygo-base.workspace = true
+mygo-foundation.workspace = true
 
 [lints]
 workspace = true

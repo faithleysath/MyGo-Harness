@@ -1,4 +1,4 @@
-use super::{BRANCH_CHANNEL_CAPACITY, BranchId, Hub, Notice};
+use super::{BRANCH_CHANNEL_CAPACITY, EntryId, Hub, Notice};
 use serde_json::json;
 use std::collections::VecDeque;
 use tokio::sync::broadcast::{
@@ -13,7 +13,7 @@ pub enum NextBranchNotice {
 }
 
 pub struct BranchEventStream {
-    bid: BranchId,
+    bid: EntryId,
     hub: Hub,
     sender: Option<broadcast::Sender<Notice>>,
     rx: broadcast::Receiver<Notice>,
@@ -53,7 +53,7 @@ impl Drop for BranchEventStream {
 impl BranchEventStream {
     pub fn listen(
         hub: &Hub,
-        bid: BranchId,
+        bid: EntryId,
         initial_payload: String,
         upstream: bool,
         launch: Option<impl FnOnce() -> (CancellationToken, Option<String>)>,

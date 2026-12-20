@@ -1,5 +1,5 @@
 use crate::{Error, Result};
-use mygo_types::{
+use mygo_foundation::{
     Protocol,
     id::{ModelId, ProviderId, RunId},
 };

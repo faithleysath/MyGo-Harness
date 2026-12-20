@@ -13,7 +13,7 @@ pub mod streams;
 mod windows;
 
 pub use command::Command;
-use mygo_tools::{HostError, Reply, limits::BODY_LIMIT};
+use mygo_foundation::{HostError, Reply, limits::BODY_LIMIT};
 use serde_json::{Map, Value};
 use std::{
     path::{Path, PathBuf},

@@ -1,6 +1,6 @@
 use super::{HostError, Reply};
 use futures_util::StreamExt;
-use mygo_tools::limits::STREAMS_PER_TASK;
+use mygo_foundation::limits::STREAMS_PER_TASK;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,

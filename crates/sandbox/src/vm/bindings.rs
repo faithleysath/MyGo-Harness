@@ -6,7 +6,7 @@ use super::{
 };
 use crate::js_runtime::string_bytes;
 use crate::{Blocks, Host, Request};
-use mygo_tools::Reply;
+use mygo_foundation::Reply;
 use rquickjs::{
     Ctx, Error, Exception, Function, Object, Result as JsResult, String as JsString, TypedArray,
     Value, qjs,

@@ -1,5 +1,5 @@
-use mygo_types::Protocol;
-use mygo_types::id::{ProviderId, RunId};
+use mygo_foundation::Protocol;
+use mygo_foundation::id::{ProviderId, RunId};
 use serde_json::{Value, value::RawValue};
 use std::borrow::Cow;
 

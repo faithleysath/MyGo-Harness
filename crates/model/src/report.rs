@@ -13,7 +13,7 @@ pub struct RetryRecord {
 
 #[derive(Clone, Default)]
 pub struct Report {
-    pub protocol: mygo_types::Protocol,
+    pub protocol: mygo_foundation::Protocol,
     pub cache_ttl: Option<String>,
     pub response_id: Option<String>,
     pub http_status: Option<u16>,

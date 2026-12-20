@@ -380,7 +380,7 @@ fn format_http_message(
     let detail_budget = MAX_HTTP_ERROR_BYTES
         .saturating_sub(prefix.len() + suffix.len())
         .max(32);
-    let clean = mygo_base::redact::sanitize_text(detail, detail_budget);
+    let clean = mygo_foundation::redact::sanitize_text(detail, detail_budget);
     let clean = truncate_utf8_ellipsis(&clean, detail_budget);
     format!("{prefix}{clean}{suffix}")
 }
@@ -462,7 +462,7 @@ fn classify_reqwest_error(e: reqwest::Error, target: &str, reading_body: bool) -
         if let Some(io_err) = err.downcast_ref::<io::Error>() {
             inspect_io_error(io_err, &mut is_tls, &mut io_kind);
         }
-        let clean = mygo_base::redact::sanitize_text(&err.to_string(), MAX_HTTP_ERROR_BYTES);
+        let clean = mygo_foundation::redact::sanitize_text(&err.to_string(), MAX_HTTP_ERROR_BYTES);
         if !clean.is_empty() && !(next.is_some() && is_generic_wrapper(&clean)) {
             push_dedup_segment(&mut segments, clean);
         }

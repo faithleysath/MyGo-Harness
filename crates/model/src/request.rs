@@ -14,7 +14,7 @@ fn tools_prefix(protocol: Protocol) -> &'static [u8] {
         Protocol::OpenaiResponses => unreachable!(),
     };
     cache.get_or_init(|| {
-        let definitions = mygo_tools::definitions();
+        let definitions = mygo_foundation::definitions();
         let tools: Vec<Value> = definitions
             .as_array()
             .unwrap()

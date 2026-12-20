@@ -10,7 +10,7 @@ pub mod usage;
 pub mod wire;
 
 pub use completion::{Decoder as CompletionDecoder, DeltaSink, ItemStart};
-use mygo_types::{Protocol, id::BranchId};
+use mygo_foundation::{Protocol, id::EntryId};
 pub use report::{Report, RetryRecord};
 pub use retry::StreamError;
 use retry::{fatal, is_transient_upstream_error, transient, upstream_error};
@@ -46,13 +46,13 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-impl From<mygo_tools::PairError> for Error {
-    fn from(error: mygo_tools::PairError) -> Self {
+impl From<mygo_foundation::PairError> for Error {
+    fn from(error: mygo_foundation::PairError) -> Self {
         Self::Conflict(error.to_string())
     }
 }
 
-fn request_prefix(bid: BranchId, settings: &input::Settings) -> Result<Vec<u8>> {
+fn request_prefix(bid: EntryId, settings: &input::Settings) -> Result<Vec<u8>> {
     match settings.protocol {
         Protocol::OpenaiResponses => responses::prefix(bid, settings),
         _ => request::prefix(settings),
@@ -70,7 +70,7 @@ pub fn has_answer(item: &Value) -> bool {
 }
 
 fn truncated_tool_args(partial: &str) -> String {
-    let preview = mygo_base::truncate_utf8(partial, 512);
+    let preview = mygo_foundation::truncate_utf8(partial, 512);
     json!({
         "_truncated": true,
         "partial_bytes": partial.len(),

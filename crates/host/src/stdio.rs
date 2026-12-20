@@ -1,4 +1,4 @@
-use mygo_tools::StdioConfig;
+use mygo_foundation::StdioConfig;
 use std::io;
 
 pub use platform::{Child, Stderr, Stdin, Stdout, spawn};

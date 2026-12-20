@@ -1,4 +1,4 @@
-use mygo_base::url_host::normalize_host;
+use mygo_foundation::url_host::normalize_host;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const CLOUD_METADATA_HOSTS: &[&str] = &[
