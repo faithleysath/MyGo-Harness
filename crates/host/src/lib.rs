@@ -3,6 +3,8 @@ pub mod files;
 pub mod host_paths;
 pub mod http;
 pub mod live;
+#[cfg(unix)]
+pub mod mount;
 pub mod outbound;
 pub mod proc_cage;
 #[cfg(unix)]

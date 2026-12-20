@@ -187,7 +187,9 @@ pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str, semantics: Semantics) 
             {
                 return Err(Limit);
             }
-            let msg = new::<Inbox>()?;
+            let digest =
+                blake3::derive_key("MyGo Inbox delivery v2", format!("{id}:{key}").as_bytes());
+            let msg = InboxId::from_bytes(*digest.first_chunk().ok_or(Storage)?);
             db.execute("insert into inbox(id,branch_id,kind,idempotency_key,request_hash,payload,source,origin_node,notify,ts) select ?,?,?,?,?,?,'admin',node_id,?,? from local_node",params![msg.as_str(),id.as_str(),kind,key,hash,payload,v["notify"]==true,now_ms()])?;
             sync::touch(db, "inbox", msg.as_str())?;
             Ok(json!({"entryId":id,"inboxId":msg}))
@@ -196,7 +198,7 @@ pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str, semantics: Semantics) 
             let msg = field(v, "inboxId")?
                 .parse::<InboxId>()
                 .map_err(|_| Invalid)?;
-            let body:V=db.query_row("update inbox set withdrawn=1 where id=? and branch_id=? and withdrawn=0 returning payload",[msg.as_str(),id.as_str()],|r|r.get(0)).optional()?.ok_or(Conflict)?;
+            let body:V=db.query_row("update inbox set withdrawn=1 where id=? and branch_id=? and withdrawn=0 and target_node is null and not exists(select 1 from driver_sessions where delivery_ref=inbox.id) returning payload",[msg.as_str(),id.as_str()],|r|r.get(0)).optional()?.ok_or(Conflict)?;
             release(db, &body)?;
             sync::touch(db, "inbox", msg.as_str())?;
             Ok(json!({"inboxId":msg,"withdrawn":true}))
@@ -229,7 +231,7 @@ pub(super) fn read(db: &Db, id: EntryId, op: Query, v: &V) -> Result<V> {
             (i64::MIN, 0)
         };
         let mut stmt = db.prepare(
-            "select json_object('inboxId',id,'kind',kind,'payload',json(payload),'ts',ts)
+            "select json_object('inboxId',id,'kind',kind,'payload',json_remove(payload,'$._delivery_epoch'),'ts',ts)
              from inbox where branch_id=? and withdrawn=0 and (ts,rowid)>(?,?)
              order by ts,rowid limit ?",
         )?;
@@ -368,6 +370,7 @@ fn candidates(db: &Db, cursor: &mut Sweep) -> Result<ReferenceScan> {
 pub(super) fn collect(db: &Db, mut cursor: Sweep) -> Result<Sweep> {
     let now = now_ms();
     db.execute("delete from command_receipts where rowid in (select rowid from command_receipts where received_at<? limit 128)",[now-86400000])?;
+    db.execute("delete from mcp_pending_login where expires_at<=?", [now])?;
     db.execute("delete from blob_staging where rowid in (select rowid from blob_staging where expires_at<? limit 128)",[now])?;
     // M1 has no peer frontier: once joined, no global reclamation proof is available.
     if db.query_row("select cluster_id is not null or membership_gen!=0 or exists(select 1 from local_jobs) from local_node",[],|r|r.get::<_,bool>(0))?{return Ok(cursor)}

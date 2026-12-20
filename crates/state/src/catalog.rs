@@ -43,11 +43,17 @@ fn catalog(db: &Db, kind: Collection, method: &str, v: V) -> Result<V> {
             .optional()?
             .ok_or(Missing)?;
         let shared = v["shared"] == true;
-        let id = new::<Secret>()?;
+        let id = if shared {
+            let digest = blake3::derive_key("MyGo provider credential identity", owner.as_bytes());
+            SecretId::from_bytes(*digest.first_chunk().ok_or(Storage)?)
+        } else {
+            new::<Secret>()?
+        };
         let key = if delete { "" } else { field(&v, "value")? };
         if key.len() > 8192 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Invalid);
         }
+        let key = protect::seal(db, owner, key)?;
         if shared {
             let key_id:String=db.query_row("insert into shared_secrets values(?,'provider',?,?,?,?,?) on conflict(owner_id) do update set endpoint_binding=excluded.endpoint_binding,protected_value=excluded.protected_value,revoked=excluded.revoked,hlc=excluded.hlc returning id",params![id.as_str(),owner,endpoint,key,delete,hlc],|r|r.get(0))?;
             sync::touch(db, "shared_secrets", &key_id)?;
@@ -84,10 +90,13 @@ fn catalog(db: &Db, kind: Collection, method: &str, v: V) -> Result<V> {
         )?;
     } else if provider {
         let url = field(&v, "baseUrl")?;
-        if v["protocol"] != "anthropic-messages" {
+        if !matches!(
+            field(&v, "protocol")?,
+            "anthropic-messages" | "openai-chat" | "openai-responses"
+        ) {
             return Err(Invalid);
         }
-        db.execute("insert into providers values(?,?,?,'anthropic-messages',?,0,?) on conflict(id) do update set name=excluded.name,base_url=excluded.base_url,endpoint_ref=excluded.endpoint_ref,archived=0,hlc=excluded.hlc",params![id,field(&v,"name")?,url,url,hlc])?;
+        db.execute("insert into providers values(?,?,?,?,?,0,?) on conflict(id) do update set name=excluded.name,base_url=excluded.base_url,protocol=excluded.protocol,endpoint_ref=excluded.endpoint_ref,archived=0,hlc=excluded.hlc",params![id,field(&v,"name")?,url,field(&v,"protocol")?,url,hlc])?;
     } else {
         let owner = field(&v, "providerId")?;
         let context = v["contextWindow"].as_i64().unwrap_or(200000);
@@ -101,8 +110,12 @@ fn catalog(db: &Db, kind: Collection, method: &str, v: V) -> Result<V> {
     Ok(json!({"id":id}))
 }
 pub(super) fn settings(db: &Db, id: &str) -> Result<V> {
-    db.query_row("select json_object('modelId',m.id,'model',m.model_key,'provider',p.id,'protocol',p.protocol,'url',p.base_url,'max',m.max_output,'window',m.context_window,'thinking',json(m.reasoning_options),'cache',json(m.cache_options),'key',coalesce(l.protected_value,s.protected_value)) from models m join providers p on p.id=m.provider_id
+    let mut v:V=db.query_row("select json_object('modelId',m.id,'model',m.model_key,'provider',p.id,'protocol',p.protocol,'url',p.base_url,'max',m.max_output,'window',m.context_window,'thinking',json(m.reasoning_options),'cache',json(m.cache_options),'key',coalesce(l.protected_value,s.protected_value)) from models m join providers p on p.id=m.provider_id
  left join local_secrets l on l.owner_id=p.id and l.endpoint_binding=p.endpoint_ref
  left join shared_secrets s on s.owner_id=p.id and s.endpoint_binding=p.endpoint_ref and s.revoked=0
- where m.id=? and m.archived=0 and p.archived=0",[id],|r|r.get(0)).optional()?.ok_or(Missing)
+ where m.id=? and m.archived=0 and p.archived=0",[id],|r|r.get(0)).optional()?.ok_or(Missing)?;
+    if let Some(s) = v["key"].as_str() {
+        v["key"] = json!(protect::open(db, field(&v, "provider")?, s)?)
+    }
+    Ok(v)
 }

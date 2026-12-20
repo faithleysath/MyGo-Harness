@@ -17,9 +17,9 @@
   async actions(uri){return call('actions',{uri})},
   async call(uri,action,args={}){return call('call',{uri,action,args})}
  };
- const cluster={node(target){if(target!=='local')throw Error('Only local node is available');
- return {proc:{async exec(options,args=[]){return call('exec',typeof options==='string'?{program:options,args}:options)}},
- http:{async fetch(url,{body,...options}={}){const r=await call('http',{...options,url},enc(body));r.text=async()=>new TextDecoder().decode(r.body);r.json=async()=>JSON.parse(await r.text());return r}}}}};
+ const cluster={node(target){if(typeof target!=='string'||!target)throw Error('Missing target');
+ return {mcp:{tools:server=>call('mcp',{target,server,method:'tools/list'}),call:(server,name,args={})=>call('mcp',{target,server,method:'tools/call',name,arguments:args})},proc:{async exec(options,args=[]){return call('exec',{...(typeof options==='string'?{program:options,args}:options),target})}},
+ http:{async fetch(url,{body,...options}={}){const r=await call('http',{...options,url,target},enc(body));r.text=async()=>new TextDecoder().decode(r.body);r.json=async()=>JSON.parse(await r.text());return r}}}}};
  const branch={uri:'mygo://'+branchId,space:directoryId,canvas:canvasUri};
  const task={id:taskId,async detach(value){return detach(value)}};
  for(const [name,value] of Object.entries({fs,entry,branch,cluster,task}))Object.defineProperty(globalThis,name,{value:Object.freeze(value)});

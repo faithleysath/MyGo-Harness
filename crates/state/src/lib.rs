@@ -1,10 +1,13 @@
 //! One business connection. Replies never leave the writer before COMMIT.
 mod audit;
+mod cluster;
+mod protect;
 mod space;
 pub use space::valid_type;
 mod branch;
 mod catalog;
 mod execution;
+mod oauth;
 mod structured;
 pub use catalog::Collection;
 mod content;
@@ -25,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Error {
+    DeliveryUnknown,
     Invalid,
     Missing,
     Conflict,
@@ -95,14 +99,18 @@ fn connect(path: &Path, allow: bool) -> Result<Db> {
     let fresh = !path.try_exists()?;
     let db = Db::open(path)?;
     db.busy_timeout(Duration::ZERO)?;
-    if !fresh && version(&db)? != 31 {
+    if !fresh && version(&db)? != 32 {
         return Err(Version);
     }
     db.execute_batch("pragma locking_mode=exclusive; pragma journal_mode=wal; pragma synchronous=normal; begin exclusive;")?;
     if fresh {
         db.execute_batch(include_str!("../schema.sql"))?;
-        db.execute("insert into local_node(node_id,db_epoch) values(lower(hex(randomblob(32))),lower(hex(randomblob(16))))",[])?;
-        content::insert(&db, new()?, None, "", "dir", None)?;
+        let key = mygo_foundation::trust::crypto::generate_random_32().map_err(|_| Storage)?;
+        let id = mygo_foundation::trust::SecretKey::from_bytes(&key)
+            .public()
+            .to_string();
+        db.execute("insert into local_node(node_id,iroh_secret_key,db_epoch) values(?,?,lower(hex(randomblob(16))))",params![id,key.as_slice()])?;
+        content::insert(&db, EntryId::root(), None, "", "dir", None)?;
     } else {
         let (epoch, n) = mark(&db)?;
         match fs::read_to_string(path.with_extension("mark")) {
@@ -133,7 +141,7 @@ fn connect(path: &Path, allow: bool) -> Result<Db> {
 
 pub fn offline(path: &Path) -> Result<u64> {
     let db = Db::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if version(&db)? != 31 {
+    if version(&db)? != 32 {
         return Err(Version);
     }
     audit::check(&db)

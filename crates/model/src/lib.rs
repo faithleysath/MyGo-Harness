@@ -1,6 +1,7 @@
 mod completion;
 pub mod input;
 mod messages;
+pub mod openai;
 mod parts;
 mod report;
 mod request;

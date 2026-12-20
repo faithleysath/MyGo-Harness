@@ -187,7 +187,7 @@ pub(super) fn inherited(db: &Db, path: &str) -> Result<V> {
     result["rules"] = json!(rules);
     Ok(result)
 }
-fn manifest(db: &Db, name: &str, s: Semantics) -> Result<V> {
+pub(super) fn manifest(db: &Db, name: &str, s: Semantics) -> Result<V> {
     if !valid_type(&format!("{name}/type")) || name == "mygo" {
         return Err(Invalid);
     }

@@ -18,6 +18,7 @@ export type Extension = {
   id: string;
   enabled: boolean;
   error?: string;
+  drivers?: { id: string }[];
   types?: {
     local_type: string;
     kind: string;

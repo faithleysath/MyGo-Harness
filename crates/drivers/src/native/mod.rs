@@ -80,6 +80,9 @@ const SYSTEM: &str = "You are MyGo. Use codemode with async JS and return a valu
 impl Driver for Native {
     fn compile(&self, plan: &V) -> Option<Vec<u8>> {
         let c = &plan["config"];
+        if c["protocol"] != "anthropic-messages" {
+            return mygo_model::openai::encode(plan, SYSTEM);
+        }
         let key = vendor(c);
         let mut messages = vec![];
         let mut history = plan["history"].as_array()?.iter();
@@ -142,21 +145,30 @@ impl Driver for Native {
         Box::pin(async move {
             let mut sink = Sink(hub, ids.0.map_err(|_| Fatal)?, ids.1.map_err(|_| Fatal)?);
             let base = endpoint(c["url"].as_str().ok_or(Fatal)?).ok_or(Fatal)?;
-            let url = if base.ends_with("/messages") {
+            let protocol: Protocol =
+                serde_json::from_value(c["protocol"].clone()).map_err(|_| Fatal)?;
+            let path = match protocol {
+                Protocol::AnthropicMessages => "/messages",
+                Protocol::OpenaiChat => "/chat/completions",
+                Protocol::OpenaiResponses => "/responses",
+            };
+            let url = if base.ends_with(path) {
                 base
-            } else if base.ends_with("/v1") {
-                format!("{base}/messages")
             } else {
-                format!("{base}/v1/messages")
+                protocol.url(&base)
             };
             let mut req = client
                 .post(url)
-                .header("anthropic-version", "2023-06-01")
                 .header("content-type", "application/json")
                 .body(body);
             let secret = c["key"].as_str();
-            if let Some(k) = secret {
-                req = req.header("x-api-key", k)
+            if protocol == Protocol::AnthropicMessages {
+                req = req.header("anthropic-version", "2023-06-01");
+                if let Some(k) = secret {
+                    req = req.header("x-api-key", k)
+                }
+            } else if let Some(k) = secret {
+                req = req.bearer_auth(k)
             }
             let mut res = tokio::time::timeout(Duration::from_secs(90), req.send())
                 .await
@@ -174,7 +186,10 @@ impl Driver for Native {
                     },
                 );
             }
-            let mut dec = CompletionDecoder::new(Protocol::AnthropicMessages).ok_or(Fatal)?;
+            let mut dec = CompletionDecoder::new(protocol);
+            let mut responses = mygo_model::responses::Decoder::default();
+            let mut output = std::collections::BTreeMap::<u32, V>::new();
+            let mut total = 0;
             let mut report = Report::default();
             let mut lines = SseLines::new(2097152);
             let mut buf = BytesMut::new();
@@ -185,25 +200,66 @@ impl Driver for Native {
                         continue;
                     };
                     let raw = std::str::from_utf8(raw).map_err(|_| Fatal)?.trim();
-                    if dec
-                        .frame(raw, &mut sink, &mut report, secret)
-                        .map_err(|e| {
-                            if matches!(e, StreamError::Transient { .. }) {
-                                Transient
-                            } else {
-                                Fatal
+                    total += raw.len();
+                    if total > 16 << 20 {
+                        return Err(Fatal);
+                    }
+                    let fail = |e| {
+                        if matches!(e, StreamError::Transient { .. }) {
+                            Transient
+                        } else {
+                            Fatal
+                        }
+                    };
+                    let (items, truncated) = if let Some(d) = &mut dec {
+                        if !d.frame(raw, &mut sink, &mut report, secret).map_err(fail)? {
+                            continue;
+                        }
+                        d.take_items().map_err(|_| Fatal)?
+                    } else {
+                        use mygo_model::responses::Event;
+                        let tools = output.values().any(|v| v["type"] == "function_call");
+                        let truncated = match responses
+                            .frame(raw, true, &mut sink, &mut report, secret, tools)
+                            .map_err(fail)?
+                        {
+                            Event::Added(Some(item)) => {
+                                sink.item_started(item);
+                                continue;
                             }
-                        })?
+                            Event::Done {
+                                index,
+                                item: Some(i),
+                            } => {
+                                output.insert(index, i);
+                                continue;
+                            }
+                            Event::Completed => false,
+                            Event::Truncated => {
+                                output.extend(responses.truncated_tools());
+                                true
+                            }
+                            _ => continue,
+                        };
+                        if output.is_empty() {
+                            return Err(Fatal);
+                        }
+                        (
+                            output.into_iter().map(|(i, v)| (i as usize, v)).collect(),
+                            truncated,
+                        )
+                    };
                     {
-                        let (items, truncated) = dec.take_items().map_err(|_| Fatal)?;
                         let mut parts = vec![];
                         for (_, i) in items {
                             let part = match i["type"].as_str() {
                                 Some("message") => {
-                                    json!({"type":"text","text":i["content"][0]["text"]})
+                                    json!({"type":"text","text":i["content"].as_array().ok_or(Fatal)?.iter().filter_map(|p|p["text"].as_str().or(p["refusal"].as_str())).collect::<String>()})
                                 }
                                 Some("reasoning") => {
-                                    let block = if i["redacted_data"].is_string() {
+                                    let block = if protocol != Protocol::AnthropicMessages {
+                                        i.clone()
+                                    } else if i["redacted_data"].is_string() {
                                         json!({"type":"redacted_thinking","data":i["redacted_data"]})
                                     } else {
                                         json!({"type":"thinking","thinking":i["summary"][0]["text"],"signature":i["signature"]})

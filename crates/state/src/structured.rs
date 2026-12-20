@@ -76,6 +76,14 @@ fn combine(base: &V, current: &V, proposed: &V) -> Result<V> {
             continue;
         }
         if a != b {
+            if let (Some(x), Some(y), Some(z)) = (a, b, c)
+                && x.is_object()
+                && y.is_object()
+                && z.is_object()
+            {
+                out.insert(k.clone(), combine(x, y, z)?);
+                continue;
+            }
             return Err(Conflict);
         }
         if let Some(value) = c {
@@ -85,6 +93,70 @@ fn combine(base: &V, current: &V, proposed: &V) -> Result<V> {
         }
     }
     Ok(V::Object(out))
+}
+pub(super) fn reconcile(db: &Db, id: EntryId) -> Result<()> {
+    let Ok(e) = info(db, id) else { return Ok(()) };
+    let Some(ext @ (CANVAS | NOTES)) = e["extType"].as_str() else {
+        return Ok(());
+    };
+    let mut h = heads(db, id)?;
+    h.sort();
+    let [a, b] = h.as_slice() else { return Ok(()) };
+    // Use the nearest shared revision, not just the two immediate parents.
+    let ancestors = |start: &str| -> Result<Option<std::collections::BTreeMap<String, usize>>> {
+        let mut depths = std::collections::BTreeMap::new();
+        let mut queue = std::collections::VecDeque::from([(start.to_owned(), 0)]);
+        let mut stmt =
+            db.prepare("select parents from file_revisions where id=? and entry_id=?")?;
+        while let Some((rev, d)) = queue.pop_front() {
+            if depths.contains_key(&rev) {
+                continue;
+            }
+            if depths.len() >= 16384 {
+                return Ok(None);
+            }
+            let Some(parents) = stmt
+                .query_row(params![rev, id.as_str()], |r| r.get::<_, String>(0))
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            depths.insert(rev, d);
+            for parent in serde_json::from_str::<Vec<String>>(&parents).map_err(|_| Storage)? {
+                queue.push_back((parent, d + 1));
+            }
+        }
+        Ok(Some(depths))
+    };
+    let (Some(left), Some(right)) = (ancestors(a)?, ancestors(b)?) else {
+        return Ok(());
+    };
+    let common = left
+        .iter()
+        .filter_map(|(r, d)| right.get(r).map(|other| (d.max(other), d + other, r)))
+        .min();
+    let load = |r: &str| parse(ext, &file_text(db, id, r)?);
+    let base = match common {
+        Some((_, _, r)) => load(r)?,
+        None if id.is_reserved() => parse(ext, "{}")?,
+        _ => return Ok(()),
+    };
+    let Ok(data) = merge(ext, &base, &load(a)?, &load(b)?) else {
+        return Ok(());
+    };
+    let data = parse(ext, &data.to_string())?.to_string();
+    let hash = media::put(db, data.as_bytes())?;
+    // Both peers may independently produce the same merge.
+    let digest = blake3::hash(format!("merge:{id}:{a}:{b}:{hash}").as_bytes());
+    let rev = RevisionId::from_bytes(*digest.as_bytes().first_chunk().ok_or(Storage)?);
+    db.execute("insert into file_revisions select ?,?,?,?,?,'application/json',min(author),max(ts) from file_revisions where id in (?,?)",params![rev.as_str(),id.as_str(),json!(h),hash,data.len() as i64,a,b])?;
+    media::retain(db, &hash, 1)?;
+    db.execute("delete from file_heads where entry_id=?", [id.as_str()])?;
+    db.execute(
+        "insert into file_heads values(?,?)",
+        [id.as_str(), rev.as_str()],
+    )?;
+    sync::touch(db, "file_revisions", rev.as_str())
 }
 fn merge(ext: &str, base: &V, current: &V, proposed: &V) -> Result<V> {
     if ext == NOTES {

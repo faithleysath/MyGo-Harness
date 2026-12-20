@@ -146,7 +146,7 @@ impl<K: Prefix> Id<K> {
         Ok(Self::from_bytes(next_uuidv7()?))
     }
 
-    fn from_bytes(raw: [u8; 16]) -> Self {
+    pub fn from_bytes(raw: [u8; 16]) -> Self {
         let mut bytes = [0u8; 30];
         bytes[..3].copy_from_slice(K::PREFIX);
         bytes[3] = b'_';
@@ -168,6 +168,10 @@ impl<K: Prefix> Id<K> {
 }
 
 impl EntryId {
+    pub fn root() -> Self {
+        Self::from_bytes([0; 16]).reserved("root")
+    }
+
     pub fn is_reserved(self) -> bool {
         // The eleventh digit contains bits 79..75.
         DECODE[self.bytes[14] as usize] >> 1 == 8

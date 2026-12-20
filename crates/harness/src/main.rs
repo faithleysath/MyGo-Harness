@@ -1,5 +1,9 @@
 #[cfg(unix)]
+mod cluster;
+#[cfg(unix)]
 mod local;
+#[cfg(unix)]
+mod mcp;
 #[cfg(unix)]
 mod routes;
 #[cfg(unix)]

@@ -115,6 +115,8 @@ def checks():
         yield f'OpenAPI mismatch: {pair}'
 
     allowed = {
+        'mcp_grants': 'server_entry_id,generation,auth_ref,auth_fingerprint,refresher_node,access_credentials,refreshable,revoked,hlc',
+        'cluster_membership': 'cluster_id,algorithm,owner_public_key,signed_roster,owner_key_vault',
         'runs': 'id,branch_id,origin_node,driver,model_id,input_head,attempt_no,outcome,usage,metrics,error,times',
         'providers': 'id,name,base_url,protocol,endpoint_ref,archived,hlc',
         'models': 'id,provider_id,model_key,context_window,max_output,modalities,reasoning_options,cache_options,archived,hlc',

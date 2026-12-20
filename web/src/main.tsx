@@ -31,6 +31,44 @@ type Message = {
   };
 };
 
+function Cluster({ run }: { run: Pane["run"] }) {
+  const [status, update] = useState<{nodeId:string;clusterId?:string;online:string[]}>(),
+    [code, show] = useState("");
+  useEffect(() => {
+    let live = true;
+    const load = () => api("cluster/status").then(s => live && update(s)).catch(() => live && update(undefined));
+    void load();
+    const timer = setInterval(load, 5000);
+    return () => { live = false; clearInterval(timer); };
+  }, []);
+  return <details class="devices">
+    <summary>{status?.online.length ? "🟢" : "○"} {status ? status.online.length + " 台在线" : "连接中"}</summary>
+    <form onSubmit={e => {
+      e.preventDefault();
+      const form = e.currentTarget, data = Object.fromEntries(new FormData(form));
+      const op = (e as SubmitEvent).submitter?.getAttribute("value");
+      if (!op) return;
+      run(async () => {
+        const result = await api("cluster/"+op, op==="join"?{code:data.code}:{password:data.password,nodeId:data.nodeId});
+        update(result.status); show(result.code || ""); form.reset();
+      });
+    }}>
+      <label>本机 ID<input readOnly value={status?.nodeId || ""}/></label>
+      {status?.online.map(n => <small key={n}>{n}</small>)}
+      <label>群主口令<input type="password" autoComplete="off" name="password"/></label>
+      {status?.clusterId ? <>
+        <label>目标设备 ID<input name="nodeId"/></label>
+        <button value="grant">生成授权码</button>
+        {code && <textarea readOnly aria-label="授权码" value={code}/>}
+      </> : <>
+        <button value="create">创建集群</button>
+        <label>授权码<textarea name="code"/></label>
+        <button value="join">加入集群</button>
+      </>}
+    </form>
+  </details>;
+}
+
 function App() {
   const [ready, connect] = useState(false),
     [error, warn] = useState(""),
@@ -205,6 +243,7 @@ function App() {
             </button>
           )}{" "}
           {current?.name || (current ? "/" : "模型与扩展")}
+          <Cluster run={run}/>
           {canNote && <button onClick={() => show(!notes)}>批注</button>}
         </header>
         {error && <output role="alert">{error}</output>}
@@ -232,6 +271,7 @@ function App() {
             <Chat
               key={current.entryId}
               {...pane}
+              extensions={extensions}
               models={models}
               refs={refs}
               clear={() => cite([])}
@@ -253,7 +293,7 @@ function App() {
                 const { id: providerId } = await api("providers", {
                   name: d.name,
                   baseUrl: d.url,
-                  protocol: "anthropic-messages",
+                  protocol: d.protocol,
                 });
                 if (d.secret)
                   await api("secrets", { providerId, value: d.secret }, "PUT");
@@ -263,7 +303,7 @@ function App() {
               });
             }}
           >
-            <h2>Anthropic Messages</h2>
+            <label>协议<select name="protocol">{["anthropic-messages","openai-responses","openai-chat"].map(p=><option key={p}>{p}</option>)}</select></label>
             {models.map((m) => (
               <p key={m.id}>{m.modelKey}</p>
             ))}
@@ -399,6 +439,7 @@ function Tree(props: TreeProps) {
 function Chat({
   entry,
   models,
+  extensions,
   run,
   warn,
   focus,
@@ -408,11 +449,13 @@ function Chat({
   refs: Ref[];
   clear: () => void;
   models: Model[];
+  extensions: Extension[];
   warn: (msg: string) => void;
 }) {
   const [history, set] = useState<Message[]>([]),
     [draft, stream] = useState(""),
     [text, edit] = useState(""),
+    [driver, selectDriver] = useState("mygo/native"),
     [model, choose] = useState(""),
     [sending, lock] = useState(false),
     [pending, count] = useState(0);
@@ -435,6 +478,7 @@ function Chat({
       if (!signal.aborted && n === seq) {
         set(rows);
         count(inbox.length);
+        selectDriver(info.meta.config?.driver || "mygo/native");
         choose(info.meta.config?.modelId || "");
       }
     }
@@ -516,7 +560,19 @@ function Chat({
   return (
     <>
       <div class="row">
-        <select
+        <select aria-label="驱动" value={driver} onChange={e=>{
+          const next = e.currentTarget.value;
+          run(async()=>{
+            const modelId = next==="mygo/native" ? models[0]?.id : model || "default";
+            await call("configure",{value:{driver:next, modelId}});
+            selectDriver(next); choose(modelId || "");
+          });
+        }}>
+          <option value="mygo/native">MyGo 原生</option>
+          {extensions.filter(x=>x.enabled).flatMap(x=>x.drivers?.map(d=><option key={x.id+d.id} value={x.id+"/"+d.id}>{x.id} · {d.id}</option>) || [])}
+        </select>
+        {driver!=="mygo/native" && <small>换机、分叉或缓存缺失时通过 Handoff 接力</small>}
+        <select disabled={driver!=="mygo/native"}
           aria-label="模型"
           value={model}
           onChange={(e) => {

@@ -1,3 +1,5 @@
+mod external;
+mod remote;
 mod space;
 mod tools;
 use futures_util::StreamExt;
@@ -27,10 +29,10 @@ struct Starting {
     ticket: ControlTicket,
     tx: tokio::sync::oneshot::Sender<Result<bool>>,
 }
-#[derive(Default)]
 struct Control {
     pause: CancellationToken,
     stop: CancellationToken,
+    source: mygo_ports::Source,
     ended: CancellationToken,
     input: Notify,
     requested: AtomicBool,
@@ -43,6 +45,11 @@ struct Background {
 pub struct Engine {
     db: Ledger,
     pub hub: Hub,
+    net: Arc<dyn mygo_ports::Network>,
+    external: Arc<dyn mygo_ports::External>,
+    #[cfg(unix)]
+    transfers: remote::Transfers,
+    claims: Mutex<HashMap<EntryId, std::time::Instant>>,
     driver: Arc<dyn Driver>,
     actions: fn(&str) -> V,
     active: Mutex<HashMap<EntryId, Arc<Control>>>,
@@ -60,12 +67,19 @@ impl Engine {
         hub: Hub,
         driver: impl Driver + 'static,
         actions: fn(&str) -> V,
+        net: Arc<dyn mygo_ports::Network>,
+        external: impl mygo_ports::External + 'static,
     ) -> std::io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             db,
             hub,
             driver: Arc::new(driver),
             actions,
+            net,
+            external: Arc::new(external),
+            claims: Default::default(),
+            #[cfg(unix)]
+            transfers: Default::default(),
             active: Mutex::default(),
             tasks: Mutex::default(),
             pool: mygo_sandbox::Pool::new(2)?,
@@ -108,6 +122,54 @@ impl Engine {
         }
         Ok(actions)
     }
+    pub fn occupied(&self, id: EntryId) -> bool {
+        self.current(id).is_some()
+            || self
+                .claims
+                .lock()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    }
+    pub async fn delete(&self, args: V, key: String) -> Result<V> {
+        let entry = self.db.query(Query::Stat, args.clone()).await?;
+        let id = entry["entryId"]
+            .as_str()
+            .ok_or(Invalid)?
+            .parse()
+            .map_err(|_| Invalid)?;
+        self.claim(id).await?;
+        let result = self.db.execute(Op::Delete, args, key).await;
+        self.release(id);
+        result
+    }
+    pub async fn claim(&self, id: EntryId) -> Result<()> {
+        {
+            let mut claims = self.claims.lock().unwrap();
+            claims.retain(|_, t| t.elapsed() < Duration::from_secs(5));
+            if claims.insert(id, std::time::Instant::now()).is_some() {
+                return Err(Conflict);
+            }
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            futures_util::future::join_all(
+                self.net
+                    .connected()
+                    .into_iter()
+                    .map(|p| self.net.request(p, json!({"op":"occupied","id":id}))),
+            ),
+        )
+        .await;
+        if !result.is_ok_and(|a| a.iter().all(|x| x.as_ref() == Some(&V::Bool(false)))) {
+            self.release(id);
+            return Err(Conflict);
+        }
+        Ok(())
+    }
+    pub fn release(&self, id: EntryId) {
+        self.claims.lock().unwrap().remove(&id);
+    }
     fn current(&self, id: EntryId) -> Option<Arc<Control>> {
         self.active.lock().unwrap().get(&id).cloned()
     }
@@ -119,7 +181,16 @@ impl Engine {
     fn changed(&self, id: EntryId) {
         self.hub.publish_branch(id, "branch.changed", V::Null)
     }
-    pub async fn call(self: &Arc<Self>, id: EntryId, args: V, key: String) -> Result<V> {
+    pub async fn call_from(
+        self: &Arc<Self>,
+        id: EntryId,
+        args: V,
+        key: String,
+        source: mygo_ports::Source,
+    ) -> Result<V> {
+        if source.revoked.is_cancelled() {
+            return Err(Forbidden);
+        }
         let action = args["action"].as_str().ok_or(Invalid)?;
         if action == "annotations.list" {
             return self.db.annotations(id).await;
@@ -156,7 +227,16 @@ impl Engine {
                 );
                 let engine = self.clone();
                 tokio::spawn(async move {
-                    let outcome = engine.control(id, args, key.clone()).await;
+                    let claim = args["action"] == "start" && engine.current(id).is_none();
+                    let outcome = if claim && engine.claim(id).await.is_err() {
+                        Err(Conflict)
+                    } else {
+                        let result = engine.control(id, args, key.clone(), source).await;
+                        if claim {
+                            engine.release(id)
+                        }
+                        result
+                    };
                     let mut pending = engine.pending.lock().unwrap();
                     tx.send_replace(Some(outcome));
                     pending.remove(&key);
@@ -167,9 +247,18 @@ impl Engine {
         result.changed().await.map_err(|_| Storage)?;
         result.borrow_and_update().clone().ok_or(Storage)?
     }
-    async fn control(self: &Arc<Self>, id: EntryId, args: V, key: String) -> Result<V> {
+    async fn control(
+        self: &Arc<Self>,
+        id: EntryId,
+        args: V,
+        key: String,
+        source: mygo_ports::Source,
+    ) -> Result<V> {
         // Serialize admission through registration only, never through execution or cancellation.
         let gate = self.controls.lock().await;
+        if source.revoked.is_cancelled() {
+            return Err(Forbidden);
+        }
         let start = args["action"] == "start";
         let stop = args["action"] == "stop";
         let admission = if start {
@@ -198,7 +287,17 @@ impl Engine {
             if receipt["running"] != true {
                 return self.db.confirm(id, ticket, receipt).await;
             }
-            let c = Arc::new(Control::default());
+            if source.revoked.is_cancelled() {
+                return Err(Forbidden);
+            }
+            let c = Arc::new(Control {
+                stop: source.revoked.child_token(),
+                source,
+                pause: Default::default(),
+                ended: Default::default(),
+                input: Default::default(),
+                requested: Default::default(),
+            });
             let existing = {
                 let mut active = self.active.lock().unwrap();
                 if let Some(prev) = active.get(&id) {
@@ -290,7 +389,7 @@ impl Engine {
         c: &Arc<Control>,
         started: &mut Option<Starting>,
     ) -> Result<()> {
-        if c.pause.is_cancelled() {
+        if c.source.revoked.is_cancelled() || c.stop.is_cancelled() || c.pause.is_cancelled() {
             return Ok(());
         }
         let mut previous = None;
@@ -303,6 +402,12 @@ impl Engine {
             let Some(mut plan) = self.db.candidate(id).await? else {
                 return Ok(());
             };
+            if c.stop.is_cancelled() {
+                return Err(Forbidden);
+            }
+            if plan["config"]["driver"].is_string() {
+                return self.external(id, c, started, plan).await;
+            }
             let driver = self.driver.clone();
             let (mut plan2, wire) = tokio::task::spawn_blocking(move || {
                 let wire = driver.compile(&plan);

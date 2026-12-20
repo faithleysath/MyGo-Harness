@@ -186,6 +186,22 @@ impl Drop for Incoming {
     }
 }
 impl Incoming {
+    pub async fn publish(mut self, expected: &str) -> Result<()> {
+        let hash = self.hasher.finalize().to_hex().to_string();
+        if self.pos != self.len || hash != expected {
+            return Err(Invalid);
+        }
+        let id = self.id;
+        self.db
+            .run(true, move |db| {
+                finish(db, &json!({"uploadId":id,"hash":hash}))?;
+                db.execute("delete from blob_staging where id=?", [id.as_str()])?;
+                Ok(())
+            })
+            .await?;
+        self.pending = false;
+        Ok(())
+    }
     pub async fn write(mut self, mut args: V) -> Result<V> {
         if self.pos != self.len || !args.is_object() {
             return Err(Invalid);

@@ -6,6 +6,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+argon2.workspace = true
+aws-lc-rs.workspace = true
+zeroize.workspace = true
+postcard.workspace = true
+base64.workspace = true
+iroh-base = { workspace = true, features = ["key"] }
+
 blake3.workspace = true
 bytes.workspace = true
 getrandom.workspace = true

@@ -10,6 +10,12 @@ name = "mygo"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
+tower = {version="0.5",default-features=false,features=["util"]}
+mygo-mcp = {path="../mcp"}
+mygo-mesh = { path = "../mesh" }
+mygo-ports = { path = "../ports" }
+
 mygo-drivers = { path = "../drivers" }
 mygo-extensions = { path = "../extensions" }
 mygo-engine = { path = "../engine" }

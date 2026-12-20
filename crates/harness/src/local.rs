@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, UnixListener, UnixStream};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP:&str="mygo daemon [--allow-rollback] | doctor [--offline|--online]
+mygo cluster <status|create|grant|join|members|revoke|vault> [JSON via stdin]
 mygo fs <mkdir|write|read|stat|list|glob|mv|cp|delete> JSON
 mygo stream <create|append|fork|records> JSON
 mygo inbox <enqueue|withdraw|list> JSON
@@ -75,17 +76,25 @@ async fn daemon(dir: &Path, allow: bool) -> Result<()> {
     getrandom::fill(&mut key)?;
     let runtime = json!({"pid":std::process::id(),"listen":tcp.local_addr()?,"token":mygo_foundation::hex_encode(&key)});
     let hub = mygo_events::Hub::new()?;
+    let (seed, roster) = db.identity().await.map_err(|_| "invalid identity")?;
+    let mesh = mygo_mesh::Mesh::new(seed);
     let engine = mygo_engine::Engine::new(
         db.clone(),
         hub.clone(),
         mygo_drivers::native::Native::new(hub)?,
         mygo_extensions::builtin::actions,
+        mesh.clone(),
+        mygo_drivers::external::Host(mygo_extensions::package::adapter),
     )?;
     let app = App {
+        mesh: mesh.clone(),
         engine,
         db: db.clone(),
         runtime: runtime.into(),
     };
+    crate::cluster::start(app.clone(), roster)
+        .await
+        .ok_or("mesh unavailable")?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -108,6 +117,7 @@ async fn daemon(dir: &Path, allow: bool) -> Result<()> {
     }=>r
     };
     fs::remove_file(socket)?;
+    mesh.shutdown().await;
     db.shutdown().await.map_err(|_| "writer stopped")?;
     tokio::time::timeout(
         Duration::from_secs(3),
@@ -150,8 +160,11 @@ async fn remote(dir: &Path, a: &[String]) -> Result<V> {
     }
     let cmd = a[0].as_str();
     let action = a.get(1).map(String::as_str).unwrap_or("");
-    let mut v: V = if cmd == "doctor" {
+    let mut v: V = if cmd == "doctor" || cmd == "cluster" && matches!(action, "status" | "members")
+    {
         json!({})
+    } else if cmd == "cluster" && a.len() == 2 {
+        serde_json::from_reader(io::stdin().lock())?
     } else {
         serde_json::from_str(a.get(2).ok_or(HELP)?)?
     };
@@ -159,6 +172,10 @@ async fn remote(dir: &Path, a: &[String]) -> Result<V> {
         return Err(HELP.into());
     }
     let (method, path) = match (cmd, action) {
+        ("cluster", "status" | "members") => ("GET", format!("cluster/{action}")),
+        ("cluster", "create" | "grant" | "join" | "revoke" | "vault") => {
+            ("POST", format!("cluster/{action}"))
+        }
         ("doctor", "" | "--online") => ("GET", "system/doctor".into()),
         ("fs", "read") => ("GET", "fs".into()),
         ("fs", "stat" | "list") => ("GET", format!("fs/{action}")),

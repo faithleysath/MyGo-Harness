@@ -55,6 +55,7 @@ fn output(out: std::result::Result<Outcome<Attachment>, oneshot::error::RecvErro
     (json!({"text":text}), full)
 }
 pub(super) struct Worker {
+    source: mygo_ports::Source,
     engine: Arc<Engine>,
     id: EntryId,
     space: String,
@@ -66,6 +67,68 @@ pub(super) struct Worker {
     live: Mutex<LiveState>,
 }
 impl Engine {
+    pub(super) async fn bridge(
+        self: &Arc<Self>,
+        id: EntryId,
+        c: Arc<Control>,
+        name: String,
+        args: V,
+    ) -> Option<V> {
+        let wait = name == "codemode_wait";
+        let code = args[if wait { "trigger_code" } else { "code" }]
+            .as_str()
+            .unwrap_or_default();
+        let event = async {
+            loop {
+                let wake = c.input.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                if !self
+                    .db
+                    .query(Query::Inbox, json!({"id":id,"limit":"1"}))
+                    .await
+                    .ok()?
+                    .as_array()?
+                    .is_empty()
+                {
+                    return Some(json!({"text":"input"}));
+                }
+                wake.await
+            }
+        };
+        if wait && code.is_empty() {
+            return tokio::select! {_=c.stop.cancelled()=>None,r=event=>r};
+        }
+        if code.is_empty() || code.len() > 262144 {
+            return None;
+        }
+        let (space, canvas) = self.db.scope(id).await.ok()?;
+        let cancel = c.stop.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let (tx, rx) = oneshot::channel();
+        let worker = Worker {
+            source: c.source.clone(),
+            engine: self.clone(),
+            id,
+            space,
+            canvas,
+            job: JobId::new().ok()?,
+            cancel: cancel.clone(),
+            probe: wait,
+            detach: Mutex::new(None),
+            live: Default::default(),
+        };
+        self.pool
+            .submit(
+                self.slots.clone().try_acquire_owned().ok()?,
+                worker,
+                code.to_owned(),
+                cancel,
+                tx,
+            )
+            .ok()?;
+        tokio::select! {biased;_=c.stop.cancelled()=>None,r=event,if wait=>r,r=rx=>Some(output(r).0),_=tokio::time::sleep(Duration::from_secs(90))=>None}
+    }
     pub(super) async fn tool(
         self: &Arc<Self>,
         id: EntryId,
@@ -119,6 +182,7 @@ impl Engine {
                 let (signal, mut detach) = oneshot::channel();
                 let (space, canvas) = self.db.scope(id).await?;
                 let worker = Worker {
+                    source: c.source.clone(),
                     engine: self.clone(),
                     id,
                     space,
@@ -287,6 +351,29 @@ impl Worker {
     async fn io(&self, op: &str, mut v: V, data: Option<Vec<u8>>) -> HostResult {
         let home = std::env::home_dir();
         let db = &self.engine.db;
+        if matches!(op, "exec" | "http" | "mcp") {
+            use base64::prelude::{BASE64_STANDARD as B64, Engine as _};
+            let mut target = v
+                .as_object_mut()
+                .ok_or("invalid")?
+                .remove("target")
+                .and_then(|s| s.as_str().map(str::to_owned))
+                .ok_or("missing node")?;
+            if target == "local" {
+                target = self.engine.net.local_id().into()
+            }
+            if op == "mcp" || target != self.engine.net.local_id() {
+                let mut r=self.engine.net.request(target,json!({"op":if op=="mcp"{"mcp"}else{"cap"},"args":{"method":op,"args":v,"space":self.space,"data":data.map(|d|B64.encode(d))}})).await.ok_or("node operation unavailable")?;
+                return Ok(Reply {
+                    value: r["value"].take(),
+                    data: r["data"]
+                        .as_str()
+                        .map(|s| B64.decode(s).map(Bytes::from))
+                        .transpose()
+                        .map_err(|_| "invalid response")?,
+                });
+            }
+        }
         match op {
             "sleep" => {
                 tokio::time::sleep(Duration::from_millis(
@@ -320,6 +407,25 @@ impl Worker {
         if let Some(to) = v["to"].as_str() {
             v["to"] = json!(self.path(to))
         }
+        if matches!(
+            op,
+            "read" | "write" | "cp" | "mv" | "rm" | "list" | "stat" | "mkdir"
+        ) && !(path.starts_with("node://local/")
+            && (v["to"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("node://local/"))
+                || (v["to"].is_null() && op != "write")))
+            && let Some((value, bytes)) = self
+                .engine
+                .routed(None, op, &v, data.as_deref())
+                .await
+                .map_err(err)?
+        {
+            return Ok(Reply {
+                value,
+                data: bytes.map(Bytes::from),
+            });
+        }
         let disk = path
             .strip_prefix("node://local")
             .filter(|p| p.starts_with('/'));
@@ -328,8 +434,15 @@ impl Worker {
             .and_then(|s| s.strip_prefix("node://local"))
             .filter(|s| s.starts_with('/'))
             .map(str::to_string);
-        if op == "cp" && (disk.is_some() || target.is_some()) {
-            return self.copy(disk, target.as_deref(), v).await;
+        if let ("cp", Some(src), Some(dst)) = (op, disk, target.as_deref()) {
+            let mut input = tokio::fs::File::open(src).await?;
+            if !input.metadata().await?.is_file() {
+                return Err("regular files only".into());
+            }
+            let mut out = tokio::fs::File::create_new(dst).await?;
+            return Ok(Reply::value(json!(
+                tokio::io::copy(&mut input, &mut out).await?
+            )));
         }
         if let Some(local) = disk {
             if matches!(op, "list" | "glob") {
@@ -412,7 +525,10 @@ impl Worker {
                         Some(_) => return Err("invalid commandId".into()),
                         None => key()?,
                     };
-                    self.engine.call(id, args, command).await.map_err(err)?
+                    self.engine
+                        .call_from(id, args, command, self.source.clone())
+                        .await
+                        .map_err(err)?
                 }
             }
             "read" => {
@@ -475,7 +591,14 @@ impl Worker {
                         return upload.write(v).await.map(Reply::value).map_err(err);
                     }
                     "mv" => Op::Move,
-                    "rm" => Op::Delete,
+                    "rm" => {
+                        return self
+                            .engine
+                            .delete(v, key()?)
+                            .await
+                            .map(Reply::value)
+                            .map_err(err);
+                    }
                     "cp" => Op::Copy,
                     "mkdir" => Op::Mkdir,
                     _ => return Err("invalid operation".into()),
@@ -485,46 +608,8 @@ impl Worker {
         };
         Ok(Reply::value(value))
     }
-    async fn copy(&self, from: Option<&str>, to: Option<&str>, v: V) -> HostResult {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let db = &self.engine.db;
-        if let Some(path) = from {
-            let mut input = tokio::fs::File::open(path).await?;
-            let meta = input.metadata().await?;
-            if !meta.is_file() {
-                return Err("regular files only".into());
-            }
-            if let Some(dest) = to {
-                let mut file = tokio::fs::File::create_new(dest).await?;
-                return Ok(Reply::value(json!(
-                    tokio::io::copy(&mut input, &mut file).await?
-                )));
-            }
-            let mut u = db.begin_upload(meta.len() as usize).await.map_err(err)?;
-            let mut buf = vec![0; 65536];
-            loop {
-                let n = input.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                u.push(buf[..n].to_vec()).await.map_err(err)?
-            }
-            return u
-                .write(json!({"uri":v["to"],"baseRevision":v["baseRevision"]}))
-                .await
-                .map(Reply::value)
-                .map_err(err);
-        }
-        let e = db.query(Query::Read, v).await.map_err(err)?;
-        let mut r = db.reader(source(&e)).await.map_err(err)?;
-        let mut file = tokio::fs::File::create_new(to.ok_or("destination")?).await?;
-        while let Some(chunk) = r.next_chunk().await.map_err(err)? {
-            file.write_all(&chunk).await?
-        }
-        Ok(Reply::value(e["length"].clone()))
-    }
 }
-fn source(e: &V) -> V {
+pub(super) fn source(e: &V) -> V {
     json!({"owner_kind":"revision","slot":"0","owner_id":e["revision"],"hash":e["hash"]})
 }
 fn glob(name: &str, pattern: &str) -> bool {

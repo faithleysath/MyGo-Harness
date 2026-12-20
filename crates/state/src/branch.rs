@@ -32,6 +32,17 @@ fn configure(db: &Db, id: EntryId, config: &V) -> Result<()> {
             return Ok(());
         }
     }
+    if let Some(driver) = config["driver"].as_str().filter(|s| *s != "mygo/native") {
+        if !space::valid_type(driver) || driver.starts_with("mygo/") {
+            return Err(Invalid);
+        }
+        return content::patch(
+            db,
+            id,
+            "config",
+            &json!({"driver":driver,"modelId":config["modelId"].as_str().unwrap_or("default")}),
+        );
+    }
     let model = field(config, "modelId")?;
     catalog::settings(db, model)?;
     content::patch(

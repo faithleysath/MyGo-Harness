@@ -1,4 +1,63 @@
-PRAGMA user_version = 31;
+PRAGMA user_version = 32;
+
+CREATE TABLE mcp_grants (
+ server_entry_id TEXT PRIMARY KEY NOT NULL,
+ generation INTEGER NOT NULL,
+ auth_ref TEXT NOT NULL,
+ auth_fingerprint TEXT NOT NULL,
+ refresher_node TEXT NOT NULL,
+ access_credentials TEXT,
+ refreshable INTEGER NOT NULL,
+ revoked INTEGER NOT NULL,
+ hlc INTEGER NOT NULL
+);
+CREATE TABLE cluster_membership (
+ cluster_id TEXT PRIMARY KEY NOT NULL,
+ algorithm INTEGER NOT NULL,
+ owner_public_key TEXT NOT NULL,
+ signed_roster TEXT NOT NULL,
+ owner_key_vault TEXT
+);
+CREATE TABLE cluster_peers (
+ node_id TEXT PRIMARY KEY NOT NULL,
+ name TEXT NOT NULL,
+ description TEXT NOT NULL,
+ os TEXT NOT NULL,
+ arch TEXT NOT NULL,
+ meta_seq INTEGER NOT NULL,
+ last_seen_at INTEGER NOT NULL
+);
+CREATE TABLE local_mcp_oauth (
+ server_entry_id TEXT PRIMARY KEY NOT NULL,
+ generation INTEGER NOT NULL,
+ auth_ref TEXT NOT NULL,
+ auth_fingerprint TEXT NOT NULL,
+ binding TEXT NOT NULL,
+ refresh_token TEXT,
+ pending_refresh INTEGER NOT NULL,
+ rejected INTEGER NOT NULL,
+ local_access_credentials TEXT
+);
+CREATE TABLE mcp_pending_login (
+ server_entry_id TEXT PRIMARY KEY NOT NULL,
+ login_id TEXT NOT NULL,
+ previous_generation INTEGER NOT NULL,
+ auth_ref TEXT NOT NULL,
+ auth_fingerprint TEXT NOT NULL,
+ binding TEXT NOT NULL,
+ pending TEXT NOT NULL,
+ expires_at INTEGER NOT NULL
+);
+CREATE TABLE driver_sessions (
+ branch_id TEXT PRIMARY KEY NOT NULL,
+ driver_id TEXT NOT NULL,
+ binding_key TEXT NOT NULL,
+ native_session_ref TEXT,
+ confirmed_head TEXT,
+ delivery_ref TEXT,
+ updated_at INTEGER NOT NULL
+);
+
 
 CREATE TABLE local_installations (
  kind TEXT NOT NULL CHECK(kind IN ('extension','mcp')), subject_id TEXT NOT NULL,
@@ -14,7 +73,7 @@ CREATE TABLE runs (
 );
 CREATE INDEX branch_runs ON runs(branch_id);
 CREATE INDEX run_input ON runs(input_head);
-CREATE UNIQUE INDEX active_run ON runs(branch_id) WHERE outcome='running';
+CREATE INDEX active_run ON runs(branch_id) WHERE outcome='running';
 CREATE TABLE providers (
  id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, protocol TEXT NOT NULL,
  endpoint_ref TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, hlc INTEGER NOT NULL

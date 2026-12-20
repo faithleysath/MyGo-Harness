@@ -44,6 +44,7 @@ pub use pairs::{PairError, ToolPairs};
 
 pub mod access;
 mod kinds;
+pub mod trust;
 mod uri;
 pub use kinds::*;
 pub use uri::{MygoUri, ObjectRef};

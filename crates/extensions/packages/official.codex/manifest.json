@@ -1,0 +1,16 @@
+{
+  "id": "official.codex",
+  "version": "0.1.0",
+  "drivers": [
+    {
+      "id": "agent",
+      "capabilities": {
+        "resume": true,
+        "steer": false,
+        "soft_pause": false
+      },
+      "adapter": "backend.js#driver"
+    }
+  ],
+  "backend": "backend.js"
+}

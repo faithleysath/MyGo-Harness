@@ -16,6 +16,13 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
+iroh = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
+iroh-base = { version = "1.7.0", default-features = false }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
 mygo-foundation = { path = "crates/foundation" }
 mygo-build-tools = { path = "crates/build-tools" }
 base64 = "0.23.1"

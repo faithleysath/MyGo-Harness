@@ -15,6 +15,9 @@ use subtle::ConstantTimeEq;
 const SPEC: &str = include_str!("openapi.json");
 #[derive(Clone, Copy)]
 enum Route {
+    Govern,
+    Proxy,
+    Mcp,
     Context,
     Extensions,
     Notes,
@@ -33,6 +36,22 @@ enum Route {
 }
 use Route::*;
 const ROUTES: &[(&str, &str, Route)] = &[
+    ("GET", "/v1/cluster/status", Govern),
+    ("GET", "/v1/cluster/members", Govern),
+    ("POST", "/v1/cluster/create", Govern),
+    ("POST", "/v1/cluster/join", Govern),
+    ("POST", "/v1/cluster/grant", Govern),
+    ("POST", "/v1/cluster/revoke", Govern),
+    ("POST", "/v1/cluster/vault", Govern),
+    ("GET", "/v1/nodes/{nid}/proxy/{*path}", Proxy),
+    ("POST", "/v1/nodes/{nid}/proxy/{*path}", Proxy),
+    ("DELETE", "/v1/nodes/{nid}/proxy/{*path}", Proxy),
+    ("PUT", "/v1/nodes/{nid}/proxy/{*path}", Proxy),
+    ("PATCH", "/v1/nodes/{nid}/proxy/{*path}", Proxy),
+    ("GET", "/v1/mcp/servers", Mcp),
+    ("POST", "/v1/mcp/{id}/oauth/start", Mcp),
+    ("POST", "/v1/mcp/{id}/oauth/callback", Mcp),
+    ("POST", "/v1/mcp/{id}/oauth/revoke", Mcp),
     ("GET", "/v1/extensions", Extensions),
     (
         "PUT",
@@ -114,6 +133,7 @@ pub fn mismatch() -> u64 {
 }
 #[derive(Clone)]
 pub struct App {
+    pub mesh: Arc<mygo_mesh::Mesh>,
     pub engine: Arc<mygo_engine::Engine>,
     pub db: Ledger,
     pub runtime: Arc<V>,
@@ -155,7 +175,7 @@ pub fn router(app: App, ipc: bool) -> Router {
                         Err(e) => {
                             let status = match e {
                                 Error::Invalid => StatusCode::BAD_REQUEST,
-                                Error::Conflict => StatusCode::CONFLICT,
+                                Error::Conflict | Error::DeliveryUnknown => StatusCode::CONFLICT,
                                 Error::Forbidden => StatusCode::FORBIDDEN,
                                 Error::Missing => StatusCode::NOT_FOUND,
                                 Error::Limit => StatusCode::PAYLOAD_TOO_LARGE,
@@ -232,12 +252,26 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
         Spec => return Ok(([(header::CONTENT_TYPE, "application/json")], SPEC).into_response()),
         _ => (),
     }
-    let auth = one(h, "authorization")
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or(Forbidden)?;
-    let expected = app.runtime["token"].as_str().ok_or(Storage)?;
-    if !bool::from(auth.as_bytes().ct_eq(expected.as_bytes())) {
-        return Err(Forbidden);
+    let source = req
+        .extensions()
+        .get::<crate::cluster::Remote>()
+        .map(|r| r.0.clone());
+    let remote = source.is_some();
+    if remote {
+        if matches!(route, Govern | Proxy | Mcp | Catalog(Collection::Secrets)) {
+            return Err(Forbidden);
+        }
+    } else {
+        let auth = one(h, "authorization")
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .ok_or(Forbidden)?;
+        let expected = app.runtime["token"].as_str().ok_or(Storage)?;
+        if !bool::from(auth.as_bytes().ct_eq(expected.as_bytes())) {
+            return Err(Forbidden);
+        }
+    }
+    if matches!(route, Proxy) {
+        return crate::cluster::proxy(app, req).await;
     }
     static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
     let _permit = IN_FLIGHT.try_acquire().map_err(|_| Limit)?;
@@ -279,6 +313,36 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
     };
     if !args.is_object() {
         return Err(Invalid);
+    }
+    if matches!(route, Govern) {
+        return Ok(
+            Json(crate::cluster::govern(&app, target.ok_or(Invalid)?, args).await?).into_response(),
+        );
+    }
+    if matches!(route, Mcp) {
+        return Ok(
+            Json(crate::mcp::handle(&app, target.ok_or(Invalid)?, cid, args).await?)
+                .into_response(),
+        );
+    }
+    if remote && args["node"].as_str().is_some_and(|n| n != "local") {
+        return Err(Forbidden);
+    }
+    if matches!(route, Write(C::Call))
+        && matches!(args["action"].as_str(), Some("start" | "pause" | "stop"))
+        && let Some(node) = args["node"]
+            .as_str()
+            .filter(|n| *n != "local")
+            .map(str::to_owned)
+    {
+        if node != app.mesh.id {
+            return Ok(Json(
+                crate::cluster::remote_call(&app, &node, &target.ok_or(Invalid)?, args, key)
+                    .await?,
+            )
+            .into_response());
+        }
+        args["node"] = json!("local");
     }
     if matches!(route, Write(C::Install)) {
         args["kind"] = json!(target);
@@ -322,64 +386,55 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
             .parse::<mygo_foundation::id::EntryId>()
             .map_err(|_| Invalid)
     };
+    let disk = match route {
+        Read(Q::Read) => Some("read"),
+        Read(Q::Stat) => Some("stat"),
+        Read(Q::List) => Some("list"),
+        Write(C::Write) => Some("write"),
+        Write(C::Delete) => Some("rm"),
+        Write(C::Mkdir) => Some("mkdir"),
+        Write(C::Copy) => Some("cp"),
+        Write(C::Move) => Some("mv"),
+        _ => None,
+    };
+    if let Some(op) = disk
+        && let Some((mut v, data)) = app
+            .engine
+            .routed(
+                source.as_ref(),
+                op,
+                &args,
+                args["text"].as_str().map(str::as_bytes),
+            )
+            .await?
+    {
+        if let Some(bytes) = data {
+            v["text"] = json!(String::from_utf8(bytes).map_err(|_| Invalid)?)
+        }
+        return Ok(Json(v).into_response());
+    }
     let out = match route {
         Extensions => app.db.extensions().await?,
         Notes => app.db.annotations(id()?).await?,
         Context => app.db.context(format!("mygo://{}", id()?)).await?,
         Actions => app.engine.actions(id()?).await?,
         Runs => app.db.runs(id()?).await?,
-        Write(C::Call) => app.engine.call(id()?, args, key).await?,
+        Write(C::Call) => {
+            app.engine
+                .call_from(
+                    id()?,
+                    args,
+                    key,
+                    source.unwrap_or_else(|| mygo_ports::Source::local(&app.mesh.id)),
+                )
+                .await?
+        }
         Events => {
-            use mygo_events::{BranchEventStream, NextBranchNotice};
-            use tokio_util::sync::CancellationToken;
-            let bid = id()?;
-            app.db.space(bid).await?;
-            let mut events = BranchEventStream::listen(
-                &app.engine.hub,
-                bid,
-                String::new(),
-                false,
-                None::<fn() -> (CancellationToken, Option<String>)>,
-            );
-            let first = Some(
-                events
-                    .take_initial_snapshot()
-                    .map(|n| n.into_frame())
-                    .unwrap_or_else(|| mygo_events::text_frame("resync", "{}")),
-            );
-            let stream = futures_util::stream::unfold(
-                (events, first, CancellationToken::new()),
-                |(mut events, first, stop)| async move {
-                    let data = if let Some(frame) = first {
-                        frame
-                    } else {
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(15),
-                            events.next(&stop),
-                        )
-                        .await
-                        {
-                            Ok(NextBranchNotice::Event(n)) => n.into_frame(),
-                            Err(_) => mygo_events::text_frame("heartbeat", "{}"),
-                            _ => return None,
-                        }
-                    };
-                    Some((
-                        Ok::<_, std::convert::Infallible>(data),
-                        (events, None, stop),
-                    ))
-                },
-            );
-            return Ok((
-                [
-                    (header::CONTENT_TYPE, "text/event-stream"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                Body::from_stream(stream),
-            )
-                .into_response());
+            return crate::cluster::events(&app, id()?, args["node"].as_str().map(str::to_owned))
+                .await;
         }
         Read(q) => app.db.query(q, args).await?,
+        Write(C::Delete) => app.engine.delete(args, key).await?,
         Write(c) => app.db.execute(c, args, key).await?,
         Doctor => json!({"errors":app.errors().await?}),
         Blob => {

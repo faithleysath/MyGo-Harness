@@ -23,6 +23,27 @@ pub(super) fn child(db: &Db, parent: EntryId, name: &str) -> Result<Option<Entry
 pub(super) fn info(db: &Db, id: EntryId) -> Result<V> {
     db.query_row("select json_object('entryId',id,'parent',parent_id,'name',name,'kind',kind,'extType',ext_type,'meta',json(meta),'clocks',json(field_clocks)) from entries where id=? and deleted=0",[id.as_str()],|r|r.get(0)).optional()?.ok_or(Missing)
 }
+impl Ledger {
+    pub async fn mount(&self, path: String) -> Result<Option<V>> {
+        if !path.starts_with('/') || path == "/" {
+            return Ok(None);
+        }
+        self.run(false,move|db|{
+ validate(&path)?;
+ let mut parent=root(db)?;
+ let mut parts=path[1..].split('/');
+ while let Some(name)=parts.next(){
+ let Some(id)=child(db,parent,name)? else{return Ok(None)};
+ let entry=info(db,id)?;
+ if entry["extType"]=="mygo/mount"{
+ return Ok(Some(json!({"id":id,"node":entry["meta"]["node"],"relative":parts.collect::<Vec<_>>().join("/")})))
+ }
+ parent=id;
+ }
+ Ok(None)
+ }).await
+    }
+}
 fn validate(path: &str) -> Result<()> {
     if !path.starts_with('/')
         || path.len() > 4096
@@ -359,6 +380,11 @@ fn retire(db: &Db, id: EntryId) -> Result<()> {
         retire(db, side)?;
     }
     stream::remove(db, id)?;
+    db.execute(
+        "delete from driver_sessions where branch_id=?",
+        [id.as_str()],
+    )?;
+    patch(db, id, "placement", &info(db, id)?["meta"]["placement"])?;
     db.execute(
         "update entries set deleted=1,deleted_ts=? where id=?",
         params![now_ms(), id.as_str()],
