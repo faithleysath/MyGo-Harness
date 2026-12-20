@@ -21,7 +21,7 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-const ALPN: &[u8] = b"mygo/mesh/1";
+const ALPN: &[u8] = b"mygo/mesh/2";
 const LIMIT: usize = 12 << 20;
 type Links = HashMap<String, Connection>;
 pub struct Mesh {
@@ -34,6 +34,7 @@ pub struct Mesh {
     cluster: OnceCell<String>,
     handler: OnceCell<Arc<dyn Peer>>,
     quota: Arc<Semaphore>,
+    channels: Arc<Semaphore>,
     relays: Semaphore,
     pub governance: tokio::sync::Mutex<()>,
 }
@@ -50,6 +51,7 @@ impl Mesh {
             cluster: OnceCell::new(),
             handler: OnceCell::new(),
             quota: Arc::new(Semaphore::new(16)),
+            channels: Arc::new(Semaphore::new(24)),
             relays: Semaphore::new(32),
             governance: Default::default(),
         })
@@ -172,6 +174,7 @@ impl Mesh {
         let (mut send, mut recv) = conn.open_bi().await.ok()?;
         let data =
             serde_json::to_vec(&json!({"cluster":self.cluster.get()?,"watch":branch})).ok()?;
+        send.write_all(&[1]).await.ok()?;
         send.write_all(&data).await.ok()?;
         send.finish().ok()?;
         loop {
@@ -185,6 +188,12 @@ impl Mesh {
             recv.read_exact(&mut data).await.ok()?;
             emit(serde_json::from_slice(&data).ok()?)?;
         }
+    }
+    pub fn origin(&self, identity: &V) -> Option<mygo_ports::Source> {
+        let sources = self.sources.lock().unwrap();
+        let source = sources.get(identity["node"].as_str()?)?;
+        (source.epoch == identity["epoch"].as_u64()? && !source.revoked.is_cancelled())
+            .then(|| source.clone())
     }
     fn allowed(&self, id: &str) -> bool {
         let members = self.members.lock().unwrap();
@@ -219,7 +228,33 @@ impl Mesh {
                 let source = source.clone();
                 tokio::spawn(async move {
                     let _ = async {
-                        let data = timeout(Duration::from_secs(10),recv.read_to_end(LIMIT)).await.ok()?.ok()?;
+                        let mut first=[0];
+                        timeout(Duration::from_secs(5),recv.read_exact(&mut first)).await.ok()?.ok()?;
+                        if first[0]==0{
+                            drop(guard);
+                            let _slot=m.channels.try_acquire().ok()?;
+                            let req:V=timeout(Duration::from_secs(5),async{
+                                let mut len=[0;2];
+                                recv.read_exact(&mut len).await.ok()?;
+                                let n=u16::from_be_bytes(len) as usize;
+                                if n>1024{return None}
+                                let mut bytes=vec![0;n];
+                                recv.read_exact(&mut bytes).await.ok()?;
+                                serde_json::from_slice(&bytes).ok()
+                            }).await.ok()??;
+                            if req["cluster"]!=*m.cluster.get()?||!m.allowed(&id){return None}
+                            let origin=m.sources.lock().unwrap().get(req["source"].as_str()?).cloned()?;
+                            if origin.node!=source.node&&origin.epoch!=req["epoch"].as_u64()?{return None}
+                            let tcp=mygo_host::service(req["service"].as_str()?).await?;
+                            if origin.revoked.is_cancelled()||source.revoked.is_cancelled(){return None}
+                            send.write_all(&[1]).await.ok()?;
+                            let (r,w)=tcp.into_split();
+                            let closed=send.stopped();
+                            tokio::select!{_=closed=>(),_=origin.revoked.cancelled()=>(),_=source.revoked.cancelled()=>(),_=pump(r,w,recv,send)=>()}
+                            return None
+                        }
+                        if first[0]!=1{return None}
+                        let data=timeout(Duration::from_secs(10),recv.read_to_end(LIMIT)).await.ok()?.ok()?;
                         let req: V = serde_json::from_slice(&data).ok()?;
                         if source.revoked.is_cancelled()||!m.allowed(&id)
                             || req["cluster"].as_str() != m.cluster.get().map(String::as_str)
@@ -241,7 +276,8 @@ impl Mesh {
  }
  let _guard=guard;
  let work=m.handler.get()?.receive(source.clone(),req["body"].clone());
- let reply=tokio::select!{biased;_=source.revoked.cancelled()=>return None,result=timeout(Duration::from_secs(65),work)=>result.ok()??};
+ let delegated=req["body"].get("origin").is_some();
+ let reply=tokio::select!{biased;_=source.revoked.cancelled()=>return None,_=send.stopped(),if delegated=>return None,result=timeout(Duration::from_secs(65),work)=>result.ok()??};
                         if !m.allowed(&id) {
                             return None;
                         }
@@ -303,7 +339,70 @@ async fn dial(weak: Weak<Mesh>) {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
+async fn pump(
+    mut a: impl tokio::io::AsyncRead + Unpin,
+    mut b: impl tokio::io::AsyncWrite + Unpin,
+    mut c: impl tokio::io::AsyncRead + Unpin,
+    mut d: impl tokio::io::AsyncWrite + Unpin,
+) {
+    // EOF in either direction cancels the opposite (possibly backpressured) copy.
+    tokio::select! {_=tokio::io::copy(&mut a,&mut d)=>(),_=tokio::io::copy(&mut c,&mut b)=>()}
+}
 impl Network for Mesh {
+    fn channel(
+        &self,
+        peer: String,
+        service: String,
+        source: mygo_ports::Source,
+    ) -> mygo_ports::Channel {
+        let slot = self.channels.clone().try_acquire_owned().ok();
+        let local = peer == "local" || peer == self.id;
+        let conn = self.links.lock().unwrap().get(&peer).cloned();
+        let cluster = self.cluster.get().cloned();
+        Box::pin(async move {
+            let guard = slot?;
+            if source.revoked.is_cancelled() || service.is_empty() || service.len() > 128 {
+                return None;
+            }
+            let (client, server) = tokio::io::duplex(65536);
+            let (r, w) = tokio::io::split(server);
+            let (lifetime, closed) = tokio::sync::oneshot::channel();
+            if local {
+                let tcp = mygo_host::service(&service).await?;
+                let (rx, tx) = tcp.into_split();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    tokio::select! {_=closed=>(),_=source.revoked.cancelled()=>(),_=pump(r,w,rx,tx)=>()}
+                });
+            } else {
+                let (tx, rx) = timeout(Duration::from_secs(6), async {
+                    let (mut send, mut recv) = conn?.open_bi().await.ok()?;
+                    let data = serde_json::to_vec(
+                        &json!({"cluster":cluster?,"service":service,"source":source.node,"epoch":source.epoch}),
+                    )
+                    .ok()?;
+                    send.write_all(&[0]).await.ok()?;
+                    send.write_all(&(data.len() as u16).to_be_bytes())
+                        .await
+                        .ok()?;
+                    send.write_all(&data).await.ok()?;
+                    let mut ack = [0];
+                    recv.read_exact(&mut ack).await.ok()?;
+                    (ack == [1]).then_some((send, recv))
+                })
+                .await
+                .ok()??;
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    tokio::select! {_=closed=>(),_=source.revoked.cancelled()=>(),_=pump(r,w,rx,tx)=>()}
+                });
+            }
+            Some(mygo_ports::LiveChannel {
+                stream: client,
+                lifetime,
+            })
+        })
+    }
     fn local_id(&self) -> &str {
         &self.id
     }
@@ -333,6 +432,7 @@ impl Network for Mesh {
                     return None;
                 }
                 let (mut send, mut recv) = conn?.open_bi().await.ok()?;
+                send.write_all(&[1]).await.ok()?;
                 send.write_all(&bytes).await.ok()?;
                 send.finish().ok()?;
                 serde_json::from_slice(&recv.read_to_end(LIMIT).await.ok()?).ok()

@@ -201,7 +201,7 @@ def main():
     except (OSError, RuntimeError, StopIteration) as error:
         sys.exit(f"{error}\nCheck rustc, cargo and `rustup component add clippy`")
     assets = HARNESS / "src/webui"
-    if not all((assets / name).is_file() for name in ("index.html", "app.js.gz", "app.css.gz")):
+    if not all((assets / name).is_file() and (assets / name).stat().st_size for name in ("index.html", "app.js.gz", "app.css.gz")):
         sys.exit("Missing WebUI assets. Run `cd web && bun install --frozen-lockfile && bun run build` first")
     print("Using prebuilt WebUI. For missing Cargo sources run `cargo fetch --locked`.", flush=True)
     failed = []

@@ -1,21 +1,29 @@
 use futures_util::StreamExt;
+#[cfg(windows)]
+use mygo_host::pipe::Listener;
 use mygo_host::stdio;
 use mygo_ports::{Bridge, External, Io, Launch, Session};
 use serde_json::{Value as V, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
-use tokio::{io::AsyncWriteExt, net::UnixListener};
+use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
+use tokio::net::UnixListener as Listener;
 use tokio_util::codec::{FramedRead, LinesCodec};
 
 type Adapter = fn(&str, V) -> Option<V>;
 pub struct Host(pub Adapter);
-struct Socket(PathBuf, tokio::task::JoinHandle<()>);
+struct Socket(#[cfg(unix)] PathBuf, tokio::task::JoinHandle<()>);
 impl Drop for Socket {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.0.abort();
+        #[cfg(unix)]
         self.1.abort();
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.0);
     }
 }
-async fn bridge(socket: UnixListener, handler: Arc<dyn Bridge>) {
+async fn bridge(socket: Listener, handler: Arc<dyn Bridge>) {
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -24,7 +32,7 @@ async fn bridge(socket: UnixListener, handler: Arc<dyn Bridge>) {
         let Ok((s,_))=client else{return};
         let handler=handler.clone();
         tasks.spawn(async move{
-        let (reader,mut writer)=s.into_split();
+        let (reader,mut writer)=tokio::io::split(s);
         let mut lines=FramedRead::new(reader,LinesCodec::new_with_max_length(300000));
         while let Some(Ok(line))=lines.next().await{
         let Ok(req)=serde_json::from_str::<V>(&line)else{break};
@@ -74,12 +82,22 @@ impl External for Host {
             let home = std::env::home_dir()?.join(".mygo");
             let cwd = home.join("work").join(&id);
             tokio::fs::create_dir_all(&cwd).await.ok()?;
+            #[cfg(windows)]
+            let socket = PathBuf::from(format!(
+                r"\\.\pipe\mygo-bridge-{}",
+                mygo_foundation::id::JobId::new().ok()?
+            ));
+            #[cfg(unix)]
             let socket = home.join(format!(
                 "{}.sock",
                 mygo_foundation::id::JobId::new().ok()?.suffix()
             ));
-            let listener = UnixListener::bind(&socket).ok()?;
-            let bridge = Socket(socket.clone(), tokio::spawn(bridge(listener, handler)));
+            let listener = Listener::bind(&socket).ok()?;
+            let bridge = Socket(
+                #[cfg(unix)]
+                socket.clone(),
+                tokio::spawn(bridge(listener, handler)),
+            );
             let source: Arc<str> = config["source"].as_str()?.into();
             let session = if config["capabilities"]["resume"] == true
                 && let Some(path) = config["session"].as_str()
@@ -133,7 +151,10 @@ impl External for Host {
 impl Session for Process {
     fn terminate(&mut self) -> Io<'_> {
         Box::pin(async move {
+            #[cfg(unix)]
             self._bridge.1.abort();
+            #[cfg(windows)]
+            self._bridge.0.abort();
             self._child.finish().await.ok()?;
             Some(V::Null)
         })

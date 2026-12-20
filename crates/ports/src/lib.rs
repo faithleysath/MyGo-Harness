@@ -24,8 +24,24 @@ pub trait Peer: Send + Sync {
     fn subscribe(&self, branch: &str) -> Option<tokio::sync::mpsc::Receiver<Value>>;
     fn receive(&self, peer: Source, request: Value) -> Reply;
 }
+pub struct LiveChannel {
+    pub stream: tokio::io::DuplexStream,
+    // Dropping the owner must also stop a pump blocked on a full remote socket.
+    pub lifetime: tokio::sync::oneshot::Sender<()>,
+}
+pub type Channel = Pin<Box<dyn Future<Output = Option<LiveChannel>> + Send>>;
 pub trait Network: Send + Sync {
+    fn channel(&self, peer: String, service: String, source: Source) -> Channel;
     fn request(&self, peer: String, request: Value) -> Reply;
+    fn delegate(&self, peer: String, mut request: Value, source: &Source) -> Reply {
+        if source.revoked.is_cancelled() {
+            return Box::pin(async { None });
+        }
+        if source.node != self.local_id() {
+            request["origin"] = serde_json::json!({"node":source.node,"epoch":source.epoch});
+        }
+        self.request(peer, request)
+    }
     fn local_id(&self) -> &str;
     fn connected(&self) -> Vec<String>;
 }

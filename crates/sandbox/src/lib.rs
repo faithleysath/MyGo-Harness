@@ -47,6 +47,9 @@ pub trait Host: Send + Sync + 'static {
     /// Holds admission capacity through cleanup, even if the caller stops waiting.
     type Permit: Send + 'static;
 
+    fn backend(&self) -> Option<&Value> {
+        None
+    }
     fn identity(&self) -> Identity<'_>;
     /// Runs on the submitting executor. Recheck the access scope before each request.
     fn call(

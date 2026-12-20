@@ -113,6 +113,12 @@ impl Engine {
             actions = V::Array(names.iter().map(|a| a["name"].clone()).collect());
         }
         if e["extType"] != "mygo/annotations" && !self.db.structural(id).await? {
+            if e["extType"] != "mygo/branch" {
+                actions
+                    .as_array_mut()
+                    .ok_or(Storage)?
+                    .extend(["events.subscribe", "events.unsubscribe", "events.emit"].map(V::from));
+            }
             for op in ["list", "add", "update", "remove"] {
                 actions
                     .as_array_mut()
@@ -195,6 +201,45 @@ impl Engine {
         if action == "annotations.list" {
             return self.db.annotations(id).await;
         }
+        if action.starts_with("events.") {
+            if source.node != self.net.local_id() || source.epoch != 0 {
+                return Err(Forbidden);
+            }
+            if action == "events.emit" {
+                let (target, receipt, wake) = self.db.event(id, args).await?;
+                self.input(target);
+                self.changed(target);
+                if wake
+                    && self.current(target).is_none()
+                    && let Ok(command) = CommandId::new()
+                    && self.claim(target).await.is_ok()
+                {
+                    let engine = self.clone();
+                    tokio::spawn(async move {
+                        let _ = engine
+                            .control(
+                                target,
+                                json!({"id":target,"action":"start","wakeSource":id}),
+                                command.to_string(),
+                                source,
+                            )
+                            .await;
+                        engine.release(target);
+                    });
+                }
+                return Ok(receipt);
+            }
+            return self.db.execute(Op::Call, args, key).await;
+        }
+        if !action.starts_with("annotations.") {
+            let e = self.db.query(Query::Entry, json!({"id":id})).await?;
+            if e["extType"]
+                .as_str()
+                .is_some_and(|x| !x.starts_with("mygo/"))
+            {
+                return self.extension(id, args, key, source).await;
+            }
+        }
         if action.starts_with("annotations.")
             || matches!(action, "place" | "move" | "remove" | "link" | "unlink")
         {
@@ -202,7 +247,15 @@ impl Engine {
         }
         if !matches!(action, "start" | "pause" | "stop") {
             let enqueue = action == "enqueue";
-            let receipt = self.db.execute(Op::Call, args, key).await?;
+            let receipt = if enqueue {
+                if let Some(prior) = self.db.enqueue_receipt(&args, key.clone()).await? {
+                    return Ok(prior);
+                }
+                let refs = self.references(id, &args, source).await?;
+                self.db.enqueue(args, key, refs).await?
+            } else {
+                self.db.execute(Op::Call, args, key).await?
+            };
             if enqueue {
                 self.input(id)
             }

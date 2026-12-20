@@ -100,8 +100,19 @@
           "inboxId": {
             "type": "string"
           },
+          "packageRevision": {
+            "type": "object",
+            "description": "Editor snapshot; a changed manifest or file revision rejects writes with 409.",
+            "required": ["manifest", "files"],
+            "properties": {
+              "manifest": {"type":"string"},
+              "files": {"type":"object","additionalProperties":{"type":"string"}}
+            }
+          },
           "action": {
-            "enum": [
+            "type": "string",
+            "minLength": 1,
+            "examples": [
               "append",
               "fork",
               "enqueue",
@@ -120,7 +131,9 @@
               "annotations.list",
               "annotations.add",
               "annotations.update",
-              "annotations.remove"
+              "annotations.remove",
+              "events.subscribe",
+              "events.emit"
             ]
           },
           "baseRevision": {
@@ -154,6 +167,9 @@
               "type": "string"
             }
           },
+          "commandId": {"type":"string","minLength":1,"maxLength":128},
+          "eventId": {"type":"string"},
+          "wake": {"type":"boolean","default":false},
           "source": {
             "type": "string"
           }
@@ -167,6 +183,117 @@
     }
   ],
   "paths": {
+    "/v1/nodes/{nid}/channel/ticket": {
+      "post": {
+        "parameters": [
+          {
+            "name": "nid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "service"
+                ],
+                "properties": {
+                  "service": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Single-use channel ticket, valid for 20 seconds"
+          }
+        }
+      }
+    },
+    "/v1/nodes/{nid}/channel": {
+      "get": {
+        "security": [],
+        "parameters": [
+          {
+            "name": "nid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ticket",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Binary WebSocket, 64 KiB frames"
+          },
+          "403": {
+            "description": "Invalid origin or ticket"
+          }
+        }
+      }
+    },
+    "/v1/extensions/{id}/assets/{*path}": {
+      "get": {
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "*path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Declared UI file matching the selected revision"
+          }
+        }
+      }
+    },
     "/v1/cluster/status": {
       "get": {
         "parameters": [],
@@ -542,7 +669,7 @@
     "/v1/extensions": {
       "get": {
         "operationId": "Extensions",
-        "parameters": [],
+        "parameters": [{"name":"entry","in":"query","description":"Only return the enabled package for this Entry with pinned UI asset revisions and change stamps.","schema":{"type":"string"}}],
         "responses": {
           "200": {
             "description": "Success"
@@ -1141,7 +1268,7 @@
           {
             "name": "Idempotency-Key",
             "in": "header",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string",
               "minLength": 1,
@@ -1170,7 +1297,7 @@
             }
           }
         },
-        "description": "Control actions start, pause and stop persist intent with their receipt. Reusing the same Idempotency-Key and body returns that receipt without running the action again. A different body conflicts. Generic streams require expectedHead. mygo/branch: enqueue payload.parts (text or ref with uri), withdraw inboxId, start, pause, stop, configure value.modelId; append body, fork uri, merge source and records, setHead at require expectedHead. configure value.default_canvas: EntryId or null. Explicit annotation ref parts use uri and commentId. Canvas place on a directory opens its lazy default canvas. Changes accept baseRevision; structured conflicts return conflict and heads, pass all heads as baseRevision to resolve."
+        "description": "Use Idempotency-Key or commandId. events.subscribe binds this source to target on the receiving node (wake defaults false); events.emit requires source, eventId and payload; events.unsubscribe removes the binding. Control actions start, pause and stop persist intent with their receipt. Reusing the same Idempotency-Key and body returns that receipt without running the action again. A different body conflicts. Generic streams require expectedHead. mygo/branch: enqueue payload.parts (text or ref with uri), withdraw inboxId, start, pause, stop, configure value.modelId; append body, fork uri, merge source and records, setHead at require expectedHead. configure value.default_canvas: EntryId or null. Explicit annotation ref parts use uri and commentId. Canvas place on a directory opens its lazy default canvas. Changes accept baseRevision; structured conflicts return conflict and heads, pass all heads as baseRevision to resolve."
       }
     },
     "/v1/branches/{id}/records": {

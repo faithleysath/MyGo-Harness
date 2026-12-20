@@ -239,6 +239,9 @@ pub(super) fn install<'js, H: Host>(
     let identity = scope.host.identity();
     let init = load_factory(ctx, &scope.scripts.bootstrap)?;
     let bridge = Object::new(ctx.clone())?;
+    if let Some(v) = scope.host.backend() {
+        bridge.set("backend", ctx.json_parse(v.to_string())?)?;
+    }
     bridge.set("io", io)?;
     bridge.set("emit", emit)?;
     bridge.set("detach", detach)?;

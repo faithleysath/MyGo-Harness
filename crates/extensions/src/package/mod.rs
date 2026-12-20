@@ -28,6 +28,32 @@ pub fn parse(id: &str, text: &str) -> Result<V> {
     if m["id"] != id || m["version"].as_str().is_none_or(str::is_empty) {
         return Err(Invalid);
     }
+    if m.get("backend").is_some_and(|v| v != "backend.js") {
+        return Err(Invalid);
+    }
+    if let Some(ui) = m.get("ui") {
+        let mut files = BTreeSet::new();
+        let assets = ui
+            .get("assets")
+            .map(|a| a.as_array().ok_or(Invalid))
+            .transpose()?;
+        for file in std::iter::once(&ui["entry"]).chain(assets.into_iter().flatten()) {
+            let path = file.as_str().ok_or(Invalid)?;
+            if !path.starts_with("ui/")
+                || path.len() > 256
+                || path.split('/').any(|p| {
+                    matches!(p, "" | "." | "..")
+                        || !p
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                })
+                || !files.insert(path)
+                || files.len() > 128
+            {
+                return Err(Invalid);
+            }
+        }
+    }
     for (key, field) in [("types", "local_type"), ("drivers", "id")] {
         let mut names = BTreeSet::new();
         if let Some(entries) = m.get(key) {
@@ -52,7 +78,16 @@ pub fn parse(id: &str, text: &str) -> Result<V> {
                     if let Some(a) = e.get("actions") {
                         for item in a.as_array().ok_or(Invalid)? {
                             let n = item["name"].as_str().ok_or(Invalid)?;
-                            if n.starts_with("annotations.") || n.is_empty() || !actions.insert(n) {
+                            if item.get("params_schema").is_some_and(|s| {
+                                !s.is_object() || s.get("type").is_some_and(|t| t != "object")
+                            }) {
+                                return Err(Invalid);
+                            }
+                            if n.starts_with("annotations.")
+                                || n.starts_with("events.")
+                                || n.is_empty()
+                                || !actions.insert(n)
+                            {
                                 return Err(Invalid);
                             }
                         }

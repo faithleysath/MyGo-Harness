@@ -6,9 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+mygo-host = {path="../host"}
 iroh.workspace = true
 iroh-mdns-address-lookup = { version = "0.6.1", default-features = false }
-tokio = {workspace=true, features=["rt","sync","time","macros"]}
+tokio = {workspace=true, features=["rt","sync","time","macros","io-util"]}
 serde_json.workspace = true
 mygo-foundation.workspace = true
 zeroize.workspace = true

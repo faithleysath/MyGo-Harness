@@ -1,12 +1,9 @@
-#[cfg(unix)]
 mod cluster;
-#[cfg(unix)]
 mod local;
-#[cfg(unix)]
 mod mcp;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+mod platform;
 mod routes;
-#[cfg(unix)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     match local::run().await {
@@ -16,9 +13,4 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
-}
-#[cfg(not(unix))]
-fn main() -> std::process::ExitCode {
-    eprintln!("mygo: owner-only IPC unsupported on this platform");
-    std::process::ExitCode::FAILURE
 }

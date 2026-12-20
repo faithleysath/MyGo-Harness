@@ -12,9 +12,13 @@ use serde_json::{Value as V, json};
 use std::{collections::BTreeSet, sync::Arc};
 use subtle::ConstantTimeEq;
 
+pub(crate) mod channel;
 const SPEC: &str = include_str!("openapi.json");
 #[derive(Clone, Copy)]
 enum Route {
+    Ticket,
+    Upgrade,
+    Asset,
     Govern,
     Proxy,
     Mcp,
@@ -53,6 +57,9 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("POST", "/v1/mcp/{id}/oauth/callback", Mcp),
     ("POST", "/v1/mcp/{id}/oauth/revoke", Mcp),
     ("GET", "/v1/extensions", Extensions),
+    ("GET", "/v1/extensions/{id}/assets/{*path}", Asset),
+    ("POST", "/v1/nodes/{nid}/channel/ticket", Ticket),
+    ("GET", "/v1/nodes/{nid}/channel", Upgrade),
     (
         "PUT",
         "/v1/installations/{kind}/{subject_id}",
@@ -133,6 +140,7 @@ pub fn mismatch() -> u64 {
 }
 #[derive(Clone)]
 pub struct App {
+    pub tickets: channel::Tickets,
     pub mesh: Arc<mygo_mesh::Mesh>,
     pub engine: Arc<mygo_engine::Engine>,
     pub db: Ledger,
@@ -190,12 +198,13 @@ pub fn router(app: App, ipc: bool) -> Router {
     }
     if !ipc {
         use axum::routing::get;
-        r=r.route("/",get(||async{
+        r=r.route("/",get(|State(app):State<App>|async move{
+            let listener=app.runtime["listen"].as_str().unwrap_or_default();
             let mut random=[0;16];
             if getrandom::fill(&mut random).is_err(){return StatusCode::INTERNAL_SERVER_ERROR.into_response()}
             // srcdoc inherits this policy. Authorize inline artifact scripts without enabling arbitrary host scripts.
             let nonce=mygo_foundation::hex_encode(&random);
-            let policy=format!("default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'");
+            let policy=format!("default-src 'self'; script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval'; worker-src blob:; connect-src 'self' ws://{listener}; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'");
             let html=include_str!("webui/index.html").replace("<script ",&format!("<script nonce=\"{nonce}\" "));
             ([(header::CONTENT_SECURITY_POLICY,policy),(header::CACHE_CONTROL,"no-store".into())],axum::response::Html(html)).into_response()
         }));
@@ -257,6 +266,17 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
         .get::<crate::cluster::Remote>()
         .map(|r| r.0.clone());
     let remote = source.is_some();
+    if matches!(route, Upgrade | Ticket) && remote {
+        return Err(Forbidden);
+    }
+    if matches!(route, Upgrade) {
+        return channel::upgrade(app, req).await;
+    }
+    let asset = req
+        .uri()
+        .path()
+        .split_once("/assets/")
+        .map(|(_, s)| s.to_owned());
     if remote {
         if matches!(route, Govern | Proxy | Mcp | Catalog(Collection::Secrets)) {
             return Err(Forbidden);
@@ -275,7 +295,8 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
     }
     static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
     let _permit = IN_FLIGHT.try_acquire().map_err(|_| Limit)?;
-    let key = if matches!(route, Write(_) | Upload) {
+    let body_key = matches!(route, Write(C::Call)) && !h.contains_key("idempotency-key");
+    let mut key = if matches!(route, Write(_) | Upload) && !body_key {
         let key = one(h, "idempotency-key").ok_or(Invalid)?;
         if key.len() > 128 || key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Invalid);
@@ -313,6 +334,18 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
     };
     if !args.is_object() {
         return Err(Invalid);
+    }
+    if matches!(route, Write(C::Call)) {
+        if let Some(id) = args.as_object_mut().ok_or(Invalid)?.remove("commandId") {
+            let value = id.as_str().ok_or(Invalid)?;
+            if !body_key && key != value {
+                return Err(Invalid);
+            }
+            key = value.to_owned();
+        }
+        if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Invalid);
+        }
     }
     if matches!(route, Govern) {
         return Ok(
@@ -402,6 +435,7 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
             .engine
             .routed(
                 source.as_ref(),
+                remote,
                 op,
                 &args,
                 args["text"].as_str().map(str::as_bytes),
@@ -414,9 +448,23 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
         return Ok(Json(v).into_response());
     }
     let out = match route {
-        Extensions => app.db.extensions().await?,
+        Extensions => match args["entry"].as_str() {
+            Some(id) => {
+                app.db
+                    .view_package(id.parse().map_err(|_| Invalid)?)
+                    .await?
+            }
+            None => app.db.extensions().await?,
+        },
         Notes => app.db.annotations(id()?).await?,
-        Context => app.db.context(format!("mygo://{}", id()?)).await?,
+        Context => {
+            app.engine
+                .context(
+                    format!("mygo://{}", id()?),
+                    source.unwrap_or_else(|| mygo_ports::Source::local(&app.mesh.id)),
+                )
+                .await?
+        }
         Actions => app.engine.actions(id()?).await?,
         Runs => app.db.runs(id()?).await?,
         Write(C::Call) => {
@@ -437,8 +485,21 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
         Write(C::Delete) => app.engine.delete(args, key).await?,
         Write(c) => app.db.execute(c, args, key).await?,
         Doctor => json!({"errors":app.errors().await?}),
-        Blob => {
-            args["hash"] = json!(target);
+        Ticket => return channel::issue(&app, target.ok_or(Invalid)?, args),
+        Asset | Blob => {
+            if matches!(route, Asset) {
+                let file = app
+                    .db
+                    .asset(
+                        target.ok_or(Invalid)?,
+                        asset.ok_or(Invalid)?,
+                        args["revision"].as_str().ok_or(Invalid)?.into(),
+                    )
+                    .await?;
+                args = json!({"owner_kind":"revision","owner_id":file["revision"],"hash":file["hash"],"slot":"0"});
+            } else {
+                args["hash"] = json!(target)
+            }
             let reader = app.db.reader(args).await?;
             let stream = futures_util::stream::try_unfold(reader, |mut r| async move {
                 let chunk = r

@@ -161,14 +161,14 @@ impl Ledger {
         self.run(false, move |db| space(db, id)).await
     }
 }
-pub(super) fn input(db: &Db, id: EntryId, v: &V, s: Semantics) -> Result<V> {
+pub(super) fn input(db: &Db, id: EntryId, v: &V, s: Semantics, refs: &V) -> Result<V> {
     let mut parts = vec![];
     let mut bytes = 0;
     let raw = v["parts"]
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= 128)
         .ok_or(Invalid)?;
-    for p in raw {
+    for (index, p) in raw.iter().enumerate() {
         match field(p, "type")? {
             "text" => parts.push(json!({"type":"text","text":field(p,"text")?})),
             "ref" => {
@@ -184,9 +184,41 @@ pub(super) fn input(db: &Db, id: EntryId, v: &V, s: Semantics) -> Result<V> {
                 if p.get("revision").is_some_and(|r| r != &rev) {
                     return Err(Conflict);
                 }
-                let text = field(&blocks[0], "text")?;
+                let compiled = &refs[index];
+                let mut text = field(&blocks[0], "text")?.to_owned();
+                if !compiled.is_null() {
+                    let item = content::query(db, Query::Read, &json!({"uri":uri}))?;
+                    if compiled["id"] != item["entryId"]
+                        || compiled["revision"] != item["revision"]
+                        || compiled["heads"] != item["heads"]
+                        || p.get("commentId").is_some() && compiled["notes"] != rev
+                    {
+                        return Err(Conflict);
+                    }
+                    if p.get("commentId").is_none() {
+                        text.clear()
+                    }
+                    for mut block in media::context_parts(db, &compiled["parts"], true)? {
+                        if !text.is_empty() {
+                            text.push('\n')
+                        }
+                        if block["type"] == "text" {
+                            text.push_str(block["text"].as_str().ok_or(Invalid)?);
+                        } else {
+                            text.push_str(&format!(
+                                "[{}: {}]",
+                                field(&block, "kind")?,
+                                field(&block, "hash")?
+                            ));
+                            block["uri"] = json!(uri);
+                            block["revision"] = rev.clone();
+                            block["commentId"] = p["commentId"].clone();
+                            parts.push(block);
+                        }
+                    }
+                }
                 bytes += text.len();
-                if bytes > 1048576 {
+                if bytes > 1048576 || text.len() > 262144 || parts.len() > 256 {
                     return Err(Limit);
                 }
                 let hash = media::put(db, text.as_bytes())?;
@@ -382,7 +414,7 @@ pub(super) fn action(db: &Db, id: EntryId, e: &V, v: &V, s: Semantics) -> Result
     }
     let head = match action {
         "append" => {
-            let mut b = input(db, id, &v["body"], s)?;
+            let mut b = input(db, id, &v["body"], s, &V::Null)?;
             user_environment(db, id, parent, &mut b, s)?;
             push(db, id, parent, "user", &b)?
         }

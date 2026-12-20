@@ -1,5 +1,36 @@
 use super::*;
 
+pub(super) fn subscription(db: &Db, id: EntryId) -> Result<V> {
+    let e = content::info(db, id)?;
+    let sub = &e["meta"]["subscriptions"];
+    let local: String = db.query_row("select node_id from local_node", [], |r| r.get(0))?;
+    if sub["source"] != id.as_str()
+        || sub["receiver"] != local
+        || e["clocks"]["subscriptions"].is_null()
+    {
+        return Err(Forbidden);
+    }
+    Ok(sub.clone())
+}
+impl Ledger {
+    pub async fn event(&self, id: EntryId, args: V) -> Result<(EntryId, V, bool)> {
+        let s = self.1;
+        self.run(true,move|db|{
+            let sub=subscription(db,id)?;
+            let target=field(&sub,"target")?.parse().map_err(|_|Invalid)?;
+            let e=branch::info(db,target)?;
+            let event=field(&args,"eventId")?;
+            if event.len()>512||args["source"]!=id.as_str(){return Err(Invalid)}
+            let key=format!("event:{}",blake3::hash(format!("{id}:{target}:{event}").as_bytes()));
+            let hash=blake3::hash(args["payload"].to_string().as_bytes()).to_string();
+            let text=format!("[External event {id} / {}] {}",json!(event),args.get("payload").ok_or(Invalid)?);
+            let v=json!({"id":target,"action":"enqueue","payload":{"parts":[{"type":"text","text":text}]}});
+            let exists:bool=db.query_row("select exists(select 1 from inbox where branch_id=? and idempotency_key=?)",params![target.as_str(),key],|r|r.get(0))?;
+            let receipt=call(db,&v,&key,&hash,s,&json!({"external":id}))?;
+            Ok((target,receipt,!exists&&sub["wake"]==true&&e["meta"]["pause"]!=true))
+        }).await
+    }
+}
 pub(super) fn heads(db: &Db, id: EntryId) -> Result<Vec<String>> {
     many(
         db,
@@ -81,10 +112,24 @@ fn release(db: &Db, body: &V) -> Result<()> {
 pub(super) fn on_chain(db: &Db, head: RecordId, cut: RecordId) -> Result<bool> {
     Ok(db.query_row("with recursive chain(id) as (select ?1 union select parent from records join chain c on records.id=c.id where parent is not null) select exists(select 1 from chain join records using(id) where id=?2)",[head.as_str(),cut.as_str()],|r|r.get(0))?)
 }
-pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str, semantics: Semantics) -> Result<V> {
+pub(super) fn call(
+    db: &Db,
+    v: &V,
+    key: &str,
+    hash: &str,
+    semantics: Semantics,
+    refs: &V,
+) -> Result<V> {
     let id = field(v, "id")?.parse::<EntryId>().map_err(|_| Invalid)?;
     let e = content::info(db, id)?;
     let action = field(v, "action")?;
+    if action.starts_with("annotations.")
+        && let Some(pin) = v.get("packageRevision")
+    {
+        let (name, _) = field(&e, "extType")?.split_once('/').ok_or(Invalid)?;
+        let m = space::manifest(db, name, semantics).map_err(|_| Conflict)?;
+        package::check_revision(db, &m, pin)?;
+    }
     if action.starts_with("annotations.")
         || matches!(action, "place" | "move" | "remove" | "link" | "unlink")
     {
@@ -94,7 +139,28 @@ pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str, semantics: Semantics) 
     if branch && !matches!(action, "enqueue" | "withdraw") {
         return branch::action(db, id, &e, v, semantics);
     }
+    if action == "events.subscribe" {
+        space::annotatable(db, &e)?;
+        let target = field(v, "target")?.parse().map_err(|_| Invalid)?;
+        branch::info(db, target)?;
+        let receiver: String = db.query_row("select node_id from local_node", [], |r| r.get(0))?;
+        if v.get("source").is_some_and(|x| x != id.as_str())
+            || v.get("wake").is_some_and(|x| !x.is_boolean())
+        {
+            return Err(Invalid);
+        }
+        let sub = json!({"source":id,"target":target,"receiver":receiver,"wake":v["wake"]==true});
+        content::patch(db, id, "subscriptions", &sub)?;
+        return Ok(sub);
+    }
+    if action == "events.unsubscribe" {
+        content::patch(db, id, "subscriptions", &V::Null)?;
+        return Ok(json!({"entryId":id}));
+    }
     if action == "configure" {
+        if v["group"] == "subscriptions" {
+            return Err(Forbidden);
+        }
         content::patch(db, id, field(v, "group")?, v.get("value").ok_or(Invalid)?)?;
         return Ok(json!({"entryId":id}));
     }
@@ -160,13 +226,20 @@ pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str, semantics: Semantics) 
                 }
                 return Ok(json!({"entryId":id,"inboxId":old}));
             }
-            let kind = if branch { "user" } else { field(v, "kind")? };
+            let external = refs.get("external").and_then(V::as_str);
+            let kind = if external.is_some() {
+                "external_event"
+            } else if branch {
+                "user"
+            } else {
+                field(v, "kind")?
+            };
             if !matches!(kind, "user" | "external_event" | "task_event") {
                 return Err(Invalid);
             }
             let mut payload = v.get("payload").ok_or(Invalid)?.clone();
             if branch {
-                payload = branch::input(db, id, &payload, semantics)?;
+                payload = branch::input(db, id, &payload, semantics, refs)?;
             } else {
                 lock_parts(db, &mut payload)?;
             }
@@ -190,7 +263,7 @@ pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str, semantics: Semantics) 
             let digest =
                 blake3::derive_key("MyGo Inbox delivery v2", format!("{id}:{key}").as_bytes());
             let msg = InboxId::from_bytes(*digest.first_chunk().ok_or(Storage)?);
-            db.execute("insert into inbox(id,branch_id,kind,idempotency_key,request_hash,payload,source,origin_node,notify,ts) select ?,?,?,?,?,?,'admin',node_id,?,? from local_node",params![msg.as_str(),id.as_str(),kind,key,hash,payload,v["notify"]==true,now_ms()])?;
+            db.execute("insert into inbox(id,branch_id,kind,idempotency_key,request_hash,payload,source,origin_node,notify,ts) select ?,?,?,?,?,?,?,node_id,?,? from local_node",params![msg.as_str(),id.as_str(),kind,key,hash,payload,external.unwrap_or("admin"),v["notify"]==true,now_ms()])?;
             sync::touch(db, "inbox", msg.as_str())?;
             Ok(json!({"entryId":id,"inboxId":msg}))
         }
@@ -231,7 +304,7 @@ pub(super) fn read(db: &Db, id: EntryId, op: Query, v: &V) -> Result<V> {
             (i64::MIN, 0)
         };
         let mut stmt = db.prepare(
-            "select json_object('inboxId',id,'kind',kind,'payload',json_remove(payload,'$._delivery_epoch'),'ts',ts)
+            "select json_object('inboxId',id,'kind',kind,'source',source,'payload',json_remove(payload,'$._delivery_epoch'),'ts',ts)
              from inbox where branch_id=? and withdrawn=0 and (ts,rowid)>(?,?)
              order by ts,rowid limit ?",
         )?;

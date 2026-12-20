@@ -79,6 +79,12 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Check architecture and API contract
+        if: runner.os == 'Linux'
+        run: |
+          cargo fetch --locked
+          python3 scripts/check-arch.py
+
       - name: Cargo fmt check
         if: runner.os == 'Linux'
         run: cargo fmt --all --check

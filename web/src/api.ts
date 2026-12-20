@@ -17,10 +17,17 @@ export type Pane = { entry: Entry; run: Run; focus: (f?: Focus) => void };
 export type Extension = {
   id: string;
   enabled: boolean;
+  revision: string;
+  files?: Record<string, string>;
+  entryState?: unknown;
+  notesState?: unknown;
+  ui?: { entry: string; assets?: string[] };
+  backend?: string;
   error?: string;
   drivers?: { id: string }[];
   types?: {
     local_type: string;
+    actions?: { name: string }[];
     kind: string;
     card?: { title?: string; summary?: string };
   }[];

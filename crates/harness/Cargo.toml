@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 base64.workspace = true
 tower = {version="0.5",default-features=false,features=["util"]}
+mygo-host = {path="../host"}
 mygo-mcp = {path="../mcp"}
 mygo-mesh = { path = "../mesh" }
 mygo-ports = { path = "../ports" }
@@ -23,17 +24,17 @@ mygo-events = { path = "../events" }
 tokio-util = { workspace = true, features = ["codec"] }
 mygo-state = { path = "../state" }
 mygo-foundation.workspace = true
-axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "query", "json", "ws"] }
 subtle = { version = "2.6.1", default-features = false }
 tokio = { workspace = true, features = ["rt", "macros", "net", "signal", "time"] }
 serde_json.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 getrandom.workspace = true
-futures-util.workspace = true
+futures-util = {workspace=true,features=["sink"]}
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process","fs"] }
 
 [lints]
 workspace = true

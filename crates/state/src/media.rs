@@ -79,6 +79,119 @@ fn authorized(db: &Db, v: &V, hash: &str) -> Result<bool> {
         _=>Ok(false)
     }
 }
+// The same conversion serves a read-only context and an inbox snapshot. Only the
+// latter materializes inline bytes and pins the resulting blob in the writer.
+pub(super) fn context_parts(db: &Db, parts: &V, freeze: bool) -> Result<Vec<V>> {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    let parts = parts.as_array().filter(|a| a.len() <= 128).ok_or(Invalid)?;
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let kind = field(part, "type")?;
+        if kind == "text" {
+            out.push(json!({"type":"text","text":part["text"].as_str().ok_or(Invalid)?}));
+            continue;
+        }
+        if !matches!(kind, "image" | "audio" | "video") {
+            return Err(Invalid);
+        }
+        let mut block = part.clone();
+        let mut mime = part["mime_type"].as_str();
+        let doc;
+        let hash = if let Some(data) = part.get("data") {
+            let raw = BASE64_STANDARD
+                .decode(data.as_str().ok_or(Invalid)?)
+                .map_err(|_| Invalid)?;
+            if raw.is_empty() || mime.is_none() {
+                return Err(Invalid);
+            }
+            if freeze {
+                put(db, &raw)?
+            } else {
+                blake3::hash(&raw).to_string()
+            }
+        } else if part.get("entry_id").is_some() || part.get("vfs_path").is_some() {
+            let uri = if let Some(id) = part.get("entry_id") {
+                format!("mygo://{}", id.as_str().ok_or(Invalid)?)
+            } else {
+                field(part, "vfs_path")?.to_owned()
+            };
+            doc = content::query(
+                db,
+                Query::Read,
+                &json!({"uri":uri,"revision":part["revision_id"]}),
+            )?;
+            if doc["kind"] != "file" {
+                return Err(Invalid);
+            }
+            mime = mime.or(doc["mime"].as_str());
+            block["source"] =
+                json!({"owner_kind":"revision","owner_id":doc["revision"],"slot":"0"});
+            field(&doc, "hash")?.to_owned()
+        } else if let Some(id) = part.get("upload_id") {
+            block["source"] = json!({"owner_kind":"temp_upload","owner_id":id,"slot":"0"});
+            upload(db, id.as_str().ok_or(Invalid)?)?
+        } else {
+            let source = &mut block["source"];
+            if source["slot"] == "" {
+                source["slot"] = json!("0")
+            }
+            let owner = field(source, "owner_id")?;
+            let hash = match field(source, "owner_kind")? {
+                "revision" => db
+                    .query_row(
+                        "select blob_hash from file_revisions where id=?",
+                        [owner],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or(Missing)?,
+                "temp_upload" => upload(db, owner)?,
+                "record_part" => {
+                    let body: V = db
+                        .query_row("select body from records where id=?", [owner], |r| r.get(0))
+                        .optional()?
+                        .ok_or(Missing)?;
+                    let slot = field(source, "slot")?
+                        .parse::<usize>()
+                        .map_err(|_| Invalid)?;
+                    field(&body["parts"][slot], "hash")?.to_owned()
+                }
+                _ => return Err(Invalid),
+            };
+            if !authorized(db, source, &hash)? {
+                return Err(Forbidden);
+            }
+            hash
+        };
+        if mime.is_some_and(|value| {
+            !value
+                .split_once('/')
+                .is_some_and(|(k, t)| k == kind && !t.is_empty())
+        }) || part.get("blob_hash").is_some_and(|h| h != &hash)
+        {
+            return Err(Invalid);
+        }
+        if freeze {
+            retain(db, &hash, 1)?;
+            block = json!({"type":"blob","kind":kind,"hash":hash,"mime_type":mime,"filename":part["filename"]});
+        } else {
+            block["blob_hash"] = json!(hash);
+            if let Some(m) = mime {
+                block["mime_type"] = json!(m)
+            }
+        }
+        out.push(block)
+    }
+    Ok(out)
+}
+impl Ledger {
+    pub async fn context_parts(&self, parts: V) -> Result<V> {
+        self.run(false, move |db| {
+            context_parts(db, &parts, false).map(V::Array)
+        })
+        .await
+    }
+}
 pub(super) fn discard(db: &Db, id: &str) -> Result<()> {
     db.execute(
         "delete from blob_staging where kind='writing' and id=?",
@@ -262,6 +375,7 @@ impl Incoming {
                 json!({"uploadId":self.id,"hash":hash}),
                 key,
                 None,
+                V::Null,
             )
             .await?;
         self.pending = false;

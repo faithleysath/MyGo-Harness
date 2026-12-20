@@ -62,6 +62,9 @@ pub(super) fn declare(db: &Db, id: EntryId, v: &V) -> Result<()> {
         return Err(Invalid);
     }
     let mut meta = v.get("meta").cloned().unwrap_or(json!({}));
+    if let Some(obj) = meta.as_object_mut() {
+        obj.remove("subscriptions");
+    }
     if !meta.is_object() || meta.to_string().len() > 16384 {
         return Err(Invalid);
     }

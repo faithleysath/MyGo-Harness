@@ -1,6 +1,7 @@
 //! One business connection. Replies never leave the writer before COMMIT.
 mod audit;
 mod cluster;
+mod package;
 mod protect;
 mod space;
 pub use space::valid_type;
@@ -77,6 +78,26 @@ fn rows(db: &Db, sql: &str, p: impl rusqlite::Params) -> Result<V> {
         a.push(serde_json::from_str::<V>(&s).map_err(|_| Storage)?);
     }
     Ok(V::Array(a))
+}
+fn request_hash(op: Command, args: &V) -> Result<String> {
+    Ok(match op {
+        Command::Upload => format!("upload:{}", field(args, "hash")?),
+        _ => blake3::hash(&serde_json::to_vec(&(format!("{op:?}"), args)).map_err(|_| Invalid)?)
+            .to_hex()
+            .to_string(),
+    })
+}
+fn receipt(db: &Db, key: &str, hash: &str) -> Result<Option<V>> {
+    let prior=db.query_row(
+                "select request_hash,result from command_receipts where principal='admin' and command_id=?",
+                [key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,V>(1)?))
+            ).optional()?;
+
+    match prior {
+        Some((old, v)) if old == hash => Ok(Some(v)),
+        Some(_) => Err(Conflict),
+        None => Ok(None),
+    }
 }
 fn version(db: &Db) -> Result<i64> {
     Ok(db.query_row("pragma user_version", [], |r| r.get(0))?)
@@ -283,7 +304,9 @@ impl Ledger {
         if matches!(op, Command::Upload) {
             return Err(Invalid);
         }
-        self.commit(op, args, key, None).await.map(|(v, _)| v)
+        self.commit(op, args, key, None, V::Null)
+            .await
+            .map(|(v, _)| v)
     }
     pub async fn control(
         &self,
@@ -291,7 +314,8 @@ impl Ledger {
         key: String,
         admission: Result<bool>,
     ) -> Result<(V, Option<ControlTicket>)> {
-        self.commit(Command::Call, args, key, Some(admission)).await
+        self.commit(Command::Call, args, key, Some(admission), V::Null)
+            .await
     }
     pub async fn confirm(&self, id: EntryId, ticket: ControlTicket, receipt: V) -> Result<V> {
         self.run(true, move |db| {
@@ -300,24 +324,27 @@ impl Ledger {
         })
         .await
     }
+    pub async fn enqueue_receipt(&self, args: &V, key: String) -> Result<Option<V>> {
+        let hash = request_hash(Command::Call, args)?;
+        self.run(false, move |db| receipt(db, &key, &hash)).await
+    }
+    pub async fn enqueue(&self, args: V, key: String, refs: V) -> Result<V> {
+        self.commit(Command::Call, args, key, None, refs)
+            .await
+            .map(|r| r.0)
+    }
     async fn commit(
         &self,
         op: Command,
         args: V,
         key: String,
         control: Option<Result<bool>>,
+        refs: V,
     ) -> Result<(V, Option<ControlTicket>)> {
         if key.is_empty() || key.len() > 128 || !key.bytes().all(|c| c.is_ascii_graphic()) {
             return Err(Invalid);
         }
-        let hash = match op {
-            Command::Upload => format!("upload:{}", field(&args, "hash")?),
-            _ => {
-                blake3::hash(&serde_json::to_vec(&(format!("{op:?}"), &args)).map_err(|_| Invalid)?)
-                    .to_hex()
-                    .to_string()
-            }
-        };
+        let hash = request_hash(op, &args)?;
         // Compute the diff outside the writer; the savepoint rechecks both receipt and head.
         let merge = if matches!(op, Command::Write) && args["merge"] == true {
             let path = field(&args, "uri")?.to_owned();
@@ -340,32 +367,29 @@ impl Ledger {
             None
         };
         let semantics = self.1;
-        self.run(true,move|db|{
-            let prior=db.query_row(
-                "select request_hash,result from command_receipts where principal='admin' and command_id=?",
-                [&key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,V>(1)?))
-            ).optional()?;
-            if let Some((old,v))=prior{
-                if matches!(op,Command::Upload){
-                    media::discard(db,field(&args,"uploadId")?)?;
+        self.run(true, move |db| {
+            if let Some(v) = receipt(db, &key, &hash)? {
+                if matches!(op, Command::Upload) {
+                    media::discard(db, field(&args, "uploadId")?)?;
                 }
-                return if old==hash{Ok((v,None))}else{Err(Conflict)}
+                return Ok((v, None));
             }
-            if let Some(admission)=control{
-                let intent=execution::intent(db,&args,admission?)?;
-                return Ok((intent,Some(ControlTicket{key,hash})))
+            if let Some(admission) = control {
+                let intent = execution::intent(db, &args, admission?)?;
+                return Ok((intent, Some(ControlTicket { key, hash })));
             }
-            let out=match op{
-                Command::Call=>stream::call(db,&args,&key,&hash,semantics)?,
-                Command::Install=>space::install(db,&args,semantics)?,
-                Command::Snapshot=>media::snapshot(db,&args)?,
-                Command::Upload=>media::finish(db,&args)?,
-                Command::Write=>content::write(db,&args,merge,semantics)?,
-                _=>content::change(db,op,&args)?
+            let out = match op {
+                Command::Call => stream::call(db, &args, &key, &hash, semantics, &refs)?,
+                Command::Install => space::install(db, &args, semantics)?,
+                Command::Snapshot => media::snapshot(db, &args)?,
+                Command::Upload => media::finish(db, &args)?,
+                Command::Write => content::write(db, &args, merge, semantics)?,
+                _ => content::change(db, op, &args)?,
             };
-            ControlTicket{key,hash}.record(db,out["entryId"].as_str(),&out)?;
-            Ok((out,None))
-        }).await
+            ControlTicket { key, hash }.record(db, out["entryId"].as_str(), &out)?;
+            Ok((out, None))
+        })
+        .await
     }
     pub async fn maintain(&self, cursor: Sweep) -> Result<Sweep> {
         self.run(true, move |db| stream::collect(db, cursor)).await

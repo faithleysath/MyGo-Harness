@@ -54,7 +54,15 @@ fn output(out: std::result::Result<Outcome<Attachment>, oneshot::error::RecvErro
     }
     (json!({"text":text}), full)
 }
+struct Pipe {
+    _lifetime: oneshot::Sender<()>,
+    read: tokio::sync::Mutex<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    write: tokio::sync::Mutex<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
+    closed: CancellationToken,
+}
 pub(super) struct Worker {
+    backend: Option<V>,
+    pipes: Mutex<HashMap<String, Arc<Pipe>>>,
     source: mygo_ports::Source,
     engine: Arc<Engine>,
     id: EntryId,
@@ -67,6 +75,168 @@ pub(super) struct Worker {
     live: Mutex<LiveState>,
 }
 impl Engine {
+    async fn invoke(
+        self: &Arc<Self>,
+        backend: (String, V),
+        args: V,
+        annotation: V,
+        source: mygo_ports::Source,
+    ) -> Result<V> {
+        static CALLS: Semaphore = Semaphore::const_new(8);
+        let _slot = CALLS.try_acquire().map_err(|_| Limit)?;
+        let (code, item) = backend;
+        let id = item["entryId"]
+            .as_str()
+            .ok_or(Invalid)?
+            .parse()
+            .map_err(|_| Invalid)?;
+        let cancel = source.revoked.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let worker = Worker {
+            source,
+            engine: self.clone(),
+            id,
+            space: "/".into(),
+            canvas: String::new(),
+            job: JobId::new().map_err(|_| Storage)?,
+            cancel: cancel.clone(),
+            probe: args.is_null(),
+            detach: Default::default(),
+            live: Default::default(),
+            pipes: Default::default(),
+            backend: Some(json!({"item":item,"args":args,"annotation":annotation})),
+        };
+        let (tx, rx) = oneshot::channel();
+        self.pool
+            .submit(
+                self.slots.clone().try_acquire_owned().map_err(|_| Limit)?,
+                worker,
+                code,
+                cancel,
+                tx,
+            )
+            .map_err(|_| Storage)?;
+        let out = tokio::time::timeout(Duration::from_secs(8), rx)
+            .await
+            .map_err(|_| DeliveryUnknown)?
+            .map_err(|_| DeliveryUnknown)?;
+        if out.error.is_some() {
+            return Err(Invalid);
+        }
+        let (blocks, _guard) = out.output.into_output();
+        let [Part::Text(text)] = blocks.parts.as_slice() else {
+            return Err(Invalid);
+        };
+        if text.len() > 262144 {
+            return Err(Limit);
+        }
+        let result: V = serde_json::from_str(text).map_err(|_| Invalid)?;
+        Ok(result)
+    }
+    pub async fn context(self: &Arc<Self>, uri: String, source: mygo_ports::Source) -> Result<V> {
+        if !uri.contains('#') {
+            let e = self.db.query(Query::Stat, json!({"uri":uri})).await?;
+            let id = e["entryId"]
+                .as_str()
+                .ok_or(Invalid)?
+                .parse()
+                .map_err(|_| Invalid)?;
+            if let Some(backend) = self.db.backend(id, None).await? {
+                let parts = self.invoke(backend, V::Null, V::Null, source).await?;
+                return self.db.context_parts(parts).await;
+            }
+        }
+        self.db.context(uri).await
+    }
+    pub(super) async fn extension(
+        self: &Arc<Self>,
+        id: EntryId,
+        mut args: V,
+        key: String,
+        source: mygo_ports::Source,
+    ) -> Result<V> {
+        let ticket = match self
+            .db
+            .reserve_extension(id, key.clone(), args.clone())
+            .await?
+        {
+            Ok(t) => t,
+            Err(v) => return Ok(v),
+        };
+        let backend = match self.db.backend(id, Some(args.clone())).await {
+            Ok(Some(b)) => b,
+            r => {
+                return self
+                    .db
+                    .finish_extension(ticket, Err(r.err().unwrap_or(Forbidden)))
+                    .await;
+            }
+        };
+        args["commandId"] = json!(key);
+        let result = self
+            .invoke(backend, args, V::Null, source)
+            .await
+            .map_err(|_| DeliveryUnknown)?;
+        self.db.finish_extension(ticket, Ok(result)).await
+    }
+    pub(super) async fn references(
+        self: &Arc<Self>,
+        id: EntryId,
+        args: &V,
+        source: mygo_ports::Source,
+    ) -> Result<V> {
+        let mut refs = vec![];
+        let mut budget = 1048576usize;
+        for p in args["payload"]["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(128)
+        {
+            refs.push(V::Null);
+            if p["type"] != "ref" {
+                continue;
+            }
+            let mut uri = p["uri"].as_str().ok_or(Invalid)?.to_owned();
+            if uri.contains('#') {
+                continue;
+            }
+            if !uri.starts_with('/') && !uri.contains("://") {
+                uri = format!("{}/{}", self.db.space(id).await?.trim_end_matches('/'), uri)
+            }
+            let e = self.db.query(Query::Stat, json!({"uri":uri})).await?;
+            let target = e["entryId"]
+                .as_str()
+                .ok_or(Invalid)?
+                .parse()
+                .map_err(|_| Invalid)?;
+            if e["extType"].as_str().is_none_or(|t| t.starts_with("mygo/")) {
+                continue;
+            }
+            let Some(backend) = self.db.backend(target, None).await? else {
+                continue;
+            };
+            let mut snapshot =
+                json!({"id":target,"revision":backend.1["revision"],"heads":backend.1["heads"]});
+            let mut annotation = V::Null;
+            if let Some(cid) = p.get("commentId") {
+                let notes = self.db.annotations(target).await?;
+                snapshot["notes"] = notes["revision"].clone();
+                annotation = notes["comments"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|c| c["id"] == *cid))
+                    .ok_or(Missing)?
+                    .clone();
+            }
+            let parts = self
+                .invoke(backend, V::Null, annotation, source.clone())
+                .await?;
+            budget = budget.checked_sub(parts.to_string().len()).ok_or(Limit)?;
+            snapshot["parts"] = parts;
+            *refs.last_mut().ok_or(Storage)? = snapshot;
+        }
+        Ok(V::Array(refs))
+    }
     pub(super) async fn bridge(
         self: &Arc<Self>,
         id: EntryId,
@@ -117,6 +287,8 @@ impl Engine {
             probe: wait,
             detach: Mutex::new(None),
             live: Default::default(),
+            backend: None,
+            pipes: Default::default(),
         };
         self.pool
             .submit(
@@ -192,6 +364,8 @@ impl Engine {
                     probe: wait,
                     detach: Mutex::new(Some(signal)),
                     live: Mutex::default(),
+                    backend: None,
+                    pipes: Default::default(),
                 };
                 let slot = self.slots.clone().try_acquire_owned();
                 if !slot.is_ok_and(|permit| {
@@ -290,6 +464,9 @@ type HostResult = std::result::Result<Reply, HostError>;
 impl Host for Worker {
     type Blob = Attachment;
     type Permit = OwnedSemaphorePermit;
+    fn backend(&self) -> Option<&V> {
+        self.backend.as_ref()
+    }
     fn identity(&self) -> Identity<'_> {
         Identity {
             branch: self.id,
@@ -307,6 +484,9 @@ impl Host for Worker {
     }
     fn memory_usage(&self, _: JsMemorySnapshot) {}
     async fn call(&self, request: Request<Attachment>) -> HostResult {
+        if self.source.revoked.is_cancelled() {
+            return Err("revoked".into());
+        }
         match request {
             Request::Detach(_) if !self.probe => {
                 let (ack, rx) = oneshot::channel();
@@ -339,6 +519,62 @@ impl Host for Worker {
     }
 }
 impl Worker {
+    async fn channel(&self, op: &str, v: V, data: Option<Vec<u8>>) -> HostResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if op == "channel" {
+            let stream = self
+                .engine
+                .net
+                .channel(
+                    v["target"].as_str().ok_or("target")?.into(),
+                    v["service"].as_str().ok_or("service")?.into(),
+                    self.source.clone(),
+                )
+                .await
+                .ok_or("service unavailable")?;
+            let (r, w) = tokio::io::split(stream.stream);
+            let id = key()?;
+            let mut pipes = self.pipes.lock().unwrap();
+            if pipes.len() >= 4 {
+                return Err("channel limit".into());
+            }
+            pipes.insert(
+                id.clone(),
+                Arc::new(Pipe {
+                    _lifetime: stream.lifetime,
+                    read: r.into(),
+                    write: w.into(),
+                    closed: Default::default(),
+                }),
+            );
+            return Ok(Reply::value(json!(id)));
+        }
+        let id = v["id"].as_str().ok_or("channel")?;
+        if op == "channel.close" {
+            if let Some(p) = self.pipes.lock().unwrap().remove(id) {
+                p.closed.cancel()
+            }
+            return Ok(Reply::value(V::Null));
+        }
+        let p = self
+            .pipes
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or("closed")?;
+        tokio::select! {_=p.closed.cancelled()=>Err("closed".into()),result=async{
+            if op=="channel.read"{
+                let mut bytes=vec![0;65536];
+                let n=p.read.try_lock().map_err(|_|"pending read")?.read(&mut bytes).await?;
+                bytes.truncate(n);
+                return Ok(Reply{value:V::Null,data:Some(bytes.into())})
+            }
+            let data=data.filter(|v|v.len()<=65536).ok_or("chunk limit")?;
+            p.write.try_lock().map_err(|_|"pending write")?.write_all(&data).await?;
+            Ok(Reply::value(V::Null))
+        }=>result}
+    }
     fn path(&self, path: &str) -> String {
         if path.starts_with('/') || path.contains("://") {
             path.into()
@@ -349,6 +585,9 @@ impl Worker {
         }
     }
     async fn io(&self, op: &str, mut v: V, data: Option<Vec<u8>>) -> HostResult {
+        if op.starts_with("channel") {
+            return self.channel(op, v, data).await;
+        }
         let home = std::env::home_dir();
         let db = &self.engine.db;
         if matches!(op, "exec" | "http" | "mcp") {
@@ -363,7 +602,7 @@ impl Worker {
                 target = self.engine.net.local_id().into()
             }
             if op == "mcp" || target != self.engine.net.local_id() {
-                let mut r=self.engine.net.request(target,json!({"op":if op=="mcp"{"mcp"}else{"cap"},"args":{"method":op,"args":v,"space":self.space,"data":data.map(|d|B64.encode(d))}})).await.ok_or("node operation unavailable")?;
+                let mut r=self.engine.net.delegate(target,json!({"op":if op=="mcp"{"mcp"}else{"cap"},"args":{"method":op,"args":v,"space":self.space,"data":data.map(|d|B64.encode(d))}}),&self.source).await.ok_or("node operation unavailable")?;
                 return Ok(Reply {
                     value: r["value"].take(),
                     data: r["data"]
@@ -417,7 +656,7 @@ impl Worker {
                 || (v["to"].is_null() && op != "write")))
             && let Some((value, bytes)) = self
                 .engine
-                .routed(None, op, &v, data.as_deref())
+                .routed(Some(&self.source), false, op, &v, data.as_deref())
                 .await
                 .map_err(err)?
         {
@@ -477,7 +716,11 @@ impl Worker {
             return files::execute_local(home.as_deref(), &self.cancel, method, &v, data).await;
         }
         let value = match op {
-            "context" => db.context(path).await.map_err(err)?,
+            "context" => self
+                .engine
+                .context(path, self.source.clone())
+                .await
+                .map_err(err)?,
             "actions" | "call" => {
                 let e = match db.query(Query::Stat, v.clone()).await {
                     Err(Missing)

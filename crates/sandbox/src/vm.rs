@@ -73,6 +73,31 @@ pub fn io_slots_stats() -> (usize, usize) {
     )
 }
 
+fn backend<'js>(ctx: &Ctx<'js>, code: &str) -> JsResult<rquickjs::Module<'js>> {
+    use std::sync::Mutex;
+    type Cache = Vec<(String, Arc<[u8]>)>;
+    static CACHE: Mutex<Cache> = Mutex::new(Vec::new());
+    let hit = CACHE
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(s, _)| s == code)
+        .map(|(_, bytes)| bytes.clone());
+    if let Some(bytes) = hit {
+        // SAFETY: only bytecode produced by this runtime build, never supplied by packages.
+        return unsafe { rquickjs::Module::load(ctx.clone(), &bytes) };
+    }
+    let module = rquickjs::Module::declare(ctx.clone(), "backend.js", code)?;
+    let bytes = module.write(Default::default())?;
+    if code.len() + bytes.len() <= 1 << 20 {
+        let mut cache = CACHE.lock().unwrap();
+        if cache.len() == 8 {
+            cache.remove(0);
+        }
+        cache.push((code.to_owned(), bytes.into()));
+    }
+    Ok(module)
+}
 struct Scripts {
     decoder: Factory,
     webapi: Factory,
@@ -429,6 +454,12 @@ async fn drive_in_context<H: Host>(
             .with(|ctx| {
                 let start = || {
                     install(&ctx, scope, &resolvers)?;
+                    if scope.host.backend().is_some() {
+                        let invoke: Function = ctx.globals().get("invokeBackend")?;
+                        let (module, ready) = backend(&ctx, code)?.eval()?;
+                        let promise: Promise = invoke.call((ready, module.namespace()?))?;
+                        return Ok(Persistent::save(&ctx, promise));
+                    }
                     let mut options = EvalOptions::default();
                     options.filename = Some("codemode.js".into());
                     let body = format!("(async () => {{{code}\n}})()");

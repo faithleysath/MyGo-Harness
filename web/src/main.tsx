@@ -12,6 +12,7 @@ import {
   type Pane,
 } from "./api";
 import { Canvas } from "./canvas";
+import { ExtensionFrame } from "./extension";
 import { Editor } from "./editor";
 import { Notes } from "./notes";
 
@@ -265,6 +266,8 @@ function App() {
                 open(e);
               }}
             />
+          ) : current.extType && !current.extType.startsWith("mygo/") ? (
+            <ExtensionFrame key={current.entryId} {...pane} open={open} notify={warn}/>
           ) : current.kind === "file" ? (
             <Editor key={current.entryId} {...pane} />
           ) : current.extType === "mygo/branch" ? (
@@ -402,6 +405,7 @@ function Tree(props: TreeProps) {
       {list.map((e) => {
         const uri = (path === "/" ? "" : path) + "/" + e.name,
           dir = e.kind === "dir",
+          custom = e.extType && !e.extType.startsWith("mygo/"),
           show = expanded.includes(uri);
         return (
           <div key={e.entryId}>
@@ -411,7 +415,11 @@ function Tree(props: TreeProps) {
               onDragStart={(ev) =>
                 ev.dataTransfer?.setData("application/mygo", e.entryId)
               }
-              onClick={() => {
+              title={custom ? "双击打开扩展详情" : undefined}
+              onDblClick={() => { if (custom) props.open(e); }}
+              onClick={(event) => {
+                if (custom && event.detail === 0) return props.open(e);
+                if (custom && !dir) return;
                 if (!dir) {
                   props.open(e);
                   return;

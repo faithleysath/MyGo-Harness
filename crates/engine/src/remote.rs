@@ -53,14 +53,18 @@ impl Engine {
             "exec" => {
                 let cmd = mygo_host::Command::validate(std::env::home_dir().as_deref(), args)
                     .map_err(|_| Invalid)?;
-                let live = Mutex::default();
-                let guard = CommandGuard::start(&live, "local", cmd.program(), None);
                 let cancel = peer.revoked.child_token();
                 let _drop = cancel.clone().drop_guard();
-                let v = cmd
-                    .execute(data, cancel, &CommandPreview::Local(&guard))
-                    .await
-                    .map_err(|_| Storage)?;
+                // Revocation drops the RPC; the command monitor must still reap its group.
+                let v = tokio::spawn(async move {
+                    let live = Mutex::default();
+                    let guard = CommandGuard::start(&live, "local", cmd.program(), None);
+                    cmd.execute(data, cancel, &CommandPreview::Local(&guard))
+                        .await
+                })
+                .await
+                .map_err(|_| Storage)?
+                .map_err(|_| Storage)?;
                 (v, None)
             }
             "http" => {
@@ -207,13 +211,13 @@ impl Engine {
             )
             .await?
         } else {
-            if source.is_some() {
-                return Err(Forbidden);
+            let request = json!({"op":"cap","args":req});
+            match source {
+                Some(origin) => self.net.delegate(node, request, origin),
+                None => self.net.request(node, request),
             }
-            self.net
-                .request(node, json!({"op":"cap","args":req}))
-                .await
-                .ok_or(Forbidden)?
+            .await
+            .ok_or(Forbidden)?
         };
         if reply["conflict"] == true {
             return Err(Conflict);
@@ -230,6 +234,7 @@ impl Engine {
     pub async fn routed(
         &self,
         source: Option<&mygo_ports::Source>,
+        proxy: bool,
         op: &str,
         args: &V,
         data: Option<&[u8]>,
@@ -243,6 +248,14 @@ impl Engine {
         } else {
             None
         };
+        if proxy
+            && src
+                .iter()
+                .chain(dest.iter())
+                .any(|loc| loc["node"] != self.net.local_id())
+        {
+            return Err(Forbidden);
+        }
         if src.is_none() && dest.is_none() {
             return Ok(None);
         }

@@ -6,10 +6,33 @@ pub mod live;
 #[cfg(unix)]
 pub mod mount;
 pub mod outbound;
+#[cfg(windows)]
+pub mod pipe;
 pub mod proc_cage;
 #[cfg(unix)]
 mod process;
 pub mod stdio;
+
+// Bind service names at daemon startup, never accept addresses from callers.
+pub async fn service(name: &str) -> Option<tokio::net::TcpStream> {
+    static SERVICES: std::sync::OnceLock<std::collections::HashMap<String, u16>> =
+        std::sync::OnceLock::new();
+    let port = *SERVICES
+        .get_or_init(|| {
+            std::env::var("MYGO_CHANNELS")
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        })
+        .get(name)?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+    )
+    .await
+    .ok()?
+    .ok()
+}
 pub mod streams;
 #[cfg(windows)]
 mod windows;

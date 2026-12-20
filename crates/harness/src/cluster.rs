@@ -255,13 +255,30 @@ impl Peer for Adapter {
                     app.engine.occupied(req["id"].as_str()?.parse().ok()?)
                 )),
                 "proxy" => dispatch(app, req, peer).await,
-                "mcp" => {
-                    mygo_mcp::call(
-                        &crate::mcp::Store(app.db),
-                        app.mesh.as_ref(),
-                        req["args"].take(),
-                    )
-                    .await
+                "mcp" | "cap" => {
+                    let mut origin = match req.get("origin") {
+                        Some(id) => app.mesh.origin(id)?,
+                        None => peer.clone(),
+                    };
+                    let cancel = origin.revoked.child_token();
+                    let _guard = cancel.clone().drop_guard();
+                    origin.revoked = cancel.clone();
+                    let work = async {
+                        if req["op"] == "mcp" {
+                            return mygo_mcp::call(
+                                &crate::mcp::Store(app.db),
+                                app.mesh.as_ref(),
+                                req["args"].take(),
+                            )
+                            .await;
+                        }
+                        match app.engine.capability(origin, req["args"].take()).await {
+                            Ok(v) => Some(v),
+                            Err(Conflict) => Some(json!({"conflict":true})),
+                            _ => None,
+                        }
+                    };
+                    tokio::select! {biased;_=peer.revoked.cancelled()=>None,_=cancel.cancelled()=>None,r=work=>r}
                 }
                 "refresh" => {
                     let id = req["args"]["id"].as_str()?.to_owned();
@@ -271,11 +288,6 @@ impl Peer for Adapter {
                         .await
                         .ok()
                 }
-                "cap" => match app.engine.capability(peer, req["args"].take()).await {
-                    Ok(v) => Some(v),
-                    Err(Conflict) => Some(json!({"conflict":true})),
-                    _ => None,
-                },
                 _ => None,
             }
         })
@@ -384,6 +396,9 @@ async fn dispatch(app: App, v: V, source: mygo_ports::Source) -> Option<V> {
     Some(json!({"status":status,"body":serde_json::from_slice::<V>(&body).unwrap_or_default()}))
 }
 pub async fn proxy(app: App, req: Request) -> Result<Response> {
+    if req.headers().contains_key("upgrade") {
+        return Err(Forbidden);
+    }
     let (id, path) = req
         .uri()
         .path_and_query()

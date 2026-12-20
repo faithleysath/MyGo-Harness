@@ -5,6 +5,23 @@ mod external;
 pub(super) fn intent(db: &Db, args: &V, running: bool) -> Result<V> {
     let id = field(args, "id")?.parse().map_err(|_| Invalid)?;
     let entry = info(db, id)?;
+    if let Some(source) = args.get("wakeSource") {
+        let sub = stream::subscription(
+            db,
+            source
+                .as_str()
+                .ok_or(Invalid)?
+                .parse()
+                .map_err(|_| Invalid)?,
+        )?;
+        if running
+            || entry["meta"]["pause"] == true
+            || sub["target"] != id.as_str()
+            || sub["wake"] != true
+        {
+            return Err(Forbidden);
+        }
+    }
     let pause = match field(args, "action")? {
         "start" => false,
         "pause" | "stop" => true,

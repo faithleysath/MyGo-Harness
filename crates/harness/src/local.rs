@@ -3,13 +3,12 @@ use axum::serve::Listener;
 use mygo_foundation::id::CommandId;
 use mygo_state::Ledger;
 use serde_json::{Value as V, json};
-use std::{
-    fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::Path,
-    time::Duration,
-};
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::{fs, io, path::Path, time::Duration};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP:&str="mygo daemon [--allow-rollback] | doctor [--offline|--online]
@@ -19,6 +18,7 @@ mygo stream <create|append|fork|records> JSON
 mygo inbox <enqueue|withdraw|list> JSON
 Writes accept an optional final idempotency key. Use uri, baseRevision (null on create), id and expectedHead (null on empty stream).";
 
+#[cfg(unix)]
 fn owned(path: &Path) -> Result<()> {
     let m = path.symlink_metadata()?;
     if m.uid() != rustix::process::geteuid().as_raw()
@@ -29,7 +29,27 @@ fn owned(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(windows)]
+struct Private(mygo_host::pipe::Listener);
+#[cfg(windows)]
+impl Listener for Private {
+    type Io = tokio::net::windows::named_pipe::NamedPipeServer;
+    type Addr = ();
+    async fn accept(&mut self) -> (Self::Io, ()) {
+        loop {
+            if let Ok(pair) = self.0.accept().await {
+                return pair;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await
+        }
+    }
+    fn local_addr(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+#[cfg(unix)]
 struct Private(UnixListener);
+#[cfg(unix)]
 impl Listener for Private {
     type Io = UnixStream;
     type Addr = tokio::net::unix::SocketAddr;
@@ -67,10 +87,17 @@ async fn daemon(dir: &Path, allow: bool) -> Result<()> {
     )
     .map_err(|e| format!("ledger: {e:?}"))?;
     let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;
+    #[cfg(windows)]
+    let ipc = Private(mygo_host::pipe::Listener::bind(Path::new(
+        &mygo_host::pipe::pipe_name()?,
+    ))?);
+    #[cfg(unix)]
     let socket = dir.join("mygo.sock");
+    #[cfg(unix)]
     if socket.try_exists()? {
         fs::remove_file(&socket)?;
     }
+    #[cfg(unix)]
     let ipc = Private(UnixListener::bind(&socket)?);
     let mut key = [0; 32];
     getrandom::fill(&mut key)?;
@@ -86,7 +113,9 @@ async fn daemon(dir: &Path, allow: bool) -> Result<()> {
         mesh.clone(),
         mygo_drivers::external::Host(mygo_extensions::package::adapter),
     )?;
+    let tickets = Default::default();
     let app = App {
+        tickets,
         mesh: mesh.clone(),
         engine,
         db: db.clone(),
@@ -95,20 +124,27 @@ async fn daemon(dir: &Path, allow: bool) -> Result<()> {
     crate::cluster::start(app.clone(), roster)
         .await
         .ok_or("mesh unavailable")?;
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let terminate = term.recv();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let server = routes::router(app.clone(), false);
+    let tickets = app.tickets.clone();
     let local = routes::router(app, true);
     let result = tokio::select! {
     r=axum::serve(tcp,server)=>r,
     r=axum::serve(ipc,local)=>r,
     r=tokio::signal::ctrl_c()=>r,
-    _=term.recv()=>Ok(()),
+    _=terminate=>Ok(()),
     r=async {
         let mut cursor=Default::default();
         loop {
             tick.tick().await;
+            routes::channel::sweep(&tickets);
             match db.maintain(cursor).await{
                 Ok(next)=>cursor=next,
                 Err(_)=>break Err(io::Error::other("maintenance failed")),
@@ -116,6 +152,7 @@ async fn daemon(dir: &Path, allow: bool) -> Result<()> {
         }
     }=>r
     };
+    #[cfg(unix)]
     fs::remove_file(socket)?;
     mesh.shutdown().await;
     db.shutdown().await.map_err(|_| "writer stopped")?;
@@ -135,22 +172,41 @@ fn client() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
 }
-async fn remote(dir: &Path, a: &[String]) -> Result<V> {
-    let sock = dir.join("mygo.sock");
-    if sock.symlink_metadata()?.uid() != rustix::process::geteuid().as_raw() {
-        return Err("invalid socket owner".into());
-    }
-    let runtime: V = serde_json::from_slice(
-        &client()
-            .unix_socket(sock)
-            .build()?
-            .get("http://localhost/_runtime")
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?,
-    )?;
+async fn remote(_dir: &Path, a: &[String]) -> Result<V> {
+    #[cfg(windows)]
+    let runtime: V = tokio::time::timeout(Duration::from_secs(4), async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut pipe = mygo_host::pipe::client()?;
+        pipe.write_all(b"GET /_runtime HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut bytes = Vec::new();
+        pipe.take(8192).read_to_end(&mut bytes).await?;
+        let pos = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("bad IPC")?;
+        Ok::<V, Box<dyn std::error::Error>>(serde_json::from_slice(&bytes[pos + 4..])?)
+    })
+    .await??;
+    #[cfg(unix)]
+    let runtime: V = {
+        let sock = _dir.join("mygo.sock");
+        if sock.symlink_metadata()?.uid() != rustix::process::geteuid().as_raw() {
+            return Err("invalid socket owner".into());
+        }
+        let runtime: V = serde_json::from_slice(
+            &client()
+                .unix_socket(sock)
+                .build()?
+                .get("http://localhost/_runtime")
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?,
+        )?;
+        runtime
+    };
     let addr: std::net::SocketAddr = runtime["listen"]
         .as_str()
         .ok_or("missing listener")?
@@ -238,22 +294,48 @@ async fn remote(dir: &Path, a: &[String]) -> Result<V> {
 pub async fn run() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let a: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if a.as_slice() == ["install"] {
+        return Ok(crate::platform::install::install()?);
+    }
+    #[cfg(target_os = "macos")]
+    let a = if a.is_empty()
+        && std::env::current_exe()?.ends_with("MyGo Harness.app/Contents/MacOS/mygo")
+    {
+        vec!["daemon".to_string()]
+    } else {
+        a
+    };
     let cmd = a.first().map(String::as_str).unwrap_or("");
+    if cmd == "--version" {
+        println!("mygo {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if matches!(cmd, "" | "--help" | "-h") {
+        #[cfg(target_os = "macos")]
+        println!("mygo install  (user app and local signing identity)");
+        println!("MYGO_CHANNELS: JSON service name to loopback TCP port map");
         println!("{HELP}");
         return Ok(());
     }
     let dir = std::env::home_dir().ok_or("no home")?.join(".mygo");
     if cmd == "daemon" && !dir.try_exists()? {
+        #[cfg(windows)]
+        fs::create_dir(&dir)?;
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
     }
+    #[cfg(unix)]
     owned(&dir)?;
+    #[cfg(windows)]
+    let absent = || mygo_host::pipe::client().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    #[cfg(unix)]
+    let absent = || !dir.join("mygo.sock").exists();
     if cmd == "daemon" {
         return daemon(&dir, a.get(1).is_some_and(|x| x == "--allow-rollback")).await;
     }
     let result = if cmd == "doctor"
-        && (a.get(1).is_some_and(|x| x == "--offline")
-            || a.len() == 1 && !dir.join("mygo.sock").try_exists()?)
+        && (a.get(1).is_some_and(|x| x == "--offline") || a.len() == 1 && absent())
     {
         let errors =
             mygo_state::offline(&dir.join("mygo.db")).map_err(|e| format!("ledger: {e:?}"))?;

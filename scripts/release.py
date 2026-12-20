@@ -285,7 +285,9 @@ def release(target, host, build_std=None):
             runnable = pack_zip(executable, artifact, verify_dir)
 
         if target == host:
-            subprocess.run([runnable, "--version"], check=True, timeout=15)
+            version = subprocess.check_output([runnable, "--version"], text=True, timeout=15)
+            if not version.startswith("mygo "):
+                raise SystemExit("Invalid packaged CLI version response")
         destination = dist / artifact.name
         artifact.replace(destination)
         print(f"{destination} ({destination.stat().st_size:,} bytes)")
