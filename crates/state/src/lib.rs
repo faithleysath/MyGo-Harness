@@ -1,5 +1,9 @@
 //! One business connection. Replies never leave the writer before COMMIT.
 mod audit;
+mod branch;
+mod catalog;
+mod execution;
+pub use catalog::Collection;
 mod content;
 mod media;
 mod stream;
@@ -88,7 +92,7 @@ fn connect(path: &Path, allow: bool) -> Result<Db> {
     let fresh = !path.try_exists()?;
     let db = Db::open(path)?;
     db.busy_timeout(Duration::ZERO)?;
-    if !fresh && version(&db)? != 29 {
+    if !fresh && version(&db)? != 30 {
         return Err(Version);
     }
     db.execute_batch("pragma locking_mode=exclusive; pragma journal_mode=wal; pragma synchronous=normal; begin exclusive;")?;
@@ -118,6 +122,7 @@ fn connect(path: &Path, allow: bool) -> Result<Db> {
             Err(e) => return Err(e.into()),
         }
     }
+    execution::recover(&db)?;
     db.execute_batch("update local_node set wal_mark=wal_mark+1; commit")?;
     sentinel(&db, path)?;
     Ok(db)
@@ -125,10 +130,25 @@ fn connect(path: &Path, allow: bool) -> Result<Db> {
 
 pub fn offline(path: &Path) -> Result<u64> {
     let db = Db::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if version(&db)? != 29 {
+    if version(&db)? != 30 {
         return Err(Version);
     }
     audit::check(&db)
+}
+
+#[derive(Clone)]
+pub struct ControlTicket {
+    key: String,
+    hash: String,
+}
+impl ControlTicket {
+    fn record(&self, db: &Db, id: Option<&str>, result: &V) -> Result<()> {
+        db.execute(
+            "insert into command_receipts select 'admin',?1,?2,?3,?4,local_commit_seq+1,?5 from local_node",
+            params![self.key,self.hash,id,result,now_ms()]
+        )?;
+        Ok(())
+    }
 }
 
 type Reply = Box<dyn FnOnce(bool) + Send>;
@@ -240,9 +260,30 @@ impl Ledger {
         if matches!(op, Command::Upload) {
             return Err(Invalid);
         }
-        self.commit(op, args, key).await
+        self.commit(op, args, key, None).await.map(|(v, _)| v)
     }
-    async fn commit(&self, op: Command, args: V, key: String) -> Result<V> {
+    pub async fn control(
+        &self,
+        args: V,
+        key: String,
+        admission: Result<bool>,
+    ) -> Result<(V, Option<ControlTicket>)> {
+        self.commit(Command::Call, args, key, Some(admission)).await
+    }
+    pub async fn confirm(&self, id: EntryId, ticket: ControlTicket, receipt: V) -> Result<V> {
+        self.run(true, move |db| {
+            ticket.record(db, Some(id.as_str()), &receipt)?;
+            Ok(receipt)
+        })
+        .await
+    }
+    async fn commit(
+        &self,
+        op: Command,
+        args: V,
+        key: String,
+        control: Option<Result<bool>>,
+    ) -> Result<(V, Option<ControlTicket>)> {
         if key.is_empty() || key.len() > 128 || !key.bytes().all(|c| c.is_ascii_graphic()) {
             return Err(Invalid);
         }
@@ -284,7 +325,11 @@ impl Ledger {
                 if matches!(op,Command::Upload){
                     media::discard(db,field(&args,"uploadId")?)?;
                 }
-                return if old==hash{Ok(v)}else{Err(Conflict)}
+                return if old==hash{Ok((v,None))}else{Err(Conflict)}
+            }
+            if let Some(admission)=control{
+                let intent=execution::intent(db,&args,admission?)?;
+                return Ok((intent,Some(ControlTicket{key,hash})))
             }
             let out=match op{
                 Command::Call=>stream::call(db,&args,&key,&hash)?,
@@ -293,11 +338,8 @@ impl Ledger {
                 Command::Write=>content::write(db,&args,merge.transpose()?)?,
                 _=>content::change(db,op,&args)?
             };
-            db.execute(
-                "insert into command_receipts select 'admin',?1,?2,?3,?4,local_commit_seq+1,?5 from local_node",
-                params![key,hash,out["entryId"].as_str(),out,now_ms()]
-            )?;
-            Ok(out)
+            ControlTicket{key,hash}.record(db,out["entryId"].as_str(),&out)?;
+            Ok((out,None))
         }).await
     }
     pub async fn maintain(&self, cursor: Sweep) -> Result<Sweep> {

@@ -1,4 +1,31 @@
-PRAGMA user_version = 29;
+PRAGMA user_version = 30;
+
+CREATE TABLE runs (
+ id TEXT PRIMARY KEY NOT NULL, branch_id TEXT NOT NULL, origin_node TEXT NOT NULL, driver TEXT NOT NULL,
+ model_id TEXT NOT NULL, input_head TEXT NOT NULL, attempt_no INTEGER NOT NULL,
+ outcome TEXT NOT NULL CHECK(outcome IN ('running','ok','error','cancelled','unknown')),
+ usage TEXT, metrics TEXT, error TEXT, times TEXT NOT NULL
+);
+CREATE INDEX branch_runs ON runs(branch_id);
+CREATE INDEX run_input ON runs(input_head);
+CREATE UNIQUE INDEX active_run ON runs(branch_id) WHERE outcome='running';
+CREATE TABLE providers (
+ id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, protocol TEXT NOT NULL,
+ endpoint_ref TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, hlc INTEGER NOT NULL
+);
+CREATE TABLE models (
+ id TEXT PRIMARY KEY NOT NULL, provider_id TEXT NOT NULL, model_key TEXT NOT NULL, context_window INTEGER NOT NULL,
+ max_output INTEGER NOT NULL, modalities TEXT NOT NULL, reasoning_options TEXT, cache_options TEXT,
+ archived INTEGER NOT NULL DEFAULT 0, hlc INTEGER NOT NULL
+);
+CREATE TABLE shared_secrets (
+ id TEXT PRIMARY KEY NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT UNIQUE NOT NULL,
+ endpoint_binding TEXT NOT NULL, protected_value TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, hlc INTEGER NOT NULL
+);
+CREATE TABLE local_secrets (
+ id TEXT PRIMARY KEY NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT UNIQUE NOT NULL,
+ endpoint_binding TEXT NOT NULL, protected_value TEXT NOT NULL
+);
 
 CREATE TABLE entries (
  id TEXT PRIMARY KEY NOT NULL, parent_id TEXT, name TEXT NOT NULL,
@@ -63,6 +90,7 @@ CREATE TABLE local_jobs (
  id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('loop','detached')), branch_id TEXT NOT NULL,
  origin_record_id TEXT, call_id TEXT, attempt_id TEXT, detach_receipt TEXT, completion_reserved INTEGER NOT NULL, started_at INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX branch_loop ON local_jobs(branch_id) WHERE kind='loop';
 CREATE TABLE file_heads (entry_id TEXT NOT NULL, revision_id TEXT PRIMARY KEY NOT NULL);
 CREATE INDEX current_files ON file_heads(entry_id);
 CREATE TABLE sync_digests (path TEXT NOT NULL, item_key TEXT PRIMARY KEY NOT NULL, state_hash TEXT NOT NULL);

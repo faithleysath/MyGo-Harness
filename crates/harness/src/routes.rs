@@ -7,7 +7,7 @@ use axum::{
     routing::{MethodFilter, on},
 };
 use futures_util::StreamExt;
-use mygo_state::{Command as C, Error, Ledger, Query as Q};
+use mygo_state::{Collection, Command as C, Error, Ledger, Query as Q};
 use serde_json::{Value as V, json};
 use std::{collections::BTreeSet, sync::Arc};
 use subtle::ConstantTimeEq;
@@ -15,6 +15,11 @@ use subtle::ConstantTimeEq;
 const SPEC: &str = include_str!("openapi.json");
 #[derive(Clone, Copy)]
 enum Route {
+    Context,
+    Actions,
+    Events,
+    Runs,
+    Catalog(Collection),
     Read(Q),
     Write(C),
     Upload,
@@ -26,6 +31,20 @@ enum Route {
 }
 use Route::*;
 const ROUTES: &[(&str, &str, Route)] = &[
+    ("GET", "/v1/entries/{id}/context", Context),
+    ("GET", "/v1/entries/{id}/actions", Actions),
+    ("GET", "/v1/branches/{id}/events", Events),
+    ("GET", "/v1/branches/{id}/runs", Runs),
+    ("GET", "/v1/providers", Catalog(Collection::Providers)),
+    ("POST", "/v1/providers", Catalog(Collection::Providers)),
+    ("PUT", "/v1/providers", Catalog(Collection::Providers)),
+    ("DELETE", "/v1/providers", Catalog(Collection::Providers)),
+    ("GET", "/v1/models", Catalog(Collection::Models)),
+    ("POST", "/v1/models", Catalog(Collection::Models)),
+    ("PUT", "/v1/models", Catalog(Collection::Models)),
+    ("DELETE", "/v1/models", Catalog(Collection::Models)),
+    ("PUT", "/v1/secrets", Catalog(Collection::Secrets)),
+    ("DELETE", "/v1/secrets", Catalog(Collection::Secrets)),
     ("GET", "/v1/fs", Read(Q::Read)),
     ("PUT", "/v1/fs", Write(C::Write)),
     ("DELETE", "/v1/fs", Write(C::Delete)),
@@ -75,6 +94,7 @@ pub fn mismatch() -> u64 {
 }
 #[derive(Clone)]
 pub struct App {
+    pub engine: Arc<mygo_engine::Engine>,
     pub db: Ledger,
     pub runtime: Arc<V>,
 }
@@ -126,6 +146,35 @@ pub fn router(app: App, ipc: bool) -> Router {
                 },
             ),
         );
+    }
+    if !ipc {
+        use axum::routing::get;
+        r=r.route("/",get(||async{([(header::CONTENT_SECURITY_POLICY,"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),(header::CACHE_CONTROL,"no-store")],axum::response::Html(include_str!("webui/index.html")))}));
+        for (path, mime, data) in [
+            (
+                "/app.js",
+                "text/javascript",
+                include_bytes!("webui/app.js.gz").as_slice(),
+            ),
+            (
+                "/app.css",
+                "text/css",
+                include_bytes!("webui/app.css.gz").as_slice(),
+            ),
+        ] {
+            r = r.route(
+                path,
+                get(move || async move {
+                    (
+                        [
+                            (header::CONTENT_TYPE, mime),
+                            (header::CONTENT_ENCODING, "gzip"),
+                        ],
+                        data,
+                    )
+                }),
+            );
+        }
     }
     r.with_state(app)
 }
@@ -185,6 +234,7 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
         }
         return Ok(Json(upload.finish(key).await?).into_response());
     }
+    let method = req.method().to_string();
     let target = req.uri().path().split('/').nth(3).map(str::to_string);
     let mut args: V = if req.method() == "GET" || req.method() == "HEAD" {
         let Params(p) =
@@ -198,14 +248,89 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
     if !args.is_object() {
         return Err(Invalid);
     }
+    if let Catalog(kind) = route {
+        if matches!(kind, Collection::Providers) && matches!(method.as_str(), "PUT" | "POST") {
+            args["baseUrl"] = json!(
+                mygo_drivers::native::endpoint(args["baseUrl"].as_str().ok_or(Invalid)?)
+                    .ok_or(Invalid)?
+            );
+        }
+        return Ok(Json(app.db.catalog(kind, method, args).await?).into_response());
+    }
     args.as_object_mut().unwrap().remove("id");
     if matches!(
         route,
-        Read(Q::Entry | Q::Revisions | Q::Records | Q::Inbox) | Write(C::Call)
+        Context
+            | Actions
+            | Runs
+            | Events
+            | Read(Q::Entry | Q::Revisions | Q::Records | Q::Inbox)
+            | Write(C::Call)
     ) {
         args["id"] = json!(target);
     }
+    let id = || {
+        args["id"]
+            .as_str()
+            .ok_or(Invalid)?
+            .parse::<mygo_foundation::id::EntryId>()
+            .map_err(|_| Invalid)
+    };
     let out = match route {
+        Context => app.db.context(format!("mygo://{}", id()?)).await?,
+        Actions => app.engine.actions(id()?).await?,
+        Runs => app.db.runs(id()?).await?,
+        Write(C::Call) => app.engine.call(id()?, args, key).await?,
+        Events => {
+            use mygo_events::{BranchEventStream, NextBranchNotice};
+            use tokio_util::sync::CancellationToken;
+            let bid = id()?;
+            app.db.space(bid).await?;
+            let mut events = BranchEventStream::listen(
+                &app.engine.hub,
+                bid,
+                String::new(),
+                false,
+                None::<fn() -> (CancellationToken, Option<String>)>,
+            );
+            let first = Some(
+                events
+                    .take_initial_snapshot()
+                    .map(|n| n.into_frame())
+                    .unwrap_or_else(|| mygo_events::text_frame("resync", "{}")),
+            );
+            let stream = futures_util::stream::unfold(
+                (events, first, CancellationToken::new()),
+                |(mut events, first, stop)| async move {
+                    let data = if let Some(frame) = first {
+                        frame
+                    } else {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            events.next(&stop),
+                        )
+                        .await
+                        {
+                            Ok(NextBranchNotice::Event(n)) => n.into_frame(),
+                            Err(_) => mygo_events::text_frame("heartbeat", "{}"),
+                            _ => return None,
+                        }
+                    };
+                    Some((
+                        Ok::<_, std::convert::Infallible>(data),
+                        (events, None, stop),
+                    ))
+                },
+            );
+            return Ok((
+                [
+                    (header::CONTENT_TYPE, "text/event-stream"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                Body::from_stream(stream),
+            )
+                .into_response());
+        }
         Read(q) => app.db.query(q, args).await?,
         Write(c) => app.db.execute(c, args, key).await?,
         Doctor => json!({"errors":app.errors().await?}),

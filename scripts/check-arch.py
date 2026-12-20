@@ -115,6 +115,10 @@ def checks():
         yield f'OpenAPI mismatch: {pair}'
 
     allowed = {
+        'runs': 'id,branch_id,origin_node,driver,model_id,input_head,attempt_no,outcome,usage,metrics,error,times',
+        'providers': 'id,name,base_url,protocol,endpoint_ref,archived,hlc',
+        'models': 'id,provider_id,model_key,context_window,max_output,modalities,reasoning_options,cache_options,archived,hlc',
+        'shared_secrets': 'id,owner_kind,owner_id,endpoint_binding,protected_value,revoked,hlc',
         'entries': 'id,parent_id,name,kind,ext_type,meta,field_clocks,deleted,deleted_ts',
         'file_revisions': 'id,entry_id,parents,blob_hash,byte_len,mime,author,ts',
         'snapshots': 'id,root_entry_id,label,manifest_hash,manifest_len,retained_refs',

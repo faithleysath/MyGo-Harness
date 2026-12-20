@@ -54,6 +54,11 @@
               "fork",
               "enqueue",
               "withdraw",
+              "start",
+              "pause",
+              "stop",
+              "merge",
+              "setHead",
               "configure"
             ]
           },
@@ -74,7 +79,22 @@
           },
           "body": {},
           "payload": {},
-          "value": {}
+          "value": {},
+          "extType": {
+            "type": "string"
+          },
+          "config": {
+            "type": "object"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string"
+          }
         }
       }
     }
@@ -465,7 +485,7 @@
             }
           }
         },
-        "description": "Stream actions require expectedHead (null for empty). append: kind, body; fork: uri and optional at; enqueue: kind, payload; withdraw: inboxId; configure: group and value. Blob parts: {type: blob, uploadId}."
+        "description": "Control actions start, pause and stop persist intent with their receipt. Reusing the same Idempotency-Key and body returns that receipt without running the action again. A different body conflicts. Generic streams require expectedHead. mygo/branch: enqueue payload.parts (text or ref with uri), withdraw inboxId, start, pause, stop, configure value.modelId; append body, fork uri, merge source and records, setHead at require expectedHead."
       }
     },
     "/v1/branches/{id}/records": {
@@ -737,6 +757,475 @@
         },
         "security": [],
         "description": "Owner-only local IPC. Never served on TCP. Cache-Control: no-store."
+      }
+    },
+    "/v1/entries/{id}/context": {
+      "get": {
+        "operationId": "GETContext",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/entries/{id}/actions": {
+      "get": {
+        "operationId": "GETActions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/branches/{id}/events": {
+      "get": {
+        "operationId": "GETEvents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered branch events",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/branches/{id}/runs": {
+      "get": {
+        "operationId": "GETRuns",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/providers": {
+      "get": {
+        "operationId": "GETProviders",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "POSTProviders",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "protocol": {
+                    "type": "string"
+                  },
+                  "baseUrl": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "protocol",
+                  "baseUrl"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "PUTProviders",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "protocol": {
+                    "type": "string"
+                  },
+                  "baseUrl": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "protocol",
+                  "baseUrl"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "DELETEProviders",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "protocol": {
+                    "type": "string"
+                  },
+                  "baseUrl": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "operationId": "GETModels",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "POSTModels",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "providerId": {
+                    "type": "string"
+                  },
+                  "modelKey": {
+                    "type": "string"
+                  },
+                  "maxOutput": {
+                    "type": "integer"
+                  },
+                  "contextWindow": {
+                    "type": "integer"
+                  },
+                  "reasoningOptions": {
+                    "type": "object"
+                  },
+                  "cacheOptions": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "providerId",
+                  "modelKey"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "PUTModels",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "providerId": {
+                    "type": "string"
+                  },
+                  "modelKey": {
+                    "type": "string"
+                  },
+                  "maxOutput": {
+                    "type": "integer"
+                  },
+                  "contextWindow": {
+                    "type": "integer"
+                  },
+                  "reasoningOptions": {
+                    "type": "object"
+                  },
+                  "cacheOptions": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "id",
+                  "providerId",
+                  "modelKey"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "DELETEModels",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "providerId": {
+                    "type": "string"
+                  },
+                  "modelKey": {
+                    "type": "string"
+                  },
+                  "maxOutput": {
+                    "type": "integer"
+                  },
+                  "contextWindow": {
+                    "type": "integer"
+                  },
+                  "reasoningOptions": {
+                    "type": "object"
+                  },
+                  "cacheOptions": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/secrets": {
+      "put": {
+        "operationId": "PUTSecrets",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "providerId": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "shared": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "providerId",
+                  "value"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "DELETESecrets",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "providerId": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "shared": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "providerId"
+                ]
+              }
+            }
+          }
+        }
       }
     }
   }

@@ -57,7 +57,7 @@ pub(super) fn locate(db: &Db, path: &str) -> Result<EntryId> {
         _ => Err(Invalid),
     }
 }
-fn clock(db: &Db) -> Result<V> {
+pub(super) fn clock(db: &Db) -> Result<V> {
     Ok(db.query_row("update local_node set hlc_high_water=max(hlc_high_water+1,?1) returning json_array(hlc_high_water,node_id)",[now_ms()],|r|r.get(0))?)
 }
 pub(super) fn insert(
@@ -136,6 +136,18 @@ fn destination<'a>(db: &Db, path: &'a str) -> Result<(EntryId, &'a str)> {
 }
 pub(super) fn create(db: &Db, path: &str, kind: &str) -> Result<EntryId> {
     validate(path)?;
+    if kind == "stream"
+        && let Some((container, name)) = path.rsplit_once('/')
+        && name.ends_with(".branch")
+        && let Some(meta) = container.strip_suffix("/branch")
+        && meta.ends_with("/.mygo")
+    {
+        for dir in [meta, container] {
+            if matches!(locate(db, dir), Err(Missing)) {
+                create(db, dir, "dir")?;
+            }
+        }
+    }
     if let Some((dir, "default.canvas")) = path.rsplit_once('/')
         && dir.ends_with("/.mygo")
         && matches!(locate(db, dir), Err(Missing))
@@ -222,7 +234,14 @@ pub(super) fn write(db: &Db, v: &V, merge: Option<(String, String)>) -> Result<V
         if !base.is_null() {
             return Err(Conflict);
         }
-        return Ok(json!({"entryId":create(db,path,"stream")?,"head":null}));
+        let id = create(db, path, "stream")?;
+        if let Some(ext) = v.get("extType") {
+            if ext != "mygo/branch" {
+                return Err(Invalid);
+            }
+            branch::init(db, id, &v["config"])?;
+        }
+        return Ok(json!({"entryId":id,"head":null}));
     }
     let id = match locate(db, path) {
         Ok(id) if info(db, id)?["kind"] == "file" => id,

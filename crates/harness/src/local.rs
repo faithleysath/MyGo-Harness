@@ -64,7 +64,15 @@ async fn daemon(dir: &Path, allow: bool) -> Result<()> {
     let mut key = [0; 32];
     getrandom::fill(&mut key)?;
     let runtime = json!({"pid":std::process::id(),"listen":tcp.local_addr()?,"token":mygo_foundation::hex_encode(&key)});
+    let hub = mygo_events::Hub::new()?;
+    let engine = mygo_engine::Engine::new(
+        db.clone(),
+        hub.clone(),
+        mygo_drivers::native::Native::new(hub)?,
+        mygo_extensions::builtin::actions,
+    )?;
     let app = App {
+        engine,
         db: db.clone(),
         runtime: runtime.into(),
     };
@@ -108,7 +116,6 @@ fn client() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(15))
 }
 async fn remote(dir: &Path, a: &[String]) -> Result<V> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let sock = dir.join("mygo.sock");
     if sock.symlink_metadata()?.uid() != rustix::process::geteuid().as_raw() {
         return Err("invalid socket owner".into());
@@ -202,6 +209,7 @@ async fn remote(dir: &Path, a: &[String]) -> Result<V> {
     Ok(serde_json::from_slice(&resp.bytes().await?)?)
 }
 pub async fn run() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let a: Vec<_> = std::env::args().skip(1).collect();
     let cmd = a.first().map(String::as_str).unwrap_or("");
     if matches!(cmd, "" | "--help" | "-h") {

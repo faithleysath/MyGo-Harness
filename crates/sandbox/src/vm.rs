@@ -298,7 +298,17 @@ async fn run<H: Host>(job: Job<H>, stop: CancellationToken) {
         jobs: RefCell::default(),
         output: RefCell::default(),
     });
-    let mut error = drive(&scope, &job.code).await.err();
+    let mut error = if scope.stopped() {
+        Some("cancelled".to_owned())
+    } else {
+        let result = drive(&scope, &job.code).await;
+        // Once JS has started, interruption cannot rule out completed host effects.
+        if scope.stopped() {
+            Some("unknown".to_owned())
+        } else {
+            result.err()
+        }
+    };
     scope.cancel.cancel();
     // Never abort a host future. Managed commands finish process-group cleanup inside it.
     let mut jobs = scope.jobs.take();
@@ -330,9 +340,6 @@ async fn run<H: Host>(job: Job<H>, stop: CancellationToken) {
 }
 
 async fn drive<H: Host>(scope: &Rc<Scope<H>>, code: &str) -> Result<(), String> {
-    if scope.stopped() {
-        return Err("codemode task cancelled".into());
-    }
     let rt = AsyncRuntime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(MEMORY_BYTES).await;
     rt.set_max_stack_size(STACK_BYTES).await;

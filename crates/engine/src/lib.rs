@@ -1,1 +1,359 @@
-//! Branch scheduling and input compilation.
+mod tools;
+use futures_util::StreamExt;
+use mygo_events::Hub;
+use mygo_foundation::id::*;
+use mygo_ports::{Driver, Failure};
+use mygo_state::{Command as Op, ControlTicket, Error::*, Ledger, Query, Result};
+use serde_json::{Value as V, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
+use tools::Worker;
+
+struct Pending {
+    args: V,
+    result: tokio::sync::watch::Receiver<Option<Result<V>>>,
+}
+struct Starting {
+    ticket: ControlTicket,
+    tx: tokio::sync::oneshot::Sender<Result<bool>>,
+}
+#[derive(Default)]
+struct Control {
+    pause: CancellationToken,
+    stop: CancellationToken,
+    ended: CancellationToken,
+    input: Notify,
+    requested: AtomicBool,
+}
+struct Background {
+    branch: EntryId,
+    cancel: CancellationToken,
+    ended: CancellationToken,
+}
+pub struct Engine {
+    db: Ledger,
+    pub hub: Hub,
+    driver: Arc<dyn Driver>,
+    actions: fn(&str) -> V,
+    active: Mutex<HashMap<EntryId, Arc<Control>>>,
+    tasks: Mutex<HashMap<JobId, Background>>,
+    pool: mygo_sandbox::Pool<Worker>,
+    slots: Arc<Semaphore>,
+    background: Arc<Semaphore>,
+    controls: tokio::sync::Mutex<()>,
+    pending: Mutex<HashMap<String, Pending>>,
+    http: reqwest::Client,
+}
+impl Engine {
+    pub fn new(
+        db: Ledger,
+        hub: Hub,
+        driver: impl Driver + 'static,
+        actions: fn(&str) -> V,
+    ) -> std::io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            db,
+            hub,
+            driver: Arc::new(driver),
+            actions,
+            active: Mutex::default(),
+            tasks: Mutex::default(),
+            pool: mygo_sandbox::Pool::new(2)?,
+            slots: Arc::new(Semaphore::new(32)),
+            background: Arc::new(Semaphore::new(28)), // Keep four JS slots for foreground calls.
+            controls: tokio::sync::Mutex::new(()),
+            pending: Mutex::default(),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(std::io::Error::other)?,
+        }))
+    }
+    pub async fn actions(&self, id: EntryId) -> Result<V> {
+        let e = self.db.query(Query::Entry, json!({"id":id})).await?;
+        Ok((self.actions)(e["extType"].as_str().unwrap_or_default()))
+    }
+    fn current(&self, id: EntryId) -> Option<Arc<Control>> {
+        self.active.lock().unwrap().get(&id).cloned()
+    }
+    fn input(&self, id: EntryId) {
+        if let Some(c) = self.current(id) {
+            c.input.notify_waiters()
+        }
+    }
+    fn changed(&self, id: EntryId) {
+        self.hub.publish_branch(id, "branch.changed", V::Null)
+    }
+    pub async fn call(self: &Arc<Self>, id: EntryId, args: V, key: String) -> Result<V> {
+        let action = args["action"].as_str().ok_or(Invalid)?;
+        if !matches!(action, "start" | "pause" | "stop") {
+            let enqueue = action == "enqueue";
+            let receipt = self.db.execute(Op::Call, args, key).await?;
+            if enqueue {
+                self.input(id)
+            }
+            self.changed(id);
+            return Ok(receipt);
+        }
+        let mut result = {
+            let mut pending = self.pending.lock().unwrap();
+            if let Some(first) = pending.get(&key) {
+                if first.args != args {
+                    return Err(Conflict);
+                }
+                first.result.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                pending.insert(
+                    key.clone(),
+                    Pending {
+                        args: args.clone(),
+                        result: rx.clone(),
+                    },
+                );
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    let outcome = engine.control(id, args, key.clone()).await;
+                    let mut pending = engine.pending.lock().unwrap();
+                    tx.send_replace(Some(outcome));
+                    pending.remove(&key);
+                });
+                rx
+            }
+        };
+        result.changed().await.map_err(|_| Storage)?;
+        result.borrow_and_update().clone().ok_or(Storage)?
+    }
+    async fn control(self: &Arc<Self>, id: EntryId, args: V, key: String) -> Result<V> {
+        // Serialize admission through registration only, never through execution or cancellation.
+        let gate = self.controls.lock().await;
+        let start = args["action"] == "start";
+        let stop = args["action"] == "stop";
+        let admission = if start {
+            let active = self.active.lock().unwrap();
+            if args["node"].as_str().is_some_and(|n| n != "local") {
+                Err(Invalid)
+            } else if let Some(prev) = active.get(&id) {
+                if prev.pause.is_cancelled() {
+                    Err(Conflict)
+                } else {
+                    Ok(true)
+                }
+            } else if active.len() >= 32 {
+                Err(Limit)
+            } else {
+                Ok(false)
+            }
+        } else {
+            Ok(false)
+        };
+        let (mut receipt, ticket) = self.db.control(args, key, admission).await?;
+        let Some(ticket) = ticket else {
+            return Ok(receipt);
+        };
+        if start {
+            if receipt["running"] != true {
+                return self.db.confirm(id, ticket, receipt).await;
+            }
+            let c = Arc::new(Control::default());
+            let existing = {
+                let mut active = self.active.lock().unwrap();
+                if let Some(prev) = active.get(&id) {
+                    prev.requested.store(true, Ordering::Release);
+                    true
+                } else {
+                    active.insert(id, c.clone());
+                    false
+                }
+            };
+            if existing {
+                return self.db.confirm(id, ticket, receipt).await;
+            }
+            drop(gate);
+            let engine = self.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let first = ticket.clone();
+            tokio::spawn(async move {
+                let mut started = Some(Starting { ticket: first, tx });
+                let result = loop {
+                    let outcome = engine.drive(id, &c, &mut started).await;
+                    let status = if c.stop.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "error"
+                    };
+                    let cleanup = engine.db.end(id, status).await;
+                    let result = outcome.and(cleanup);
+                    let mut active = engine.active.lock().unwrap();
+                    // A start racing the final empty read must not strand a new delivery.
+                    if result.is_ok()
+                        && !c.pause.is_cancelled()
+                        && c.requested.swap(false, Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    active.remove(&id);
+                    break result;
+                };
+                c.ended.cancel();
+                engine.hub.publish_branch(
+                    id,
+                    "branch.idle",
+                    json!({"error":result.is_err()&&!c.stop.is_cancelled()}),
+                );
+                if let Some(first) = started {
+                    let _ = first.tx.send(result.map(|_| false));
+                }
+            });
+            if rx.await.map_err(|_| Storage)?? {
+                return Ok(receipt);
+            }
+            receipt = json!({"running":false});
+        } else {
+            let current = self.current(id);
+            if let Some(c) = &current {
+                c.pause.cancel();
+                if stop {
+                    c.stop.cancel()
+                }
+            }
+            drop(gate);
+            if stop {
+                if let Some(c) = current {
+                    c.ended.cancelled().await
+                }
+                let waits = self
+                    .tasks
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|t| t.branch == id)
+                    .map(|t| {
+                        t.cancel.cancel();
+                        t.ended.clone()
+                    })
+                    .collect::<Vec<_>>();
+                for t in waits {
+                    t.cancelled().await
+                }
+            }
+            self.changed(id);
+        }
+        self.db.confirm(id, ticket, receipt).await
+    }
+    async fn drive(
+        self: &Arc<Self>,
+        id: EntryId,
+        c: &Arc<Control>,
+        started: &mut Option<Starting>,
+    ) -> Result<()> {
+        if c.pause.is_cancelled() {
+            return Ok(());
+        }
+        let mut previous = None;
+        let mut conflicts = 0;
+        for _ in 0..128 {
+            if c.pause.is_cancelled() {
+                return Ok(());
+            }
+            c.requested.store(false, Ordering::Release);
+            let Some(mut plan) = self.db.candidate(id).await? else {
+                return Ok(());
+            };
+            let driver = self.driver.clone();
+            let (mut plan2, wire) = tokio::task::spawn_blocking(move || {
+                let wire = driver.compile(&plan);
+                plan["history"].take();
+                (plan, wire)
+            })
+            .await
+            .map_err(|_| Storage)?;
+            let wire = wire.ok_or(Limit)?;
+            let mut attempt = 1;
+            let (rid, done, parts) = loop {
+                if c.pause.is_cancelled() {
+                    return Ok(());
+                }
+                let (run, input) = match self
+                    .db
+                    .begin(
+                        id,
+                        plan2.clone(),
+                        attempt,
+                        previous,
+                        started.as_ref().map(|s| s.ticket.clone()),
+                    )
+                    .await
+                {
+                    Ok(x) => x,
+                    Err(Conflict) if attempt == 1 && conflicts < 3 => {
+                        conflicts += 1;
+                        break (None, false, vec![]);
+                    }
+                    Err(e) => return Err(e),
+                };
+                conflicts = 0;
+                previous = Some(run);
+                plan2["head"] = json!(input);
+                plan2["ids"] = json!([]);
+                if let Some(first) = started.take() {
+                    let _ = first.tx.send(Ok(true));
+                }
+                self.changed(id);
+                self.hub.start_call(id, run);
+                let request =
+                    self.driver
+                        .request(id.as_str(), run.as_str(), &plan2["config"], wire.clone());
+                let response =
+                    tokio::select! {biased;_=c.stop.cancelled()=>None,r=request=>Some(r)};
+                let Some(Ok(answer)) = response else {
+                    self.hub.clear_call(id, run, true);
+                    if matches!(response, Some(Err(Failure::Transient))) && attempt < 3 {
+                        tokio::select! {_=c.pause.cancelled()=>return Ok(()),_=tokio::time::sleep(Duration::from_millis(200*attempt as u64))=>{}}
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(Storage);
+                };
+                let parts = answer.body["parts"]
+                    .as_array()
+                    .ok_or(Invalid)?
+                    .iter()
+                    .filter(|p| p["type"] == "tool_call")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let saved = self
+                    .db
+                    .assistant(id, run, input, answer.body, answer.usage)
+                    .await;
+                self.hub.clear_call(id, run, true);
+                let (a, done) = saved?;
+                self.changed(id);
+                break (Some((run, a)), done, parts);
+            };
+            let Some((run, a)) = rid else { continue };
+            if !done {
+                let mut group = futures_util::stream::FuturesUnordered::new();
+                for part in parts {
+                    group.push(self.tool(id, run, a, part, c.clone()))
+                }
+                let mut result = Ok(());
+                while let Some(r) = group.next().await {
+                    result = result.and(r)
+                }
+                result?;
+            }
+        }
+        Err(Limit)
+    }
+}

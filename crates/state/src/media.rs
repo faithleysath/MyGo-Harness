@@ -73,7 +73,7 @@ fn authorized(db: &Db, v: &V, hash: &str) -> Result<bool> {
         )?),
         BlobOwnerKind::RecordPart=>{
             let body:Option<V>=db.query_row("select body from records where id=?",[owner],|r|r.get(0)).optional()?;
-            Ok(body.is_some_and(|v|v["parts"][slot]["type"]=="blob"&&v["parts"][slot]["hash"]==hash))
+            Ok(body.is_some_and(|v|matches!(v["parts"][slot]["type"].as_str(),Some("blob"|"ref"))&&v["parts"][slot]["hash"]==hash))
         }
         BlobOwnerKind::TempUpload if slot==0=>Ok(upload(db,owner)?==hash),
         _=>Ok(false)
@@ -104,6 +104,7 @@ pub struct Incoming {
     len: usize,
     pos: usize,
     hasher: blake3::Hasher,
+    pending: bool,
 }
 pub struct Reader {
     db: Ledger,
@@ -118,6 +119,14 @@ impl Ledger {
             return Err(Limit);
         }
         let id = new::<Upload>()?;
+        let incoming = Incoming {
+            db: self.clone(),
+            id,
+            len,
+            pos: 0,
+            hasher: blake3::Hasher::new(),
+            pending: true,
+        };
         self.run(true,move|db|{
             let len=len as i64;
             let full:bool=db.query_row(
@@ -135,13 +144,7 @@ impl Ledger {
             )?;
             Ok(())
         }).await?;
-        Ok(Incoming {
-            db: self.clone(),
-            id,
-            len,
-            pos: 0,
-            hasher: blake3::Hasher::new(),
-        })
+        Ok(incoming)
     }
     pub async fn reader(&self, v: V) -> Result<Reader> {
         let id = new::<Upload>()?;
@@ -168,7 +171,45 @@ impl Ledger {
         })
     }
 }
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        // Cancellation can drop a write between chunks. Published upload handles are never discarded.
+        if self.pending
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let db = self.db.clone();
+            let id = self.id;
+            rt.spawn(async move {
+                let _ = db.run(true, move |db| discard(db, id.as_str())).await;
+            });
+        }
+    }
+}
 impl Incoming {
+    pub async fn write(mut self, mut args: V) -> Result<V> {
+        if self.pos != self.len || !args.is_object() {
+            return Err(Invalid);
+        }
+        let id = self.id;
+        let hash = self.hasher.finalize().to_hex().to_string();
+        let result = self
+            .db
+            .run(true, move |db| {
+                finish(db, &json!({"uploadId":id,"hash":hash}))?;
+                args["uploadId"] = json!(id);
+                let out = content::write(db, &args, None)?;
+                db.execute("delete from blob_staging where id=?", [id.as_str()])?;
+                Ok(out)
+            })
+            .await;
+        if result.is_err() {
+            self.db
+                .run(true, move |db| discard(db, id.as_str()))
+                .await?;
+        }
+        self.pending = false;
+        result
+    }
     pub async fn push(&mut self, data: Vec<u8>) -> Result<()> {
         let pos = self.pos;
         let id = self.id;
@@ -192,18 +233,22 @@ impl Incoming {
         self.pos += len;
         Ok(())
     }
-    pub async fn finish(self, key: String) -> Result<V> {
+    pub async fn finish(mut self, key: String) -> Result<V> {
         if self.pos != self.len {
             return Err(Invalid);
         }
         let hash = self.hasher.finalize().to_hex().to_string();
-        self.db
+        let (receipt, _) = self
+            .db
             .commit(
                 Command::Upload,
                 json!({"uploadId":self.id,"hash":hash}),
                 key,
+                None,
             )
-            .await
+            .await?;
+        self.pending = false;
+        Ok(receipt)
     }
 }
 impl Reader {

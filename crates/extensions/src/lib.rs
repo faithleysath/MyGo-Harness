@@ -1,1 +1,1 @@
-//! Built-in entry types and external package loading.
+pub mod builtin;

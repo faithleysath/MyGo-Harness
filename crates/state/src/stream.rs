@@ -23,7 +23,7 @@ pub(super) fn expected(db: &Db, id: EntryId, v: &V) -> Result<Option<RecordId>> 
     }
     Ok(Some(rec.parse().map_err(|_| Invalid)?))
 }
-fn add(db: &Db, id: EntryId, rec: RecordId) -> Result<()> {
+pub(super) fn add(db: &Db, id: EntryId, rec: RecordId) -> Result<()> {
     let tag = new::<HeadTag>()?;
     db.execute(
         "insert into stream_heads(stream_id,record_id,tag) values(?,?,?)",
@@ -31,7 +31,7 @@ fn add(db: &Db, id: EntryId, rec: RecordId) -> Result<()> {
     )?;
     sync::touch(db, "stream_heads", tag.as_str())
 }
-fn revoke(db: &Db, id: EntryId, only: Option<RecordId>) -> Result<()> {
+pub(super) fn revoke(db: &Db, id: EntryId, only: Option<RecordId>) -> Result<()> {
     let tags = many(
         db,
         "update stream_heads set removed=1 where stream_id=?1 and removed=0 and (?2 is null or record_id=?2) returning tag",
@@ -55,6 +55,9 @@ fn lock_parts(db: &Db, body: &mut V) -> Result<()> {
             return Err(Limit);
         }
         for part in parts {
+            if part["type"] == "ref" && part["hash"].is_string() {
+                return Err(Invalid);
+            }
             if part["type"] == "blob" {
                 let hash = media::upload(db, field(part, "uploadId")?)?;
                 media::retain(db, &hash, 1)?;
@@ -66,27 +69,34 @@ fn lock_parts(db: &Db, body: &mut V) -> Result<()> {
 }
 fn release(db: &Db, body: &V) -> Result<()> {
     if let Some(parts) = body["parts"].as_array() {
-        for part in parts.iter().filter(|p| p["type"] == "blob") {
+        for part in parts
+            .iter()
+            .filter(|p| p["type"] == "blob" || (p["type"] == "ref" && p["hash"].is_string()))
+        {
             media::retain(db, field(part, "hash")?, -1)?;
         }
     }
     Ok(())
 }
-fn on_chain(db: &Db, head: RecordId, cut: RecordId) -> Result<bool> {
+pub(super) fn on_chain(db: &Db, head: RecordId, cut: RecordId) -> Result<bool> {
     Ok(db.query_row("with recursive chain(id) as (select ?1 union select parent from records join chain c on records.id=c.id where parent is not null) select exists(select 1 from chain join records using(id) where id=?2)",[head.as_str(),cut.as_str()],|r|r.get(0))?)
 }
 pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str) -> Result<V> {
     let id = field(v, "id")?.parse::<EntryId>().map_err(|_| Invalid)?;
     let e = content::info(db, id)?;
     let action = field(v, "action")?;
+    let branch = e["extType"] == "mygo/branch";
+    if branch && !matches!(action, "enqueue" | "withdraw") {
+        return branch::action(db, id, &e, v);
+    }
     if action == "configure" {
         content::patch(db, id, field(v, "group")?, v.get("value").ok_or(Invalid)?)?;
         return Ok(json!({"entryId":id}));
     }
-    if e["kind"] != "stream" || !e["extType"].is_null() {
+    if e["kind"] != "stream" || (!branch && !e["extType"].is_null()) {
         return Err(Invalid);
     }
-    let parent = expected(db, id, v)?;
+    let parent = if branch { None } else { expected(db, id, v)? };
     match action {
         "append" => {
             if db.query_row(
@@ -145,12 +155,16 @@ pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str) -> Result<V> {
                 }
                 return Ok(json!({"entryId":id,"inboxId":old}));
             }
-            let kind = field(v, "kind")?;
+            let kind = if branch { "user" } else { field(v, "kind")? };
             if !matches!(kind, "user" | "external_event" | "task_event") {
                 return Err(Invalid);
             }
             let mut payload = v.get("payload").ok_or(Invalid)?.clone();
-            lock_parts(db, &mut payload)?;
+            if branch {
+                payload = branch::input(db, id, &payload)?;
+            } else {
+                lock_parts(db, &mut payload)?;
+            }
             let payload = payload.to_string();
             let (count, bytes): (i64, i64) = db.query_row(
                 "select count(*),coalesce(sum(length(cast(payload as blob))),0)
@@ -158,7 +172,14 @@ pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str) -> Result<V> {
                 [id.as_str()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if count >= 128 || bytes + payload.len() as i64 > 4 * 1024 * 1024 {
+            let reserved: i64 = db.query_row(
+                "select coalesce(sum(completion_reserved),0) from local_jobs where branch_id=?",
+                [id.as_str()],
+                |r| r.get(0),
+            )?;
+            if count + reserved >= 128
+                || bytes + reserved * 24576 + payload.len() as i64 > 4 * 1024 * 1024
+            {
                 return Err(Limit);
             }
             let msg = new::<Inbox>()?;
@@ -305,6 +326,7 @@ fn candidates(db: &Db, cursor: &mut Sweep) -> Result<ReferenceScan> {
          and not exists(select 1 from records where parent=r.id)
          and not exists(select 1 from stream_heads where record_id=r.id and removed=0)
          and not exists(select 1 from turn_settled where record_id=r.id)
+         and not exists(select 1 from runs where input_head=r.id)
          order by r.rowid limit 16",
     )?;
     let mut q = stmt.query([cursor.after, end])?;

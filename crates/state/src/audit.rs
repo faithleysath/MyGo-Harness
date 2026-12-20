@@ -3,6 +3,11 @@ use super::*;
 pub(super) fn check(db: &Db) -> Result<u64> {
     let mut errors = 0;
     for sql in [
+ "select count(*) from runs r where not exists(select 1 from records where id=r.input_head) or (r.outcome='running')!=exists(select 1 from local_jobs j where j.kind='loop' and j.branch_id=r.branch_id and j.attempt_id=r.id and j.origin_record_id is null)",
+ "select count(*) from local_jobs j left join runs r on j.attempt_id=r.id where r.id is null or j.branch_id!=r.branch_id or (j.origin_record_id is not null and (r.outcome!='ok' or not exists(select 1 from records where id=j.origin_record_id and kind='assistant' and json_extract(body,'$.runId')=r.id))) or (j.kind='detached' and (j.origin_record_id is null or j.call_id is null or not exists(select 1 from records a,json_each(a.body,'$.parts') p where a.id=j.origin_record_id and json_extract(p.value,'$.type')='tool_call' and json_extract(p.value,'$.callId')=j.call_id) or j.completion_reserved!=1 or j.detach_receipt is null))",
+ "select count(*) from records r where json_type(body,'$.branchId')='text' and not exists(select 1 from inbox where id=json_extract(r.body,'$.delivery') and withdrawn=1 and branch_id=json_extract(r.body,'$.branchId') and kind=json_extract(r.body,'$.source'))",
+ "select count(*) from (select json_extract(body,'$.delivery') from records where json_type(body,'$.branchId')='text' group by 1 having count(*)>1)",
+ "select count(*) from turn_settled s where not exists(select 1 from records where id=s.record_id and kind='assistant')",
  "select count(*)!=1 from entries where parent_id is null and deleted=0 and name='' and kind='dir'",
  "select count(*) from entries e where e.deleted=0 and e.parent_id is not null and not exists(select 1 from entries where id=e.parent_id and kind='dir' and deleted=0)",
  "select count(*) from file_heads h where not exists(select 1 from file_revisions where entry_id=h.entry_id and id=h.revision_id)",
@@ -16,7 +21,7 @@ pub(super) fn check(db: &Db) -> Result<u64> {
  "with parts(body) as (select body from records union all select payload from inbox where withdrawn=0),
  refs(hash) as (select blob_hash from file_revisions union all select manifest_hash from snapshots
  union all select json_extract(p.value,'$.hash') from snapshots,json_each(retained_refs) p where p.type='object'
- union all select json_extract(p.value,'$.hash') from parts,json_each(parts.body,'$.parts') p where p.type='object' and json_extract(p.value,'$.type')='blob'),
+ union all select json_extract(p.value,'$.hash') from parts,json_each(parts.body,'$.parts') p where p.type='object' and (json_extract(p.value,'$.type')='blob' or (json_extract(p.value,'$.type')='ref' and json_type(p.value,'$.hash')='text'))),
  counts as (select hash,count(*) n from refs group by hash)
  select (select count(*) from counts where not exists(select 1 from blobs where content_hash=hash and ready=1))+
  count(*) from blobs left join counts on content_hash=hash where ref_count!=coalesce(n,0) or length(data)!=byte_len",
@@ -59,6 +64,28 @@ pub(super) fn check(db: &Db) -> Result<u64> {
             }
             Ok(None) => (),
             Err(_) => errors += 1,
+        }
+    }
+    // Do not walk corrupt ancestry after the acyclicity check failed.
+    if errors != 0 {
+        return Ok(errors);
+    }
+    let mut groups=db.prepare("select h.record_id,exists(select 1 from local_jobs j where j.branch_id=h.stream_id and j.origin_record_id is not null and j.kind='loop') from stream_heads h join entries e on e.id=h.stream_id where h.removed=0 and e.ext_type='mygo/branch'")?;
+    let mut group = groups.query([])?;
+    while let Some(r) = group.next()? {
+        let mut cur = Some(r.get::<_, String>(0)?);
+        let mut open = r.get::<_, bool>(1)?;
+        while let Some(raw) = cur {
+            let id = raw.parse().map_err(|_| Storage)?;
+            let Ok((a, missing)) = branch::pending(db, id) else {
+                errors += 1;
+                break;
+            };
+            if !missing.is_empty() && !open {
+                errors += 1
+            }
+            open = false;
+            cur = branch::record(db, a)?["parent"].as_str().map(str::to_owned);
         }
     }
     Ok(errors)

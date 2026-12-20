@@ -10,6 +10,11 @@ name = "mygo"
 path = "src/main.rs"
 
 [dependencies]
+mygo-drivers = { path = "../drivers" }
+mygo-extensions = { path = "../extensions" }
+mygo-engine = { path = "../engine" }
+mygo-events = { path = "../events" }
+tokio-util = { workspace = true, features = ["codec"] }
 mygo-state = { path = "../state" }
 mygo-foundation.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "query", "json"] }

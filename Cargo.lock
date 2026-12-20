@@ -775,10 +775,36 @@ dependencies = [
 [[package]]
 name = "mygo-drivers"
 version = "0.3.0-rc.1"
+dependencies = [
+ "bytes",
+ "mygo-events",
+ "mygo-foundation",
+ "mygo-host",
+ "mygo-model",
+ "mygo-ports",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "mygo-engine"
 version = "0.3.0-rc.1"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "mygo-events",
+ "mygo-foundation",
+ "mygo-host",
+ "mygo-ports",
+ "mygo-sandbox",
+ "mygo-state",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "mygo-events"
@@ -795,6 +821,9 @@ dependencies = [
 [[package]]
 name = "mygo-extensions"
 version = "0.3.0-rc.1"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "mygo-foundation"
@@ -815,6 +844,10 @@ dependencies = [
  "axum",
  "futures-util",
  "getrandom 0.4.3",
+ "mygo-drivers",
+ "mygo-engine",
+ "mygo-events",
+ "mygo-extensions",
  "mygo-foundation",
  "mygo-state",
  "reqwest",
@@ -823,6 +856,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -863,6 +897,9 @@ dependencies = [
 [[package]]
 name = "mygo-ports"
 version = "0.3.0-rc.1"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "mygo-sandbox"
