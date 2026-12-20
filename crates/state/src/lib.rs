@@ -1,8 +1,11 @@
 //! One business connection. Replies never leave the writer before COMMIT.
 mod audit;
+mod space;
+pub use space::valid_type;
 mod branch;
 mod catalog;
 mod execution;
+mod structured;
 pub use catalog::Collection;
 mod content;
 mod media;
@@ -92,7 +95,7 @@ fn connect(path: &Path, allow: bool) -> Result<Db> {
     let fresh = !path.try_exists()?;
     let db = Db::open(path)?;
     db.busy_timeout(Duration::ZERO)?;
-    if !fresh && version(&db)? != 30 {
+    if !fresh && version(&db)? != 31 {
         return Err(Version);
     }
     db.execute_batch("pragma locking_mode=exclusive; pragma journal_mode=wal; pragma synchronous=normal; begin exclusive;")?;
@@ -130,7 +133,7 @@ fn connect(path: &Path, allow: bool) -> Result<Db> {
 
 pub fn offline(path: &Path) -> Result<u64> {
     let db = Db::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if version(&db)? != 30 {
+    if version(&db)? != 31 {
         return Err(Version);
     }
     audit::check(&db)
@@ -158,7 +161,16 @@ struct Job {
     work: Work,
 }
 #[derive(Clone)]
-pub struct Ledger(mpsc::Sender<Option<Job>>);
+pub struct Ledger(mpsc::Sender<Option<Job>>, pub Semantics);
+
+#[derive(Clone, Copy)]
+pub struct Semantics {
+    pub context: fn(&V) -> Result<String>,
+    pub edit: fn(&mut V, &V, &V) -> Result<V>,
+    pub anchor: fn(&V, &V) -> Result<V>,
+    pub environment: fn(V) -> Result<String>,
+    pub manifest: fn(&str, &str) -> Result<V>,
+}
 fn worker(db: Db, path: PathBuf, mut rx: mpsc::Receiver<Option<Job>>) -> Result<()> {
     let mut last = std::time::Instant::now();
     let mut dirty = false;
@@ -220,10 +232,13 @@ fn worker(db: Db, path: PathBuf, mut rx: mpsc::Receiver<Option<Job>>) -> Result<
 }
 pub type Writer = std::thread::JoinHandle<Result<()>>;
 impl Ledger {
-    pub fn open(path: PathBuf, allow: bool) -> Result<(Self, Writer)> {
+    pub fn open(path: PathBuf, allow: bool, semantics: Semantics) -> Result<(Self, Writer)> {
         let db = connect(&path, allow)?;
         let (tx, rx) = mpsc::channel(128);
-        Ok((Self(tx), std::thread::spawn(move || worker(db, path, rx))))
+        Ok((
+            Self(tx, semantics),
+            std::thread::spawn(move || worker(db, path, rx)),
+        ))
     }
     async fn run<T: Send + 'static>(
         &self,
@@ -298,7 +313,7 @@ impl Ledger {
         // Compute the diff outside the writer; the savepoint rechecks both receipt and head.
         let merge = if matches!(op, Command::Write) && args["merge"] == true {
             let path = field(&args, "uri")?.to_owned();
-            let base = field(&args, "baseRevision")?.to_owned();
+            let base = args["baseRevision"].as_str().unwrap_or_default().to_owned();
             let text = args["text"].as_str().ok_or(Invalid)?.to_owned();
             let input = self
                 .run(false, move |db| content::merge_input(db, &path, &base))
@@ -316,6 +331,7 @@ impl Ledger {
         } else {
             None
         };
+        let semantics = self.1;
         self.run(true,move|db|{
             let prior=db.query_row(
                 "select request_hash,result from command_receipts where principal='admin' and command_id=?",
@@ -332,10 +348,11 @@ impl Ledger {
                 return Ok((intent,Some(ControlTicket{key,hash})))
             }
             let out=match op{
-                Command::Call=>stream::call(db,&args,&key,&hash)?,
+                Command::Call=>stream::call(db,&args,&key,&hash,semantics)?,
+                Command::Install=>space::install(db,&args,semantics)?,
                 Command::Snapshot=>media::snapshot(db,&args)?,
                 Command::Upload=>media::finish(db,&args)?,
-                Command::Write=>content::write(db,&args,merge.transpose()?)?,
+                Command::Write=>content::write(db,&args,merge,semantics)?,
                 _=>content::change(db,op,&args)?
             };
             ControlTicket{key,hash}.record(db,out["entryId"].as_str(),&out)?;
@@ -354,6 +371,7 @@ pub enum Command {
     Copy,
     Delete,
     Call,
+    Install,
     Snapshot,
     Upload,
 }

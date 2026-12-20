@@ -1,3 +1,4 @@
+mod space;
 mod tools;
 use futures_util::StreamExt;
 use mygo_events::Hub;
@@ -5,6 +6,7 @@ use mygo_foundation::id::*;
 use mygo_ports::{Driver, Failure};
 use mygo_state::{Command as Op, ControlTicket, Error::*, Ledger, Query, Result};
 use serde_json::{Value as V, json};
+pub use space::environment;
 use std::{
     collections::HashMap,
     sync::{
@@ -81,7 +83,30 @@ impl Engine {
     }
     pub async fn actions(&self, id: EntryId) -> Result<V> {
         let e = self.db.query(Query::Entry, json!({"id":id})).await?;
-        Ok((self.actions)(e["extType"].as_str().unwrap_or_default()))
+        let mut actions = (self.actions)(e["extType"].as_str().unwrap_or_default());
+        if let Some((package, local)) = e["extType"].as_str().and_then(|t| t.split_once('/'))
+            && package != "mygo"
+            && let Some(items) = self.db.extensions().await?.as_array()
+            && let Some(types) = items
+                .iter()
+                .find(|m| m["id"] == package && m["enabled"] == true)
+                .and_then(|m| m["types"].as_array())
+            && let Some(names) = types
+                .iter()
+                .find(|t| t["local_type"] == local && t["kind"] == e["kind"])
+                .and_then(|t| t["actions"].as_array())
+        {
+            actions = V::Array(names.iter().map(|a| a["name"].clone()).collect());
+        }
+        if e["extType"] != "mygo/annotations" && !self.db.structural(id).await? {
+            for op in ["list", "add", "update", "remove"] {
+                actions
+                    .as_array_mut()
+                    .ok_or(Storage)?
+                    .push(json!(format!("annotations.{op}")))
+            }
+        }
+        Ok(actions)
     }
     fn current(&self, id: EntryId) -> Option<Arc<Control>> {
         self.active.lock().unwrap().get(&id).cloned()
@@ -96,6 +121,14 @@ impl Engine {
     }
     pub async fn call(self: &Arc<Self>, id: EntryId, args: V, key: String) -> Result<V> {
         let action = args["action"].as_str().ok_or(Invalid)?;
+        if action == "annotations.list" {
+            return self.db.annotations(id).await;
+        }
+        if action.starts_with("annotations.")
+            || matches!(action, "place" | "move" | "remove" | "link" | "unlink")
+        {
+            return self.db.execute(Op::Call, args, key).await;
+        }
         if !matches!(action, "start" | "pause" | "stop") {
             let enqueue = action == "enqueue";
             let receipt = self.db.execute(Op::Call, args, key).await?;

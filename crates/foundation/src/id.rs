@@ -168,6 +168,11 @@ impl<K: Prefix> Id<K> {
 }
 
 impl EntryId {
+    pub fn is_reserved(self) -> bool {
+        // The eleventh digit contains bits 79..75.
+        DECODE[self.bytes[14] as usize] >> 1 == 8
+    }
+
     pub fn reserved(self, slot: &str) -> Self {
         let mut h = blake3::Hasher::new_derive_key("MyGo reserved entry v2");
         h.update(self.as_str().as_bytes()).update(slot.as_bytes());

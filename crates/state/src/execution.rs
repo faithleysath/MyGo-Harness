@@ -116,6 +116,7 @@ impl Ledger {
         self.run(false,move|db|{info(db,id)?;rows(db,"select json_object('id',id,'modelId',model_id,'inputHead',input_head,'attemptNo',attempt_no,'outcome',outcome,'usage',json(usage),'times',json(times)) from runs where branch_id=? order by rowid desc limit 128",[id.as_str()])}).await
     }
     pub async fn candidate(&self, id: EntryId) -> Result<Option<V>> {
+        let semantics = self.1;
         self.run(false, move |db| {
             let e = info(db, id)?;
             if e["meta"]["pause"] == true {
@@ -153,8 +154,20 @@ impl Ledger {
             }
             history.reverse();
             let mut ids = vec![];
+            let mut env = V::Null;
+            let mut checked = false;
             for item in queue.as_array_mut().ok_or(Storage)? {
                 let mut body = item["payload"].take();
+                if !checked && item["kind"] == "user" {
+                    checked = true;
+                    let previous = history
+                        .iter()
+                        .rev()
+                        .find_map(|r| r["body"]["environment"].as_str());
+                    if let Some(update) = environment(db, id, &mut body, previous, semantics)? {
+                        env = json!({"id":item["inboxId"],"update":update});
+                    }
+                }
                 body["delivery"] = item["inboxId"].clone();
                 body["source"] = item["kind"].clone();
                 ids.push(item["inboxId"].clone());
@@ -162,7 +175,7 @@ impl Ledger {
                 history.push(json!({"kind":"user","body":body}))
             }
             Ok(Some(
-                json!({"config":cfg,"history":history,"head":h,"ids":ids}),
+                json!({"config":cfg,"history":history,"head":h,"ids":ids,"env":env}),
             ))
         })
         .await
@@ -218,6 +231,9 @@ fn begin(
     for mid in plan["ids"].as_array().ok_or(Invalid)? {
         let msg = mid.as_str().ok_or(Invalid)?;
         let (mut b,kind):(V,String)=db.query_row("update inbox set withdrawn=1 where id=? and id=(select id from inbox where branch_id=? and withdrawn=0 order by ts,rowid limit 1) returning payload,kind",[msg,id.as_str()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Conflict)?;
+        if plan["env"]["id"] == msg {
+            attach(&mut b, &plan["env"]["update"])?;
+        }
         b["delivery"] = json!(msg);
         b["source"] = json!(kind);
         b["branchId"] = json!(id);

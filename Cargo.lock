@@ -822,6 +822,8 @@ dependencies = [
 name = "mygo-extensions"
 version = "0.3.0-rc.1"
 dependencies = [
+ "mygo-foundation",
+ "mygo-state",
  "serde_json",
 ]
 

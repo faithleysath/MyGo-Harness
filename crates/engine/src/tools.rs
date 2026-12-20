@@ -58,6 +58,7 @@ pub(super) struct Worker {
     engine: Arc<Engine>,
     id: EntryId,
     space: String,
+    canvas: String,
     job: JobId,
     cancel: CancellationToken,
     probe: bool,
@@ -116,10 +117,12 @@ impl Engine {
                 let guard = cancel.clone().drop_guard();
                 let (tx, mut rx) = oneshot::channel();
                 let (signal, mut detach) = oneshot::channel();
+                let (space, canvas) = self.db.scope(id).await?;
                 let worker = Worker {
                     engine: self.clone(),
                     id,
-                    space: self.db.space(id).await?,
+                    space,
+                    canvas,
                     job,
                     cancel: cancel.clone(),
                     probe: wait,
@@ -227,6 +230,7 @@ impl Host for Worker {
         Identity {
             branch: self.id,
             directory: &self.space,
+            canvas: &self.canvas,
             task: Some(self.job.to_string()),
         }
     }
@@ -362,7 +366,20 @@ impl Worker {
         let value = match op {
             "context" => db.context(path).await.map_err(err)?,
             "actions" | "call" => {
-                let e = db.query(Query::Stat, v.clone()).await.map_err(err)?;
+                let e = match db.query(Query::Stat, v.clone()).await {
+                    Err(Missing)
+                        if v["action"] == "place" && path.ends_with("/.mygo/default.canvas") =>
+                    {
+                        let owner = path.strip_suffix("/.mygo/default.canvas").unwrap();
+                        db.query(
+                            Query::Stat,
+                            json!({"uri":if owner.is_empty(){"/"}else{owner}}),
+                        )
+                        .await
+                        .map_err(err)?
+                    }
+                    other => other.map_err(err)?,
+                };
                 let id = e["entryId"]
                     .as_str()
                     .ok_or("entry")?
@@ -378,9 +395,24 @@ impl Worker {
                     if !args.is_object() {
                         return Err("invalid args".into());
                     }
+                    if v["action"] == "place"
+                        && let Some(raw) = args["target"].as_str()
+                        && raw.parse::<EntryId>().is_err()
+                    {
+                        args["target"] = json!(self.path(raw))
+                    }
                     args["id"] = json!(id);
                     args["action"] = v["action"].take();
-                    self.engine.call(id, args, key()?).await.map_err(err)?
+                    let command = match args
+                        .as_object_mut()
+                        .ok_or("invalid args")?
+                        .remove("commandId")
+                    {
+                        Some(V::String(id)) => id,
+                        Some(_) => return Err("invalid commandId".into()),
+                        None => key()?,
+                    };
+                    self.engine.call(id, args, command).await.map_err(err)?
                 }
             }
             "read" => {

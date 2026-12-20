@@ -39,6 +39,58 @@
           "label": {
             "type": "string"
           },
+          "type": {
+            "type": "string"
+          },
+          "meta": {
+            "type": "object"
+          },
+          "targetRevision": {
+            "type": "string"
+          },
+          "anchor": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "kind: text_range (UTF-8 start/end, quote, prefix, suffix), region (x,y,w,h), placement_id, record_id or <ext_id>/<kind>."
+          },
+          "target": {
+            "type": "string"
+          },
+          "placementId": {
+            "type": "string"
+          },
+          "linkId": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "commentId": {
+            "type": "string"
+          },
+          "reply": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "w": {
+            "type": "number"
+          },
+          "h": {
+            "type": "number"
+          },
           "pattern": {
             "type": "string"
           },
@@ -59,11 +111,21 @@
               "stop",
               "merge",
               "setHead",
-              "configure"
+              "configure",
+              "place",
+              "move",
+              "remove",
+              "link",
+              "unlink",
+              "annotations.list",
+              "annotations.add",
+              "annotations.update",
+              "annotations.remove"
             ]
           },
           "baseRevision": {
             "type": [
+              "array",
               "string",
               "null"
             ]
@@ -105,6 +167,257 @@
     }
   ],
   "paths": {
+    "/v1/extensions": {
+      "get": {
+        "operationId": "Extensions",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/v1/installations/{kind}/{subject_id}": {
+      "put": {
+        "operationId": "Install",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subject_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "config": {
+                    "type": "object",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "enabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/entries/{id}/annotations": {
+      "get": {
+        "operationId": "ListAnnotations",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "AddAnnotation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "baseRevision",
+                  "body"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/entries/{id}/annotations/{cid}": {
+      "patch": {
+        "operationId": "UpdateAnnotation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "baseRevision"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "RemoveAnnotation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Arguments",
+                "required": [
+                  "baseRevision"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/fs": {
       "get": {
         "operationId": "Read",
@@ -485,7 +798,7 @@
             }
           }
         },
-        "description": "Control actions start, pause and stop persist intent with their receipt. Reusing the same Idempotency-Key and body returns that receipt without running the action again. A different body conflicts. Generic streams require expectedHead. mygo/branch: enqueue payload.parts (text or ref with uri), withdraw inboxId, start, pause, stop, configure value.modelId; append body, fork uri, merge source and records, setHead at require expectedHead."
+        "description": "Control actions start, pause and stop persist intent with their receipt. Reusing the same Idempotency-Key and body returns that receipt without running the action again. A different body conflicts. Generic streams require expectedHead. mygo/branch: enqueue payload.parts (text or ref with uri), withdraw inboxId, start, pause, stop, configure value.modelId; append body, fork uri, merge source and records, setHead at require expectedHead. configure value.default_canvas: EntryId or null. Explicit annotation ref parts use uri and commentId. Canvas place on a directory opens its lazy default canvas. Changes accept baseRevision; structured conflicts return conflict and heads, pass all heads as baseRevision to resolve."
       }
     },
     "/v1/branches/{id}/records": {

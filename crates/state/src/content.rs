@@ -8,7 +8,7 @@ pub(super) fn root(db: &Db) -> Result<EntryId> {
     .parse()
     .map_err(|_| Storage)
 }
-fn child(db: &Db, parent: EntryId, name: &str) -> Result<Option<EntryId>> {
+pub(super) fn child(db: &Db, parent: EntryId, name: &str) -> Result<Option<EntryId>> {
     let ids = many(
         db,
         "select id from entries where parent_id=? and name=? and deleted=0 limit 2",
@@ -84,7 +84,7 @@ pub(super) fn slot(
 ) -> Result<Option<(EntryId, &'static str, Option<&'static str>)>> {
     let p = info(db, parent)?;
     if name == ".mygo" && parent != root(db)?.reserved("annotations") {
-        if p["name"] == ".mygo" {
+        if space::inside_meta(db, parent)? {
             return Err(Invalid);
         }
         return Ok(Some((parent.reserved("meta"), "dir", None)));
@@ -109,16 +109,19 @@ pub(super) fn slot(
             .ok_or(Invalid)?
             .parse::<EntryId>()
             .map_err(|_| Invalid)?;
-        info(db, owner)?;
+        space::annotatable(db, &info(db, owner)?)?;
         return Ok(Some((
             owner.reserved("sidecar"),
             "file",
             Some("mygo/annotations"),
         )));
     }
+    if p["name"] == ".mygo" && name == "extensions" && parent != root.reserved("meta") {
+        return Err(Invalid);
+    }
     Ok(None)
 }
-fn destination<'a>(db: &Db, path: &'a str) -> Result<(EntryId, &'a str)> {
+fn destination<'a>(db: &Db, path: &'a str, creating: Option<&str>) -> Result<(EntryId, &'a str)> {
     validate(path)?;
     let (dir, name) = path.rsplit_once('/').ok_or(Invalid)?;
     if name.is_empty() {
@@ -129,8 +132,16 @@ fn destination<'a>(db: &Db, path: &'a str) -> Result<(EntryId, &'a str)> {
     } else {
         locate(db, dir)?
     };
-    if info(db, parent)?["kind"] != "dir" {
+    let p = info(db, parent)?;
+    if p["kind"] != "dir" || p["extType"] == "mygo/mount" {
         return Err(Invalid);
+    }
+    if space::container(&p, name) && creating != Some("dir") {
+        return Err(if creating.is_some() {
+            Invalid
+        } else {
+            Forbidden
+        });
     }
     Ok((parent, name))
 }
@@ -161,7 +172,7 @@ pub(super) fn create(db: &Db, path: &str, kind: &str) -> Result<EntryId> {
             }
         }
     }
-    let (parent, name) = destination(db, path)?;
+    let (parent, name) = destination(db, path, Some(kind))?;
     if child(db, parent, name)?.is_some() {
         return Err(Conflict);
     }
@@ -176,7 +187,7 @@ pub(super) fn create(db: &Db, path: &str, kind: &str) -> Result<EntryId> {
     insert(db, id, Some(parent), name, kind, ext)?;
     Ok(id)
 }
-fn heads(db: &Db, id: EntryId) -> Result<Vec<String>> {
+pub(super) fn heads(db: &Db, id: EntryId) -> Result<Vec<String>> {
     many(
         db,
         "select revision_id from file_heads where entry_id=?",
@@ -190,11 +201,17 @@ fn check_base(db: &Db, id: EntryId, v: &V) -> Result<()> {
     }
     Ok(())
 }
-fn file_text(db: &Db, id: EntryId, rev: &str) -> Result<String> {
+pub(super) fn file_text(db: &Db, id: EntryId, rev: &str) -> Result<String> {
     let data:Vec<u8>=db.query_row("select data from file_revisions join blobs on content_hash=blob_hash where entry_id=? and id=? and ready=1 and blobs.byte_len<=262144",[id.as_str(),rev],|r|r.get(0)).optional()?.ok_or(Invalid)?;
     String::from_utf8(data).map_err(|_| Invalid)
 }
-fn revision(db: &Db, id: EntryId, parents: &[String], hash: &str, mime: &str) -> Result<String> {
+pub(super) fn revision(
+    db: &Db,
+    id: EntryId,
+    parents: &[String],
+    hash: &str,
+    mime: &str,
+) -> Result<String> {
     let rev = new::<Revision>()?;
     media::retain(db, hash, 1)?;
     db.execute("insert into file_revisions select ?1,?2,?3,content_hash,byte_len,?4,node_id,?5 from blobs,local_node where content_hash=?6",params![rev.as_str(),id.as_str(),json!(parents),mime,now_ms(),hash])?;
@@ -210,6 +227,12 @@ fn revision(db: &Db, id: EntryId, parents: &[String], hash: &str, mime: &str) ->
 }
 pub(super) fn merge_input(db: &Db, path: &str, base: &str) -> Result<(String, String, String)> {
     let id = locate(db, path)?;
+    if matches!(
+        info(db, id)?["extType"].as_str(),
+        Some("mygo/canvas" | "mygo/annotations")
+    ) {
+        return Err(Invalid);
+    }
     let h = heads(db, id)?;
     let [head] = h.as_slice() else {
         return Err(Conflict);
@@ -221,7 +244,12 @@ pub(super) fn merge_input(db: &Db, path: &str, base: &str) -> Result<(String, St
     ))
 }
 
-pub(super) fn write(db: &Db, v: &V, merge: Option<(String, String)>) -> Result<V> {
+pub(super) fn write(
+    db: &Db,
+    v: &V,
+    merge: Option<Result<(String, String)>>,
+    s: Semantics,
+) -> Result<V> {
     let path = field(v, "uri")?;
     if let Some(kind) = v.get("kind")
         && kind != "file"
@@ -230,31 +258,63 @@ pub(super) fn write(db: &Db, v: &V, merge: Option<(String, String)>) -> Result<V
         return Err(Invalid);
     }
     let base = v.get("baseRevision").ok_or(Invalid)?;
+    let ext = space::ext(v)?;
     if v["kind"] == "stream" {
         if !base.is_null() {
             return Err(Conflict);
         }
         let id = create(db, path, "stream")?;
-        if let Some(ext) = v.get("extType") {
-            if ext != "mygo/branch" {
-                return Err(Invalid);
-            }
-            branch::init(db, id, &v["config"])?;
+        if ext == Some("mygo/branch") {
+            branch::init(db, id, &v["config"])?
+        } else {
+            space::declare(db, id, v)?
         }
         return Ok(json!({"entryId":id,"head":null}));
     }
     let id = match locate(db, path) {
         Ok(id) if info(db, id)?["kind"] == "file" => id,
         Ok(_) => return Err(Conflict),
-        Err(Missing) if base.is_null() => create(db, path, "file")?,
+        Err(Missing) if base.is_null() => {
+            let id = create(db, path, "file")?;
+            space::declare(db, id, v)?;
+            id
+        }
         Err(e) => return Err(e),
     };
+    let entry = info(db, id)?;
+    if ext.is_some_and(|x| entry["extType"] != x) {
+        return Err(Invalid);
+    }
     let mut parents = heads(db, id)?;
+    if matches!(
+        entry["extType"].as_str(),
+        Some("mygo/canvas" | "mygo/annotations" | "mygo/mcp")
+    ) {
+        let text = if let Some(text) = v["text"].as_str() {
+            text.to_owned()
+        } else {
+            let hash = media::upload(db, field(v, "uploadId")?)?;
+            let bytes: Vec<u8> = db
+                .query_row(
+                    "select data from blobs where content_hash=? and byte_len<=262144 and ready=1",
+                    [hash],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(Limit)?;
+            String::from_utf8(bytes).map_err(|_| Invalid)?
+        };
+        if entry["extType"] == "mygo/annotations" {
+            structured::validate_anchors(db, id, &entry, base, &text, s)?;
+        }
+        return structured::save(db, id, field(&entry, "extType")?, v, &text);
+    }
     let mime = v["mime"].as_str().unwrap_or(if path.ends_with(".md") {
         "text/markdown"
     } else {
         "text/plain"
     });
+    let merge = merge.transpose()?;
     let merging = merge.is_some();
     if !parents.is_empty() && !merging {
         check_base(db, id, v)?;
@@ -308,7 +368,9 @@ fn retire(db: &Db, id: EntryId) -> Result<()> {
 pub(super) fn change(db: &Db, op: Command, v: &V) -> Result<V> {
     let path = field(v, "uri")?;
     if matches!(op, Command::Mkdir) {
-        return Ok(json!({"entryId":create(db,path,"dir")?}));
+        let id = create(db, path, "dir")?;
+        space::declare(db, id, v)?;
+        return Ok(json!({"entryId":id}));
     }
     let id = locate(db, path)?;
     let entry = info(db, id)?;
@@ -329,27 +391,50 @@ pub(super) fn change(db: &Db, op: Command, v: &V) -> Result<V> {
     }
     match op {
         Command::Move => {
-            let (p, name) = destination(db, field(v, "to")?)?;
+            let (p, name) = destination(db, field(v, "to")?, None)?;
             if child(db, p, name)?.is_some() || slot(db, p, name)?.is_some() {
                 return Err(Conflict);
             }
             if db.query_row("with recursive ancestors(id) as (select ?1 union select parent_id from entries join ancestors a on entries.id=a.id) select exists(select 1 from ancestors where id=?2)",[p.as_str(),id.as_str()],|r|r.get::<_,bool>(0))?{return Err(Conflict)}
+            let branch = entry["extType"] == "mygo/branch";
+            if entry["kind"]=="dir" && space::inside_meta(db,p)? && db.query_row(
+                "with recursive dirs(id) as (select ? union all select e.id from entries e join dirs d on e.parent_id=d.id where e.kind='dir' and e.deleted=0) select exists(select 1 from dirs join entries using(id) where name='.mygo')",
+                [id.as_str()],|r| r.get::<_,bool>(0))?{return Err(Forbidden)}
+            let old = if branch {
+                Some(branch::space(db, id)?)
+            } else {
+                None
+            };
+            if space::structural(db, &entry)?
+                || (name == "default.canvas" && space::inside_meta(db, p)?)
+            {
+                return Err(Forbidden);
+            }
             db.execute(
                 "update entries set parent_id=?,name=? where id=?",
                 [p.as_str(), name, id.as_str()],
             )?;
             patch(db, id, "placement", &entry["meta"]["placement"])?;
+            if let Some(old) = old {
+                let binding = if old == branch::space(db, id)? {
+                    branch::binding(&entry)
+                } else {
+                    V::Null
+                };
+                branch::bind(db, id, &binding)?;
+            }
         }
         Command::Copy => {
             if entry["kind"] != "file" {
                 return Err(Invalid);
             }
             let to = field(v, "to")?;
-            let (p, n) = destination(db, to)?;
+            let (p, n) = destination(db, to, None)?;
             if slot(db, p, n)?.is_some() {
                 return Err(Forbidden);
             }
             let copy = create(db, to, "file")?;
+            space::declare(db, copy, &entry)?;
             let (hash, mime): (String, String) = db.query_row(
                 "select blob_hash,mime from file_revisions where id=?",
                 [field(v, "baseRevision")?],
@@ -404,6 +489,9 @@ pub(super) fn query(db: &Db, op: Query, v: &V) -> Result<V> {
         ),
         Records | Inbox => stream::read(db, id, op, v),
         Entry | Stat | Read => {
+            if e["kind"] == "dir" {
+                e["structural"] = json!(space::structural(db, &e)?);
+            }
             if e["kind"] == "file" {
                 let h = heads(db, id)?;
                 if matches!(op, Read) {

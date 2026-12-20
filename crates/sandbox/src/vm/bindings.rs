@@ -247,6 +247,7 @@ pub(super) fn install<'js, H: Host>(
     bridge.set("log", log)?;
     bridge.set("branchId", identity.branch.as_str())?;
     bridge.set("directoryId", identity.directory)?;
+    bridge.set("canvasUri", identity.canvas)?;
     bridge.set("taskId", identity.task)?;
     init.call((bridge,))
 }

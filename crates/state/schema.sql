@@ -1,4 +1,10 @@
-PRAGMA user_version = 30;
+PRAGMA user_version = 31;
+
+CREATE TABLE local_installations (
+ kind TEXT NOT NULL CHECK(kind IN ('extension','mcp')), subject_id TEXT NOT NULL,
+ enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), config TEXT NOT NULL CHECK(json_valid(config))
+);
+CREATE UNIQUE INDEX installed_subject ON local_installations(kind,subject_id);
 
 CREATE TABLE runs (
  id TEXT PRIMARY KEY NOT NULL, branch_id TEXT NOT NULL, origin_node TEXT NOT NULL, driver TEXT NOT NULL,

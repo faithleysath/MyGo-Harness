@@ -26,6 +26,7 @@ impl<B> Outcome<B> {
 
 pub struct Identity<'a> {
     pub branch: EntryId,
+    pub canvas: &'a str,
     pub directory: &'a str,
     pub task: Option<String>,
 }

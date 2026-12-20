@@ -53,8 +53,18 @@ async fn daemon(dir: &Path, allow: bool) -> Result<()> {
         .write(true)
         .open(dir.join("daemon.lock"))?;
     lock.try_lock().map_err(|_| "daemon already running")?;
-    let (db, worker) =
-        Ledger::open(dir.join("mygo.db"), allow).map_err(|e| format!("ledger: {e:?}"))?;
+    let (db, worker) = Ledger::open(
+        dir.join("mygo.db"),
+        allow,
+        mygo_state::Semantics {
+            context: mygo_extensions::builtin::context,
+            edit: mygo_extensions::builtin::edit,
+            anchor: mygo_extensions::builtin::anchor,
+            environment: mygo_engine::environment,
+            manifest: mygo_extensions::package::parse,
+        },
+    )
+    .map_err(|e| format!("ledger: {e:?}"))?;
     let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;
     let socket = dir.join("mygo.sock");
     if socket.try_exists()? {

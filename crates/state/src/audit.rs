@@ -62,7 +62,13 @@ pub(super) fn check(db: &Db) -> Result<u64> {
                     errors += 1;
                 }
             }
-            Ok(None) => (),
+            Ok(None) => {
+                if id.is_reserved()
+                    || r.get::<_, Option<String>>(4)?.as_deref() == Some("mygo/annotations")
+                {
+                    errors += 1;
+                }
+            }
             Err(_) => errors += 1,
         }
     }

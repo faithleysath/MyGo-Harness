@@ -81,13 +81,18 @@ fn release(db: &Db, body: &V) -> Result<()> {
 pub(super) fn on_chain(db: &Db, head: RecordId, cut: RecordId) -> Result<bool> {
     Ok(db.query_row("with recursive chain(id) as (select ?1 union select parent from records join chain c on records.id=c.id where parent is not null) select exists(select 1 from chain join records using(id) where id=?2)",[head.as_str(),cut.as_str()],|r|r.get(0))?)
 }
-pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str) -> Result<V> {
+pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str, semantics: Semantics) -> Result<V> {
     let id = field(v, "id")?.parse::<EntryId>().map_err(|_| Invalid)?;
     let e = content::info(db, id)?;
     let action = field(v, "action")?;
+    if action.starts_with("annotations.")
+        || matches!(action, "place" | "move" | "remove" | "link" | "unlink")
+    {
+        return structured::action(db, id, &e, v, semantics);
+    }
     let branch = e["extType"] == "mygo/branch";
     if branch && !matches!(action, "enqueue" | "withdraw") {
-        return branch::action(db, id, &e, v);
+        return branch::action(db, id, &e, v, semantics);
     }
     if action == "configure" {
         content::patch(db, id, field(v, "group")?, v.get("value").ok_or(Invalid)?)?;
@@ -161,7 +166,7 @@ pub(super) fn call(db: &Db, v: &V, key: &str, hash: &str) -> Result<V> {
             }
             let mut payload = v.get("payload").ok_or(Invalid)?.clone();
             if branch {
-                payload = branch::input(db, id, &payload)?;
+                payload = branch::input(db, id, &payload, semantics)?;
             } else {
                 lock_parts(db, &mut payload)?;
             }
@@ -282,11 +287,18 @@ struct ReferenceScan {
 impl ReferenceScan {
     // Include inactive rows in the cursor budget, not in the reference set.
     fn complete(&mut self, db: &Db) -> Result<bool> {
-        const SOURCES: [&str; 4] = [
+        const SOURCES: [&str; 5] = [
             "select rowid,body from records where rowid>? order by rowid",
             "select rowid,retained_refs from snapshots where rowid>? order by rowid",
             "select rowid,case when withdrawn=0 then payload else '' end from inbox where rowid>? order by rowid",
             "select rowid,case when deleted=0 then meta else '' end from entries where rowid>? order by rowid",
+            "select h.rowid,case when e.deleted=0 and e.ext_type='mygo/annotations' then
+              (select json_group_array(json_extract(c.value,'$.anchor.record_id'))
+               from file_revisions r join blobs b on b.content_hash=r.blob_hash,
+                    json_each(cast(b.data as text)) c
+               where r.id=h.revision_id and json_extract(c.value,'$.anchor.kind')='record_id')
+             else '' end from file_heads h join entries e on e.id=h.entry_id
+             where h.rowid>? order by h.rowid",
         ];
         let (mut rows, mut bytes) = (0, 0);
         while let Some(sql) = SOURCES.get(self.source) {

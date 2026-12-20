@@ -192,12 +192,13 @@ impl Incoming {
         }
         let id = self.id;
         let hash = self.hasher.finalize().to_hex().to_string();
+        let semantics = self.db.1;
         let result = self
             .db
             .run(true, move |db| {
                 finish(db, &json!({"uploadId":id,"hash":hash}))?;
                 args["uploadId"] = json!(id);
-                let out = content::write(db, &args, None)?;
+                let out = content::write(db, &args, None, semantics)?;
                 db.execute("delete from blob_staging where id=?", [id.as_str()])?;
                 Ok(out)
             })

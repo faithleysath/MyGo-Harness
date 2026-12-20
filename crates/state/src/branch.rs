@@ -13,6 +13,25 @@ pub(super) fn init(db: &Db, id: EntryId, config: &V) -> Result<()> {
     }
 }
 fn configure(db: &Db, id: EntryId, config: &V) -> Result<()> {
+    if let Some(canvas) = config.get("default_canvas") {
+        if !canvas.is_null()
+            && content::info(
+                db,
+                canvas
+                    .as_str()
+                    .ok_or(Invalid)?
+                    .parse()
+                    .map_err(|_| Invalid)?,
+            )?["extType"]
+                != "mygo/canvas"
+        {
+            return Err(Invalid);
+        }
+        bind(db, id, canvas)?;
+        if config.get("modelId").is_none() {
+            return Ok(());
+        }
+    }
     let model = field(config, "modelId")?;
     catalog::settings(db, model)?;
     content::patch(
@@ -21,6 +40,17 @@ fn configure(db: &Db, id: EntryId, config: &V) -> Result<()> {
         "config",
         &json!({"modelId":model,"driver":"mygo/native"}),
     )
+}
+pub(super) fn binding(e: &V) -> V {
+    if e["meta"]["canvas_placement"] == e["clocks"]["placement"] {
+        e["meta"]["default_canvas"].clone()
+    } else {
+        V::Null
+    }
+}
+pub(super) fn bind(db: &Db, id: EntryId, value: &V) -> Result<()> {
+    db.execute("update entries set meta=json_set(meta,'$.canvas_placement',json_extract(field_clocks,'$.placement')) where id=?",[id.as_str()])?;
+    content::patch(db, id, "default_canvas", value)
 }
 pub(super) fn info(db: &Db, id: EntryId) -> Result<V> {
     let e = content::info(db, id)?;
@@ -60,22 +90,30 @@ pub(super) fn head(db: &Db, id: EntryId) -> Result<Option<RecordId>> {
 pub(super) fn record(db: &Db, id: RecordId) -> Result<V> {
     db.query_row("select json_object('kind',kind,'parent',parent,'body',json(body),'id',id) from records where id=?",[id.as_str()],|r|r.get(0)).optional()?.ok_or(Missing)
 }
-fn context(db: &Db, uri: &str) -> Result<(V, V)> {
+fn context(db: &Db, uri: &str, s: Semantics) -> Result<(V, V)> {
     let (path, cut) = if uri.starts_with("mygo://") {
         uri.split_once('#')
             .map_or((uri, None), |(p, c)| (p, Some(c)))
     } else {
         (uri, None)
     };
-    let e = content::query(db, Query::Read, &json!({"uri":path}))?;
+    let mut e = content::query(db, Query::Read, &json!({"uri":path}))?;
     let id = field(&e, "entryId")?.parse().map_err(|_| Invalid)?;
     if cut.is_some() && e["kind"] != "stream" {
         return Err(Invalid);
     }
-    let text=match field(&e,"kind")?{
+    let text = if !e["extType"].is_null() && e["extType"] != "mygo/branch" {
+        if e["extType"] == "mygo/skill" {
+            let doc = space::skill(db, id)?;
+            e["revision"] = doc["revision"].clone();
+            e["skill"] = doc;
+        }
+        (s.context)(&e)?
+    } else {
+        match field(&e,"kind")?{
       "file"=>match e["text"].as_str(){
-         Some(text)=>text.to_owned(),
-         None=>json!({"name":e["name"],"bytes":e["length"],"mime":e["mime"],"excerpt":"metadata only"}).to_string()
+         Some(text) if !field(&e,"name")?.ends_with(".html") || (text.len()<=32768 && !text.contains(";base64,"))=>text.to_owned(),
+         _=>json!({"name":e["name"],"bytes":e["length"],"mime":e["mime"],"excerpt":"metadata only"}).to_string()
       },
       "dir"=>content::query(db,Query::List,&json!({"id":id}))?.to_string(),
       "stream"=>{
@@ -87,7 +125,7 @@ fn context(db: &Db, uri: &str) -> Result<(V, V)> {
         let mut lines=vec![field(&e,"name")?.to_owned()];
         for r in data.as_array().ok_or(Storage)?{
             if matches!(r["kind"].as_str(),Some("user"|"assistant")) && let Some(parts)=r["body"]["parts"].as_array(){
-                for p in parts.iter().filter(|p|p["type"]=="text"){
+                for p in parts.iter().filter(|p|p["type"]=="text"&&p["host"].is_null()){
                     lines.push(format!("{}: {}",field(r,"kind")?,p["text"].as_str().ok_or(Invalid)?))
                 }
             }
@@ -95,6 +133,7 @@ fn context(db: &Db, uri: &str) -> Result<(V, V)> {
         lines.join("\n")
       }
       _=>return Err(Invalid)
+    }
     };
     if text.len() > 262144 {
         return Err(Limit);
@@ -103,14 +142,15 @@ fn context(db: &Db, uri: &str) -> Result<(V, V)> {
 }
 impl Ledger {
     pub async fn context(&self, uri: String) -> Result<V> {
-        self.run(false, move |db| context(db, &uri).map(|v| v.0))
+        let s = self.1;
+        self.run(false, move |db| context(db, &uri, s).map(|v| v.0))
             .await
     }
     pub async fn space(&self, id: EntryId) -> Result<String> {
         self.run(false, move |db| space(db, id)).await
     }
 }
-pub(super) fn input(db: &Db, id: EntryId, v: &V) -> Result<V> {
+pub(super) fn input(db: &Db, id: EntryId, v: &V, s: Semantics) -> Result<V> {
     let mut parts = vec![];
     let mut bytes = 0;
     let raw = v["parts"]
@@ -125,7 +165,11 @@ pub(super) fn input(db: &Db, id: EntryId, v: &V) -> Result<V> {
                 if !uri.starts_with('/') && !uri.contains("://") {
                     uri = format!("{}/{}", space(db, id)?.trim_end_matches('/'), uri)
                 }
-                let (blocks, rev) = context(db, &uri)?;
+                let (blocks, rev) = if let Some(cid) = p.get("commentId") {
+                    structured::reference(db, &uri, cid.as_str().ok_or(Invalid)?, s)?
+                } else {
+                    context(db, &uri, s)?
+                };
                 if p.get("revision").is_some_and(|r| r != &rev) {
                     return Err(Conflict);
                 }
@@ -136,12 +180,40 @@ pub(super) fn input(db: &Db, id: EntryId, v: &V) -> Result<V> {
                 }
                 let hash = media::put(db, text.as_bytes())?;
                 media::retain(db, &hash, 1)?;
-                parts.push(json!({"type":"ref","uri":uri,"revision":rev,"hash":hash,"content":{"hash":hash}}));
+                parts.push(json!({"type":"ref","uri":uri,"commentId":p["commentId"],"revision":rev,"hash":hash,"content":{"hash":hash}}));
             }
             _ => return Err(Invalid),
         }
     }
     Ok(json!({"parts":parts}))
+}
+pub(super) fn environment(
+    db: &Db,
+    id: EntryId,
+    body: &mut V,
+    previous: Option<&str>,
+    s: Semantics,
+) -> Result<Option<V>> {
+    let text = (s.environment)(space::inherited(db, &space(db, id)?)?)?;
+    if text.len() > 262144 {
+        return Err(Limit);
+    }
+    let digest = blake3::hash(text.as_bytes()).to_hex().to_string();
+    if previous == Some(&digest) {
+        return Ok(None);
+    }
+    let part = json!({"type":"text","text":text,"host":"environment"});
+    let update = json!({"part":part,"digest":digest});
+    attach(body, &update)?;
+    Ok(Some(update))
+}
+pub(super) fn attach(body: &mut V, update: &V) -> Result<()> {
+    body["parts"]
+        .as_array_mut()
+        .ok_or(Storage)?
+        .insert(0, update["part"].clone());
+    body["environment"] = update["digest"].clone();
+    Ok(())
 }
 pub(super) fn push(
     db: &Db,
@@ -229,7 +301,18 @@ pub(super) fn settle(db: &Db, id: RecordId) -> Result<()> {
     db.execute("insert into turn_settled values(?)", [id.as_str()])?;
     sync::touch(db, "turn_settled", id.as_str())
 }
-pub(super) fn action(db: &Db, id: EntryId, e: &V, v: &V) -> Result<V> {
+fn user_environment(
+    db: &Db,
+    id: EntryId,
+    parent: Option<RecordId>,
+    body: &mut V,
+    s: Semantics,
+) -> Result<()> {
+    let previous:Option<String>=db.query_row("with recursive chain(id) as (select ? union all select parent from records join chain using(id) where parent is not null limit 4096) select json_extract(body,'$.environment') from chain join records using(id) where json_type(body,'$.environment')='text' limit 1",[parent.as_ref().map(Id::as_str)],|r|r.get(0)).optional()?;
+    environment(db, id, body, previous.as_deref(), s)?;
+    Ok(())
+}
+pub(super) fn action(db: &Db, id: EntryId, e: &V, v: &V, s: Semantics) -> Result<V> {
     let action = field(v, "action")?;
     if action == "append" && v.get("kind").is_some_and(|k| k != "user") {
         return Err(Invalid);
@@ -263,6 +346,12 @@ pub(super) fn action(db: &Db, id: EntryId, e: &V, v: &V) -> Result<V> {
         let target = if action == "fork" {
             let fork = content::create(db, field(v, "uri")?, "stream")?;
             init(db, fork, &e["meta"]["config"])?;
+            let canvas = if space(db, fork)? == space(db, id)? {
+                binding(e)
+            } else {
+                V::Null
+            };
+            bind(db, fork, &canvas)?;
             fork
         } else {
             stream::revoke(db, id, None)?;
@@ -282,7 +371,8 @@ pub(super) fn action(db: &Db, id: EntryId, e: &V, v: &V) -> Result<V> {
     }
     let head = match action {
         "append" => {
-            let b = input(db, id, &v["body"])?;
+            let mut b = input(db, id, &v["body"], s)?;
+            user_environment(db, id, parent, &mut b, s)?;
             push(db, id, parent, "user", &b)?
         }
         "merge" => {
@@ -312,9 +402,20 @@ pub(super) fn action(db: &Db, id: EntryId, e: &V, v: &V) -> Result<V> {
             let mut tail = parent;
             let mut group: Option<(&V, RecordId)> = None;
             let mut waiting = BTreeSet::<String>::new();
+            let mut needs_environment = true;
             for r in selected.iter().rev() {
                 let mut b = json!({"parts":r["body"]["parts"],"sourceRecord":r["id"],"sourceBranch":src,"vendor":r["body"]["vendor"]});
                 let kind = field(r, "kind")?;
+                if kind == "user" {
+                    b["parts"]
+                        .as_array_mut()
+                        .ok_or(Storage)?
+                        .retain(|p| p["host"] != "environment");
+                    if needs_environment {
+                        user_environment(db, id, parent, &mut b, s)?;
+                        needs_environment = false;
+                    }
+                }
                 if kind == "tool" {
                     let (old, new_id) = group.ok_or(Conflict)?;
                     if r["body"]["assistantId"] != *old

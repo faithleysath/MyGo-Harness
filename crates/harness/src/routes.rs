@@ -16,6 +16,8 @@ const SPEC: &str = include_str!("openapi.json");
 #[derive(Clone, Copy)]
 enum Route {
     Context,
+    Extensions,
+    Notes,
     Actions,
     Events,
     Runs,
@@ -31,6 +33,24 @@ enum Route {
 }
 use Route::*;
 const ROUTES: &[(&str, &str, Route)] = &[
+    ("GET", "/v1/extensions", Extensions),
+    (
+        "PUT",
+        "/v1/installations/{kind}/{subject_id}",
+        Write(C::Install),
+    ),
+    ("GET", "/v1/entries/{id}/annotations", Notes),
+    ("POST", "/v1/entries/{id}/annotations", Write(C::Call)),
+    (
+        "PATCH",
+        "/v1/entries/{id}/annotations/{cid}",
+        Write(C::Call),
+    ),
+    (
+        "DELETE",
+        "/v1/entries/{id}/annotations/{cid}",
+        Write(C::Call),
+    ),
     ("GET", "/v1/entries/{id}/context", Context),
     ("GET", "/v1/entries/{id}/actions", Actions),
     ("GET", "/v1/branches/{id}/events", Events),
@@ -113,6 +133,7 @@ pub fn router(app: App, ipc: bool) -> Router {
             "GET" => MethodFilter::GET,
             "POST" => MethodFilter::POST,
             "PUT" => MethodFilter::PUT,
+            "PATCH" => MethodFilter::PATCH,
             "DELETE" => MethodFilter::DELETE,
             _ => unreachable!(),
         };
@@ -149,7 +170,15 @@ pub fn router(app: App, ipc: bool) -> Router {
     }
     if !ipc {
         use axum::routing::get;
-        r=r.route("/",get(||async{([(header::CONTENT_SECURITY_POLICY,"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),(header::CACHE_CONTROL,"no-store")],axum::response::Html(include_str!("webui/index.html")))}));
+        r=r.route("/",get(||async{
+            let mut random=[0;16];
+            if getrandom::fill(&mut random).is_err(){return StatusCode::INTERNAL_SERVER_ERROR.into_response()}
+            // srcdoc inherits this policy. Authorize inline artifact scripts without enabling arbitrary host scripts.
+            let nonce=mygo_foundation::hex_encode(&random);
+            let policy=format!("default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'");
+            let html=include_str!("webui/index.html").replace("<script ",&format!("<script nonce=\"{nonce}\" "));
+            ([(header::CONTENT_SECURITY_POLICY,policy),(header::CACHE_CONTROL,"no-store".into())],axum::response::Html(html)).into_response()
+        }));
         for (path, mime, data) in [
             (
                 "/app.js",
@@ -235,7 +264,10 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
         return Ok(Json(upload.finish(key).await?).into_response());
     }
     let method = req.method().to_string();
-    let target = req.uri().path().split('/').nth(3).map(str::to_string);
+    let (target, sub, cid) = {
+        let mut parts = req.uri().path().split('/').skip(3).map(str::to_owned);
+        (parts.next(), parts.next(), parts.next())
+    };
     let mut args: V = if req.method() == "GET" || req.method() == "HEAD" {
         let Params(p) =
             Params::<std::collections::BTreeMap<String, String>>::try_from_uri(req.uri())
@@ -247,6 +279,19 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
     };
     if !args.is_object() {
         return Err(Invalid);
+    }
+    if matches!(route, Write(C::Install)) {
+        args["kind"] = json!(target);
+        args["subjectId"] = json!(sub);
+    }
+    if matches!(route, Write(C::Call)) && sub.as_deref() == Some("annotations") {
+        args["action"] = json!(match method.as_str() {
+            "POST" => "annotations.add",
+            "PATCH" => "annotations.update",
+            "DELETE" => "annotations.remove",
+            _ => return Err(Invalid),
+        });
+        args["commentId"] = json!(cid);
     }
     if let Catalog(kind) = route {
         if matches!(kind, Collection::Providers) && matches!(method.as_str(), "PUT" | "POST") {
@@ -261,6 +306,7 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
     if matches!(
         route,
         Context
+            | Notes
             | Actions
             | Runs
             | Events
@@ -277,6 +323,8 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
             .map_err(|_| Invalid)
     };
     let out = match route {
+        Extensions => app.db.extensions().await?,
+        Notes => app.db.annotations(id()?).await?,
         Context => app.db.context(format!("mygo://{}", id()?)).await?,
         Actions => app.engine.actions(id()?).await?,
         Runs => app.db.runs(id()?).await?,
