@@ -341,7 +341,7 @@ pub fn verify_identity(bundle_path: &Path, identity: &str) -> io::Result<()> {
             "--verify",
             "--strict",
             "-R",
-            &format!(r#"identifier "{BUNDLE_ID}" and certificate leaf = H"{identity}""#),
+            &format!(r#"=identifier "{BUNDLE_ID}" and certificate leaf = H"{identity}""#),
         ])
         .arg(bundle_path);
     let out = run_with_timeout(verify, QUERY_TIMEOUT)?;
