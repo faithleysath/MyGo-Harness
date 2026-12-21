@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
-import { headers, query, type Entry, type Extension, type Pane } from "./api";
+import { useContext, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { SessionPaused, headers, query, type Entry, type Extension, type Pane } from "./api";
 import { Editor } from "./editor";
 import { bootstrap } from "./sdk";
 
@@ -20,7 +20,9 @@ export function ExtensionFrame(props: Props) {
     [refreshId, reload] = useState(0),
     [raw, view] = useState(false);
   const [id, type] = props.entry.extType!.split("/");
+  const paused = useContext(SessionPaused);
   useLayoutEffect(() => {
+    if (paused) return;
     const abort = new AbortController();
     let timer: number;
     async function refresh() {
@@ -61,7 +63,7 @@ export function ExtensionFrame(props: Props) {
       abort.abort();
       clearTimeout(timer);
     };
-  }, [id, type, refreshId]);
+  }, [id, type, refreshId, paused]);
   if (!pkg || raw)
     return (
       <>

@@ -1,3 +1,7 @@
+import { createContext } from "preact";
+
+export const SessionPaused = createContext(false);
+
 export type Entry = {
   entryId: string;
   name: string;
@@ -57,25 +61,78 @@ export function card(e: Entry, extensions: Extension[]) {
     summary: field(registered.card?.summary) || type,
   };
 }
+const storageKey = "mygo.web.session";
 let bearer = "";
 export function authorize(token: string) {
   bearer = token;
 }
-export const headers = () => ({
-  Authorization: "Bearer " + bearer,
-  "Idempotency-Key": crypto.randomUUID(),
-  "Content-Type": "application/json",
-});
+export function takeTicket() {
+  if (!location.hash.startsWith("#ticket=")) return null;
+  const ticket = location.hash.slice(8);
+  history.replaceState(null, "", location.pathname + location.search);
+  return ticket;
+}
+export function forget() {
+  bearer = "";
+  try {
+    sessionStorage.removeItem(storageKey);
+  } catch {}
+}
+export async function restore(ticket: string | null) {
+  if (ticket === null) {
+    try {
+      bearer = sessionStorage.getItem(storageKey) || "";
+    } catch {}
+    return !!bearer;
+  }
+  forget();
+  const response = await fetch("/_webui/session", {
+    method: "POST",
+    mode: "same-origin",
+    redirect: "error",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ticket }),
+  });
+  if (!response.ok) throw Error();
+  const { session } = await response.json();
+  if (typeof session !== "string" || !/^[a-f0-9]{64}$/.test(session))
+    throw Error();
+  bearer = session;
+  try {
+    sessionStorage.setItem(storageKey, session);
+  } catch {}
+  return true;
+}
+export function headers() {
+  if (!bearer) throw new DOMException("Session paused", "AbortError");
+  return {
+    Authorization: "Bearer " + bearer,
+    "Idempotency-Key": crypto.randomUUID(),
+    "Content-Type": "application/json",
+  };
+}
 export async function api(
   path: string,
   data?: object,
   method = data ? "POST" : "GET",
 ) {
+  const sent = headers();
   const response = await fetch("/v1/" + path, {
     method,
-    headers: headers(),
+    mode: "same-origin",
+    redirect: "error",
+    headers: sent,
     body: JSON.stringify(data),
   });
+  if (
+    (response.status === 401 ||
+      (response.status === 403 && response.headers.has("www-authenticate"))) &&
+    bearer &&
+    sent.Authorization === "Bearer " + bearer
+  ) {
+    forget();
+    window.dispatchEvent(new Event("mygo:expired"));
+  }
   if (!response.ok)
     throw Error(
       response.status === 409

@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use tokio::net::{UnixListener, UnixStream};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP:&str="mygo daemon [--allow-rollback] | doctor [--offline|--online]
+const HELP:&str="mygo webui | daemon [--allow-rollback] | doctor [--offline|--online]
 mygo cluster <status|create|grant|join|members|revoke|vault> [JSON via stdin]
 mygo fs <mkdir|write|read|stat|list|glob|mv|cp|delete> JSON
 mygo stream <create|append|fork|records> JSON
@@ -116,6 +116,7 @@ async fn daemon(dir: &Path, allow: bool) -> Result<()> {
     let tickets = Default::default();
     let app = App {
         tickets,
+        web: Default::default(),
         mesh: mesh.clone(),
         engine,
         db: db.clone(),
@@ -172,12 +173,12 @@ fn client() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
 }
-async fn remote(_dir: &Path, a: &[String]) -> Result<V> {
+async fn ipc(_dir: &Path, ticket: bool) -> Result<V> {
     #[cfg(windows)]
     let runtime: V = tokio::time::timeout(Duration::from_secs(4), async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut pipe = mygo_host::pipe::client()?;
-        pipe.write_all(b"GET /_runtime HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        let request:&[u8]=if ticket {b"POST /_webui/ticket HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"} else {b"GET /_runtime HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"}; pipe.write_all(request)
             .await?;
         let mut bytes = Vec::new();
         pipe.take(8192).read_to_end(&mut bytes).await?;
@@ -194,19 +195,52 @@ async fn remote(_dir: &Path, a: &[String]) -> Result<V> {
         if sock.symlink_metadata()?.uid() != rustix::process::geteuid().as_raw() {
             return Err("invalid socket owner".into());
         }
-        let runtime: V = serde_json::from_slice(
-            &client()
-                .unix_socket(sock)
-                .build()?
-                .get("http://localhost/_runtime")
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await?,
-        )?;
+        let client = client().unix_socket(sock).build()?;
+        let req = if ticket {
+            client.post("http://localhost/_webui/ticket")
+        } else {
+            client.get("http://localhost/_runtime")
+        };
+        let runtime: V =
+            serde_json::from_slice(&req.send().await?.error_for_status()?.bytes().await?)?;
         runtime
     };
+
+    Ok(runtime)
+}
+async fn webui(dir: &Path) -> Result<()> {
+    let reply = if let Ok(reply) = ipc(dir, true).await {
+        reply
+    } else {
+        crate::platform::service::start()?;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Ok(reply) = ipc(dir, true).await {
+                    break reply;
+                }
+            }
+        })
+        .await
+        .map_err(|_| "daemon not ready")?
+    };
+    let addr: std::net::SocketAddr = reply["listen"]
+        .as_str()
+        .ok_or("missing listener")?
+        .parse()?;
+    let ticket = reply["ticket"].as_str().ok_or("missing ticket")?;
+    if !addr.ip().is_loopback()
+        || ticket.len() != 64
+        || !ticket.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("invalid launcher response".into());
+    }
+    Ok(crate::platform::service::open(&format!(
+        "http://{addr}/#ticket={ticket}"
+    ))?)
+}
+async fn remote(dir: &Path, a: &[String]) -> Result<V> {
+    let runtime = ipc(dir, false).await?;
     let addr: std::net::SocketAddr = runtime["listen"]
         .as_str()
         .ok_or("missing listener")?
@@ -299,10 +333,8 @@ pub async fn run() -> Result<()> {
         return Ok(crate::platform::install::install()?);
     }
     #[cfg(target_os = "macos")]
-    let a = if a.is_empty()
-        && std::env::current_exe()?.ends_with("MyGo Harness.app/Contents/MacOS/mygo")
-    {
-        vec!["daemon".to_string()]
+    let a = if crate::platform::service::app_launch(&a) {
+        vec!["webui".to_string()]
     } else {
         a
     };
@@ -319,7 +351,7 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
     let dir = std::env::home_dir().ok_or("no home")?.join(".mygo");
-    if cmd == "daemon" && !dir.try_exists()? {
+    if matches!(cmd, "daemon" | "webui") && !dir.try_exists()? {
         #[cfg(windows)]
         fs::create_dir(&dir)?;
         #[cfg(unix)]
@@ -327,6 +359,9 @@ pub async fn run() -> Result<()> {
     }
     #[cfg(unix)]
     owned(&dir)?;
+    if cmd == "webui" {
+        return webui(&dir).await;
+    }
     #[cfg(windows)]
     let absent = || mygo_host::pipe::client().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
     #[cfg(unix)]

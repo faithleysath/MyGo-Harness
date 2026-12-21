@@ -1,7 +1,6 @@
 mod cluster;
 mod local;
 mod mcp;
-#[cfg(target_os = "macos")]
 mod platform;
 mod routes;
 #[tokio::main(flavor = "current_thread")]

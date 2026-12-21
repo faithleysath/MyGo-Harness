@@ -1555,6 +1555,88 @@
         "security": []
       }
     },
+    "/_webui/ticket": {
+      "post": {
+        "operationId": "WebTicket",
+        "security": [],
+        "description": "Owner-only IPC. Single use within 30 seconds.",
+        "responses": {
+          "200": {
+            "description": "Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "listen",
+                    "ticket"
+                  ],
+                  "properties": {
+                    "listen": {
+                      "type": "string"
+                    },
+                    "ticket": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
+    "/_webui/session": {
+      "post": {
+        "operationId": "WebSession",
+        "security": [],
+        "description": "Direct loopback HTTP only. Host and Origin must match the listener. Exchange a ticket for a 12-hour in-memory Bearer.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "ticket"
+                ],
+                "properties": {
+                  "ticket": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "session"
+                  ],
+                  "properties": {
+                    "session": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed"
+          }
+        }
+      }
+    },
     "/_runtime": {
       "get": {
         "operationId": "Runtime",

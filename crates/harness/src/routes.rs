@@ -13,6 +13,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use subtle::ConstantTimeEq;
 
 pub(crate) mod channel;
+mod web;
 const SPEC: &str = include_str!("openapi.json");
 #[derive(Clone, Copy)]
 enum Route {
@@ -37,6 +38,8 @@ enum Route {
     Docs,
     Spec,
     Runtime,
+    WebTicket,
+    WebSession,
 }
 use Route::*;
 const ROUTES: &[(&str, &str, Route)] = &[
@@ -114,6 +117,8 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("GET", "/docs", Docs),
     ("GET", "/openapi.json", Spec),
     ("GET", "/_runtime", Runtime),
+    ("POST", "/_webui/ticket", WebTicket),
+    ("POST", "/_webui/session", WebSession),
 ];
 
 pub fn mismatch() -> u64 {
@@ -140,6 +145,7 @@ pub fn mismatch() -> u64 {
 }
 #[derive(Clone)]
 pub struct App {
+    pub web: Arc<web::Access>,
     pub tickets: channel::Tickets,
     pub mesh: Arc<mygo_mesh::Mesh>,
     pub engine: Arc<mygo_engine::Engine>,
@@ -154,7 +160,7 @@ impl App {
 pub fn router(app: App, ipc: bool) -> Router {
     let mut r = Router::new();
     for &(method, path, route) in ROUTES {
-        if ipc != matches!(route, Runtime) {
+        if ipc != matches!(route, Runtime | WebTicket) {
             continue;
         }
         let filter = match method {
@@ -266,8 +272,11 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
         .get::<crate::cluster::Remote>()
         .map(|r| r.0.clone());
     let remote = source.is_some();
-    if matches!(route, Upgrade | Ticket) && remote {
+    if matches!(route, Upgrade | Ticket | WebTicket | WebSession) && remote {
         return Err(Forbidden);
+    }
+    if matches!(route, WebTicket | WebSession) {
+        return web::exchange(&app, route, req).await;
     }
     if matches!(route, Upgrade) {
         return channel::upgrade(app, req).await;
@@ -286,8 +295,13 @@ async fn handle(app: App, route: Route, req: Request) -> Result<Response, Error>
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Forbidden)?;
         let expected = app.runtime["token"].as_str().ok_or(Storage)?;
-        if !bool::from(auth.as_bytes().ct_eq(expected.as_bytes())) {
-            return Err(Forbidden);
+        if !bool::from(auth.as_bytes().ct_eq(expected.as_bytes())) && !app.web.accepts(auth) {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                [("www-authenticate", "Bearer")],
+                Json(json!({"error":"Forbidden"})),
+            )
+                .into_response());
         }
     }
     if matches!(route, Proxy) {
